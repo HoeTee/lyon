@@ -1,0 +1,447 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/king-ly01/lyonex/internal/config"
+	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/tools"
+)
+
+const testPNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2ZQAAAABJRU5ErkJggg=="
+
+func TestHelperMCPServer(t *testing.T) {
+	if os.Getenv("GO_LYONEX_TEST_MCP_SERVER") != "1" {
+		return
+	}
+
+	framed := os.Getenv("GO_LYONEX_TEST_MCP_FRAMING") == "lsp"
+	writer := bufio.NewWriter(os.Stdout)
+	writeMessage := func(v any) {
+		data, err := json.Marshal(v)
+		if err != nil {
+			os.Exit(2)
+		}
+		if framed {
+			fmt.Fprintf(writer, "Content-Length: %d\r\n\r\n", len(data))
+			_, _ = writer.Write(data)
+		} else {
+			_, _ = writer.Write(data)
+			_ = writer.WriteByte('\n')
+		}
+		_ = writer.Flush()
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			continue
+		}
+		if req.Method == "" || len(req.ID) == 0 {
+			continue
+		}
+
+		switch req.Method {
+		case "initialize":
+			if os.Getenv("GO_LYONEX_TEST_MCP_SEND_PING") == "1" {
+				writeMessage(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "server-ping-1",
+					"method":  "ping",
+				})
+			}
+			writeMessage(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2024-11-05",
+					"capabilities":    map[string]any{},
+					"serverInfo": map[string]any{
+						"name":    "lyonex-test",
+						"version": "0.1.0",
+					},
+				},
+			})
+		case "tools/list":
+			var params struct {
+				Cursor string `json:"cursor"`
+			}
+			_ = json.Unmarshal(req.Params, &params)
+			var page []map[string]any
+			next := ""
+			if params.Cursor == "" {
+				page = []map[string]any{
+					{
+						"name":        "echo",
+						"description": "Echo text and attach an image",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"message":  map[string]any{"type": "string"},
+								"sleep_ms": map[string]any{"type": "integer"},
+							},
+						},
+					},
+				}
+				next = "page-2"
+			} else {
+				page = []map[string]any{
+					{
+						"name":        "fail",
+						"description": "Return an MCP error result",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{},
+						},
+					},
+					{
+						"name":        "noargs",
+						"description": "Tool without an input schema",
+					},
+				}
+			}
+			result := map[string]any{"tools": page}
+			if next != "" {
+				result["nextCursor"] = next
+			}
+			writeMessage(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		case "tools/call":
+			var params struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			_ = json.Unmarshal(req.Params, &params)
+			switch params.Name {
+			case "echo":
+				var args struct {
+					Message string `json:"message"`
+					SleepMS int    `json:"sleep_ms"`
+				}
+				_ = json.Unmarshal(params.Arguments, &args)
+				if args.SleepMS > 0 {
+					time.Sleep(time.Duration(args.SleepMS) * time.Millisecond)
+				}
+				writeMessage(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": "echo: " + args.Message},
+							{"type": "image", "mimeType": "image/png", "data": testPNGBase64},
+						},
+						"isError": false,
+					},
+				})
+			case "fail":
+				writeMessage(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": "boom"},
+						},
+						"isError": true,
+					},
+				})
+			default:
+				writeMessage(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": "ok"},
+						},
+						"isError": false,
+					},
+				})
+			}
+		}
+	}
+
+	if os.Getenv("GO_LYONEX_TEST_MCP_HANG") == "1" {
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+}
+
+func helperServerConfig(t *testing.T, extraEnv map[string]string) config.MCPServerConfig {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	env := map[string]string{
+		"GO_LYONEX_TEST_MCP_SERVER": "1",
+	}
+	for k, v := range extraEnv {
+		env[k] = v
+	}
+	return config.MCPServerConfig{
+		Command: exe,
+		Args:    []string{"-test.run=^TestHelperMCPServer$"},
+		Env:     env,
+	}
+}
+
+func TestClientListToolsAndCallTool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c, err := StartClient(ctx, "helper", helperServerConfig(t, nil))
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	list, err := c.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("ListTools returned %d tools, want 3: %+v", len(list), list)
+	}
+	byName := make(map[string]MCPToolInfo, len(list))
+	for _, info := range list {
+		byName[info.Name] = info
+	}
+	for _, name := range []string{"echo", "fail", "noargs"} {
+		if _, ok := byName[name]; !ok {
+			t.Fatalf("ListTools missing %q", name)
+		}
+	}
+	if got := strings.TrimSpace(string(byName["noargs"].InputSchema)); got != `{"type":"object","properties":{}}` {
+		t.Fatalf("default InputSchema = %s", got)
+	}
+
+	decodedPNG, err := base64.StdEncoding.DecodeString(testPNGBase64)
+	if err != nil {
+		t.Fatalf("decode test PNG: %v", err)
+	}
+
+	out, isErr, err := c.CallTool(ctx, "echo", json.RawMessage(`{"message":"hello"}`))
+	if err != nil {
+		t.Fatalf("CallTool echo: %v", err)
+	}
+	if isErr {
+		t.Fatalf("CallTool echo returned isError=true: %+v", out)
+	}
+	wantText := "echo: hello\n[image: image/png, " + strconv.Itoa(len(decodedPNG)) + " bytes]"
+	if out.Text != wantText {
+		t.Fatalf("echo Text = %q, want %q", out.Text, wantText)
+	}
+	if len(out.Images) != 1 {
+		t.Fatalf("echo Images len = %d, want 1", len(out.Images))
+	}
+	if out.Images[0].MIMEType != "image/png" {
+		t.Fatalf("image MIMEType = %q", out.Images[0].MIMEType)
+	}
+	if out.Images[0].Base64Data != testPNGBase64 {
+		t.Fatalf("image Base64Data mismatch")
+	}
+	if _, err := base64.StdEncoding.DecodeString(out.Images[0].Base64Data); err != nil {
+		t.Fatalf("image Base64Data invalid: %v", err)
+	}
+
+	errOut, isErr, err := c.CallTool(ctx, "fail", nil)
+	if err != nil {
+		t.Fatalf("CallTool fail transport error: %v", err)
+	}
+	if !isErr {
+		t.Fatalf("CallTool fail isError = false, want true")
+	}
+	if errOut.Text != "boom" {
+		t.Fatalf("fail Text = %q, want boom", errOut.Text)
+	}
+}
+
+func TestClientLSPFraming(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c, err := StartClient(ctx, "lsp", helperServerConfig(t, map[string]string{
+		"GO_LYONEX_TEST_MCP_FRAMING": "lsp",
+	}))
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	list, err := c.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("ListTools returned %d tools, want 3", len(list))
+	}
+
+	out, isErr, err := c.CallTool(ctx, "echo", json.RawMessage(`{"message":"framed"}`))
+	if err != nil {
+		t.Fatalf("CallTool echo: %v", err)
+	}
+	if isErr {
+		t.Fatalf("CallTool echo isError=true")
+	}
+	if !strings.Contains(out.Text, "echo: framed") || !strings.Contains(out.Text, "[image: image/png,") {
+		t.Fatalf("unexpected framed response Text: %q", out.Text)
+	}
+	if len(out.Images) != 1 {
+		t.Fatalf("framed Images len = %d, want 1", len(out.Images))
+	}
+}
+
+func TestClientPingFromServer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c, err := StartClient(ctx, "ping", helperServerConfig(t, map[string]string{
+		"GO_LYONEX_TEST_MCP_SEND_PING": "1",
+	}))
+	if err != nil {
+		t.Fatalf("StartClient with server ping: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if _, err := c.ListTools(ctx); err != nil {
+		t.Fatalf("ListTools after ping: %v", err)
+	}
+}
+
+func TestManagerStartAllAndRegisterTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	servers := map[string]config.MCPServerConfig{
+		"good":     helperServerConfig(t, nil),
+		"disabled": {Command: "/nonexistent/disabled", Disabled: true},
+		"bad":      {Command: "/nonexistent/lyonex-mcp-missing"},
+	}
+
+	m, errs := StartAll(ctx, servers)
+	if len(errs) != 1 {
+		t.Fatalf("StartAll errs len = %d, want 1: %v", len(errs), errs)
+	}
+	defer func() { _ = m.Close() }()
+
+	statuses := m.ServerStatuses()
+	if len(statuses) != 3 {
+		t.Fatalf("ServerStatuses len = %d, want 3", len(statuses))
+	}
+	if statuses[0].Name != "bad" || statuses[1].Name != "disabled" || statuses[2].Name != "good" {
+		t.Fatalf("ServerStatuses not sorted: %+v", statuses)
+	}
+	if statuses[0].Connected || statuses[0].Disabled || statuses[0].Error == "" {
+		t.Fatalf("bad status wrong: %+v", statuses[0])
+	}
+	if !statuses[1].Disabled || statuses[1].Connected || statuses[1].Error != "" {
+		t.Fatalf("disabled status wrong: %+v", statuses[1])
+	}
+	if !statuses[2].Connected || statuses[2].ToolCount != 3 || statuses[2].Error != "" {
+		t.Fatalf("good status wrong: %+v", statuses[2])
+	}
+
+	reg := tools.NewRegistry()
+	if n := m.RegisterTools(reg); n != 3 {
+		t.Fatalf("RegisterTools = %d, want 3", n)
+	}
+
+	tool, ok := reg.Get("mcp__good__echo")
+	if !ok {
+		t.Fatalf("registered tool mcp__good__echo not found: %v", reg.Names())
+	}
+	if tool.Capability() != permissions.CapMCP {
+		t.Fatalf("Capability = %q, want %q", tool.Capability(), permissions.CapMCP)
+	}
+	rich, ok := tool.(tools.RichTool)
+	if !ok {
+		t.Fatalf("registered tool does not implement tools.RichTool")
+	}
+
+	richOut, err := rich.ExecuteRich(ctx, json.RawMessage(`{"message":"via manager"}`), nil)
+	if err != nil {
+		t.Fatalf("ExecuteRich: %v", err)
+	}
+	if !strings.Contains(richOut.Text, "echo: via manager") {
+		t.Fatalf("ExecuteRich Text = %q", richOut.Text)
+	}
+	if len(richOut.Images) != 1 {
+		t.Fatalf("ExecuteRich Images len = %d, want 1", len(richOut.Images))
+	}
+
+	text, err := tool.Execute(ctx, json.RawMessage(`{"message":"via manager"}`), nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if text != richOut.Text {
+		t.Fatalf("Execute text = %q, want %q", text, richOut.Text)
+	}
+
+	failTool, ok := reg.Get("mcp__good__fail")
+	if !ok {
+		t.Fatalf("registered tool mcp__good__fail not found")
+	}
+	failRich, ok := failTool.(tools.RichTool)
+	if !ok {
+		t.Fatalf("fail tool does not implement tools.RichTool")
+	}
+	failOut, err := failRich.ExecuteRich(ctx, nil, nil)
+	if err == nil {
+		t.Fatalf("fail ExecuteRich returned nil error")
+	}
+	if err.Error() != "boom" {
+		t.Fatalf("fail ExecuteRich error = %q, want boom", err.Error())
+	}
+	if failOut.Text != "boom" {
+		t.Fatalf("fail ExecuteRich Text = %q, want boom", failOut.Text)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Manager.Close: %v", err)
+	}
+}
+
+func TestCloseKillsProcessGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c, err := StartClient(ctx, "hang", helperServerConfig(t, map[string]string{
+		"GO_LYONEX_TEST_MCP_HANG": "1",
+	}))
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	pid := c.cmd.Process.Pid
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("helper process %d not alive after start: %v", pid, err)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("helper process %d still exists after Close: %v", pid, err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}

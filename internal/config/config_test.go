@@ -1,0 +1,71 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestProfilesAndKeysSecurity(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	pf, err := LoadProfiles()
+	if err != nil {
+		t.Fatalf("LoadProfiles empty: %v", err)
+	}
+	if _, ok := pf.ActiveProfile(); ok {
+		t.Fatalf("expected no active profile")
+	}
+
+	prof := Profile{
+		Name:      "openai-main",
+		Provider:  "openai",
+		BaseURL:   "https://api.openai.com/v1",
+		Model:     "gpt-4o",
+		API:       "chat",
+		APIKeyEnv: "LYONEX_TEST_API_KEY",
+	}
+	pf.UpsertProfile(prof)
+	if err := SaveProfiles(pf); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+	if err := SaveAPIKey(prof.Name, "sk-test-12345"); err != nil {
+		t.Fatalf("SaveAPIKey: %v", err)
+	}
+
+	// Verify file modes
+	cfgDir, _ := ConfigDir()
+	info, err := os.Stat(cfgDir)
+	if err != nil {
+		t.Fatalf("stat cfgDir: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Errorf("cfgDir mode = %o, want 700", info.Mode().Perm())
+	}
+
+	keyInfo, err := os.Stat(filepath.Join(cfgDir, "keys", "openai-main.key"))
+	if err != nil {
+		t.Fatalf("stat key file: %v", err)
+	}
+	if keyInfo.Mode().Perm() != 0o600 {
+		t.Errorf("key file mode = %o, want 600", keyInfo.Mode().Perm())
+	}
+
+	// Key resolution: file fallback first, env var overrides
+	if got := ResolveAPIKey(prof); got != "sk-test-12345" {
+		t.Errorf("ResolveAPIKey from file = %q, want sk-test-12345", got)
+	}
+	t.Setenv("LYONEX_TEST_API_KEY", "sk-from-env")
+	if got := ResolveAPIKey(prof); got != "sk-from-env" {
+		t.Errorf("ResolveAPIKey from env = %q, want sk-from-env", got)
+	}
+
+	// Language persistence
+	if err := SaveLanguage("ja"); err != nil {
+		t.Fatalf("SaveLanguage: %v", err)
+	}
+	if got := LoadLanguage(); got != "ja" {
+		t.Errorf("LoadLanguage = %q, want ja", got)
+	}
+}

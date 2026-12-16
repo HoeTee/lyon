@@ -1,0 +1,1099 @@
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/king-ly01/lyonex/internal/permissions"
+)
+
+func newTestEnv(t *testing.T) (*Env, string) {
+	t.Helper()
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(workspace): %v", err)
+	}
+	tm := NewTaskManager()
+	t.Cleanup(tm.KillAll)
+	return &Env{
+		Workspace: ws,
+		Tasks:     tm,
+	}, realWS
+}
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return b
+}
+
+func waitForPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			s := strings.TrimSpace(string(data))
+			if s != "" {
+				pid, perr := strconv.Atoi(s)
+				if perr == nil && pid > 0 {
+					return pid
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for valid PID in %s", path)
+	return 0
+}
+
+func waitProcessGone(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("process pid=%d still alive after %v", pid, timeout)
+}
+
+func TestResolveSafePathAndOpenReadNoFollow(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside-secret"), 0o644); err != nil {
+		t.Fatalf("write outsideFile: %v", err)
+	}
+
+	subDir := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	insideFile := filepath.Join(subDir, "note.txt")
+	if err := os.WriteFile(insideFile, []byte("inside-note"), 0o644); err != nil {
+		t.Fatalf("write insideFile: %v", err)
+	}
+
+	// Empty workspace root rejected.
+	if _, err := ResolveSafePath("", "a.txt"); err == nil {
+		t.Fatalf("expected error for empty workspace root")
+	}
+
+	// Relative path, empty path ('.'), and absolute path within workspace.
+	got, err := ResolveSafePath(ws, "sub/note.txt")
+	if err != nil {
+		t.Fatalf("ResolveSafePath relative: %v", err)
+	}
+	if got != filepath.Join(realWS, "sub", "note.txt") {
+		t.Errorf("relative resolved = %q, want %q", got, filepath.Join(realWS, "sub", "note.txt"))
+	}
+
+	gotDot, err := ResolveSafePath(ws, "")
+	if err != nil {
+		t.Fatalf("ResolveSafePath empty target: %v", err)
+	}
+	if gotDot != realWS {
+		t.Errorf("empty target resolved = %q, want %q", gotDot, realWS)
+	}
+
+	gotAbs, err := ResolveSafePath(ws, filepath.Join(realWS, "sub", "new.txt"))
+	if err != nil {
+		t.Fatalf("ResolveSafePath absolute inside root: %v", err)
+	}
+	if gotAbs != filepath.Join(realWS, "sub", "new.txt") {
+		t.Errorf("abs resolved = %q", gotAbs)
+	}
+
+	// Reject ".." escapes and out-of-workspace absolute paths.
+	escapes := []string{
+		"../outside.txt",
+		"sub/../../outside.txt",
+		outsideFile,
+	}
+	for _, p := range escapes {
+		if _, err := ResolveSafePath(ws, p); err == nil {
+			t.Errorf("expected error for escaping path %q", p)
+		}
+	}
+
+	// Reject symlink pointing outside workspace (file symlink).
+	fileLink := filepath.Join(ws, "escape-link.txt")
+	if err := os.Symlink(outsideFile, fileLink); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	if _, err := ResolveSafePath(ws, "escape-link.txt"); err == nil {
+		t.Errorf("expected error for file symlink pointing outside workspace")
+	}
+
+	// Reject directory symlink pointing outside workspace (existing & non-existing child).
+	dirLink := filepath.Join(ws, "escape-dir")
+	if err := os.Symlink(outside, dirLink); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if _, err := ResolveSafePath(ws, "escape-dir/secret.txt"); err == nil {
+		t.Errorf("expected error for existing file behind escaping dir symlink")
+	}
+	if _, err := ResolveSafePath(ws, "escape-dir/nonexistent.txt"); err == nil {
+		t.Errorf("expected error for non-existent child behind escaping dir symlink")
+	}
+
+	// OpenReadNoFollow succeeds on regular file.
+	f, err := OpenReadNoFollow(insideFile)
+	if err != nil {
+		t.Fatalf("OpenReadNoFollow regular file: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, _ := f.Read(buf)
+	_ = f.Close()
+	if string(buf[:n]) != "inside-note" {
+		t.Errorf("OpenReadNoFollow read = %q, want inside-note", string(buf[:n]))
+	}
+
+	// OpenReadNoFollow rejects symlinks (both escaping and internal).
+	if rf, err := OpenReadNoFollow(fileLink); err == nil {
+		_ = rf.Close()
+		t.Errorf("expected OpenReadNoFollow to reject escaping symlink")
+	}
+	internalLink := filepath.Join(ws, "internal-link.txt")
+	if err := os.Symlink(insideFile, internalLink); err != nil {
+		t.Fatalf("internal symlink: %v", err)
+	}
+	if rf, err := OpenReadNoFollow(internalLink); err == nil {
+		_ = rf.Close()
+		t.Errorf("expected OpenReadNoFollow to reject internal symlink")
+	}
+}
+
+func TestReadWriteEditFileTools(t *testing.T) {
+	ctx := context.Background()
+	env, realWS := newTestEnv(t)
+
+	writeTool := &WriteFileTool{}
+	readTool := &ReadFileTool{}
+	editTool := &EditFileTool{}
+
+	// Write new nested file atomically.
+	out, err := writeTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path":    "nested/sample.txt",
+		"content": "line one\nline two\nline three\nline four\nline five\n",
+	}), env)
+	if err != nil {
+		t.Fatalf("WriteFileTool create: %v", err)
+	}
+	if !strings.Contains(out, "wrote ") {
+		t.Errorf("unexpected write output: %q", out)
+	}
+
+	// Verify no leftover temp files in target directory.
+	entries, err := os.ReadDir(filepath.Join(realWS, "nested"))
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "sample.txt" {
+		t.Errorf("unexpected directory entries after atomic write: %+v", entries)
+	}
+
+	// Preserve permissions on overwrite.
+	targetPath := filepath.Join(realWS, "nested", "sample.txt")
+	if err := os.Chmod(targetPath, 0o600); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	if _, err := writeTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path":    "nested/sample.txt",
+		"content": "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+	}), env); err != nil {
+		t.Fatalf("WriteFileTool overwrite: %v", err)
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("overwritten file mode = %o, want 600", info.Mode().Perm())
+	}
+
+	// WriteFileTool rejects symlink and leaves link target untouched.
+	outside := t.TempDir()
+	outsideTarget := filepath.Join(outside, "untouched.txt")
+	if err := os.WriteFile(outsideTarget, []byte("original"), 0o644); err != nil {
+		t.Fatalf("write outsideTarget: %v", err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(realWS, "sym.txt")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := writeTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path":    "sym.txt",
+		"content": "hijacked",
+	}), env); err == nil {
+		t.Errorf("expected WriteFileTool to reject symlink")
+	}
+	gotOutside, _ := os.ReadFile(outsideTarget)
+	if string(gotOutside) != "original" {
+		t.Errorf("symlink target was modified: %q", string(gotOutside))
+	}
+
+	// ReadFileTool full read & line range.
+	full, err := readTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path": "nested/sample.txt",
+	}), env)
+	if err != nil {
+		t.Fatalf("ReadFileTool full: %v", err)
+	}
+	wantFull := "1: alpha\n2: beta\n3: gamma\n4: delta\n5: epsilon\n"
+	if full != wantFull {
+		t.Errorf("full read = %q, want %q", full, wantFull)
+	}
+
+	ranged, err := readTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path":       "nested/sample.txt",
+		"start_line": 2,
+		"end_line":   4,
+	}), env)
+	if err != nil {
+		t.Fatalf("ReadFileTool range: %v", err)
+	}
+	wantRange := "2: beta\n3: gamma\n4: delta\n"
+	if ranged != wantRange {
+		t.Errorf("ranged read = %q, want %q", ranged, wantRange)
+	}
+
+	outOfRange, err := readTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path":       "nested/sample.txt",
+		"start_line": 50,
+	}), env)
+	if err != nil {
+		t.Fatalf("ReadFileTool out of range: %v", err)
+	}
+	if outOfRange != "(empty or out of range)" {
+		t.Errorf("outOfRange = %q", outOfRange)
+	}
+
+	// ReadFileTool rejects directory.
+	if _, err := readTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path": "nested",
+	}), env); err == nil {
+		t.Errorf("expected ReadFileTool to reject directory")
+	}
+
+	// EditFileTool single target replacement.
+	editOut, err := editTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path":        "nested/sample.txt",
+		"target":      "beta",
+		"replacement": "BETA",
+	}), env)
+	if err != nil {
+		t.Fatalf("EditFileTool single: %v", err)
+	}
+	if !strings.Contains(editOut, "applied 1 edit(s)") {
+		t.Errorf("unexpected editOut: %q", editOut)
+	}
+
+	// EditFileTool edits array.
+	editMultiOut, err := editTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path": "nested/sample.txt",
+		"edits": []map[string]string{
+			{"target": "gamma", "replacement": "GAMMA"},
+			{"target": "epsilon", "replacement": "EPSILON"},
+		},
+	}), env)
+	if err != nil {
+		t.Fatalf("EditFileTool edits array: %v", err)
+	}
+	if !strings.Contains(editMultiOut, "applied 2 edit(s)") {
+		t.Errorf("unexpected editMultiOut: %q", editMultiOut)
+	}
+
+	afterEdits, _ := os.ReadFile(targetPath)
+	wantAfterEdits := "alpha\nBETA\nGAMMA\ndelta\nEPSILON\n"
+	if string(afterEdits) != wantAfterEdits {
+		t.Errorf("afterEdits = %q, want %q", string(afterEdits), wantAfterEdits)
+	}
+
+	// EditFileTool missing target (single and second item in edits array) leaves file untouched.
+	if _, err := editTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path":        "nested/sample.txt",
+		"target":      "nonexistent",
+		"replacement": "x",
+	}), env); err == nil {
+		t.Errorf("expected error when single target missing")
+	}
+	if _, err := editTool.Execute(ctx, mustJSON(t, map[string]any{
+		"path": "nested/sample.txt",
+		"edits": []map[string]string{
+			{"target": "alpha", "replacement": "ALPHA"},
+			{"target": "missing-second", "replacement": "x"},
+		},
+	}), env); err == nil {
+		t.Errorf("expected error when 2nd edit target missing")
+	}
+	afterFailedEdit, _ := os.ReadFile(targetPath)
+	if string(afterFailedEdit) != wantAfterEdits {
+		t.Errorf("file changed despite failed edit: got %q, want %q", string(afterFailedEdit), wantAfterEdits)
+	}
+}
+
+func TestListFindGrepTools(t *testing.T) {
+	ctx := context.Background()
+	env, realWS := newTestEnv(t)
+
+	// Build workspace layout.
+	dirs := []string{
+		"pkg",
+		"empty_dir",
+		".git/objects",
+		"node_modules/mod",
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(realWS, d), 0o755); err != nil {
+			t.Fatalf("MkdirAll %s: %v", d, err)
+		}
+	}
+	files := map[string][]byte{
+		"main.go":                   []byte("package main\nfunc main() {\n\tprintln(\"Hello World\")\n}\n"),
+		"pkg/helper.go":             []byte("package pkg\n// hello helper\nfunc Helper123() {}\n"),
+		"README.md":                 []byte("Notes about something else\n"),
+		".git/config":               []byte("[core]\n\trepositoryformatversion = 0\nHello from git\n"),
+		".git/ignored.go":           []byte("package ignored\n"),
+		"node_modules/mod/index.go": []byte("package mod\n"),
+		"binary.dat":                []byte("hdr\x00binary\nHello hidden\nHelper123\n"),
+		"binary_inline.bin":         []byte("Hello\x00World\n"),
+	}
+	for rel, content := range files {
+		if err := os.WriteFile(filepath.Join(realWS, rel), content, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// ListDirTool
+	listTool := &ListDirTool{}
+	listed, err := listTool.Execute(ctx, mustJSON(t, map[string]any{}), env)
+	if err != nil {
+		t.Fatalf("ListDirTool: %v", err)
+	}
+	if !strings.Contains(listed, "pkg/\n") || !strings.Contains(listed, "main.go\n") || !strings.Contains(listed, "empty_dir/\n") {
+		t.Errorf("ListDirTool unexpected output:\n%s", listed)
+	}
+	emptyOut, err := listTool.Execute(ctx, mustJSON(t, map[string]any{"path": "empty_dir"}), env)
+	if err != nil {
+		t.Fatalf("ListDirTool empty: %v", err)
+	}
+	if emptyOut != "(empty directory)" {
+		t.Errorf("emptyOut = %q", emptyOut)
+	}
+
+	// FindFilesTool
+	findTool := &FindFilesTool{}
+	foundGo, err := findTool.Execute(ctx, mustJSON(t, map[string]any{"pattern": "*.go"}), env)
+	if err != nil {
+		t.Fatalf("FindFilesTool: %v", err)
+	}
+	wantFound := "main.go\n" + filepath.Join("pkg", "helper.go") + "\n"
+	if foundGo != wantFound {
+		t.Errorf("foundGo = %q, want %q", foundGo, wantFound)
+	}
+	if strings.Contains(foundGo, ".git") || strings.Contains(foundGo, "node_modules") {
+		t.Errorf("FindFilesTool should ignore .git and node_modules, got: %s", foundGo)
+	}
+
+	// GrepSearchTool: plain case-sensitive
+	grepTool := &GrepSearchTool{}
+	plainOut, err := grepTool.Execute(ctx, mustJSON(t, map[string]any{"query": "Hello"}), env)
+	if err != nil {
+		t.Fatalf("GrepSearchTool plain: %v", err)
+	}
+	if !strings.Contains(plainOut, "main.go:3:") {
+		t.Errorf("expected main.go match, got:\n%s", plainOut)
+	}
+	if strings.Contains(plainOut, "pkg/helper.go") {
+		t.Errorf("case-sensitive search should not match lowercase 'hello':\n%s", plainOut)
+	}
+	if strings.Contains(plainOut, ".git") {
+		t.Errorf("grep should ignore .git:\n%s", plainOut)
+	}
+	if strings.Contains(plainOut, "binary.dat") || strings.Contains(plainOut, "binary_inline.bin") {
+		t.Errorf("grep should skip binary files with \\x00, got:\n%s", plainOut)
+	}
+
+	// GrepSearchTool: case-insensitive
+	ciOut, err := grepTool.Execute(ctx, mustJSON(t, map[string]any{
+		"query":            "hello",
+		"case_insensitive": true,
+	}), env)
+	if err != nil {
+		t.Fatalf("GrepSearchTool case_insensitive: %v", err)
+	}
+	if !strings.Contains(ciOut, "main.go:3:") || !strings.Contains(ciOut, filepath.Join("pkg", "helper.go")+":2:") {
+		t.Errorf("expected both main.go and pkg/helper.go matches, got:\n%s", ciOut)
+	}
+	if strings.Contains(ciOut, "binary.dat") || strings.Contains(ciOut, "binary_inline.bin") {
+		t.Errorf("case-insensitive grep should skip binary files, got:\n%s", ciOut)
+	}
+
+	// GrepSearchTool: regex
+	reOut, err := grepTool.Execute(ctx, mustJSON(t, map[string]any{
+		"query": `Helper[0-9]{3}\(\)`,
+		"regex": true,
+	}), env)
+	if err != nil {
+		t.Fatalf("GrepSearchTool regex: %v", err)
+	}
+	if !strings.Contains(reOut, filepath.Join("pkg", "helper.go")+":3:") || strings.Contains(reOut, "binary.dat") {
+		t.Errorf("unexpected regex grep output:\n%s", reOut)
+	}
+
+	// Invalid regex returns error.
+	if _, err := grepTool.Execute(ctx, mustJSON(t, map[string]any{
+		"query": "[unclosed",
+		"regex": true,
+	}), env); err == nil {
+		t.Errorf("expected invalid regex error")
+	}
+}
+
+func TestApplyPatchTool(t *testing.T) {
+	ctx := context.Background()
+	patchTool := &ApplyPatchTool{}
+
+	t.Run("CodexStyleMultiFileAddUpdateDelete", func(t *testing.T) {
+		env, realWS := newTestEnv(t)
+		if err := os.WriteFile(filepath.Join(realWS, "keep.txt"), []byte("line1\nold line\nline3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realWS, "obsolete.txt"), []byte("bye\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		codexPatch := strings.Join([]string{
+			"*** Begin Patch",
+			"*** Add File: dir/created.txt",
+			"+hello new",
+			"+second line",
+			"*** Update File: keep.txt",
+			"@@",
+			" line1",
+			"-old line",
+			"+new line",
+			" line3",
+			"*** Delete File: obsolete.txt",
+			"*** End Patch",
+		}, "\n")
+
+		res, err := patchTool.Execute(ctx, mustJSON(t, map[string]any{"patch": codexPatch}), env)
+		if err != nil {
+			t.Fatalf("ApplyPatchTool codex: %v", err)
+		}
+		if !strings.Contains(res, "A dir/created.txt") || !strings.Contains(res, "M keep.txt") || !strings.Contains(res, "D obsolete.txt") {
+			t.Errorf("unexpected summary:\n%s", res)
+		}
+
+		created, err := os.ReadFile(filepath.Join(realWS, "dir", "created.txt"))
+		if err != nil || string(created) != "hello new\nsecond line\n" {
+			t.Errorf("created.txt = %q, err=%v", string(created), err)
+		}
+		updated, err := os.ReadFile(filepath.Join(realWS, "keep.txt"))
+		if err != nil || string(updated) != "line1\nnew line\nline3\n" {
+			t.Errorf("keep.txt = %q, err=%v", string(updated), err)
+		}
+		if _, err := os.Stat(filepath.Join(realWS, "obsolete.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("obsolete.txt should be deleted, stat err=%v", err)
+		}
+	})
+
+	t.Run("UnifiedDiffMultiFileAddUpdateDelete", func(t *testing.T) {
+		env, realWS := newTestEnv(t)
+		if err := os.WriteFile(filepath.Join(realWS, "mod.txt"), []byte("a\nb\nc\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realWS, "del.txt"), []byte("remove me\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		unified := strings.Join([]string{
+			"diff --git a/mod.txt b/mod.txt",
+			"--- a/mod.txt",
+			"+++ b/mod.txt",
+			"@@ -1,3 +1,3 @@",
+			" a",
+			"-b",
+			"+B",
+			" c",
+			"--- /dev/null",
+			"+++ b/added.txt",
+			"@@ -0,0 +1,2 @@",
+			"+first",
+			"+second",
+			"--- a/del.txt",
+			"+++ /dev/null",
+			"@@ -1 +0,0 @@",
+			"-remove me",
+		}, "\n")
+
+		res, err := patchTool.Execute(ctx, mustJSON(t, map[string]any{"patch": unified}), env)
+		if err != nil {
+			t.Fatalf("ApplyPatchTool unified: %v", err)
+		}
+		if !strings.Contains(res, "M mod.txt") || !strings.Contains(res, "A added.txt") || !strings.Contains(res, "D del.txt") {
+			t.Errorf("unexpected summary:\n%s", res)
+		}
+
+		modBytes, _ := os.ReadFile(filepath.Join(realWS, "mod.txt"))
+		if string(modBytes) != "a\nB\nc\n" {
+			t.Errorf("mod.txt = %q", string(modBytes))
+		}
+		addBytes, _ := os.ReadFile(filepath.Join(realWS, "added.txt"))
+		if string(addBytes) != "first\nsecond\n" {
+			t.Errorf("added.txt = %q", string(addBytes))
+		}
+		if _, err := os.Stat(filepath.Join(realWS, "del.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("del.txt should be deleted, stat err=%v", err)
+		}
+	})
+
+	t.Run("AtomicRollbackWhenSecondFileFailsToMatch", func(t *testing.T) {
+		env, realWS := newTestEnv(t)
+		origFirst := "one\ntwo\nthree\n"
+		origSecond := "foo\nbar\n"
+		if err := os.WriteFile(filepath.Join(realWS, "first.txt"), []byte(origFirst), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realWS, "second.txt"), []byte(origSecond), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		failingPatch := strings.Join([]string{
+			"*** Begin Patch",
+			"*** Update File: first.txt",
+			"@@",
+			" one",
+			"-two",
+			"+TWO",
+			" three",
+			"*** Update File: second.txt",
+			"@@",
+			" foo",
+			"-NON_MATCHING_LINE",
+			"+BAR",
+			"*** End Patch",
+		}, "\n")
+
+		if _, err := patchTool.Execute(ctx, mustJSON(t, map[string]any{"patch": failingPatch}), env); err == nil {
+			t.Fatalf("expected error when second file hunk fails to match")
+		}
+
+		gotFirst, err := os.ReadFile(filepath.Join(realWS, "first.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotFirst) != origFirst {
+			t.Errorf("first.txt was modified despite patch failure: got %q, want %q", string(gotFirst), origFirst)
+		}
+		gotSecond, err := os.ReadFile(filepath.Join(realWS, "second.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotSecond) != origSecond {
+			t.Errorf("second.txt was modified: got %q, want %q", string(gotSecond), origSecond)
+		}
+	})
+
+	t.Run("CommitRollbackOnWriteFailure", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0555 does not block writes as root")
+		}
+		env, realWS := newTestEnv(t)
+		origFirst := "before commit\n"
+		if err := os.WriteFile(filepath.Join(realWS, "first.txt"), []byte(origFirst), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		roDir := filepath.Join(realWS, "rodir")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(roDir, 0o755)
+		})
+
+		patch := strings.Join([]string{
+			"*** Begin Patch",
+			"*** Update File: first.txt",
+			"@@",
+			"-before commit",
+			"+after commit",
+			"*** Add File: rodir/cannot_write.txt",
+			"+nope",
+			"*** End Patch",
+		}, "\n")
+
+		if _, err := patchTool.Execute(ctx, mustJSON(t, map[string]any{"patch": patch}), env); err == nil {
+			t.Fatalf("expected error committing add in read-only dir")
+		}
+		gotFirst, err := os.ReadFile(filepath.Join(realWS, "first.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotFirst) != origFirst {
+			t.Errorf("first.txt was not rolled back: got %q, want %q", string(gotFirst), origFirst)
+		}
+	})
+}
+
+func TestShellTool(t *testing.T) {
+	ctx := context.Background()
+	shell := &ShellTool{}
+
+	t.Run("WorkspaceStdoutStderrAndExitCodes", func(t *testing.T) {
+		env, realWS := newTestEnv(t)
+
+		out, err := shell.Execute(ctx, mustJSON(t, map[string]any{
+			"command": "pwd; echo out_msg; echo err_msg >&2",
+		}), env)
+		if err != nil {
+			t.Fatalf("ShellTool normal: %v", err)
+		}
+		if !strings.Contains(out, realWS) || !strings.Contains(out, "out_msg") || !strings.Contains(out, "err_msg") {
+			t.Errorf("unexpected output:\n%s", out)
+		}
+
+		silent, err := shell.Execute(ctx, mustJSON(t, map[string]any{
+			"command": "true",
+		}), env)
+		if err != nil {
+			t.Fatalf("ShellTool silent: %v", err)
+		}
+		if silent != "(no output, exit code 0)" {
+			t.Errorf("silent = %q", silent)
+		}
+
+		nonZero, err := shell.Execute(ctx, mustJSON(t, map[string]any{
+			"command": "echo failing; exit 7",
+		}), env)
+		if err != nil {
+			t.Fatalf("ShellTool non-zero returned err=%v, want nil with exit code output", err)
+		}
+		if !strings.HasPrefix(nonZero, "exit code 7\n") || !strings.Contains(nonZero, "failing") {
+			t.Errorf("unexpected nonZero output: %q", nonZero)
+		}
+	})
+
+	t.Run("TimeoutKillsChildProcessGroup", func(t *testing.T) {
+		env, realWS := newTestEnv(t)
+		pidFile := filepath.Join(realWS, "timeout_child.pid")
+
+		_, err := shell.Execute(ctx, mustJSON(t, map[string]any{
+			"command":         fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile),
+			"timeout_seconds": 1,
+		}), env)
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected timeout error, got: %v", err)
+		}
+		childPID := waitForPIDFile(t, pidFile, 2*time.Second)
+		waitProcessGone(t, childPID, 2*time.Second)
+	})
+
+	t.Run("ContextCancelKillsChildProcessGroup", func(t *testing.T) {
+		env, realWS := newTestEnv(t)
+		pidFile := filepath.Join(realWS, "cancel_child.pid")
+
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		type execResult struct {
+			out string
+			err error
+		}
+		ch := make(chan execResult, 1)
+		go func() {
+			out, err := shell.Execute(runCtx, mustJSON(t, map[string]any{
+				"command":         fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile),
+				"timeout_seconds": 30,
+			}), env)
+			ch <- execResult{out: out, err: err}
+		}()
+
+		childPID := waitForPIDFile(t, pidFile, 3*time.Second)
+		cancel()
+
+		select {
+		case res := <-ch:
+			if res.err == nil || !strings.Contains(res.err.Error(), "cancelled") {
+				t.Fatalf("expected cancellation error, got out=%q err=%v", res.out, res.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ShellTool did not return promptly after ctx cancellation")
+		}
+		waitProcessGone(t, childPID, 2*time.Second)
+	})
+}
+
+func TestBoundedBuffer(t *testing.T) {
+	b := newBoundedBuffer(64)
+	chunkA := bytes.Repeat([]byte("A"), 40)
+	chunkB := bytes.Repeat([]byte("B"), 50)
+
+	if _, err := b.Write(chunkA); err != nil {
+		t.Fatalf("Write A: %v", err)
+	}
+	if _, err := b.Write(chunkB); err != nil {
+		t.Fatalf("Write B: %v", err)
+	}
+	got := b.String()
+	want := strings.Repeat("A", 14) + strings.Repeat("B", 50)
+	if got != want {
+		t.Errorf("boundedBuffer tail = %q (len=%d), want %q (len=%d)", got, len(got), want, len(want))
+	}
+
+	// Single write larger than max keeps exact tail.
+	big := "PREFIX_" + strings.Repeat("X", 100) + "_TAIL64"
+	if _, err := b.Write([]byte(big)); err != nil {
+		t.Fatalf("Write big: %v", err)
+	}
+	gotBig := b.String()
+	if len(gotBig) != 64 || !strings.HasSuffix(gotBig, "_TAIL64") {
+		t.Errorf("big tail corrupted: len=%d got=%q", len(gotBig), gotBig)
+	}
+
+	// Concurrent writes remain bounded and race-free.
+	conc := newBoundedBuffer(256)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			msg := bytes.Repeat([]byte{byte('a' + id)}, 64)
+			_, _ = conc.Write(msg)
+			_ = conc.String()
+		}(i)
+	}
+	wg.Wait()
+	if len(conc.String()) > 256 {
+		t.Errorf("concurrent boundedBuffer exceeded max: len=%d", len(conc.String()))
+	}
+}
+
+func TestBackgroundRunAndManageTaskTools(t *testing.T) {
+	ctx := context.Background()
+	bgTool := &BackgroundRunTool{}
+	manageTool := &ManageTaskTool{}
+
+	t.Run("StartListStatusAndLargeOutputTailRetention", func(t *testing.T) {
+		env, _ := newTestEnv(t)
+
+		// Empty list.
+		emptyList, err := manageTool.Execute(ctx, mustJSON(t, map[string]any{"action": "list"}), env)
+		if err != nil {
+			t.Fatalf("ManageTaskTool list empty: %v", err)
+		}
+		if emptyList != "(no background tasks)" {
+			t.Errorf("emptyList = %q", emptyList)
+		}
+
+		// Produce > 64KB output: HEAD_MARKER followed by 75KB filler and TAIL_MARKER.
+		cmd := `printf 'HEAD_MARKER\n'; awk 'BEGIN { for (i=0; i<1200; i++) printf "line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i }'; printf 'TAIL_MARKER\n'`
+		startOut, err := bgTool.Execute(ctx, mustJSON(t, map[string]any{"command": cmd}), env)
+		if err != nil {
+			t.Fatalf("BackgroundRunTool start: %v", err)
+		}
+		if !strings.HasPrefix(startOut, "started task-1 ") {
+			t.Fatalf("unexpected start output: %q", startOut)
+		}
+
+		listOut, err := manageTool.Execute(ctx, mustJSON(t, map[string]any{"action": "list"}), env)
+		if err != nil {
+			t.Fatalf("ManageTaskTool list: %v", err)
+		}
+		if !strings.Contains(listOut, "task-1 [") {
+			t.Errorf("listOut missing task-1:\n%s", listOut)
+		}
+
+		// Wait for task completion.
+		deadline := time.Now().Add(5 * time.Second)
+		var snap *TaskSnapshot
+		for time.Now().Before(deadline) {
+			snap, err = env.Tasks.Status("task-1")
+			if err != nil {
+				t.Fatalf("Tasks.Status: %v", err)
+			}
+			if snap.Status != TaskRunning {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if snap.Status != TaskDone || snap.ExitCode != 0 {
+			t.Fatalf("task did not finish cleanly: %+v", snap)
+		}
+
+		statusOut, err := manageTool.Execute(ctx, mustJSON(t, map[string]any{
+			"action":  "status",
+			"task_id": "task-1",
+		}), env)
+		if err != nil {
+			t.Fatalf("ManageTaskTool status: %v", err)
+		}
+		if !strings.Contains(statusOut, "task-1 [done] exit=0") {
+			t.Errorf("unexpected status header:\n%s", statusOut[:minInt(len(statusOut), 120)])
+		}
+		if !strings.Contains(snap.Output, "TAIL_MARKER") {
+			t.Errorf("expected TAIL_MARKER to be preserved in bounded output")
+		}
+		if strings.Contains(snap.Output, "HEAD_MARKER") {
+			t.Errorf("expected HEAD_MARKER to be evicted when output > 64KB")
+		}
+		if len(snap.Output) > maxShellOutputBytes {
+			t.Errorf("output exceeded 64KB cap: len=%d", len(snap.Output))
+		}
+		// Verify lines in the retained tail are well-formed.
+		if !strings.HasSuffix(strings.TrimSpace(snap.Output), "TAIL_MARKER") {
+			t.Errorf("tail appears corrupted: suffix=%q", snap.Output[max(0, len(snap.Output)-64):])
+		}
+	})
+
+	t.Run("KillTerminatesProcessGroup", func(t *testing.T) {
+		env, realWS := newTestEnv(t)
+		pidFile := filepath.Join(realWS, "bg_child.pid")
+
+		startOut, err := bgTool.Execute(ctx, mustJSON(t, map[string]any{
+			"command": fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile),
+		}), env)
+		if err != nil {
+			t.Fatalf("BackgroundRunTool start: %v", err)
+		}
+		if !strings.Contains(startOut, "started task-1") {
+			t.Fatalf("unexpected startOut: %q", startOut)
+		}
+		childPID := waitForPIDFile(t, pidFile, 3*time.Second)
+
+		killOut, err := manageTool.Execute(ctx, mustJSON(t, map[string]any{
+			"action":  "kill",
+			"task_id": "task-1",
+		}), env)
+		if err != nil {
+			t.Fatalf("ManageTaskTool kill: %v", err)
+		}
+		if killOut != "killed task-1" {
+			t.Errorf("killOut = %q", killOut)
+		}
+
+		snap, err := env.Tasks.Status("task-1")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if snap.Status != TaskKilled {
+			t.Errorf("status after kill = %q, want %q", snap.Status, TaskKilled)
+		}
+		waitProcessGone(t, childPID, 2*time.Second)
+	})
+}
+
+func TestWebFetchTool(t *testing.T) {
+	ctx := context.Background()
+	env, _ := newTestEnv(t)
+
+	strictTool := &WebFetchTool{}
+
+	// Blocks plain http:// when AllowInsecureHTTPForTest is false.
+	if _, err := strictTool.Execute(ctx, mustJSON(t, map[string]any{
+		"url": "http://example.com/page",
+	}), env); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Errorf("expected https-only error for http://, got: %v", err)
+	}
+
+	// Blocks SSRF targets.
+	ssrfTargets := []string{
+		"https://localhost/secret",
+		"https://sub.localhost/secret",
+		"https://service.local/secret",
+		"https://127.0.0.1/secret",
+		"https://10.0.0.1/secret",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://100.64.0.1/internal",
+		"https://[::1]/secret",
+	}
+	for _, target := range ssrfTargets {
+		_, err := strictTool.Execute(ctx, mustJSON(t, map[string]any{"url": target}), env)
+		if err == nil || !strings.Contains(err.Error(), "SSRF blocked") {
+			t.Errorf("target %q: expected SSRF blocked error, got: %v", target, err)
+		}
+	}
+
+	// Fetches HTML from httptest.Server when test flags are enabled and strips script/style/noscript.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/page":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<!doctype html>
+<html>
+<head>
+<title>Test Page</title>
+<style>body { color: red; display: none; }</style>
+<script type="text/javascript">console.log("secret_script");</script>
+</head>
+<body>
+<h1>Hello Lyonex</h1>
+<noscript>js disabled text</noscript>
+<p>Welcome &amp; enjoy &lt;testing&gt;.</p>
+<script>alert("xss")</script>
+</body>
+</html>`)
+		case "/error":
+			http.NotFound(w, r)
+		default:
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = fmt.Fprint(w, "0123456789ABCDEF")
+		}
+	}))
+	defer srv.Close()
+
+	testTool := &WebFetchTool{
+		AllowInsecureHTTPForTest: true,
+		AllowPrivateForTest:      true,
+	}
+
+	text, err := testTool.Execute(ctx, mustJSON(t, map[string]any{
+		"url": srv.URL + "/page",
+	}), env)
+	if err != nil {
+		t.Fatalf("WebFetchTool fetch HTML: %v", err)
+	}
+	if !strings.Contains(text, "Test Page") || !strings.Contains(text, "Hello Lyonex") || !strings.Contains(text, "Welcome & enjoy <testing>.") {
+		t.Errorf("missing expected extracted text:\n%s", text)
+	}
+	for _, forbidden := range []string{"secret_script", "color: red", "alert", "js disabled text", "<script", "<style", "<h1>"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("HTML extraction leaked %q in:\n%s", forbidden, text)
+		}
+	}
+
+	// Truncation with max_chars.
+	trunc, err := testTool.Execute(ctx, mustJSON(t, map[string]any{
+		"url":       srv.URL + "/plain",
+		"max_chars": 10,
+	}), env)
+	if err != nil {
+		t.Fatalf("WebFetchTool max_chars: %v", err)
+	}
+	if !strings.HasPrefix(trunc, "0123456789\n... (truncated)") {
+		t.Errorf("unexpected truncation output: %q", trunc)
+	}
+
+	// HTTP >= 400 error.
+	if _, err := testTool.Execute(ctx, mustJSON(t, map[string]any{
+		"url": srv.URL + "/error",
+	}), env); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Errorf("expected HTTP 404 error, got: %v", err)
+	}
+}
+
+func TestAskQuestionTool(t *testing.T) {
+	ctx := context.Background()
+	tool := &AskQuestionTool{}
+	args := mustJSON(t, map[string]any{
+		"question":     "Which database?",
+		"options":      []string{"SQLite", "Postgres"},
+		"multi_select": true,
+	})
+
+	// Empty question rejected.
+	if _, err := tool.Execute(ctx, mustJSON(t, map[string]any{
+		"question": "   ",
+		"options":  []string{"A"},
+	}), &Env{}); err == nil {
+		t.Errorf("expected error for empty question")
+	}
+
+	// Nil handler fallback.
+	out, err := tool.Execute(ctx, args, &Env{})
+	if err != nil {
+		t.Fatalf("nil handler: %v", err)
+	}
+	if !strings.Contains(out, "non-interactive mode") {
+		t.Errorf("unexpected nil handler output: %q", out)
+	}
+
+	// Custom response.
+	out, err = tool.Execute(ctx, args, &Env{
+		AskQuestion: func(ctx context.Context, req QuestionRequest) (QuestionResponse, error) {
+			if req.Question != "Which database?" || !req.MultiSelect || len(req.Options) != 2 {
+				t.Errorf("unexpected QuestionRequest: %+v", req)
+			}
+			return QuestionResponse{Custom: "DuckDB"}, nil
+		},
+	})
+	if err != nil || out != "User custom response: DuckDB" {
+		t.Errorf("custom response: out=%q err=%v", out, err)
+	}
+
+	// Selected options.
+	out, err = tool.Execute(ctx, args, &Env{
+		AskQuestion: func(ctx context.Context, req QuestionRequest) (QuestionResponse, error) {
+			return QuestionResponse{Selected: []string{"SQLite", "Postgres"}}, nil
+		},
+	})
+	if err != nil || out != "User selected: SQLite, Postgres" {
+		t.Errorf("selected response: out=%q err=%v", out, err)
+	}
+
+	// Cancelled response.
+	out, err = tool.Execute(ctx, args, &Env{
+		AskQuestion: func(ctx context.Context, req QuestionRequest) (QuestionResponse, error) {
+			return QuestionResponse{Canceled: true}, nil
+		},
+	})
+	if err != nil || out != "User cancelled the question." {
+		t.Errorf("cancelled response: out=%q err=%v", out, err)
+	}
+
+	// Handler error propagates.
+	if _, err := tool.Execute(ctx, args, &Env{
+		AskQuestion: func(ctx context.Context, req QuestionRequest) (QuestionResponse, error) {
+			return QuestionResponse{}, errors.New("ui closed")
+		},
+	}); err == nil || !strings.Contains(err.Error(), "ui closed") {
+		t.Errorf("expected handler error, got: %v", err)
+	}
+}
+
+func TestDefaultRegistry(t *testing.T) {
+	reg := NewDefaultRegistry()
+	names := reg.Names()
+	if len(names) != 19 {
+		t.Fatalf("expected 19 built-in tools, got %d: %v", len(names), names)
+	}
+	defs := reg.ToolDefs()
+	if len(defs) != len(names) {
+		t.Fatalf("ToolDefs len = %d, want %d", len(defs), len(names))
+	}
+	if tool, ok := reg.Get("apply_patch"); !ok || tool.Capability() != permissions.CapWrite {
+		t.Errorf("apply_patch lookup/capability unexpected: ok=%v tool=%v", ok, tool)
+	}
+	if tool, ok := reg.Get("task"); !ok || tool.Name() != "delegate" {
+		t.Errorf("task alias lookup unexpected: ok=%v tool=%v", ok, tool)
+	}
+}

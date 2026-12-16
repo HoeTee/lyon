@@ -1,0 +1,411 @@
+package i18n
+
+import (
+	"fmt"
+	"strings"
+)
+
+const DefaultLang = "zh-CN"
+
+type Language struct {
+	Code       string
+	Name       string
+	NativeName string
+	PromptHint string
+}
+
+var languages = []Language{
+	{Code: "zh-CN", Name: "Chinese (Simplified)", NativeName: "简体中文", PromptHint: "请使用简体中文回复用户。"},
+	{Code: "zh-TW", Name: "Chinese (Traditional)", NativeName: "繁體中文", PromptHint: "請使用繁體中文回覆使用者。"},
+	{Code: "en", Name: "English", NativeName: "English", PromptHint: "Respond to the user in English."},
+	{Code: "ja", Name: "Japanese", NativeName: "日本語", PromptHint: "日本語でユーザーに回答してください。"},
+	{Code: "ko", Name: "Korean", NativeName: "한국어", PromptHint: "한국어로 사용자에게 답변해 주세요."},
+	{Code: "es", Name: "Spanish", NativeName: "Español", PromptHint: "Responde al usuario en español."},
+	{Code: "fr", Name: "French", NativeName: "Français", PromptHint: "Réponds à l'utilisateur en français."},
+	{Code: "de", Name: "German", NativeName: "Deutsch", PromptHint: "Antworte dem Benutzer auf Deutsch."},
+	{Code: "pt", Name: "Portuguese", NativeName: "Português", PromptHint: "Responda ao usuário em português."},
+	{Code: "ru", Name: "Russian", NativeName: "Русский", PromptHint: "Отвечайте пользователю на русском языке."},
+	{Code: "ar", Name: "Arabic", NativeName: "العربية", PromptHint: "أجب على المستخدم باللغة العربية."},
+	{Code: "hi", Name: "Hindi", NativeName: "हिन्दी", PromptHint: "उपयोगकर्ता को हिन्दी में उत्तर दें।"},
+}
+
+var langByCode = func() map[string]Language {
+	m := make(map[string]Language, len(languages))
+	for _, l := range languages {
+		m[l.Code] = l
+	}
+	return m
+}()
+
+// AllLanguages returns all 12 supported languages in display order.
+func AllLanguages() []Language {
+	out := make([]Language, len(languages))
+	copy(out, languages)
+	return out
+}
+
+// NormalizeLang normalizes a language tag to one of the 12 supported codes, falling back to DefaultLang.
+func NormalizeLang(code string) string {
+	c := strings.TrimSpace(code)
+	if c == "" {
+		return DefaultLang
+	}
+	lower := strings.ToLower(strings.ReplaceAll(c, "_", "-"))
+	switch lower {
+	case "zh", "zh-cn", "zh-hans", "zh-sg":
+		return "zh-CN"
+	case "zh-tw", "zh-hant", "zh-hk", "zh-mo":
+		return "zh-TW"
+	case "en", "en-us", "en-gb":
+		return "en"
+	case "ja", "ja-jp":
+		return "ja"
+	case "ko", "ko-kr":
+		return "ko"
+	case "es", "es-es", "es-mx":
+		return "es"
+	case "fr", "fr-fr":
+		return "fr"
+	case "de", "de-de":
+		return "de"
+	case "pt", "pt-br", "pt-pt":
+		return "pt"
+	case "ru", "ru-ru":
+		return "ru"
+	case "ar", "ar-sa":
+		return "ar"
+	case "hi", "hi-in":
+		return "hi"
+	}
+	for _, l := range languages {
+		if strings.EqualFold(l.Code, c) {
+			return l.Code
+		}
+	}
+	return DefaultLang
+}
+
+// Lookup returns the Language metadata for the given code.
+func Lookup(code string) Language {
+	norm := NormalizeLang(code)
+	return langByCode[norm]
+}
+
+// SystemPromptHint returns a language instruction for the model when non-default language is active,
+// or empty string when using DefaultLang (zh-CN) unless explicitly requested.
+func SystemPromptHint(lang string) string {
+	norm := NormalizeLang(lang)
+	if norm == DefaultLang {
+		return ""
+	}
+	return langByCode[norm].PromptHint
+}
+
+var catalog = map[string]map[string]string{
+	"zh-CN": {
+		"welcome_hint":         "输入消息开始对话，输入 / 打开命令菜单，Ctrl+C 中断当前任务。",
+		"no_model_hint":        "尚未配置模型连接，请先运行 /connect 配置提供商或设置环境变量。",
+		"prompt_placeholder":   "输入消息或 /命令...",
+		"thinking":             "思考中...",
+		"thought_done":         "思考完成",
+		"tool_running":         "执行工具: %s",
+		"tool_done":            "工具完成: %s",
+		"approval_title":       "工具权限确认: %s",
+		"approval_once":        "允许本次执行 (y / 1)",
+		"approval_session":     "本会话始终允许此类操作 (a / 2)",
+		"approval_deny":        "拒绝执行 (n / 3)",
+		"approval_denied_msg":  "用户拒绝了工具 %s 的执行。",
+		"plan_mode_blocked":    "当前处于 Plan 只读模式，已阻止写入/执行类工具 %s。使用 /mode 切换到 auto 模式。",
+		"quota_error_advice":   "当前模型配额已耗尽或上游账号受限 (%s)。请使用 /models 切换到其他可用模型，或使用 /connect 更换提供商。",
+		"lang_switched":        "界面语言已切换为: %s (%s)",
+		"mode_switched":        "执行模式已切换为: %s",
+		"session_created":      "已创建新会话: %s",
+		"session_resumed":      "已恢复会话: %s (%d 条消息)",
+		"session_compacted":    "已压缩会话上下文（%d -> %d 条消息）。",
+		"no_sessions":          "暂无历史会话。",
+		"no_tasks":             "当前没有后台任务。",
+		"cancelled":            "已取消当前操作。",
+		"goodbye":              "再见！",
+		"help_title":           "Lyonex 可用命令",
+		"connect_title":        "选择模型提供商",
+		"models_title":         "选择模型",
+		"models_fetching":      "正在获取可用模型列表...",
+		"models_switched":      "已切换模型为: %s",
+		"perm_scope_title":     "选择要编辑的权限作用域",
+		"perm_cap_title":       "编辑权限 (%s) — 选择能力项",
+		"perm_saved":           "权限已保存 (%s): %s = %s",
+		"question_custom":      "自定义输入...",
+		"question_submit":      "提交选择",
+		"custom_input_prompt":  "请输入自定义内容: ",
+		"status_title":         "Lyonex 状态",
+		"skills_title":         "已加载 Skills",
+		"no_skills":            "未发现可用 Skill。",
+		"mcp_title":            "MCP 服务器",
+		"no_mcp":               "未配置 MCP 服务器。",
+		"mode_title":           "选择执行模式",
+		"mode_auto_desc":       "auto — 自动执行（按权限规则审批写/命令/网络操作）",
+		"mode_plan_desc":       "plan — 只读规划模式（阻止写文件与执行命令）",
+		"sessions_title":       "历史会话",
+		"resume_title":         "选择要恢复的会话",
+		"tasks_title":          "后台任务",
+		"diff_title":           "工作区 Git 变更摘要",
+		"diff_empty":           "工作区干净，暂无未提交变更。",
+		"diff_no_git":          "当前目录不是 Git 仓库。",
+		"connect_provider":     "选择模型提供商",
+		"connect_profile_name": "配置名称",
+		"connect_base_url":     "Base URL",
+		"connect_api_type":     "接口类型 (chat / responses)",
+		"connect_model":        "模型 ID",
+		"connect_api_key":      "API Key（留空则读取环境变量或保持不变）",
+		"connect_saved":        "已保存配置 %q (%s / %s)",
+		"models_fallback":      "模型发现接口不可用 (%s)，回退到预设/手动选择。",
+		"models_manual_prompt": "输入自定义模型 ID",
+		"perm_decision_title":  "设置 %s (%s) 的权限策略",
+		"perm_allow":           "allow — 自动允许",
+		"perm_ask":             "ask — 每次询问",
+		"perm_deny":            "deny — 始终拒绝",
+		"thought_summary":      "思考完成 (%d 字符, %.1fs)",
+		"max_steps_reached":    "已达到最大推理步数限制 (%d 步)。",
+		"compact_nothing":      "当前会话消息较少，无需压缩。",
+		"cmd_help":             "显示帮助与命令列表",
+		"cmd_connect":          "配置或切换模型提供商连接",
+		"cmd_models":           "发现并切换当前模型",
+		"cmd_permissions":      "管理项目/全局/会话工具权限",
+		"cmd_language":         "切换界面语言 (12 种语言)",
+		"cmd_mode":             "切换 auto / plan 模式",
+		"cmd_new":              "新建空白会话",
+		"cmd_resume":           "恢复历史会话",
+		"cmd_sessions":         "列出历史会话",
+		"cmd_compact":          "压缩当前会话上下文",
+		"cmd_diff":             "查看工作区 git diff 摘要",
+		"cmd_cd":               "切换当前工作目录并重载项目权限",
+		"cd_switched":          "工作目录已切换至: %s",
+		"cmd_tasks":            "查看或管理后台运行任务",
+		"cmd_clear":            "清屏",
+		"cmd_status":           "查看当前配置与会话状态",
+		"cmd_exit":             "退出 Lyonex",
+	},
+	"zh-TW": {
+		"welcome_hint":        "輸入訊息開始對話，輸入 / 開啟命令選單，Ctrl+C 中斷目前任務。",
+		"no_model_hint":       "尚未設定模型連線，請先執行 /connect 設定供應商。",
+		"thinking":            "思考中...",
+		"thought_done":        "思考完成",
+		"approval_title":      "工具權限確認: %s",
+		"approval_once":       "允許本次執行 (y / 1)",
+		"approval_session":    "本工作階段始終允許 (a / 2)",
+		"approval_deny":       "拒絕執行 (n / 3)",
+		"approval_denied_msg": "使用者拒絕了工具 %s 的執行。",
+		"plan_mode_blocked":   "目前處於 Plan 唯讀模式，已阻止工具 %s。請使用 /mode 切換至 auto 模式。",
+		"quota_error_advice":  "目前模型配額已用盡或上游帳號受限 (%s)。請使用 /models 切換至其他模型。",
+		"lang_switched":       "介面語言已切換為: %s (%s)",
+		"mode_switched":       "執行模式已切換為: %s",
+		"session_created":     "已建立新工作階段: %s",
+		"session_resumed":     "已恢復工作階段: %s (%d 則訊息)",
+		"session_compacted":   "已壓縮上下文（%d -> %d 則訊息）。",
+		"cancelled":           "已取消目前操作。",
+		"goodbye":             "再見！",
+		"question_custom":     "自訂輸入...",
+		"question_submit":     "提交選擇",
+	},
+	"en": {
+		"welcome_hint":         "Type a message to start, / for commands, Ctrl+C to cancel.",
+		"no_model_hint":        "No model configured yet. Run /connect to set up a provider.",
+		"prompt_placeholder":   "Message or /command...",
+		"thinking":             "Thinking...",
+		"thought_done":         "Thought complete",
+		"tool_running":         "Running tool: %s",
+		"tool_done":            "Tool done: %s",
+		"approval_title":       "Tool approval required: %s",
+		"approval_once":        "Allow once (y / 1)",
+		"approval_session":     "Allow for this session (a / 2)",
+		"approval_deny":        "Deny (n / 3)",
+		"approval_denied_msg":  "User denied execution of tool %s.",
+		"plan_mode_blocked":    "Blocked tool %s in plan (read-only) mode. Use /mode to switch to auto.",
+		"quota_error_advice":   "Model quota exhausted or upstream account restricted (%s). Switch to another model with /models or change provider with /connect.",
+		"lang_switched":        "Language switched to: %s (%s)",
+		"mode_switched":        "Mode switched to: %s",
+		"session_created":      "Started new session: %s",
+		"session_resumed":      "Resumed session: %s (%d messages)",
+		"session_compacted":    "Compacted session context (%d -> %d messages).",
+		"no_sessions":          "No saved sessions yet.",
+		"no_tasks":             "No background tasks.",
+		"cancelled":            "Operation cancelled.",
+		"goodbye":              "Goodbye!",
+		"help_title":           "Lyonex Commands",
+		"connect_title":        "Select Model Provider",
+		"models_title":         "Select Model",
+		"models_fetching":      "Fetching available models...",
+		"models_switched":      "Switched model to: %s",
+		"perm_scope_title":     "Select permission scope to edit",
+		"perm_cap_title":       "Edit permissions (%s) — select capability",
+		"perm_saved":           "Saved permission (%s): %s = %s",
+		"question_custom":      "Custom input...",
+		"question_submit":      "Submit selection",
+		"custom_input_prompt":  "Enter custom response: ",
+		"status_title":         "Lyonex Status",
+		"skills_title":         "Loaded Skills",
+		"no_skills":            "No skills discovered.",
+		"mcp_title":            "MCP Servers",
+		"no_mcp":               "No MCP servers configured.",
+		"mode_title":           "Select execution mode",
+		"mode_auto_desc":       "auto — normal execution (permissions apply)",
+		"mode_plan_desc":       "plan — read-only planning (blocks write & shell)",
+		"sessions_title":       "Saved Sessions",
+		"resume_title":         "Select session to resume",
+		"tasks_title":          "Background Tasks",
+		"diff_title":           "Workspace Git Diff Summary",
+		"diff_empty":           "Working tree is clean.",
+		"diff_no_git":          "Current workspace is not a git repository.",
+		"connect_provider":     "Select Model Provider",
+		"connect_profile_name": "Profile name",
+		"connect_base_url":     "Base URL",
+		"connect_api_type":     "API mode (chat / responses)",
+		"connect_model":        "Model ID",
+		"connect_api_key":      "API Key (leave blank to use env var or keep existing)",
+		"connect_saved":        "Saved profile %q (%s / %s)",
+		"models_fallback":      "Model discovery unavailable (%s); falling back to preset/manual entry.",
+		"models_manual_prompt": "Enter custom model ID",
+		"perm_decision_title":  "Set decision for %s (%s)",
+		"perm_allow":           "allow — allow automatically",
+		"perm_ask":             "ask — ask before running",
+		"perm_deny":            "deny — always deny",
+		"thought_summary":      "Thought (%d chars, %.1fs)",
+		"max_steps_reached":    "Reached maximum reasoning steps (%d).",
+		"compact_nothing":      "Session is already compact.",
+		"cmd_help":             "Show help and commands",
+		"cmd_connect":          "Configure or switch model provider",
+		"cmd_models":           "Discover and switch active model",
+		"cmd_permissions":      "Manage project/global/session permissions",
+		"cmd_language":         "Switch UI language (12 languages)",
+		"cmd_mode":             "Toggle auto / plan mode",
+		"cmd_new":              "Start a new session",
+		"cmd_resume":           "Resume a previous session",
+		"cmd_sessions":         "List saved sessions",
+		"cmd_compact":          "Compact current session context",
+		"cmd_diff":             "Show workspace git diff summary",
+		"cmd_cd":               "Change workspace directory and reload project permissions",
+		"cd_switched":          "Workspace switched to: %s",
+		"cmd_tasks":            "List or manage background tasks",
+		"cmd_clear":            "Clear terminal screen",
+		"cmd_status":           "Show current config and session status",
+		"cmd_exit":             "Exit Lyonex",
+	},
+	"ja": {
+		"welcome_hint":       "メッセージを入力して開始。/ でコマンド、Ctrl+C で中断。",
+		"thinking":           "思考中...",
+		"approval_title":     "ツール実行の承認: %s",
+		"approval_once":      "今回のみ許可 (y / 1)",
+		"approval_session":   "このセッションで常に許可 (a / 2)",
+		"approval_deny":      "拒否 (n / 3)",
+		"quota_error_advice": "モデルのクォータが枯渇したか制限されています (%s)。/models で別のモデルに切り替えてください。",
+		"lang_switched":      "言語を切り替えました: %s (%s)",
+		"goodbye":            "さようなら！",
+	},
+	"ko": {
+		"welcome_hint":       "메시지를 입력해 시작하세요. / 명령어 메뉴, Ctrl+C 중단.",
+		"thinking":           "생각 중...",
+		"approval_title":     "도구 실행 승인: %s",
+		"approval_once":      "이번만 허용 (y / 1)",
+		"approval_session":   "이 세션에서 항상 허용 (a / 2)",
+		"approval_deny":      "거부 (n / 3)",
+		"quota_error_advice": "모델 할당량이 소진되었거나 제한되었습니다 (%s). /models 명령으로 다른 모델로 전환하세요.",
+		"lang_switched":      "언어가 변경되었습니다: %s (%s)",
+		"goodbye":            "안녕히 가세요!",
+	},
+	"es": {
+		"welcome_hint":       "Escribe un mensaje para comenzar, / para comandos, Ctrl+C para cancelar.",
+		"thinking":           "Pensando...",
+		"approval_title":     "Aprobación de herramienta: %s",
+		"approval_once":      "Permitir una vez (y / 1)",
+		"approval_session":   "Permitir en esta sesión (a / 2)",
+		"approval_deny":      "Denegar (n / 3)",
+		"quota_error_advice": "Cuota del modelo agotada o cuenta restringida (%s). Cambia de modelo con /models.",
+		"lang_switched":      "Idioma cambiado a: %s (%s)",
+		"goodbye":            "¡Adiós!",
+	},
+	"fr": {
+		"welcome_hint":       "Tapez un message pour commencer, / pour les commandes, Ctrl+C pour annuler.",
+		"thinking":           "Réflexion...",
+		"approval_title":     "Approbation d'outil : %s",
+		"approval_once":      "Autoriser une fois (y / 1)",
+		"approval_session":   "Autoriser pour cette session (a / 2)",
+		"approval_deny":      "Refuser (n / 3)",
+		"quota_error_advice": "Quota du modèle épuisé ou compte restreint (%s). Changez de modèle avec /models.",
+		"lang_switched":      "Langue changée en : %s (%s)",
+		"goodbye":            "Au revoir !",
+	},
+	"de": {
+		"welcome_hint":       "Nachricht eingeben zum Starten, / für Befehle, Strg+C zum Abbrechen.",
+		"thinking":           "Denke nach...",
+		"approval_title":     "Werkzeug-Freigabe: %s",
+		"approval_once":      "Einmal erlauben (y / 1)",
+		"approval_session":   "Für diese Sitzung erlauben (a / 2)",
+		"approval_deny":      "Ablehnen (n / 3)",
+		"quota_error_advice": "Modellkontingent erschöpft oder Konto eingeschränkt (%s). Mit /models ein anderes Modell wählen.",
+		"lang_switched":      "Sprache geändert zu: %s (%s)",
+		"goodbye":            "Auf Wiedersehen!",
+	},
+	"pt": {
+		"welcome_hint":       "Digite uma mensagem para começar, / para comandos, Ctrl+C para cancelar.",
+		"thinking":           "Pensando...",
+		"approval_title":     "Aprovação de ferramenta: %s",
+		"approval_once":      "Permitir uma vez (y / 1)",
+		"approval_session":   "Permitir nesta sessão (a / 2)",
+		"approval_deny":      "Negar (n / 3)",
+		"quota_error_advice": "Cota do modelo esgotada ou conta restrita (%s). Troque de modelo com /models.",
+		"lang_switched":      "Idioma alterado para: %s (%s)",
+		"goodbye":            "Até logo!",
+	},
+	"ru": {
+		"welcome_hint":       "Введите сообщение для начала, / для команд, Ctrl+C для отмены.",
+		"thinking":           "Думаю...",
+		"approval_title":     "Подтверждение инструмента: %s",
+		"approval_once":      "Разрешить один раз (y / 1)",
+		"approval_session":   "Разрешить в этой сессии (a / 2)",
+		"approval_deny":      "Запретить (n / 3)",
+		"quota_error_advice": "Квота модели исчерпана или аккаунт ограничен (%s). Переключите модель командой /models.",
+		"lang_switched":      "Язык изменён на: %s (%s)",
+		"goodbye":            "До свидания!",
+	},
+	"ar": {
+		"welcome_hint":       "اكتب رسالة للبدء، / للأوامر، Ctrl+C للإلغاء.",
+		"thinking":           "جارٍ التفكير...",
+		"approval_title":     "تأكيد إذن الأداة: %s",
+		"approval_once":      "السماح مرة واحدة (y / 1)",
+		"approval_session":   "السماح لهذه الجلسة (a / 2)",
+		"approval_deny":      "رفض (n / 3)",
+		"quota_error_advice": "نفدت حصة النموذج أو الحساب مقيد (%s). استخدم /models للتبديل إلى نموذج آخر.",
+		"lang_switched":      "تم تغيير اللغة إلى: %s (%s)",
+		"goodbye":            "وداعاً!",
+	},
+	"hi": {
+		"welcome_hint":       "शुरू करने के लिए संदेश लिखें, कमांड के लिए /, रद्द करने के लिए Ctrl+C।",
+		"thinking":           "सोच रहा है...",
+		"approval_title":     "टूल अनुमति पुष्टि: %s",
+		"approval_once":      "एक बार अनुमति दें (y / 1)",
+		"approval_session":   "इस सत्र के लिए अनुमति दें (a / 2)",
+		"approval_deny":      "अस्वीकार करें (n / 3)",
+		"quota_error_advice": "मॉडल कोटा समाप्त हो गया या खाता प्रतिबंधित है (%s)। /models से दूसरा मॉडल चुनें।",
+		"lang_switched":      "भाषा बदली गई: %s (%s)",
+		"goodbye":            "अलविदा!",
+	},
+}
+
+// T looks up a localized string for lang and key, falling back to English then zh-CN then key.
+func T(lang, key string, args ...any) string {
+	norm := NormalizeLang(lang)
+	tmpl, ok := catalog[norm][key]
+	if !ok {
+		tmpl, ok = catalog["en"][key]
+	}
+	if !ok {
+		tmpl, ok = catalog[DefaultLang][key]
+	}
+	if !ok {
+		tmpl = key
+	}
+	if len(args) > 0 {
+		return fmt.Sprintf(tmpl, args...)
+	}
+	return tmpl
+}

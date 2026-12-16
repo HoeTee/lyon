@@ -1,0 +1,675 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/king-ly01/lyonex/internal/agent"
+	"github.com/king-ly01/lyonex/internal/config"
+	"github.com/king-ly01/lyonex/internal/i18n"
+	"github.com/king-ly01/lyonex/internal/mcp"
+	"github.com/king-ly01/lyonex/internal/model"
+	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/skills"
+	"github.com/king-ly01/lyonex/internal/store"
+	"github.com/king-ly01/lyonex/internal/tools"
+	"github.com/king-ly01/lyonex/internal/ui"
+)
+
+const Version = "0.1.0"
+
+type cliOptions struct {
+	Version      bool
+	Help         bool
+	Prompt       string
+	PromptSet    bool
+	Plan         bool
+	AllowWrite   bool
+	AllowShell   bool
+	AllowWeb     bool
+	Auto         bool
+	Model        string
+	BaseURL      string
+	API          string
+	Resume       string
+	Continue     bool
+	ShowThinking bool
+	Workdir      string
+}
+
+type app struct {
+	opts      cliOptions
+	term      *ui.Terminal
+	stdout    io.Writer
+	stderr    io.Writer
+	lang      string
+	workspace string
+	store     *store.Store
+	perms     *permissions.Manager
+	engine    *agent.Engine
+	registry  *tools.Registry
+	tasks     *tools.TaskManager
+	mcp       *mcp.Manager
+	profile   config.Profile
+	client    *model.Client
+	skills    []skills.Skill
+	history   []string
+	signals   *turnSignalState
+}
+
+type turnSignalState struct {
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	terminated bool
+}
+
+func (s *turnSignalState) setCancel(cancel context.CancelFunc) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cancel = cancel
+	s.mu.Unlock()
+}
+
+func (s *turnSignalState) clearCancel() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cancel = nil
+	s.mu.Unlock()
+}
+
+func (s *turnSignalState) cancelActive() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *turnSignalState) terminate() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.terminated = true
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *turnSignalState) isTerminated() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terminated
+}
+
+// Main runs the CLI against the process standard streams and returns an exit code.
+func Main(args []string) int {
+	return Run(args, ui.NewStdTerminal(), os.Stdout, os.Stderr)
+}
+
+// Run executes the CLI with the provided terminal and output streams.
+func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	if term == nil {
+		term = ui.NewTerminal(nil, stdout, ^uintptr(0), ^uintptr(0))
+	}
+
+	opts, code, done := parseFlags(args, stdout, stderr)
+	if done {
+		return code
+	}
+
+	workspace, err := resolveWorkspace(opts.Workdir)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	lang := config.LoadLanguage()
+	profile, apiKey, configured := config.ResolveActiveConnection(opts.BaseURL, opts.Model, opts.API)
+
+	var client *model.Client
+	if configured {
+		client = model.NewClient(profile.BaseURL, apiKey, profile.API, lang)
+	}
+
+	perms, err := permissions.NewManager(workspace, permissions.CLIOverrides{
+		Plan:       opts.Plan,
+		AllowWrite: opts.AllowWrite || opts.Auto,
+		AllowShell: opts.AllowShell || opts.Auto,
+		AllowWeb:   opts.AllowWeb || opts.Auto,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: initialize permissions: %v\n", err)
+		return 1
+	}
+
+	st, err := store.Open()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: open session store: %v\n", err)
+		return 1
+	}
+
+	loadedSkills, err := skills.Discover(workspace)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: discover skills: %v\n", err)
+	}
+
+	mcpCfgs, err := config.LoadMCPConfigs(workspace)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: load MCP config: %v\n", err)
+	}
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	mcpMgr, mcpErrs := mcp.StartAll(startupCtx, mcpCfgs)
+	cancelStartup()
+	for _, mcpErr := range mcpErrs {
+		fmt.Fprintf(stderr, "warning: MCP server: %v\n", mcpErr)
+	}
+	defer func() {
+		if mcpMgr != nil {
+			_ = mcpMgr.Close()
+		}
+	}()
+
+	tasks := tools.NewTaskManager()
+	defer tasks.KillAll()
+
+	registry := tools.NewDefaultRegistry()
+	mcpMgr.RegisterTools(registry)
+
+	meta, initialMessages, err := loadInitialSession(st, workspace, profile.Model, opts.Resume, opts.Continue)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	modelName := profile.Model
+	if strings.TrimSpace(modelName) == "" && meta != nil {
+		modelName = meta.Model
+	}
+
+	engine := &agent.Engine{
+		Client:    client,
+		Registry:  registry,
+		Perms:     perms,
+		Store:     st,
+		SessionID: meta.ID,
+		Model:     modelName,
+		Workspace: workspace,
+		Lang:      lang,
+		Skills:    loadedSkills,
+		Tasks:     tasks,
+		Messages:  initialMessages,
+	}
+
+	a := &app{
+		opts:      opts,
+		term:      term,
+		stdout:    stdout,
+		stderr:    stderr,
+		lang:      lang,
+		workspace: workspace,
+		store:     st,
+		perms:     perms,
+		engine:    engine,
+		registry:  registry,
+		tasks:     tasks,
+		mcp:       mcpMgr,
+		profile:   profile,
+		client:    client,
+		skills:    loadedSkills,
+	}
+
+	if opts.PromptSet {
+		return a.runHeadless(opts.Prompt)
+	}
+	return a.runInteractive()
+}
+
+func parseFlags(args []string, stdout, stderr io.Writer) (cliOptions, int, bool) {
+	var opts cliOptions
+	fs := flag.NewFlagSet("lyonex", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+
+	fs.BoolVar(&opts.Version, "v", false, "print version")
+	fs.BoolVar(&opts.Version, "version", false, "print version")
+	fs.BoolVar(&opts.Help, "h", false, "show help")
+	fs.BoolVar(&opts.Help, "help", false, "show help")
+	fs.StringVar(&opts.Prompt, "p", "", "run a single prompt headlessly")
+	fs.StringVar(&opts.Prompt, "prompt", "", "run a single prompt headlessly")
+	fs.BoolVar(&opts.Plan, "plan", false, "start in read-only plan mode")
+	fs.BoolVar(&opts.AllowWrite, "allow-write", false, "allow write tools without asking")
+	fs.BoolVar(&opts.AllowShell, "allow-shell", false, "allow shell tools without asking")
+	fs.BoolVar(&opts.AllowWeb, "allow-web", false, "allow web tools without asking")
+	fs.BoolVar(&opts.Auto, "auto", false, "auto-allow write, shell, and web tools")
+	fs.StringVar(&opts.Model, "m", "", "model override")
+	fs.StringVar(&opts.Model, "model", "", "model override")
+	fs.StringVar(&opts.BaseURL, "base-url", "", "base URL override")
+	fs.StringVar(&opts.API, "api", "", "API mode override (chat or responses)")
+	fs.StringVar(&opts.Resume, "r", "", "resume session by ID or prefix")
+	fs.StringVar(&opts.Resume, "resume", "", "resume session by ID or prefix")
+	fs.BoolVar(&opts.Continue, "c", false, "continue the most recent session")
+	fs.BoolVar(&opts.Continue, "continue", false, "continue the most recent session")
+	fs.BoolVar(&opts.ShowThinking, "show-thinking", false, "show full model thinking text")
+	fs.StringVar(&opts.Workdir, "C", "", "workspace directory")
+	fs.StringVar(&opts.Workdir, "workdir", "", "workspace directory")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printHelp(stdout)
+			return opts, 0, true
+		}
+		return opts, 2, true
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected argument: %s\n", fs.Arg(0))
+		return opts, 2, true
+	}
+
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "p" || f.Name == "prompt" {
+			opts.PromptSet = true
+		}
+	})
+
+	if opts.Version {
+		fmt.Fprintf(stdout, "Lyonex %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		return opts, 0, true
+	}
+	if opts.Help {
+		printHelp(stdout)
+		return opts, 0, true
+	}
+	return opts, 0, false
+}
+
+func printHelp(w io.Writer) {
+	fmt.Fprintf(w, `Lyonex %s - AI coding agent CLI
+
+Usage:
+  lyonex [options]
+
+Options:
+  -v, --version         Print version and platform
+  -h, --help            Show this help
+  -p, --prompt <text>   Run one prompt headlessly and print the response
+      --plan            Start in read-only plan mode
+      --allow-write     Allow write tools without asking
+      --allow-shell     Allow shell tools without asking
+      --allow-web       Allow web tools without asking
+      --auto            Auto-allow write, shell, and web tools
+  -m, --model <id>      Override model ID
+      --base-url <url>  Override provider base URL
+      --api <mode>      Override API mode (chat or responses)
+  -r, --resume <id>     Resume a session by ID or prefix
+  -c, --continue        Continue the most recent session
+      --show-thinking   Show full model thinking output
+  -C, --workdir <dir>   Set the workspace directory
+
+Interactive commands:
+  /help /connect /models /permissions /language /mode /new /sessions
+  /resume /compact /diff /tasks /skills /clear /status /exit
+`, Version)
+}
+
+func resolveWorkspace(workdir string) (string, error) {
+	raw := strings.TrimSpace(workdir)
+	if raw == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory: %w", err)
+		}
+		raw = wd
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace %q: %w", raw, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("workspace %q: %w", raw, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("workspace %q is not a directory", raw)
+	}
+	return abs, nil
+}
+
+func loadInitialSession(st *store.Store, workspace, modelName, resumeID string, continueLast bool) (*store.SessionMeta, []model.Message, error) {
+	if strings.TrimSpace(resumeID) != "" {
+		meta, err := st.Get(resumeID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resume session %q: %w", resumeID, err)
+		}
+		msgs, err := st.LoadMessages(meta.ID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
+		}
+		return meta, msgs, nil
+	}
+	if continueLast {
+		list, err := st.List()
+		if err != nil {
+			return nil, nil, fmt.Errorf("list sessions: %w", err)
+		}
+		if len(list) > 0 {
+			meta := list[0]
+			msgs, err := st.LoadMessages(meta.ID)
+			if err != nil {
+				return nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
+			}
+			return &meta, msgs, nil
+		}
+	}
+	meta, err := st.Create(workspace, modelName, "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create session: %w", err)
+	}
+	return meta, nil, nil
+}
+
+func (a *app) runHeadless(prompt string) int {
+	if a.client == nil {
+		fmt.Fprintln(a.stderr, i18n.T(a.lang, "no_model_hint"))
+		return 1
+	}
+
+	a.engine.Approve = func(context.Context, string, permissions.Capability, json.RawMessage) (agent.ApprovalChoice, error) {
+		return agent.ApproveDeny, nil
+	}
+	a.engine.AskQuestion = func(context.Context, tools.QuestionRequest) (tools.QuestionResponse, error) {
+		return tools.QuestionResponse{Canceled: true}, nil
+	}
+
+	stderrTerm := ui.NewTerminal(nil, a.stderr, ^uintptr(0), ^uintptr(0))
+	sp := ui.NewStreamPrinter(stderrTerm, a.lang, a.opts.ShowThinking)
+
+	wroteText := false
+	endsWithNewline := true
+	hooks := agent.Hooks{
+		OnThinkingDelta: sp.OnThinkingDelta,
+		OnThinkingDone:  sp.OnThinkingDone,
+		OnTextDelta: func(delta string) {
+			if delta == "" {
+				return
+			}
+			_, _ = io.WriteString(a.stdout, delta)
+			wroteText = true
+			endsWithNewline = strings.HasSuffix(delta, "\n")
+		},
+		OnToolStart: func(name string, args json.RawMessage) {
+			sp.OnToolStart(name, string(args))
+		},
+		OnToolEnd: sp.OnToolEnd,
+		OnUsage:   sp.OnUsage,
+	}
+
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := a.engine.RunTurn(runCtx, prompt, hooks)
+	if err != nil {
+		var quotaErr *model.QuotaError
+		if errors.As(err, &quotaErr) {
+			fmt.Fprintln(a.stderr, quotaErr.Error())
+			return 1
+		}
+		fmt.Fprintln(a.stderr, err.Error())
+		return 1
+	}
+	if !wroteText && res != nil && strings.TrimSpace(res.Response) != "" {
+		_, _ = io.WriteString(a.stdout, res.Response)
+		wroteText = true
+		endsWithNewline = strings.HasSuffix(res.Response, "\n")
+	}
+	if wroteText && !endsWithNewline {
+		fmt.Fprintln(a.stdout)
+	}
+	return 0
+}
+
+func (a *app) runInteractive() int {
+	a.engine.Approve = a.approveTool
+	a.engine.AskQuestion = func(_ context.Context, req tools.QuestionRequest) (tools.QuestionResponse, error) {
+		return a.term.AskQuestion(req, a.lang)
+	}
+
+	fmt.Fprint(a.stdout, ui.RenderBanner(a.bannerInfo(), a.term.Color()))
+
+	signals := &turnSignalState{}
+	a.signals = signals
+
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	stopSignals := make(chan struct{})
+	var signalWG sync.WaitGroup
+	signalWG.Add(1)
+	go func() {
+		defer signalWG.Done()
+		for {
+			select {
+			case sig := <-sigCh:
+				if sig == syscall.SIGTERM {
+					signals.terminate()
+				} else {
+					signals.cancelActive()
+				}
+			case <-stopSignals:
+				return
+			}
+		}
+	}()
+	defer func() {
+		signal.Stop(sigCh)
+		close(stopSignals)
+		signalWG.Wait()
+	}()
+
+	for {
+		if signals.isTerminated() {
+			return 0
+		}
+		line, canceled, eof, err := a.term.ReadPrompt("lyonex> ", a.slashCommands(), a.history, a.lang)
+		if err != nil {
+			fmt.Fprintln(a.stderr, err.Error())
+			return 1
+		}
+		if eof {
+			return 0
+		}
+		if canceled {
+			continue
+		}
+		if line == "" {
+			continue
+		}
+		a.history = append(a.history, line)
+
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "/") {
+			if a.handleSlashCommand(trimmed) {
+				return 0
+			}
+			if signals.isTerminated() {
+				return 0
+			}
+			continue
+		}
+
+		if a.engine.Client == nil {
+			fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
+			continue
+		}
+
+		sp := ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+		anyText := false
+		needsTrailingNewline := false
+		hooks := agent.Hooks{
+			OnThinkingDelta: func(delta string) {
+				sp.OnThinkingDelta(delta)
+			},
+			OnThinkingDone: func(totalChars int, elapsed time.Duration) {
+				sp.OnThinkingDone(totalChars, elapsed)
+				needsTrailingNewline = false
+			},
+			OnTextDelta: func(delta string) {
+				if delta == "" {
+					return
+				}
+				sp.OnTextDelta(delta)
+				anyText = true
+				needsTrailingNewline = !strings.HasSuffix(delta, "\n")
+			},
+			OnToolStart: func(name string, args json.RawMessage) {
+				sp.OnToolStart(name, string(args))
+				needsTrailingNewline = false
+			},
+			OnToolEnd: func(name, output string, err error) {
+				sp.OnToolEnd(name, output, err)
+				needsTrailingNewline = false
+			},
+			OnUsage: func(u model.Usage) {
+				sp.OnUsage(u)
+				if u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
+					needsTrailingNewline = false
+				}
+			},
+		}
+
+		turnCtx, cancel := context.WithCancel(context.Background())
+		signals.setCancel(cancel)
+		res, turnErr := a.engine.RunTurn(turnCtx, line, hooks)
+		turnCancelled := turnCtx.Err() == context.Canceled
+		signals.clearCancel()
+		cancel()
+
+		if signals.isTerminated() {
+			return 0
+		}
+		if turnErr != nil {
+			if needsTrailingNewline {
+				sp.OnTextDelta("\n")
+			}
+			var quotaErr *model.QuotaError
+			switch {
+			case errors.As(turnErr, &quotaErr):
+				fmt.Fprintln(a.stdout, quotaErr.Error())
+			case turnCancelled || errors.Is(turnErr, context.Canceled):
+				fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
+			default:
+				fmt.Fprintln(a.stdout, turnErr.Error())
+			}
+			continue
+		}
+		if !anyText && res != nil && strings.TrimSpace(res.Response) != "" {
+			fmt.Fprintln(a.stdout, res.Response)
+		} else if needsTrailingNewline {
+			sp.OnTextDelta("\n")
+		}
+	}
+}
+
+func (a *app) approveTool(_ context.Context, toolName string, cap permissions.Capability, args json.RawMessage) (agent.ApprovalChoice, error) {
+	detail := argumentPreview(args)
+	choice, err := a.term.SelectApproval(toolName, cap, detail, a.lang)
+	if err != nil {
+		return agent.ApproveDeny, err
+	}
+	switch choice {
+	case 0:
+		return agent.ApproveOnce, nil
+	case 1:
+		return agent.ApproveSession, nil
+	default:
+		return agent.ApproveDeny, nil
+	}
+}
+
+func argumentPreview(raw json.RawMessage) string {
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err == nil {
+		for _, key := range []string{"command", "path", "url", "query", "pattern", "question", "action", "task_id", "content", "target"} {
+			v, ok := parsed[key]
+			if !ok || v == nil {
+				continue
+			}
+			if s := collapsePreview(fmt.Sprint(v)); s != "" {
+				return s
+			}
+		}
+	}
+	s := collapsePreview(string(raw))
+	if s == "{}" {
+		return ""
+	}
+	return s
+}
+
+func collapsePreview(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	const maxRunes = 160
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes]) + "…"
+}
+
+func (a *app) bannerInfo() ui.BannerInfo {
+	mcpCount := 0
+	if a.mcp != nil {
+		for _, status := range a.mcp.ServerStatuses() {
+			if status.Connected {
+				mcpCount++
+			}
+		}
+	}
+	modelName := ""
+	if a.engine != nil {
+		modelName = a.engine.Model
+	}
+	return ui.BannerInfo{
+		Version:    Version,
+		Provider:   a.profile.Provider,
+		Model:      modelName,
+		API:        a.profile.API,
+		Workspace:  a.workspace,
+		Mode:       string(a.perms.EffectiveMode()),
+		Lang:       a.lang,
+		MCPCount:   mcpCount,
+		SkillCount: len(a.skills),
+		Configured: a.client != nil,
+	}
+}

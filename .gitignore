@@ -1,0 +1,13 @@
+/bin/
+/lyonex
+*.db
+*.db-*
+profiles.json
+mcp.json
+hooks.json
+permissions.json
+pinned.json
+*.key
+keys/
+.env
+.env.*
