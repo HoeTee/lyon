@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 )
 
 const (
@@ -98,9 +99,18 @@ func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	cmd := exec.Command("/bin/sh", "-c", args.Command)
-	cmd.Dir = env.Workspace
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	ws := ""
+	sbMode := sandbox.ModeWorkspaceWrite
+	if env != nil {
+		ws = env.Workspace
+		if env.Sandbox != "" {
+			sbMode = env.Sandbox
+		}
+	}
+	cmd, err := sandbox.BuildShellCommand(sbMode, ws, args.Command)
+	if err != nil {
+		return "", fmt.Errorf("build sandbox shell: %w", err)
+	}
 
 	outBuf := newBoundedBuffer(maxShellOutputBytes)
 	cmd.Stdout = outBuf
@@ -201,9 +211,17 @@ func NewTaskManager() *TaskManager {
 }
 
 func (tm *TaskManager) Start(workDir, command string) (*TaskSnapshot, error) {
-	cmd := exec.Command("/bin/sh", "-c", command)
-	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return tm.StartWithSandbox(workDir, command, sandbox.ModeWorkspaceWrite)
+}
+
+func (tm *TaskManager) StartWithSandbox(workDir, command string, mode sandbox.Mode) (*TaskSnapshot, error) {
+	if mode == "" {
+		mode = sandbox.ModeWorkspaceWrite
+	}
+	cmd, err := sandbox.BuildShellCommand(mode, workDir, command)
+	if err != nil {
+		return nil, err
+	}
 	outBuf := newBoundedBuffer(maxShellOutputBytes)
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
@@ -361,7 +379,11 @@ func (t *BackgroundRunTool) Execute(ctx context.Context, raw json.RawMessage, en
 	if env.Tasks == nil {
 		return "", errors.New("task manager not initialized")
 	}
-	snap, err := env.Tasks.Start(env.Workspace, args.Command)
+	sbMode := sandbox.ModeWorkspaceWrite
+	if env.Sandbox != "" {
+		sbMode = env.Sandbox
+	}
+	snap, err := env.Tasks.StartWithSandbox(env.Workspace, args.Command, sbMode)
 	if err != nil {
 		return "", err
 	}

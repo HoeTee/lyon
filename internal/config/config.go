@@ -430,3 +430,54 @@ func ResolveActiveConnection(overrideBaseURL, overrideModel, overrideAPI string)
 	configured := strings.TrimSpace(p.BaseURL) != "" && strings.TrimSpace(p.Model) != ""
 	return p, key, configured
 }
+
+type PinnedFile struct {
+	Items []string `json:"items"`
+}
+
+// LoadPinned returns persisted pinned entries from ConfigDir/pinned.json.
+func LoadPinned() ([]string, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "pinned.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var pf PinnedFile
+	if err := json.Unmarshal(data, &pf); err != nil {
+		return nil, err
+	}
+	return pf.Items, nil
+}
+
+// SavePinned writes pinned entries to ConfigDir/pinned.json with 0600 permissions.
+func SavePinned(items []string) error {
+	dir, err := ConfigDir()
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(items))
+	clean := make([]string, 0, len(items))
+	for _, it := range items {
+		it = strings.TrimSpace(it)
+		if it == "" {
+			continue
+		}
+		if _, dup := seen[it]; dup {
+			continue
+		}
+		seen[it] = struct{}{}
+		clean = append(clean, it)
+	}
+	data, err := json.MarshalIndent(PinnedFile{Items: clean}, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return WriteFileSecure(filepath.Join(dir, "pinned.json"), data)
+}

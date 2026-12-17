@@ -2,6 +2,8 @@ package permissions
 
 import (
 	"testing"
+
+	"github.com/king-ly01/lyonex/internal/sandbox"
 )
 
 func TestPrecedenceAndPlanMode(t *testing.T) {
@@ -116,5 +118,64 @@ func TestProjectCannotRelaxGlobalDenyAndReloadWorkspace(t *testing.T) {
 	}
 	if got := mReloaded.EffectiveRule(CapShell); got != Deny {
 		t.Errorf("after ReloadWorkspace(ws2), global CapShell = %s, want deny", got)
+	}
+}
+
+func TestSandboxStrictnessPrecedence(t *testing.T) {
+	cfgTmp := t.TempDir()
+	ws := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgTmp)
+
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.EffectiveSandbox(); got != sandbox.ModeWorkspaceWrite {
+		t.Fatalf("default sandbox = %s, want workspace-write", got)
+	}
+
+	// Global read-only cannot be relaxed by project workspace-write or off.
+	if err := m.SetSandbox(ScopeGlobal, sandbox.ModeReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetSandbox(ScopeProject, sandbox.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m2.EffectiveSandbox(); got != sandbox.ModeReadOnly {
+		t.Fatalf("project must not relax global read-only sandbox, got %s", got)
+	}
+
+	// Global off + project workspace-write -> workspace-write (project tightens).
+	if err := m2.SetSandbox(ScopeGlobal, sandbox.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.SetSandbox(ScopeProject, sandbox.ModeWorkspaceWrite); err != nil {
+		t.Fatal(err)
+	}
+	m3, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m3.EffectiveSandbox(); got != sandbox.ModeWorkspaceWrite {
+		t.Fatalf("project tightening global off = %s, want workspace-write", got)
+	}
+
+	// CLI & Session override take precedence.
+	m4, err := NewManager(ws, CLIOverrides{Sandbox: sandbox.ModeOff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m4.EffectiveSandbox(); got != sandbox.ModeOff {
+		t.Fatalf("CLI sandbox override = %s, want off", got)
+	}
+	if err := m4.SetSandbox(ScopeSession, sandbox.ModeReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	if got := m4.EffectiveSandbox(); got != sandbox.ModeReadOnly {
+		t.Fatalf("session sandbox override = %s, want read-only", got)
 	}
 }

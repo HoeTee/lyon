@@ -15,7 +15,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
-	"github.com/king-ly01/lyonex/internal/skills"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
 	"github.com/king-ly01/lyonex/internal/ui"
@@ -37,6 +37,22 @@ func (a *app) slashCommands() []ui.SlashCommand {
 		{Name: "/cd", Description: i18n.T(a.lang, "cmd_cd")},
 		{Name: "/tasks", Description: i18n.T(a.lang, "cmd_tasks")},
 		{Name: "/skills", Description: i18n.T(a.lang, "skills_title")},
+		{Name: "/hooks", Description: i18n.T(a.lang, "cmd_hooks")},
+		{Name: "/agents", Description: i18n.T(a.lang, "cmd_agents")},
+		{Name: "/mcps", Aliases: []string{"/mcp"}, Description: i18n.T(a.lang, "cmd_mcps")},
+		{Name: "/swarm", Description: i18n.T(a.lang, "cmd_swarm")},
+		{Name: "/plugins", Description: i18n.T(a.lang, "cmd_plugins")},
+		{Name: "/memory", Description: i18n.T(a.lang, "cmd_memory")},
+		{Name: "/remember", Description: i18n.T(a.lang, "cmd_remember")},
+		{Name: "/forget", Description: i18n.T(a.lang, "cmd_forget")},
+		{Name: "/undo", Description: i18n.T(a.lang, "cmd_undo")},
+		{Name: "/redo", Description: i18n.T(a.lang, "cmd_redo")},
+		{Name: "/fork", Description: i18n.T(a.lang, "cmd_fork")},
+		{Name: "/pin", Description: i18n.T(a.lang, "cmd_pin")},
+		{Name: "/unpin", Description: i18n.T(a.lang, "cmd_unpin")},
+		{Name: "/export", Description: i18n.T(a.lang, "cmd_export")},
+		{Name: "/worktrees", Description: i18n.T(a.lang, "cmd_worktrees")},
+		{Name: "/update", Description: i18n.T(a.lang, "cmd_update")},
 		{Name: "/clear", Description: i18n.T(a.lang, "cmd_clear")},
 		{Name: "/status", Description: i18n.T(a.lang, "cmd_status")},
 		{Name: "/exit", Aliases: []string{"/quit", "/q"}, Description: i18n.T(a.lang, "cmd_exit")},
@@ -46,6 +62,10 @@ func (a *app) slashCommands() []ui.SlashCommand {
 func normalizeCommandName(token string) string {
 	cmd := strings.ToLower(strings.TrimSpace(token))
 	switch cmd {
+	case "/worktree":
+		return "/worktrees"
+	case "/mcp":
+		return "/mcps"
 	case "/?":
 		return "/help"
 	case "/model":
@@ -69,6 +89,7 @@ func (a *app) handleSlashCommand(line string) bool {
 	cmd := normalizeCommandName(fields[0])
 	arg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
 
+	var err error
 	switch cmd {
 	case "/help":
 		a.cmdHelp()
@@ -98,6 +119,34 @@ func (a *app) handleSlashCommand(line string) bool {
 		a.cmdTasks(arg)
 	case "/skills":
 		a.cmdSkills()
+	case "/hooks":
+		err = a.cmdHooks(arg)
+	case "/agents":
+		err = a.cmdAgents()
+	case "/mcps":
+		err = a.cmdMCPs(arg)
+	case "/swarm":
+		err = a.cmdSwarm(arg)
+	case "/plugins":
+		err = a.cmdPlugins(arg)
+	case "/memory", "/remember", "/forget":
+		err = a.cmdMemory(cmd, arg)
+	case "/undo":
+		err = a.cmdHistory(false)
+	case "/redo":
+		err = a.cmdHistory(true)
+	case "/fork":
+		err = a.cmdFork(arg)
+	case "/pin":
+		err = a.cmdPin(arg, false)
+	case "/unpin":
+		err = a.cmdPin(arg, true)
+	case "/export":
+		err = a.cmdExport(arg)
+	case "/worktrees":
+		err = a.cmdWorktrees(arg)
+	case "/update":
+		err = a.cmdUpdate(arg)
 	case "/clear":
 		a.cmdClear()
 	case "/status":
@@ -107,6 +156,9 @@ func (a *app) handleSlashCommand(line string) bool {
 		return true
 	default:
 		fmt.Fprintf(a.stdout, "Unknown command: %s. Use /help for available commands.\n", fields[0])
+	}
+	if err != nil {
+		fmt.Fprintf(a.stdout, "%s: %v\n", cmd, err)
 	}
 	return false
 }
@@ -231,12 +283,29 @@ func (a *app) cmdPermissions() {
 			Value:       string(cap),
 		})
 	}
+	capItems = append(capItems, ui.SelectItem{Label: "sandbox", Value: "sandbox", Description: string(a.perms.EffectiveSandbox())})
 	_, capItem, canceled, err := a.term.SelectOne(i18n.T(a.lang, "perm_cap_title", string(scope)), capItems, false)
 	if err != nil {
 		fmt.Fprintln(a.stdout, err.Error())
 		return
 	}
 	if canceled {
+		return
+	}
+	if capItem.Value == "sandbox" {
+		var items []ui.SelectItem
+		for _, mode := range []sandbox.Mode{sandbox.ModeWorkspaceWrite, sandbox.ModeReadOnly, sandbox.ModeOff} {
+			items = append(items, ui.SelectItem{Label: string(mode), Value: string(mode), Selected: mode == a.perms.EffectiveSandbox()})
+		}
+		_, item, canceled, err := a.term.SelectOne("Sandbox", items, false)
+		if err == nil && !canceled {
+			err = a.perms.SetSandbox(scope, sandbox.Mode(item.Value))
+		}
+		if err != nil {
+			fmt.Fprintln(a.stdout, err)
+		} else if !canceled {
+			fmt.Fprintln(a.stdout, i18n.T(a.lang, "perm_saved", string(scope), "sandbox", item.Value))
+		}
 		return
 	}
 	cap := permissions.Capability(capItem.Value)
@@ -584,6 +653,7 @@ func (a *app) cmdNew() {
 	a.engine.SessionID = meta.ID
 	a.engine.Messages = nil
 	a.engine.TotalUsage = model.Usage{}
+	a.undoStack, a.redoStack = nil, nil
 	a.engine.Todos = tools.NewTodoStore()
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_created", meta.ID))
 }
@@ -664,6 +734,7 @@ func (a *app) cmdResume(arg string) {
 	a.engine.SessionID = meta.ID
 	a.engine.Messages = msgs
 	a.engine.TotalUsage = model.Usage{}
+	a.undoStack, a.redoStack = nil, nil
 	if strings.TrimSpace(a.engine.Model) == "" && strings.TrimSpace(meta.Model) != "" {
 		a.engine.Model = meta.Model
 	}
@@ -783,11 +854,13 @@ func (a *app) cmdCD(arg string) {
 		fmt.Fprintf(a.stdout, "Failed to reload project permissions: %v\n", err)
 		return
 	}
+	if a.workspace != newWS {
+		a.undoStack, a.redoStack = nil, nil
+	}
 	a.workspace = newWS
 	a.engine.Workspace = newWS
-	if discovered, err := skills.Discover(newWS); err == nil {
-		a.skills = discovered
-		a.engine.Skills = discovered
+	if err := a.reloadLocal(); err != nil {
+		fmt.Fprintf(a.stderr, "warning: %v\n", err)
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "cd_switched", newWS))
 }
@@ -919,6 +992,8 @@ func (a *app) cmdStatus() {
 	}
 	fmt.Fprintf(a.stdout, "  Workspace: %s\n", a.workspace)
 	fmt.Fprintf(a.stdout, "  Mode: %s\n", a.perms.EffectiveMode())
+	pre, post := a.hooks.Rules()
+	fmt.Fprintf(a.stdout, "  Sandbox: %s\n  Hooks: %d pre_tool, %d post_tool\n  Agents: %d\n", a.perms.EffectiveSandbox(), len(pre), len(post), len(a.agents))
 	summary := a.perms.EffectiveSummary()
 	permParts := make([]string, 0, len(permissions.AllCapabilities))
 	for _, cap := range permissions.AllCapabilities {

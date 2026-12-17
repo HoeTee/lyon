@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/king-ly01/lyonex/internal/agents"
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/permissions"
 	"github.com/king-ly01/lyonex/internal/tools"
@@ -27,7 +28,34 @@ func isWorktreeRequest(req tools.DelegateRequest) bool {
 	return req.Worktree || strings.EqualFold(strings.TrimSpace(req.Mode), "worktree")
 }
 
-func isDelegateWorktree(tool tools.Tool, rawArgs json.RawMessage) bool {
+func (e *Engine) resolveDelegateReq(raw tools.DelegateRequest) (tools.DelegateRequest, *agents.AgentDef, error) {
+	req := raw
+	var matched *agents.AgentDef
+	if name := strings.TrimSpace(req.Agent); name != "" {
+		def, ok := agents.Find(e.Agents, name)
+		if !ok {
+			var avail []string
+			for _, ag := range e.Agents {
+				avail = append(avail, ag.Name)
+			}
+			sort.Strings(avail)
+			if len(avail) == 0 {
+				return req, nil, fmt.Errorf("custom agent %q not found (no custom agents loaded)", name)
+			}
+			return req, nil, fmt.Errorf("custom agent %q not found (available: %s)", name, strings.Join(avail, ", "))
+		}
+		matched = &def
+		if !req.Worktree && strings.TrimSpace(req.Mode) == "" && def.Mode != "" {
+			req.Mode = def.Mode
+		}
+		if req.MaxSteps == 0 && def.MaxSteps > 0 {
+			req.MaxSteps = def.MaxSteps
+		}
+	}
+	return req, matched, nil
+}
+
+func (e *Engine) isDelegateWorktree(tool tools.Tool, rawArgs json.RawMessage) bool {
 	if tool == nil || tool.Name() != "delegate" {
 		return false
 	}
@@ -35,14 +63,18 @@ func isDelegateWorktree(tool tools.Tool, rawArgs json.RawMessage) bool {
 	if err := json.Unmarshal(rawArgs, &req); err != nil {
 		return false
 	}
-	return isWorktreeRequest(req)
+	resolved, _, err := e.resolveDelegateReq(req)
+	if err != nil {
+		return isWorktreeRequest(req)
+	}
+	return isWorktreeRequest(resolved)
 }
 
-func effectiveCapability(tool tools.Tool, rawArgs json.RawMessage) permissions.Capability {
+func (e *Engine) effectiveCapability(tool tools.Tool, rawArgs json.RawMessage) permissions.Capability {
 	if tool == nil {
 		return permissions.CapRead
 	}
-	if isDelegateWorktree(tool, rawArgs) {
+	if e.isDelegateWorktree(tool, rawArgs) {
 		return permissions.CapWrite
 	}
 	return tool.Capability()
@@ -118,11 +150,29 @@ func (e *Engine) runGit(ctx context.Context, dir string, args ...string) (string
 	return strings.TrimRight(stdout.String(), "\r\n"), nil
 }
 
-func (e *Engine) delegate(ctx context.Context, req tools.DelegateRequest) (string, error) {
+func filterRegistryTools(reg *tools.Registry, allow []string) *tools.Registry {
+	if reg == nil || len(allow) == 0 {
+		return reg
+	}
+	out := tools.NewRegistry()
+	for _, name := range allow {
+		if t, ok := reg.Get(strings.TrimSpace(name)); ok {
+			out.Register(t)
+		}
+	}
+	return out
+}
+
+func (e *Engine) delegate(ctx context.Context, rawReq tools.DelegateRequest) (string, error) {
 	if e.DelegateDepth >= maxDelegateDepth {
 		return "", errors.New("delegate depth limit reached (max depth 2)")
 	}
+	req, customAgent, err := e.resolveDelegateReq(rawReq)
+	if err != nil {
+		return "", err
+	}
 	isWorktree := isWorktreeRequest(req)
+	isAuto := strings.EqualFold(strings.TrimSpace(req.Mode), "auto")
 
 	if isWorktree && ctx.Value(worktreeApprovedKey{}) == nil && e.Perms != nil {
 		decision, blockedByPlan := e.Perms.Evaluate(permissions.CapWrite)
@@ -165,20 +215,44 @@ func (e *Engine) delegate(ctx context.Context, req tools.DelegateRequest) (strin
 	if e.Registry != nil {
 		childReg = e.Registry.CloneWithout("delegate", "task", "ask_question")
 	}
+	childModel := e.Model
+	childSys := ""
+	if customAgent != nil {
+		if strings.TrimSpace(customAgent.Model) != "" {
+			childModel = strings.TrimSpace(customAgent.Model)
+		}
+		childSys = customAgent.SystemPrompt
+		if len(customAgent.Tools) > 0 {
+			childReg = filterRegistryTools(childReg, customAgent.Tools)
+		}
+	}
 
 	if !isWorktree {
-		childPerms, err := permissions.NewManager(e.Workspace, permissions.CLIOverrides{Plan: true})
-		if err != nil {
-			return "", err
+		childPerms := e.Perms
+		if !isAuto {
+			var sbOverride permissions.CLIOverrides
+			sbOverride.Plan = true
+			if e.Perms != nil {
+				sbOverride.Sandbox = e.Perms.EffectiveSandbox()
+			}
+			var perr error
+			childPerms, perr = permissions.NewManager(e.Workspace, sbOverride)
+			if perr != nil {
+				return "", perr
+			}
 		}
 		child := &Engine{
 			Client:          e.Client,
-			Model:           e.Model,
+			Model:           childModel,
 			Workspace:       e.Workspace,
 			Lang:            e.Lang,
 			Skills:          e.Skills,
+			Agents:          e.Agents,
+			HooksManager:    e.HooksManager,
+			SystemOverride:  childSys,
 			Perms:           childPerms,
 			Registry:        childReg,
+			Approve:         e.Approve,
 			DelegateDepth:   e.DelegateDepth + 1,
 			MaxStepOverride: childSteps,
 		}
@@ -226,11 +300,15 @@ func (e *Engine) delegate(ctx context.Context, req tools.DelegateRequest) (strin
 	}()
 
 	allowWeb := e.Perms != nil && e.Perms.EffectiveRule(permissions.CapWeb) == permissions.Allow
-	childPerms, err := permissions.NewManager(wtDir, permissions.CLIOverrides{
+	sbOverride := permissions.CLIOverrides{
 		AllowWrite: true,
 		AllowShell: true,
 		AllowWeb:   allowWeb,
-	})
+	}
+	if e.Perms != nil {
+		sbOverride.Sandbox = e.Perms.EffectiveSandbox()
+	}
+	childPerms, err := permissions.NewManager(wtDir, sbOverride)
 	if err != nil {
 		return "", err
 	}
@@ -239,10 +317,13 @@ func (e *Engine) delegate(ctx context.Context, req tools.DelegateRequest) (strin
 
 	child := &Engine{
 		Client:          e.Client,
-		Model:           e.Model,
+		Model:           childModel,
 		Workspace:       wtDir,
 		Lang:            e.Lang,
 		Skills:          e.Skills,
+		Agents:          e.Agents,
+		HooksManager:    e.HooksManager,
+		SystemOverride:  childSys,
 		Perms:           childPerms,
 		Registry:        childReg,
 		Tasks:           childTasks,

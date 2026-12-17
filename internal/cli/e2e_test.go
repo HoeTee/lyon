@@ -695,9 +695,8 @@ func TestE2EApprovalPopupNavigationAndRecoverableError(t *testing.T) {
 	}
 }
 
-func TestE2EMCPStdioImageMultimodal(t *testing.T) {
-	ws, _, _ := e2eSetupEnv(t, "en")
-
+func configureVisionMCP(t *testing.T, ws string) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -723,6 +722,26 @@ func TestE2EMCPStdioImageMultimodal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, ".lyonex", "mcp.json"), cfgBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestE2EMCPReload(t *testing.T) {
+	ws, _, _ := e2eSetupEnv(t, "en")
+	configureVisionMCP(t, filepath.Join(ws, "next"))
+	srv := newCLIChatServer(t, sseHandler("ready", "", nil))
+	configureProfile(t, srv.URL(), "mock-model")
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "/cd next\r/mcps reload\r/mcp\r\rcheck tools\r/exit\r")
+	if code != 0 || !strings.Contains(out, "mcp__vision__snapshot") || len(srv.bodies) != 1 {
+		t.Fatalf("MCP inspection failed: code=%d %s %s", code, out, stderr)
+	}
+	defs, err := json.Marshal(srv.bodies[0]["tools"])
+	if err != nil || !strings.Contains(string(defs), `"mcp__vision__snapshot"`) {
+		t.Fatalf("model did not receive reloaded MCP tools: %v", err)
+	}
+}
+
+func TestE2EMCPStdioImageMultimodal(t *testing.T) {
+	ws, _, _ := e2eSetupEnv(t, "en")
+	configureVisionMCP(t, ws)
 
 	var mu sync.Mutex
 	var bodies []map[string]any

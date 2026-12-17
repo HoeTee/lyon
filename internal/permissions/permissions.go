@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/king-ly01/lyonex/internal/config"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 )
 
 type Mode string
@@ -45,8 +46,9 @@ const (
 )
 
 type PolicyFile struct {
-	Mode  Mode                    `json:"mode,omitempty"`
-	Rules map[Capability]Decision `json:"rules,omitempty"`
+	Mode    Mode                    `json:"mode,omitempty"`
+	Sandbox sandbox.Mode            `json:"sandbox,omitempty"`
+	Rules   map[Capability]Decision `json:"rules,omitempty"`
 }
 
 type CLIOverrides struct {
@@ -54,6 +56,7 @@ type CLIOverrides struct {
 	AllowWrite bool
 	AllowShell bool
 	AllowWeb   bool
+	Sandbox    sandbox.Mode
 }
 
 type Manager struct {
@@ -131,6 +134,11 @@ func NewManager(workspace string, cli CLIOverrides) (*Manager, error) {
 	}
 	if cli.AllowWeb {
 		m.cli.Rules[CapWeb] = Allow
+	}
+	if cli.Sandbox != "" {
+		if parsed, serr := sandbox.ParseMode(string(cli.Sandbox)); serr == nil {
+			m.cli.Sandbox = parsed
+		}
 	}
 
 	return m, nil
@@ -253,4 +261,63 @@ func (m *Manager) EffectiveSummary() map[Capability]Decision {
 		out[c] = d
 	}
 	return out
+}
+
+func normalizedSandboxOrEmpty(raw sandbox.Mode) sandbox.Mode {
+	if raw == "" {
+		return ""
+	}
+	parsed, err := sandbox.ParseMode(string(raw))
+	if err != nil {
+		return ""
+	}
+	return parsed
+}
+
+// EffectiveSandbox returns the resolved Linux kernel sandbox mode.
+// Precedence: Session > CLI > Stricter(GlobalBaseline, Project), where GlobalBaseline
+// defaults to workspace-write if unset so untrusted project configs cannot disable isolation.
+func (m *Manager) EffectiveSandbox() sandbox.Mode {
+	if s := normalizedSandboxOrEmpty(m.session.Sandbox); s != "" {
+		return s
+	}
+	if s := normalizedSandboxOrEmpty(m.cli.Sandbox); s != "" {
+		return s
+	}
+	baseline := normalizedSandboxOrEmpty(m.global.Sandbox)
+	if baseline == "" {
+		baseline = sandbox.ModeWorkspaceWrite
+	}
+	if proj := normalizedSandboxOrEmpty(m.project.Sandbox); proj != "" {
+		return sandbox.Stricter(baseline, proj)
+	}
+	return baseline
+}
+
+// SetSandbox sets the sandbox mode in the specified scope and persists if project or global.
+func (m *Manager) SetSandbox(scope Scope, mode sandbox.Mode) error {
+	parsed, err := sandbox.ParseMode(string(mode))
+	if err != nil {
+		return err
+	}
+	switch scope {
+	case ScopeSession:
+		m.session.Sandbox = parsed
+		return nil
+	case ScopeProject:
+		m.project.Sandbox = parsed
+		if m.workspace == "" {
+			return errors.New("no workspace configured for project permissions")
+		}
+		return savePolicyFile(filepath.Join(m.workspace, ".lyonex", "permissions.json"), m.project)
+	case ScopeGlobal:
+		m.global.Sandbox = parsed
+		cfgDir, err := config.ConfigDir()
+		if err != nil {
+			return err
+		}
+		return savePolicyFile(filepath.Join(cfgDir, "permissions.json"), m.global)
+	default:
+		return errors.New("unknown permission scope")
+	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 )
 
 type QuestionRequest struct {
@@ -26,6 +27,7 @@ type QuestionHandler func(ctx context.Context, req QuestionRequest) (QuestionRes
 
 type DelegateRequest struct {
 	Prompt   string `json:"prompt"`
+	Agent    string `json:"agent,omitempty"`
 	Mode     string `json:"mode,omitempty"`
 	Worktree bool   `json:"worktree,omitempty"`
 	MaxSteps int    `json:"max_steps,omitempty"`
@@ -37,6 +39,7 @@ type SkillLoadFunc func(name string) (string, error)
 
 type Env struct {
 	Workspace   string
+	Sandbox     sandbox.Mode
 	Tasks       *TaskManager
 	Todos       *TodoStore
 	AskQuestion QuestionHandler

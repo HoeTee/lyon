@@ -21,6 +21,7 @@ func (t *DelegateTool) Parameters() json.RawMessage {
 		"type": "object",
 		"properties": {
 			"prompt": {"type": "string", "description": "Clear task description for the child agent."},
+			"agent": {"type": "string", "description": "Optional custom agent name from .lyonex/agents/*.md or global agents."},
 			"mode": {"type": "string", "enum": ["readonly", "worktree"], "description": "Execution mode: readonly (default) or worktree (isolated git worktree writable sandbox)."},
 			"worktree": {"type": "boolean", "description": "Shorthand for mode='worktree'."},
 			"max_steps": {"type": "integer", "description": "Optional step cap for child agent (default 24)."}

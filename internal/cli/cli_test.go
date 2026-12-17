@@ -22,6 +22,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/ui"
 )
@@ -248,13 +249,10 @@ func TestVersionAndHelp(t *testing.T) {
 			t.Fatalf("%s exit code = %d, want 0", flag, code)
 		}
 		help := out.String()
-		for _, want := range []string{"Usage:", "--plan", "--workdir", "/language", "/exit"} {
+		for _, want := range []string{"Usage:", "--plan", "--workdir", "--sandbox", "/language", "/cd", "/plugins", "/exit"} {
 			if !strings.Contains(help, want) {
 				t.Errorf("%s output missing %q", flag, want)
 			}
-		}
-		if strings.Contains(strings.ToLower(help), "/plugins") {
-			t.Fatalf("%s output contains forbidden command: %q", flag, help)
 		}
 	}
 }
@@ -308,6 +306,27 @@ func TestHeadlessToolCallAuto(t *testing.T) {
 	}
 }
 
+func TestHeadlessLandlockReadOnly(t *testing.T) {
+	if !sandbox.Supported() {
+		t.Skip("Landlock unavailable")
+	}
+	ws, _, _ := setupEnv(t, "en")
+	srv := newCLIChatServer(t, sseHandler("", "", []model.ToolCall{
+		toolCall("shell-write", "shell", `{"command":"echo hello > blocked.txt"}`),
+	}), sseHandler("done", "", nil))
+	configureProfile(t, srv.URL(), "mock-model")
+	code, _, stderr := runHeadlessCLI(t, []string{"-C", ws, "--allow-shell", "--sandbox", "read-only", "-p", "write via shell"})
+	if code != 0 || len(srv.bodies) != 2 {
+		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+	if result, ok := findToolMessage(srv.bodies[1], "shell-write"); !ok || !strings.Contains(strings.ToLower(result), "permission denied") {
+		t.Fatalf("expected Landlock denial, got %q", result)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "blocked.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected no file, got %v", err)
+	}
+}
+
 func TestHeadlessQuotaError(t *testing.T) {
 	ws, _, _ := setupEnv(t, "en")
 	srv := newCLIChatServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -337,11 +356,12 @@ func TestInteractiveHelpAndExit(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr)
 	}
 	for _, want := range []string{
-		"Lyonex 0.1.0 · Go",
+		"Lyonex 0.2.0 · Go",
 		"Lyonex Commands",
 		"/help",
 		"/language",
 		"/permissions",
+		"/plugins",
 		"/status",
 		"/exit",
 		"Goodbye!",
@@ -349,9 +369,6 @@ func TestInteractiveHelpAndExit(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
-	}
-	if strings.Contains(strings.ToLower(out), "/plugins") {
-		t.Errorf("output contains forbidden command: %q", out)
 	}
 	assertNoForbiddenCLI(t, out)
 }
@@ -790,7 +807,7 @@ func TestInteractiveDiffTasksSkillsStatusClear(t *testing.T) {
 		if !strings.Contains(out, "\x1b[H\x1b[2J") {
 			t.Errorf("clear did not emit clear sequence: %q", out)
 		}
-		if count := strings.Count(out, "Lyonex 0.1.0 · Go"); count < 2 {
+		if count := strings.Count(out, "Lyonex 0.2.0 · Go"); count < 2 {
 			t.Errorf("banner count = %d, want at least 2 after clear", count)
 		}
 		assertNoForbiddenCLI(t, out)
@@ -919,6 +936,54 @@ func TestInteractiveQuotaErrorKeepsREPL(t *testing.T) {
 	}
 	if !strings.Contains(out, "Goodbye!") {
 		t.Errorf("REPL did not continue to /exit:\n%s", out)
+	}
+}
+
+func TestInteractiveMemoryAndPinPickers(t *testing.T) {
+	ws, _, _ := setupEnv(t, "en")
+	script := "/remember\rbuild\ruse make\rgo, ci\r/memory ci\r/forget\r\r/memory\r" +
+		"/pin first\r/pin second\r/unpin\r\x1b[B\r/exit\r"
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, script)
+	if code != 0 || !strings.Contains(out, "[build] (tags: go, ci): use make") || !strings.Contains(out, "(no matching memories)") {
+		t.Fatalf("code=%d %s %s", code, out, stderr)
+	}
+	if pins, err := config.LoadPinned(); err != nil || len(pins) != 1 || pins[0] != "first" {
+		t.Fatalf("unexpected pins: %v %v", pins, err)
+	}
+}
+
+func TestExportRejectsSymlinkParent(t *testing.T) {
+	ws, _, _ := setupEnv(t, "en")
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(ws, "link")); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "/export link/session.md\r/exit\r")
+	if code != 0 || !strings.Contains(out, "symlink") {
+		t.Fatalf("code=%d %s %s", code, out, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "session.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected no export outside the workspace, got %v", err)
+	}
+}
+
+func TestUpdateRejectsInvalidOrOlderTags(t *testing.T) {
+	ws, _, _ := setupEnv(t, "en")
+	oldURL, oldPath := releaseAPIURL, executablePath
+	t.Cleanup(func() { releaseAPIURL, executablePath = oldURL, oldPath })
+	executablePath = func() (string, error) { return filepath.Join(ws, "missing"), nil }
+	for tag, want := range map[string]string{"v0.1.9": "newer than release", "v0.2.0": "up to date", "v0.2.invalid": "invalid release version", "v0.10.0": "has no lyonex-"} {
+		t.Run(tag, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"tag_name":%q}`, tag)
+			}))
+			defer srv.Close()
+			releaseAPIURL = srv.URL
+			code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "/update apply\r/exit\r")
+			if code != 0 || !strings.Contains(out, want) {
+				t.Fatalf("code=%d %s %s", code, out, stderr)
+			}
+		})
 	}
 }
 

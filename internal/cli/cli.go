@@ -18,20 +18,25 @@ import (
 	"unicode/utf8"
 
 	"github.com/king-ly01/lyonex/internal/agent"
+	"github.com/king-ly01/lyonex/internal/agents"
 	"github.com/king-ly01/lyonex/internal/config"
+	"github.com/king-ly01/lyonex/internal/hooks"
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/mcp"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 	"github.com/king-ly01/lyonex/internal/skills"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
 	"github.com/king-ly01/lyonex/internal/ui"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 type cliOptions struct {
+	Sandbox      string
+	SandboxSet   bool
 	Version      bool
 	Help         bool
 	Prompt       string
@@ -66,6 +71,10 @@ type app struct {
 	profile   config.Profile
 	client    *model.Client
 	skills    []skills.Skill
+	hooks     *hooks.Manager
+	agents    []agents.AgentDef
+	undoStack []undoRecord
+	redoStack []undoRecord
 	history   []string
 	signals   *turnSignalState
 }
@@ -166,6 +175,7 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 
 	perms, err := permissions.NewManager(workspace, permissions.CLIOverrides{
 		Plan:       opts.Plan,
+		Sandbox:    sandbox.Mode(opts.Sandbox),
 		AllowWrite: opts.AllowWrite || opts.Auto,
 		AllowShell: opts.AllowShell || opts.Auto,
 		AllowWeb:   opts.AllowWeb || opts.Auto,
@@ -186,27 +196,19 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "warning: discover skills: %v\n", err)
 	}
 
-	mcpCfgs, err := config.LoadMCPConfigs(workspace)
-	if err != nil {
-		fmt.Fprintf(stderr, "warning: load MCP config: %v\n", err)
+	hooksMgr, herr := hooks.Load(workspace)
+	if herr != nil {
+		fmt.Fprintf(stderr, "warning: load hooks: %v\n", herr)
 	}
-	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
-	mcpMgr, mcpErrs := mcp.StartAll(startupCtx, mcpCfgs)
-	cancelStartup()
-	for _, mcpErr := range mcpErrs {
-		fmt.Fprintf(stderr, "warning: MCP server: %v\n", mcpErr)
+	if hooksMgr == nil {
+		hooksMgr = &hooks.Manager{}
 	}
-	defer func() {
-		if mcpMgr != nil {
-			_ = mcpMgr.Close()
-		}
-	}()
-
+	loadedAgents, aerr := agents.Discover(workspace)
+	if aerr != nil {
+		fmt.Fprintf(stderr, "warning: discover agents: %v\n", aerr)
+	}
 	tasks := tools.NewTaskManager()
 	defer tasks.KillAll()
-
-	registry := tools.NewDefaultRegistry()
-	mcpMgr.RegisterTools(registry)
 
 	meta, initialMessages, err := loadInitialSession(st, workspace, profile.Model, opts.Resume, opts.Continue)
 	if err != nil {
@@ -220,17 +222,18 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 	}
 
 	engine := &agent.Engine{
-		Client:    client,
-		Registry:  registry,
-		Perms:     perms,
-		Store:     st,
-		SessionID: meta.ID,
-		Model:     modelName,
-		Workspace: workspace,
-		Lang:      lang,
-		Skills:    loadedSkills,
-		Tasks:     tasks,
-		Messages:  initialMessages,
+		Client:       client,
+		HooksManager: hooksMgr,
+		Agents:       loadedAgents,
+		Perms:        perms,
+		Store:        st,
+		SessionID:    meta.ID,
+		Model:        modelName,
+		Workspace:    workspace,
+		Lang:         lang,
+		Skills:       loadedSkills,
+		Tasks:        tasks,
+		Messages:     initialMessages,
 	}
 
 	a := &app{
@@ -243,14 +246,18 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 		store:     st,
 		perms:     perms,
 		engine:    engine,
-		registry:  registry,
+		hooks:     hooksMgr,
+		agents:    loadedAgents,
 		tasks:     tasks,
-		mcp:       mcpMgr,
 		profile:   profile,
 		client:    client,
 		skills:    loadedSkills,
 	}
 
+	if err := a.reloadMCP(); err != nil {
+		fmt.Fprintf(stderr, "warning: %v\n", err)
+	}
+	defer func() { _ = a.mcp.Close() }()
 	if opts.PromptSet {
 		return a.runHeadless(opts.Prompt)
 	}
@@ -269,6 +276,7 @@ func parseFlags(args []string, stdout, stderr io.Writer) (cliOptions, int, bool)
 	fs.BoolVar(&opts.Help, "help", false, "show help")
 	fs.StringVar(&opts.Prompt, "p", "", "run a single prompt headlessly")
 	fs.StringVar(&opts.Prompt, "prompt", "", "run a single prompt headlessly")
+	fs.StringVar(&opts.Sandbox, "sandbox", "", "Linux Landlock filesystem policy")
 	fs.BoolVar(&opts.Plan, "plan", false, "start in read-only plan mode")
 	fs.BoolVar(&opts.AllowWrite, "allow-write", false, "allow write tools without asking")
 	fs.BoolVar(&opts.AllowShell, "allow-shell", false, "allow shell tools without asking")
@@ -299,11 +307,22 @@ func parseFlags(args []string, stdout, stderr io.Writer) (cliOptions, int, bool)
 	}
 
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "sandbox" {
+			opts.SandboxSet = true
+		}
 		if f.Name == "p" || f.Name == "prompt" {
 			opts.PromptSet = true
 		}
 	})
 
+	if opts.SandboxSet || opts.Sandbox != "" {
+		mode, err := sandbox.ParseMode(opts.Sandbox)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return opts, 2, true
+		}
+		opts.Sandbox = string(mode)
+	}
 	if opts.Version {
 		fmt.Fprintf(stdout, "Lyonex %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return opts, 0, true
@@ -325,6 +344,7 @@ Options:
   -v, --version         Print version and platform
   -h, --help            Show this help
   -p, --prompt <text>   Run one prompt headlessly and print the response
+      --sandbox <workspace-write|read-only|off>  Set Linux Landlock policy
       --plan            Start in read-only plan mode
       --allow-write     Allow write tools without asking
       --allow-shell     Allow shell tools without asking
@@ -340,7 +360,9 @@ Options:
 
 Interactive commands:
   /help /connect /models /permissions /language /mode /new /sessions
-  /resume /compact /diff /tasks /skills /clear /status /exit
+  /resume /compact /diff /cd /tasks /skills /clear /status /exit
+  /hooks /agents /mcps (/mcp) /swarm /plugins /memory /remember /forget
+  /undo /redo /fork /pin /unpin /export /worktrees /update
 `, Version)
 }
 
@@ -528,76 +550,88 @@ func (a *app) runInteractive() int {
 			continue
 		}
 
-		if a.engine.Client == nil {
-			fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
-			continue
-		}
+		a.runAgentTurn(line)
+	}
+}
 
-		sp := ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
-		anyText := false
-		needsTrailingNewline := false
-		hooks := agent.Hooks{
-			OnThinkingDelta: func(delta string) {
-				sp.OnThinkingDelta(delta)
-			},
-			OnThinkingDone: func(totalChars int, elapsed time.Duration) {
-				sp.OnThinkingDone(totalChars, elapsed)
-				needsTrailingNewline = false
-			},
-			OnTextDelta: func(delta string) {
-				if delta == "" {
-					return
-				}
-				sp.OnTextDelta(delta)
-				anyText = true
-				needsTrailingNewline = !strings.HasSuffix(delta, "\n")
-			},
-			OnToolStart: func(name string, args json.RawMessage) {
-				sp.OnToolStart(name, string(args))
-				needsTrailingNewline = false
-			},
-			OnToolEnd: func(name, output string, err error) {
-				sp.OnToolEnd(name, output, err)
-				needsTrailingNewline = false
-			},
-			OnUsage: func(u model.Usage) {
-				sp.OnUsage(u)
-				if u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
-					needsTrailingNewline = false
-				}
-			},
-		}
+func (a *app) runAgentTurn(userPrompt string) {
+	if a.engine.Client == nil {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
+		return
+	}
 
-		turnCtx, cancel := context.WithCancel(context.Background())
-		signals.setCancel(cancel)
-		res, turnErr := a.engine.RunTurn(turnCtx, line, hooks)
-		turnCancelled := turnCtx.Err() == context.Canceled
-		signals.clearCancel()
-		cancel()
-
-		if signals.isTerminated() {
-			return 0
-		}
-		if turnErr != nil {
-			if needsTrailingNewline {
-				sp.OnTextDelta("\n")
+	signals := a.signals
+	beforeMsgs := cloneMessages(a.engine.Messages)
+	msgCount := len(a.engine.Messages)
+	tracker := turnFiles{workspace: a.workspace, before: make(map[string]fileState)}
+	sp := ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+	anyText := false
+	needsTrailingNewline := false
+	hooks := agent.Hooks{
+		OnThinkingDelta: sp.OnThinkingDelta,
+		OnThinkingDone: func(totalChars int, elapsed time.Duration) {
+			sp.OnThinkingDone(totalChars, elapsed)
+			needsTrailingNewline = false
+		},
+		OnTextDelta: func(delta string) {
+			if delta == "" {
+				return
 			}
-			var quotaErr *model.QuotaError
-			switch {
-			case errors.As(turnErr, &quotaErr):
-				fmt.Fprintln(a.stdout, quotaErr.Error())
-			case turnCancelled || errors.Is(turnErr, context.Canceled):
-				fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
-			default:
-				fmt.Fprintln(a.stdout, turnErr.Error())
+			sp.OnTextDelta(delta)
+			anyText = true
+			needsTrailingNewline = !strings.HasSuffix(delta, "\n")
+		},
+		OnToolStart: func(name string, args json.RawMessage) {
+			tracker.capture(name, args)
+			sp.OnToolStart(name, string(args))
+			needsTrailingNewline = false
+		},
+		OnToolEnd: func(name, output string, err error) {
+			sp.OnToolEnd(name, output, err)
+			needsTrailingNewline = false
+		},
+		OnUsage: func(u model.Usage) {
+			sp.OnUsage(u)
+			if u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
+				needsTrailingNewline = false
 			}
-			continue
-		}
-		if !anyText && res != nil && strings.TrimSpace(res.Response) != "" {
-			fmt.Fprintln(a.stdout, res.Response)
-		} else if needsTrailingNewline {
+		},
+	}
+
+	turnCtx, cancel := context.WithCancel(context.Background())
+	signals.setCancel(cancel)
+	res, turnErr := a.engine.RunTurn(turnCtx, userPrompt, hooks)
+	turnCancelled := turnCtx.Err() == context.Canceled
+	signals.clearCancel()
+	cancel()
+
+	changes := tracker.changes(a.stderr)
+	if turnErr == nil || len(a.engine.Messages) > msgCount || len(changes) > 0 {
+		a.undoStack = append(a.undoStack, undoRecord{before: beforeMsgs, after: cloneMessages(a.engine.Messages), files: changes})
+		a.redoStack = nil
+	}
+	if signals.isTerminated() {
+		return
+	}
+	if turnErr != nil {
+		if needsTrailingNewline {
 			sp.OnTextDelta("\n")
 		}
+		var quotaErr *model.QuotaError
+		switch {
+		case errors.As(turnErr, &quotaErr):
+			fmt.Fprintln(a.stdout, quotaErr.Error())
+		case turnCancelled || errors.Is(turnErr, context.Canceled):
+			fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
+		default:
+			fmt.Fprintln(a.stdout, turnErr.Error())
+		}
+		return
+	}
+	if !anyText && res != nil && strings.TrimSpace(res.Response) != "" {
+		fmt.Fprintln(a.stdout, res.Response)
+	} else if needsTrailingNewline {
+		sp.OnTextDelta("\n")
 	}
 }
 
@@ -667,6 +701,7 @@ func (a *app) bannerInfo() ui.BannerInfo {
 		API:        a.profile.API,
 		Workspace:  a.workspace,
 		Mode:       string(a.perms.EffectiveMode()),
+		Sandbox:    string(a.perms.EffectiveSandbox()),
 		Lang:       a.lang,
 		MCPCount:   mcpCount,
 		SkillCount: len(a.skills),

@@ -14,9 +14,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/king-ly01/lyonex/internal/agents"
+	"github.com/king-ly01/lyonex/internal/hooks"
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 	"github.com/king-ly01/lyonex/internal/skills"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
@@ -65,6 +68,9 @@ type Engine struct {
 	Workspace        string
 	Lang             string
 	Skills           []skills.Skill
+	Agents           []agents.AgentDef
+	HooksManager     *hooks.Manager
+	SystemOverride   string
 	Tasks            *tools.TaskManager
 	Todos            *tools.TodoStore
 	AskQuestion      tools.QuestionHandler
@@ -229,6 +235,21 @@ func (e *Engine) snapshotUsage() model.Usage {
 
 func (e *Engine) buildRequestMessages() []model.Message {
 	systemPrompt := BuildSystemPrompt(e.Workspace, e.Lang, e.Skills)
+	if len(e.Agents) > 0 {
+		var ab strings.Builder
+		ab.WriteString("\n## Custom Agents\n\nUse `delegate` with `agent` set to one of:\n")
+		for _, ag := range e.Agents {
+			fmt.Fprintf(&ab, "- %s (%s)", ag.Name, ag.Mode)
+			if strings.TrimSpace(ag.Description) != "" {
+				fmt.Fprintf(&ab, ": %s", ag.Description)
+			}
+			ab.WriteString("\n")
+		}
+		systemPrompt += ab.String()
+	}
+	if strings.TrimSpace(e.SystemOverride) != "" {
+		systemPrompt += "\n## Custom Agent Instructions\n\n" + strings.TrimSpace(e.SystemOverride) + "\n"
+	}
 
 	reqMsgs := make([]model.Message, 0, len(e.Messages)+1)
 	if len(e.Messages) > 0 && e.Messages[0].Role == "system" {
@@ -312,8 +333,13 @@ func isParallelReadOnly(tool tools.Tool) bool {
 }
 
 func (e *Engine) toolEnv() *tools.Env {
+	sbMode := sandbox.ModeWorkspaceWrite
+	if e.Perms != nil {
+		sbMode = e.Perms.EffectiveSandbox()
+	}
 	return &tools.Env{
 		Workspace:   e.Workspace,
+		Sandbox:     sbMode,
 		Tasks:       e.Tasks,
 		Todos:       e.Todos,
 		AskQuestion: e.AskQuestion,
@@ -526,10 +552,10 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, tool tools.Tool, rawArgs json.RawMessage, hooks Hooks, pendingImages *[]model.Message) error {
 	blocked := false
 	execCtx := ctx
-	isWorktreeDelegate := isDelegateWorktree(tool, rawArgs)
+	isWorktreeDelegate := e.isDelegateWorktree(tool, rawArgs)
 
 	if e.Perms != nil {
-		capability := effectiveCapability(tool, rawArgs)
+		capability := e.effectiveCapability(tool, rawArgs)
 		permToolName := tc.Function.Name
 		planLabel := tc.Function.Name
 		denyMsg := "Tool execution denied by permission policy."
@@ -594,8 +620,33 @@ func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, t
 		hooks.OnToolStart(tc.Function.Name, rawArgs)
 	}
 
+	if e.HooksManager != nil {
+		if preErr := e.HooksManager.RunPreTool(execCtx, tc.Function.Name, rawArgs, e.Workspace); preErr != nil {
+			errMsg := formatToolResult("", fmt.Errorf("blocked by pre_tool hook: %w", preErr))
+			if hooks.OnToolEnd != nil {
+				hooks.OnToolEnd(tc.Function.Name, errMsg, preErr)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return e.appendMessage(model.Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    errMsg,
+			})
+		}
+	}
+
 	resultText, richOutput, execErr := e.executeToolCall(execCtx, tool, rawArgs)
 	resultText = formatToolResult(resultText, execErr)
+
+	if e.HooksManager != nil {
+		notes := e.HooksManager.RunPostTool(execCtx, tc.Function.Name, rawArgs, resultText, execErr, e.Workspace)
+		if len(notes) > 0 {
+			resultText += "\n[post_tool hook]\n" + strings.Join(notes, "\n")
+		}
+	}
 
 	if hooks.OnToolEnd != nil {
 		hooks.OnToolEnd(tc.Function.Name, resultText, execErr)
@@ -633,7 +684,22 @@ func (e *Engine) runParallelToolBatch(ctx context.Context, batch []parallelToolC
 		go func(k int) {
 			defer wg.Done()
 			call := batch[k]
+			if e.HooksManager != nil {
+				if preErr := e.HooksManager.RunPreTool(ctx, call.tc.Function.Name, call.rawArgs, e.Workspace); preErr != nil {
+					results[k] = toolExecResult{err: fmt.Errorf("blocked by pre_tool hook: %w", preErr)}
+					return
+				}
+			}
 			text, richOutput, execErr := e.executeToolCall(ctx, call.tool, call.rawArgs)
+			if e.HooksManager != nil {
+				notes := e.HooksManager.RunPostTool(ctx, call.tc.Function.Name, call.rawArgs, formatToolResult(text, execErr), execErr, e.Workspace)
+				if len(notes) > 0 {
+					if text != "" {
+						text += "\n"
+					}
+					text += "[post_tool hook]\n" + strings.Join(notes, "\n")
+				}
+			}
 			results[k] = toolExecResult{text: text, rich: richOutput, err: execErr}
 		}(k)
 	}

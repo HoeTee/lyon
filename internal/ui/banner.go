@@ -15,12 +15,13 @@ type BannerInfo struct {
 	Workspace  string
 	Mode       string
 	Lang       string
+	Sandbox    string
 	MCPCount   int
 	SkillCount int
 	Configured bool
 }
 
-const defaultBannerVersion = "0.1.0"
+const defaultBannerVersion = "0.2.0"
 
 var logoLines = []string{
 	"██   ██",
@@ -83,7 +84,11 @@ func RenderBanner(info BannerInfo, color bool) string {
 		add("Workspace: %s", ws)
 	}
 	if mode := strings.TrimSpace(info.Mode); mode != "" {
-		add("Mode: %s", mode)
+		if sb := strings.TrimSpace(info.Sandbox); sb != "" {
+			add("Mode: %s · Sandbox: %s", mode, sb)
+		} else {
+			add("Mode: %s", mode)
+		}
 	}
 	lookup := i18n.Lookup(lang)
 	langLabel := i18n.NormalizeLang(lang)
