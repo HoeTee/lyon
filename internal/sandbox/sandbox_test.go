@@ -6,10 +6,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
 func TestDetectABIAndSupported(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	abi, err := DetectABI()
 	if err != nil {
 		t.Fatalf("DetectABI() error = %v", err)
@@ -303,20 +305,154 @@ func TestBuildShellCommandAndValidation(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(realWS, "sym.txt")); err != nil {
 		t.Fatalf("stat sym.txt via realWS error = %v", err)
 	}
+}
 
-	// Verify self-exec wrapper exits 126 with clear stderr when ApplyLandlock fails.
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable error = %v", err)
-	}
+// TestSelfExecWrapperExits126WhenApplyFails covers the kernel probe passing in the
+// parent while ApplyLandlock fails in the child: exit 126 and a "sandbox:" stderr line.
+func TestSelfExecWrapperExits126WhenApplyFails(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ws := t.TempDir()
+	marker := filepath.Join(ws, "never.txt")
+
 	badWS := filepath.Join(ws, "does-not-exist")
-	failCmd := exec.Command(exe, InternalExecFlag, string(ModeWorkspaceWrite), badWS, "echo never")
-	out, err := failCmd.CombinedOutput()
+	cmd, err := BuildShellCommand(ModeWorkspaceWrite, badWS, "echo never > "+marker)
+	if err != nil {
+		t.Fatalf("BuildShellCommand(badWS) error = %v", err)
+	}
+	cmd.Dir = ws // chdir must succeed so the failure comes from ApplyLandlock in the child
+	out, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 126 {
 		t.Fatalf("expected exit code 126 on invalid workspace, got err=%v output=%q", err, string(out))
 	}
-	if !strings.Contains(string(out), "sandbox:") {
+	if !strings.Contains(string(out), "sandbox: cannot start shell:") {
 		t.Fatalf("expected clear sandbox stderr message, got %q", string(out))
 	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("command ran despite failed sandbox start: stat error = %v", statErr)
+	}
+}
+
+func assertUnavailable(t *testing.T, what string, err, cause error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: error = nil, want one wrapping ErrLandlockUnavailable", what)
+	}
+	if !errors.Is(err, ErrLandlockUnavailable) {
+		t.Fatalf("%s: error %v does not wrap ErrLandlockUnavailable", what, err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("%s: error %v does not wrap probe cause %v", what, err, cause)
+	}
+	for _, want := range []string{"--sandbox off", "sandbox=off"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: error %v does not mention %q", what, err, want)
+		}
+	}
+}
+
+func TestEnsureSupportedWithInjectedProbe(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ws := t.TempDir()
+	cause := errors.New("landlock_create_ruleset (version): operation not permitted")
+	failing := func() (int, error) { return 0, cause }
+
+	if err := EnsureSupported(ModeOff); err != nil {
+		t.Fatalf("EnsureSupported(off) error = %v, want nil", err)
+	}
+	if err := EnsureSupported(Mode("bogus")); err == nil || errors.Is(err, ErrLandlockUnavailable) {
+		t.Fatalf("EnsureSupported(bogus) error = %v, want a parse error that is not the sentinel", err)
+	}
+	for _, mode := range []Mode{ModeWorkspaceWrite, ModeReadOnly, ""} {
+		if err := EnsureSupported(mode); err != nil {
+			t.Fatalf("EnsureSupported(%q) on this host error = %v", mode, err)
+		}
+	}
+
+	restore := SetDetectABIFuncForTest(failing)
+	defer restore()
+	if Supported() {
+		t.Fatal("Supported() = true with failing probe, want false")
+	}
+	if err := EnsureSupported(ModeOff); err != nil {
+		t.Fatalf("EnsureSupported(off) with failing probe error = %v, want nil", err)
+	}
+	for _, mode := range []Mode{ModeWorkspaceWrite, ModeReadOnly, ""} {
+		assertUnavailable(t, "EnsureSupported("+string(mode)+")", EnsureSupported(mode), cause)
+	}
+	assertUnavailable(t, "ApplyLandlock(read-only)", ApplyLandlock(ModeReadOnly, ws), cause)
+	assertUnavailable(t, "ApplyLandlock(workspace-write)", ApplyLandlock(ModeWorkspaceWrite, ws), cause)
+
+	restore()
+	if !Supported() {
+		t.Fatal("Supported() = false after restore, want true")
+	}
+	if err := EnsureSupported(ModeReadOnly); err != nil {
+		t.Fatalf("EnsureSupported(read-only) after restore error = %v", err)
+	}
+}
+
+// TestBuildShellCommandRefusesUnsupportedKernel proves the refusal happens before
+// spawn for every non-off mode, while an explicit ModeOff still runs.
+func TestBuildShellCommandRefusesUnsupportedKernel(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ws := t.TempDir()
+	marker := filepath.Join(ws, "marker.txt")
+	const command = "echo ran > marker.txt"
+	cause := errors.New("landlock disabled by test")
+	restore := SetDetectABIFuncForTest(func() (int, error) { return 0, cause })
+	defer restore()
+
+	for _, mode := range []Mode{ModeWorkspaceWrite, ModeReadOnly, ""} {
+		_, err := BuildShellCommand(mode, ws, command)
+		assertUnavailable(t, "BuildShellCommand("+string(mode)+")", err, cause)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker created although no command was spawned: stat error = %v", err)
+	}
+
+	cmd, err := BuildShellCommand(ModeOff, ws, command)
+	if err != nil {
+		t.Fatalf("BuildShellCommand(off) error = %v", err)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ModeOff command failed: %v (output %q)", err, out)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker error = %v", err)
+	}
+	if strings.TrimSpace(string(data)) != "ran" {
+		t.Fatalf("marker = %q, want %q", data, "ran")
+	}
+}
+
+// TestSetDetectABIFuncForTestConcurrentProbe swaps the probe while other goroutines
+// read it. Run with -race to see the synchronization hold.
+func TestSetDetectABIFuncForTestConcurrentProbe(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cause := errors.New("landlock disabled by test")
+	restore := SetDetectABIFuncForTest(func() (int, error) { return 0, cause })
+	defer restore()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				_ = Supported()
+				_ = EnsureSupported(ModeReadOnly)
+			}
+		}()
+	}
+	for j := 0; j < 200; j++ {
+		SetDetectABIFuncForTest(func() (int, error) { return 4, nil })()
+	}
+	wg.Wait()
+
+	if Supported() {
+		t.Fatal("Supported() = true after restorations, want the failing probe back")
+	}
+	assertUnavailable(t, "EnsureSupported(read-only)", EnsureSupported(ModeReadOnly), cause)
 }

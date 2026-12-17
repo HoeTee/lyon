@@ -163,6 +163,7 @@ func TestV020HooksAgentsPluginsAndMCPs(t *testing.T) {
 		"Lyonex extensions reloaded",
 		"disabled_srv: connected=false disabled=true tools=0",
 		"vision: connected=true disabled=false tools=1",
+		"connected (1 tools) [stdio]",
 		"mcp__vision__snapshot: Capture a test PNG image",
 		"MCP servers reloaded",
 		"Hooks: 1 pre_tool, 1 post_tool",
@@ -425,7 +426,7 @@ func TestV020UpdateCheckAndApply(t *testing.T) {
 	executablePath = func() (string, error) { return fakeBin, nil }
 
 	assetName := "lyonex-" + runtime.GOOS + "-" + runtime.GOARCH
-	newBinary := []byte("#!/bin/sh\necho new-lyonex-0.3.0\n")
+	newBinary := []byte("#!/bin/sh\necho new-lyonex-0.4.0\n")
 	goodSum := sha256.Sum256(newBinary)
 	goodHex := hex.EncodeToString(goodSum[:])
 
@@ -436,7 +437,7 @@ func TestV020UpdateCheckAndApply(t *testing.T) {
 		case "/latest":
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{
-				"tag_name": "v0.3.0",
+				"tag_name": "v0.4.0",
 				"assets": [
 					{"name": %q, "size": %d, "browser_download_url": %q},
 					{"name": "SHA256SUMS", "size": %d, "browser_download_url": %q}
@@ -479,9 +480,9 @@ func TestV020UpdateCheckAndApply(t *testing.T) {
 		t.Fatalf("apply exit=%d stderr=%q\n%s", code, stderr, out)
 	}
 	for _, want := range []string{
-		"Update available: 0.2.0 -> 0.3.0",
+		"Update available: 0.3.0 -> 0.4.0",
 		"Verified SHA256 " + goodHex,
-		"Updated Lyonex 0.2.0 -> 0.3.0",
+		"Updated Lyonex 0.3.0 -> 0.4.0",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)

@@ -13,9 +13,14 @@ import (
 const InternalExecFlag = "__sandbox-exec"
 
 // BuildShellCommand constructs an exec.Cmd configured to run command under mode inside workspace.
+// A non-off mode the kernel cannot enforce fails here, before anything is spawned; it never
+// silently degrades to ModeOff.
 func BuildShellCommand(mode Mode, workspace, command string) (*exec.Cmd, error) {
 	mode, err := ParseMode(string(mode))
 	if err != nil {
+		return nil, err
+	}
+	if err := EnsureSupported(mode); err != nil {
 		return nil, err
 	}
 	var cmd *exec.Cmd

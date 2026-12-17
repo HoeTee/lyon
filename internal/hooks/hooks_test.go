@@ -20,6 +20,7 @@ func setup(t *testing.T) (workspace, global, project string) {
 	t.Helper()
 	xdg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	workspace = t.TempDir()
 	return workspace, filepath.Join(xdg, "lyonex", "hooks.json"), filepath.Join(workspace, ".lyonex", "hooks.json")
 }
@@ -103,6 +104,53 @@ func TestLoadAndReload(t *testing.T) {
 	}
 }
 
+func TestGlobalHookWorkspace(t *testing.T) {
+	ws, global, _ := setup(t)
+	write(t, global, `{
+		"pre_tool":[{"command":"printf '%s' \"$LYONEX_WORKSPACE\" > pre"}],
+		"post_tool":[{"command":"pwd -P; echo \"$LYONEX_WORKSPACE\""}]
+	}`)
+	check := func(m *hooks.Manager, dir string) {
+		t.Helper()
+		if m.Workspace() != dir {
+			t.Fatalf("workspace = %q, want %q", m.Workspace(), dir)
+		}
+		if err := m.RunPreTool(t.Context(), "read", nil, ""); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "pre")
+		if got := read(t, path); got != dir {
+			t.Fatalf("pre_tool workspace = %q, want %q", got, dir)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.RunPostTool(t.Context(), "read", nil, "", nil, ""); !reflect.DeepEqual(got, []string{dir + "\n" + dir}) {
+			t.Fatalf("post_tool directory and environment = %q, want %q twice", got, dir)
+		}
+	}
+	m := load(t, ws)
+	next := t.TempDir()
+	if err := m.Reload(next); err != nil {
+		t.Fatal(err)
+	}
+	check(m, next)
+	bad := t.TempDir()
+	write(t, filepath.Join(bad, ".lyonex", "hooks.json"), `{`)
+	if err := m.Reload(bad); err == nil {
+		t.Fatal("expected project parse error")
+	}
+	check(m, next)
+	m.SetWorkspace(bad)
+	check(m, bad)
+	g, err := hooks.LoadGlobal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(g, bad)
+	(*hooks.Manager)(nil).SetWorkspace(ws)
+}
+
 func TestConcurrentReload(t *testing.T) {
 	ws, _, project := setup(t)
 	other := t.TempDir()
@@ -115,6 +163,10 @@ func TestConcurrentReload(t *testing.T) {
 			for range 25 {
 				if err := m.Reload(dir); err != nil {
 					t.Fatal(err)
+				}
+				m.SetWorkspace(dir)
+				if got := m.Workspace(); got != ws && got != other {
+					t.Fatalf("unexpected workspace %q", got)
 				}
 				pre, post := m.Rules()
 				if len(pre) != 1 || len(post) != 1 || pre[0].Command != post[0].Command {
@@ -159,6 +211,7 @@ func TestReloadEmptyWorkspace(t *testing.T) {
 
 func TestLoadWithoutConfigDir(t *testing.T) {
 	ws := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", "")
 	write(t, filepath.Join(ws, ".lyonex", "hooks.json"), `{"pre_tool":[{"command":"echo local"}]}`)
@@ -170,6 +223,7 @@ func TestLoadWithoutConfigDir(t *testing.T) {
 }
 
 func TestMatchTool(t *testing.T) {
+	setup(t)
 	for _, tc := range []struct {
 		pattern, tool string
 		want          bool

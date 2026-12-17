@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 )
 
 func newTestEnv(t *testing.T) (*Env, string) {
@@ -75,6 +76,11 @@ func waitProcessGone(t *testing.T, pid int, timeout time.Duration) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("process pid=%d still alive after %v", pid, timeout)
+}
+
+func processAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func TestResolveSafePathAndOpenReadNoFollow(t *testing.T) {
@@ -910,6 +916,215 @@ func TestBackgroundRunAndManageTaskTools(t *testing.T) {
 		}
 		waitProcessGone(t, childPID, 2*time.Second)
 	})
+}
+
+// runningSlots reads the reserved slot count and the number of TaskRunning tasks under
+// the manager's own lock order, so the two must agree whenever tm.mu is held.
+func runningSlots(t *testing.T, tm *TaskManager) (active, running int) {
+	t.Helper()
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	active = tm.active
+	for _, bt := range tm.tasks {
+		bt.mu.Lock()
+		if bt.Status == TaskRunning {
+			running++
+		}
+		bt.mu.Unlock()
+	}
+	return active, running
+}
+
+func assertSlots(t *testing.T, tm *TaskManager, want int) {
+	t.Helper()
+	if active, running := runningSlots(t, tm); active != want || running != want {
+		t.Fatalf("slots active=%d running=%d, want both %d", active, running, want)
+	}
+}
+
+func isLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, fmt.Sprintf("%d/%d running", MaxBackgroundTasks, MaxBackgroundTasks)) && strings.Contains(msg, "manage_task")
+}
+
+// TestTaskManagerMaxBackgroundTasksLimit drives more concurrent starters than slots
+// through both entry points, then proves a kill frees exactly one slot, a failed spawn
+// rolls its reservation back, and kill/status/list can race starters without losing
+// or double-counting a slot. Run with -race for the lock-order evidence.
+func TestTaskManagerMaxBackgroundTasksLimit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ctx := context.Background()
+	ws := t.TempDir()
+	tm := NewTaskManager()
+	defer tm.KillAll()
+	bg := &BackgroundRunTool{}
+	env := &Env{Workspace: ws, Sandbox: sandbox.ModeOff, Tasks: tm}
+	bgArgs := mustJSON(t, map[string]any{"command": "sleep 30"})
+
+	type result struct {
+		id  string
+		err error
+	}
+	const attempts = 32
+	results := make(chan result, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				snap, err := tm.StartWithSandbox(ws, "sleep 30", sandbox.ModeOff)
+				if err != nil {
+					results <- result{err: err}
+					return
+				}
+				results <- result{id: snap.ID}
+				return
+			}
+			out, err := bg.Execute(ctx, bgArgs, env)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			var id string
+			if _, err := fmt.Sscanf(out, "started %s", &id); err != nil {
+				results <- result{err: fmt.Errorf("parse %q: %w", out, err)}
+				return
+			}
+			results <- result{id: id}
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+
+	var started []string
+	refused := 0
+	for r := range results {
+		if r.err != nil {
+			if !isLimitError(r.err) {
+				t.Fatalf("unexpected start error: %v", r.err)
+			}
+			refused++
+			continue
+		}
+		started = append(started, r.id)
+	}
+	if len(started) != MaxBackgroundTasks || refused != attempts-MaxBackgroundTasks {
+		t.Fatalf("started=%d refused=%d, want %d and %d", len(started), refused, MaxBackgroundTasks, attempts-MaxBackgroundTasks)
+	}
+	assertSlots(t, tm, MaxBackgroundTasks)
+	for _, s := range tm.List() {
+		if s.Status != TaskRunning || s.PID <= 0 || !processAlive(s.PID) {
+			t.Fatalf("task %+v is not a live running process", s)
+		}
+	}
+
+	// The 17th start is refused with guidance through both entry points.
+	if _, err := tm.StartWithSandbox(ws, "true", sandbox.ModeOff); !isLimitError(err) {
+		t.Fatalf("17th StartWithSandbox error = %v, want the limit error", err)
+	}
+	if _, err := bg.Execute(ctx, bgArgs, env); !isLimitError(err) {
+		t.Fatalf("17th background_run error = %v, want the limit error", err)
+	}
+	assertSlots(t, tm, MaxBackgroundTasks)
+
+	// Kill frees exactly one slot and it can be refilled.
+	if err := tm.Kill(started[0]); err != nil {
+		t.Fatalf("Kill %s: %v", started[0], err)
+	}
+	if snap := waitForTaskEnd(t, tm, started[0]); snap.Status != TaskKilled {
+		t.Fatalf("killed task ended %+v", snap)
+	}
+	assertSlots(t, tm, MaxBackgroundTasks-1)
+	refill, err := tm.StartWithSandbox(ws, "sleep 30", sandbox.ModeOff)
+	if err != nil {
+		t.Fatalf("refill after kill: %v", err)
+	}
+	started = append(started[1:], refill.ID)
+	assertSlots(t, tm, MaxBackgroundTasks)
+
+	// A start that reserves a slot and then cannot spawn rolls the slot back.
+	if err := tm.Kill(started[0]); err != nil {
+		t.Fatalf("Kill %s: %v", started[0], err)
+	}
+	waitForTaskEnd(t, tm, started[0])
+	if _, err := tm.StartWithSandbox(filepath.Join(ws, "missing"), "true", sandbox.ModeOff); err == nil || isLimitError(err) {
+		t.Fatalf("start in missing dir error = %v, want a spawn failure rather than the limit", err)
+	}
+	assertSlots(t, tm, MaxBackgroundTasks-1)
+	rolled, err := tm.StartWithSandbox(ws, "sleep 30", sandbox.ModeOff)
+	if err != nil {
+		t.Fatalf("start after rolled-back failure: %v", err)
+	}
+	started = append(started[1:], rolled.ID)
+	assertSlots(t, tm, MaxBackgroundTasks)
+
+	// Natural completion (both TaskDone and TaskFailed) releases the slot too, allowing refill back to 16.
+	if err := tm.Kill(started[0]); err != nil {
+		t.Fatalf("Kill %s: %v", started[0], err)
+	}
+	waitForTaskEnd(t, tm, started[0])
+	started = started[1:]
+
+	quick, err := tm.StartWithSandbox(ws, "true", sandbox.ModeOff)
+	if err != nil {
+		t.Fatalf("start short task: %v", err)
+	}
+	if snap := waitForTaskEnd(t, tm, quick.ID); snap.Status != TaskDone || snap.ExitCode != 0 {
+		t.Fatalf("short task ended %+v", snap)
+	}
+	assertSlots(t, tm, len(started))
+
+	failing, err := tm.StartWithSandbox(ws, "false", sandbox.ModeOff)
+	if err != nil {
+		t.Fatalf("start failing task after TaskDone: %v", err)
+	}
+	if snap := waitForTaskEnd(t, tm, failing.ID); snap.Status != TaskFailed || snap.ExitCode == 0 {
+		t.Fatalf("failing task ended %+v, want TaskFailed", snap)
+	}
+	assertSlots(t, tm, len(started))
+
+	refillAfterNatural, err := tm.StartWithSandbox(ws, "sleep 30", sandbox.ModeOff)
+	if err != nil {
+		t.Fatalf("refill after natural completion: %v", err)
+	}
+	started = append(started, refillAfterNatural.ID)
+	assertSlots(t, tm, MaxBackgroundTasks)
+	if _, err := tm.StartWithSandbox(ws, "true", sandbox.ModeOff); !isLimitError(err) {
+		t.Fatalf("17th after natural refill error = %v, want the limit error", err)
+	}
+
+	// Kill, status and list race against starters; afterwards every slot is accounted for.
+	var racers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		racers.Add(1)
+		go func() {
+			defer racers.Done()
+			for j := 0; j < 20; j++ {
+				_ = tm.List()
+				_, _ = tm.Status(fmt.Sprintf("task-%d", j%40+1))
+				_ = tm.Kill(fmt.Sprintf("task-%d", j%40+1))
+				_, _ = tm.StartWithSandbox(ws, "true", sandbox.ModeOff)
+			}
+		}()
+	}
+	racers.Wait()
+	tm.KillAll()
+	assertSlots(t, tm, 0)
+
+	// After a full kill all 16 slots are back; a double release would admit a 17th.
+	for i := 0; i < MaxBackgroundTasks; i++ {
+		if _, err := tm.StartWithSandbox(ws, "sleep 30", sandbox.ModeOff); err != nil {
+			t.Fatalf("restart %d after KillAll: %v", i, err)
+		}
+	}
+	if _, err := tm.StartWithSandbox(ws, "sleep 30", sandbox.ModeOff); !isLimitError(err) {
+		t.Fatalf("17th after KillAll error = %v, want the limit error", err)
+	}
+	assertSlots(t, tm, MaxBackgroundTasks)
 }
 
 func TestWebFetchTool(t *testing.T) {

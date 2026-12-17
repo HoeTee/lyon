@@ -20,6 +20,13 @@ const (
 	defaultShellTimeoutSec = 30
 	maxShellTimeoutSec     = 300
 	maxShellOutputBytes    = 64 * 1024
+
+	// MaxBackgroundTasks caps the background tasks a TaskManager keeps in TaskRunning.
+	MaxBackgroundTasks = 16
+
+	// sandboxStartupExit is the exit code the self-exec wrapper uses when Landlock
+	// could not be applied; see sandbox/exec_linux.go.
+	sandboxStartupExit = 126
 )
 
 type boundedBuffer struct {
@@ -99,15 +106,17 @@ func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	ws := ""
-	sbMode := sandbox.ModeWorkspaceWrite
+	var ws string
+	var sbMode sandbox.Mode
 	if env != nil {
 		ws = env.Workspace
-		if env.Sandbox != "" {
-			sbMode = env.Sandbox
-		}
+		sbMode = env.Sandbox
 	}
-	cmd, err := sandbox.BuildShellCommand(sbMode, ws, args.Command)
+	mode, err := sandbox.ParseMode(string(sbMode))
+	if err != nil {
+		return "", fmt.Errorf("invalid sandbox mode: %w", err)
+	}
+	cmd, err := sandbox.BuildShellCommand(mode, ws, args.Command)
 	if err != nil {
 		return "", fmt.Errorf("build sandbox shell: %w", err)
 	}
@@ -149,6 +158,11 @@ func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) 
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
 			exitCode = exitErr.ExitCode()
+		}
+		// The wrapper could not apply Landlock in the child even though the parent
+		// probe passed (for example a workspace the child cannot open as a rule).
+		if mode != sandbox.ModeOff && exitCode == sandboxStartupExit && strings.Contains(output, "sandbox:") {
+			return "", fmt.Errorf("sandboxed shell did not start (exit code %d): %s; re-run with --sandbox off or set sandbox=off to run without a sandbox", exitCode, output)
 		}
 		if output == "" {
 			return fmt.Sprintf("exit code %d", exitCode), nil
@@ -200,6 +214,10 @@ type TaskSnapshot struct {
 type TaskManager struct {
 	mu     sync.Mutex
 	nextID int
+	// active counts tasks in TaskRunning. Lock order is always tm.mu before bt.mu, so
+	// a slot is reserved before spawn and released exactly once when a task leaves
+	// TaskRunning, whichever of Kill or wait gets there first.
+	active int
 	tasks  map[string]*BackgroundTask
 	order  []string
 }
@@ -214,12 +232,33 @@ func (tm *TaskManager) Start(workDir, command string) (*TaskSnapshot, error) {
 	return tm.StartWithSandbox(workDir, command, sandbox.ModeWorkspaceWrite)
 }
 
+// reserve takes a running slot before spawn so concurrent starters cannot exceed MaxBackgroundTasks.
+func (tm *TaskManager) reserve() error {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if tm.active >= MaxBackgroundTasks {
+		return fmt.Errorf("background task limit reached (%d/%d running); kill one with manage_task and retry", MaxBackgroundTasks, MaxBackgroundTasks)
+	}
+	tm.active++
+	return nil
+}
+
+// releaseLocked gives a running slot back. The caller holds tm.mu, so active equals
+// the number of TaskRunning tasks whenever tm.mu is held.
+func (tm *TaskManager) releaseLocked() {
+	tm.active--
+}
+
 func (tm *TaskManager) StartWithSandbox(workDir, command string, mode sandbox.Mode) (*TaskSnapshot, error) {
-	if mode == "" {
-		mode = sandbox.ModeWorkspaceWrite
+	mode, err := sandbox.ParseMode(string(mode))
+	if err != nil {
+		return nil, err
 	}
 	cmd, err := sandbox.BuildShellCommand(mode, workDir, command)
 	if err != nil {
+		return nil, err
+	}
+	if err := tm.reserve(); err != nil {
 		return nil, err
 	}
 	outBuf := newBoundedBuffer(maxShellOutputBytes)
@@ -227,10 +266,14 @@ func (tm *TaskManager) StartWithSandbox(workDir, command string, mode sandbox.Mo
 	cmd.Stderr = outBuf
 
 	if err := cmd.Start(); err != nil {
+		tm.mu.Lock()
+		tm.releaseLocked()
+		tm.mu.Unlock()
 		return nil, err
 	}
 
 	tm.mu.Lock()
+	defer tm.mu.Unlock()
 	tm.nextID++
 	id := fmt.Sprintf("task-%d", tm.nextID)
 	bt := &BackgroundTask{
@@ -244,32 +287,36 @@ func (tm *TaskManager) StartWithSandbox(workDir, command string, mode sandbox.Mo
 	}
 	tm.tasks[id] = bt
 	tm.order = append(tm.order, id)
-	tm.mu.Unlock()
-
-	go func() {
-		err := cmd.Wait()
-		bt.mu.Lock()
-		defer bt.mu.Unlock()
-		bt.EndedAt = time.Now().UTC()
-		if bt.Status == TaskKilled {
-			return
-		}
-		if err != nil {
-			bt.Status = TaskFailed
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				bt.ExitCode = exitErr.ExitCode()
-			} else {
-				bt.ExitCode = 1
-			}
-		} else {
-			bt.Status = TaskDone
-			bt.ExitCode = 0
-		}
-	}()
+	go tm.wait(bt)
 
 	snap := bt.snapshot(false)
 	return &snap, nil
+}
+
+// wait records how a started task ended. Kill may have claimed the transition already.
+func (tm *TaskManager) wait(bt *BackgroundTask) {
+	err := bt.cmd.Wait()
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	bt.mu.Lock()
+	defer bt.mu.Unlock()
+	if bt.Status == TaskKilled {
+		return
+	}
+	bt.EndedAt = time.Now().UTC()
+	tm.releaseLocked()
+	if err != nil {
+		bt.Status = TaskFailed
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			bt.ExitCode = exitErr.ExitCode()
+		} else {
+			bt.ExitCode = 1
+		}
+		return
+	}
+	bt.Status = TaskDone
+	bt.ExitCode = 0
 }
 
 func (bt *BackgroundTask) snapshot(includeOutput bool) TaskSnapshot {
@@ -321,8 +368,8 @@ func (tm *TaskManager) Status(id string) (*TaskSnapshot, error) {
 
 func (tm *TaskManager) Kill(id string) error {
 	tm.mu.Lock()
+	defer tm.mu.Unlock()
 	bt, ok := tm.tasks[id]
-	tm.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("task %q not found", id)
 	}
@@ -333,6 +380,7 @@ func (tm *TaskManager) Kill(id string) error {
 	}
 	bt.Status = TaskKilled
 	bt.EndedAt = time.Now().UTC()
+	tm.releaseLocked()
 	if bt.PID > 0 {
 		_ = syscall.Kill(-bt.PID, syscall.SIGKILL)
 	}
@@ -376,7 +424,7 @@ func (t *BackgroundRunTool) Execute(ctx context.Context, raw json.RawMessage, en
 	if strings.TrimSpace(args.Command) == "" {
 		return "", errors.New("command cannot be empty")
 	}
-	if env.Tasks == nil {
+	if env == nil || env.Tasks == nil {
 		return "", errors.New("task manager not initialized")
 	}
 	sbMode := sandbox.ModeWorkspaceWrite
@@ -418,7 +466,7 @@ func (t *ManageTaskTool) Execute(ctx context.Context, raw json.RawMessage, env *
 	if err := decodeArgs(raw, &args); err != nil {
 		return "", err
 	}
-	if env.Tasks == nil {
+	if env == nil || env.Tasks == nil {
 		return "", errors.New("task manager not initialized")
 	}
 

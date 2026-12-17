@@ -61,7 +61,7 @@ func newFakeServer(t *testing.T, responses ...fakeResponseFunc) *fakeServer {
 }
 
 func (fs *fakeServer) client() *model.Client {
-	c := model.NewClient(fs.srv.URL, "dummy-key", "chat", "en")
+	c := model.NewClient(fs.srv.URL, "", "chat", "en")
 	c.MaxRetries = 0
 	c.RetryBaseDelay = time.Millisecond
 	return c
@@ -215,8 +215,14 @@ func requestRoles(t *testing.T, body []byte) []string {
 	return roles
 }
 
-func TestRunTurnMultiStepHooksAndStore(t *testing.T) {
+func isolateAgentTest(t *testing.T) {
+	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+}
+
+func TestRunTurnMultiStepHooksAndStore(t *testing.T) {
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	st, err := store.OpenDir(t.TempDir())
 	if err != nil {
@@ -355,7 +361,7 @@ func TestRunTurnMultiStepHooksAndStore(t *testing.T) {
 }
 
 func TestRunTurnMaxSteps(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
 	if err != nil {
@@ -397,7 +403,7 @@ func TestRunTurnMaxSteps(t *testing.T) {
 }
 
 func TestRunTurnContextCancellation(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -422,7 +428,7 @@ func TestRunTurnContextCancellation(t *testing.T) {
 }
 
 func TestPlanModeBlocking(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{Plan: true})
 	if err != nil {
@@ -485,7 +491,7 @@ func TestPlanModeBlocking(t *testing.T) {
 }
 
 func TestApprovalChoices(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 
 	t.Run("ApproveOnce asks again", func(t *testing.T) {
 		ws := t.TempDir()
@@ -638,7 +644,7 @@ func TestApprovalChoices(t *testing.T) {
 }
 
 func TestRichToolImagePropagation(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
 	if err != nil {
@@ -731,7 +737,7 @@ func TestRichToolImagePropagation(t *testing.T) {
 }
 
 func TestRichToolParallelOrdering(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
 	if err != nil {
@@ -773,7 +779,7 @@ func TestRichToolParallelOrdering(t *testing.T) {
 }
 
 func TestQuotaErrorPropagation(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	fs := newFakeServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -815,6 +821,7 @@ func makeMessages(n int) []model.Message {
 }
 
 func TestCompact(t *testing.T) {
+	isolateAgentTest(t)
 	t.Run("no-op for six messages", func(t *testing.T) {
 		e := &Engine{Messages: makeMessages(6)}
 		before, after, err := e.Compact(context.Background())
@@ -946,6 +953,7 @@ func TestCompact(t *testing.T) {
 }
 
 func TestBuildSystemPrompt(t *testing.T) {
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	agentsContent := "AGENTS-RULES-XYZ"
 	lyonexContent := "LYONEX-RULES-ABC"
@@ -1026,7 +1034,7 @@ func TestBuildSystemPrompt(t *testing.T) {
 }
 
 func TestRecoverableToolErrorContinuesTurn(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "fallback.txt"), []byte("ok-data"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1071,7 +1079,7 @@ func TestRecoverableToolErrorContinuesTurn(t *testing.T) {
 }
 
 func TestToolTimerStartsAfterApproval(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
 	if err != nil {

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -356,7 +358,7 @@ func TestInteractiveHelpAndExit(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr)
 	}
 	for _, want := range []string{
-		"Lyonex 0.2.0 · Go",
+		"Lyonex 0.3.0 · Go",
 		"Lyonex Commands",
 		"/help",
 		"/language",
@@ -807,7 +809,7 @@ func TestInteractiveDiffTasksSkillsStatusClear(t *testing.T) {
 		if !strings.Contains(out, "\x1b[H\x1b[2J") {
 			t.Errorf("clear did not emit clear sequence: %q", out)
 		}
-		if count := strings.Count(out, "Lyonex 0.2.0 · Go"); count < 2 {
+		if count := strings.Count(out, "Lyonex 0.3.0 · Go"); count < 2 {
 			t.Errorf("banner count = %d, want at least 2 after clear", count)
 		}
 		assertNoForbiddenCLI(t, out)
@@ -972,7 +974,7 @@ func TestUpdateRejectsInvalidOrOlderTags(t *testing.T) {
 	oldURL, oldPath := releaseAPIURL, executablePath
 	t.Cleanup(func() { releaseAPIURL, executablePath = oldURL, oldPath })
 	executablePath = func() (string, error) { return filepath.Join(ws, "missing"), nil }
-	for tag, want := range map[string]string{"v0.1.9": "newer than release", "v0.2.0": "up to date", "v0.2.invalid": "invalid release version", "v0.10.0": "has no lyonex-"} {
+	for tag, want := range map[string]string{"v0.2.9": "newer than release", "v0.3.0": "up to date", "v0.3.invalid": "invalid release version", "v0.10.0": "has no lyonex-"} {
 		t.Run(tag, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				fmt.Fprintf(w, `{"tag_name":%q}`, tag)
@@ -1192,5 +1194,561 @@ func TestInteractiveCDReloadsProjectPermissions(t *testing.T) {
 	}
 	if !strings.Contains(out, "write=deny") {
 		t.Fatalf("permissions after /cd did not reload write=deny from ws2:\n%s", out)
+	}
+}
+
+func TestTrustCommand(t *testing.T) {
+	ws, _, _ := setupEnv(t, "en")
+	script := "/status\r" +
+		"/trust\r\x1b[B\r" +
+		"/trust\r\x1b[A\r" +
+		"/status\r" +
+		"/trust\r\x1b[B\r" +
+		"/status\r" +
+		"/trust allow\r/trust on\r/trust bogus\r/trust off\r" +
+		"/help\r/exit\r"
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, script)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	untrusted := i18n.T("en", "trust_status_untrusted", ws)
+	for want, count := range map[string]int{
+		untrusted:                                2,
+		i18n.T("en", "trust_status_trusted", ws): 1,
+		i18n.T("en", "trust_allowed", ws):        3,
+		i18n.T("en", "trust_revoked", ws):        2,
+		"  Trust: untrusted":                     2,
+		"  Trust: trusted":                       1,
+		"Usage: /trust [allow|revoke]":           1,
+	} {
+		if got := strings.Count(out, want); got != count {
+			t.Errorf("%q appears %d times, want %d:\n%s", want, got, count, out)
+		}
+	}
+	for _, want := range []string{i18n.T("en", "cmd_trust"), i18n.T("en", "trust_action_allow"), i18n.T("en", "trust_action_revoke")} {
+		if !strings.Contains(out, want) {
+			t.Errorf("menu missing %q:\n%s", want, out)
+		}
+	}
+	if first, trusted, last := strings.Index(out, "  Trust: untrusted"), strings.Index(out, "  Trust: trusted"), strings.LastIndex(out, "  Trust: untrusted"); !(first < trusted && trusted < last) {
+		t.Errorf("trust status order = untrusted@%d trusted@%d untrusted@%d, want toggling:\n%s", first, trusted, last, out)
+	}
+	if !strings.Contains(out, "  /trust ") {
+		t.Errorf("/help does not list /trust:\n%s", out)
+	}
+	if trusted, err := permissions.IsWorkspaceTrusted(ws); err != nil || trusted {
+		t.Errorf("workspace trusted after final revoke: trusted=%v err=%v", trusted, err)
+	}
+}
+
+func TestTrustAllowPersistsWorkspace(t *testing.T) {
+	ws, cfgDir, _ := setupEnv(t, "en")
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "/trust yes\r/exit\r")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	if !strings.Contains(out, i18n.T("en", "trust_allowed", ws)) {
+		t.Errorf("output missing trust confirmation:\n%s", out)
+	}
+	data, err := os.ReadFile(filepath.Join(cfgDir, "lyonex", "trusted.json"))
+	var tf struct {
+		Workspaces []string `json:"workspaces"`
+	}
+	if err != nil || json.Unmarshal(data, &tf) != nil || len(tf.Workspaces) != 1 {
+		t.Errorf("trusted.json = (%s, %v)", data, err)
+	}
+	if trusted, err := permissions.IsWorkspaceTrusted(ws); err != nil || !trusted {
+		t.Errorf("workspace not trusted after /trust yes: trusted=%v err=%v", trusted, err)
+	}
+}
+
+func writeConfigFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartupHooksFallbackKeepsGlobalHooks(t *testing.T) {
+	ws, cfgDir, _ := setupEnv(t, "en")
+	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "hooks.json"),
+		`{"pre_tool":[{"matcher":"write_file","command":"echo blocked-by-global; exit 1"}]}`)
+	writeConfigFile(t, filepath.Join(ws, ".lyonex", "hooks.json"), `{"pre_tool": [`)
+	srv := newCLIChatServer(t, sseHandler("", "", []model.ToolCall{
+		toolCall("w", "write_file", `{"path":"out","content":"x"}`),
+	}), sseHandler("done", "", nil))
+	configureProfile(t, srv.URL(), "mock-model")
+
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--auto"}, "/status\rwrite file\r/exit\r")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	if !strings.Contains(stderr, "warning: load hooks: parse ") || !strings.Contains(stderr, filepath.Join(".lyonex", "hooks.json")) {
+		t.Errorf("stderr missing project hooks warning: %q", stderr)
+	}
+	if strings.Count(stderr, "warning: load hooks") != 1 {
+		t.Errorf("stderr = %q, want exactly one hooks warning", stderr)
+	}
+	if !strings.Contains(out, "Hooks: 1 pre_tool, 0 post_tool") {
+		t.Errorf("global hooks lost after an invalid project hooks.json:\n%s", out)
+	}
+	if result, ok := findToolMessage(srv.bodies[1], "w"); !ok || !strings.Contains(result, "blocked-by-global") {
+		t.Errorf("global hook did not run: ok=%v result=%q", ok, result)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "out")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("write should have been blocked by the global hook: %v", err)
+	}
+}
+
+func TestStartupHooksFallbackWithBrokenGlobalHooks(t *testing.T) {
+	ws, cfgDir, _ := setupEnv(t, "en")
+	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "hooks.json"), `{`)
+	writeConfigFile(t, filepath.Join(ws, ".lyonex", "hooks.json"), `{"pre_tool":[{"matcher":"write_file","command":"echo blocked-by-project; exit 1"}]}`)
+	srv := newCLIChatServer(t, sseHandler("done", "", nil))
+	configureProfile(t, srv.URL(), "mock-model")
+
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--auto"}, "/hooks\r\r/status\r/exit\r")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	if strings.Count(stderr, "warning: load hooks") != 1 || !strings.Contains(stderr, "hooks.json") {
+		t.Errorf("stderr = %q, want one hooks warning", stderr)
+	}
+	for _, want := range []string{"pre_tool (0)", "post_tool (0)", "Hooks: 0 pre_tool, 0 post_tool"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("hooks should be empty when global and project hooks.json are invalid, missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestWorkspaceSwitchKeepsGlobalHooksWhenProjectHooksInvalid(t *testing.T) {
+	ws, cfgDir, _ := setupEnv(t, "en")
+	next := filepath.Join(ws, "next")
+	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "hooks.json"),
+		`{"pre_tool":[{"matcher":"list_dir","command":"echo blocked-by-global; exit 1"}]}`)
+	writeConfigFile(t, filepath.Join(ws, ".lyonex", "hooks.json"),
+		`{"pre_tool":[{"matcher":"write_file","command":"echo blocked-by-project; exit 1"}]}`)
+	writeConfigFile(t, filepath.Join(next, ".lyonex", "hooks.json"), `{invalid`)
+	calls := []model.ToolCall{
+		toolCall("l", "list_dir", `{"path":"."}`),
+		toolCall("w", "write_file", `{"path":"b","content":"b"}`),
+	}
+	srv := newCLIChatServer(t,
+		sseHandler("", "", calls),
+		sseHandler("first", "", nil),
+		sseHandler("", "", []model.ToolCall{
+			toolCall("l2", "list_dir", `{"path":"."}`),
+			toolCall("w2", "write_file", `{"path":"b","content":"b"}`),
+		}),
+		sseHandler("second", "", nil),
+	)
+	configureProfile(t, srv.URL(), "mock-model")
+
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--auto"}, "list\r/status\r/cd next\r/status\rlist\r/exit\r")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	if result, ok := findToolMessage(srv.bodies[1], "l"); !ok || !strings.Contains(result, "blocked-by-global") {
+		t.Errorf("global hook should block before /cd: ok=%v result=%q", ok, result)
+	}
+	if result, ok := findToolMessage(srv.bodies[1], "w"); !ok || !strings.Contains(result, "blocked-by-project") {
+		t.Errorf("project hook should block before /cd: ok=%v result=%q", ok, result)
+	}
+	if !strings.Contains(stderr, "warning: parse ") || !strings.Contains(stderr, filepath.Join("next", ".lyonex", "hooks.json")) {
+		t.Errorf("stderr missing /cd hooks warning: %q", stderr)
+	}
+	first, second := strings.Index(out, "Hooks: 2 pre_tool, 0 post_tool"), strings.LastIndex(out, "Hooks: 1 pre_tool, 0 post_tool")
+	if first < 0 || second < first {
+		t.Errorf("hooks after /cd should drop only the stale project rules:\n%s", out)
+	}
+	if result, ok := findToolMessage(srv.bodies[3], "l2"); !ok || !strings.Contains(result, "blocked-by-global") {
+		t.Errorf("global hooks lost after /cd: ok=%v result=%q", ok, result)
+	}
+	if result, ok := findToolMessage(srv.bodies[3], "w2"); !ok || strings.Contains(result, "blocked-by-project") {
+		t.Errorf("stale project hook still ran after /cd: ok=%v result=%q", ok, result)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "b")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("write before /cd should have been blocked by the project hook: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(next, "b")); err != nil || string(data) != "b" {
+		t.Errorf("write after /cd should succeed once the project hook is dropped: (%q, %v)", data, err)
+	}
+}
+
+func seedInterruptedSession(t *testing.T, ws, title string) *store.SessionMeta {
+	t.Helper()
+	st, err := store.Open()
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	meta, err := st.Create(ws, "mock-model", title)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	msgs := []model.Message{
+		{Role: "user", Content: "read it"},
+		{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("c1", "read_file", `{"path":"a.txt"}`)}},
+	}
+	if err := st.ReplaceMessages(meta.ID, msgs); err != nil {
+		t.Fatalf("ReplaceMessages: %v", err)
+	}
+	entry := store.WALEntry{ToolCallID: "c1", ToolName: "read_file", Args: `{"path":"a.txt"}`, Status: store.WALStatusRunning}
+	if err := st.RecordWAL(meta.ID, entry); err != nil {
+		t.Fatalf("RecordWAL: %v", err)
+	}
+	return meta
+}
+
+func assertSessionRecovered(t *testing.T, notice, stream, other string) {
+	t.Helper()
+	if !strings.Contains(stream, notice+"\n") {
+		t.Errorf("stream missing %q:\n%s", notice, stream)
+	}
+	if strings.Contains(other, "Recovered ") {
+		t.Errorf("recovery notice on the wrong stream:\n%s", other)
+	}
+}
+
+func TestResumeRecoversInterruptedToolWAL(t *testing.T) {
+	t.Run("--resume flag", func(t *testing.T) {
+		ws, _, _ := setupEnv(t, "en")
+		meta := seedInterruptedSession(t, ws, "flag")
+		code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--resume", meta.ID}, "/status\r/exit\r")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+		}
+		assertSessionRecovered(t, fmt.Sprintf("Recovered 1 interrupted tool WAL record(s) into session %s.", meta.ID), stderr, out)
+		if !strings.Contains(out, "Session: "+meta.ID+" (4 messages)") {
+			t.Errorf("status does not show the repaired transcript:\n%s", out)
+		}
+		st, err := store.Open()
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		loaded, err := st.LoadMessages(meta.ID)
+		if err != nil || len(loaded) != 4 || loaded[2].Role != "tool" || loaded[2].ToolCallID != "c1" || !strings.Contains(loaded[2].Content, "Recovered from interrupted session: tool read_file") {
+			t.Fatalf("repaired transcript = (%+v, %v)", loaded, err)
+		}
+		if entries, err := st.ReadWAL(meta.ID); err != nil || len(entries) != 0 {
+			t.Errorf("WAL not cleared after recovery: %v %v", entries, err)
+		}
+		code, out, stderr = runInteractiveCLI(t, []string{"-C", ws, "--resume", meta.ID}, "/status\r/exit\r")
+		if code != 0 || strings.Contains(out+stderr, "Recovered") || !strings.Contains(out, "Session: "+meta.ID+" (4 messages)") {
+			t.Errorf("second resume code=%d:\n%s%s", code, out, stderr)
+		}
+	})
+
+	t.Run("--continue flag", func(t *testing.T) {
+		ws, _, _ := setupEnv(t, "en")
+		meta := seedInterruptedSession(t, ws, "continue")
+		code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--continue"}, "/status\r/exit\r")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+		}
+		assertSessionRecovered(t, fmt.Sprintf("Recovered 1 interrupted tool WAL record(s) into session %s.", meta.ID), stderr, out)
+		if !strings.Contains(out, "Session: "+meta.ID+" (4 messages)") {
+			t.Errorf("status does not show the repaired transcript:\n%s", out)
+		}
+	})
+
+	t.Run("/resume by id", func(t *testing.T) {
+		ws, _, _ := setupEnv(t, "en")
+		meta := seedInterruptedSession(t, ws, "direct")
+		code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "/resume "+meta.ID+"\r/status\r/exit\r")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+		}
+		assertSessionRecovered(t, fmt.Sprintf("Recovered 1 interrupted tool WAL record(s) for session %s.", meta.ID), out, stderr)
+		want := fmt.Sprintf("Recovered 1 interrupted tool WAL record(s) for session %s.\nResumed session: %s (4 messages)", meta.ID, meta.ID)
+		if !strings.Contains(out, want) {
+			t.Errorf("recovery notice must precede the resume notice:\n%s", out)
+		}
+	})
+
+	t.Run("/resume picker", func(t *testing.T) {
+		ws, _, _ := setupEnv(t, "en")
+		meta := seedInterruptedSession(t, ws, "picker")
+		code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "/resume\r\x1b[B\r/status\r/exit\r")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+		}
+		assertSessionRecovered(t, fmt.Sprintf("Recovered 1 interrupted tool WAL record(s) for session %s.", meta.ID), out, stderr)
+		if !strings.Contains(out, "Session: "+meta.ID+" (4 messages)") {
+			t.Errorf("status does not show the repaired transcript:\n%s", out)
+		}
+	})
+}
+
+func TestRedactURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"http://user:pass@127.0.0.1:1234/mcp": "http://127.0.0.1:1234/mcp",
+		"https://example.com/mcp?x=1":         "https://example.com/mcp?x=1",
+		"http://[::1":                         "",
+		"user:pass@host/mcp":                  "",
+		"http:user:pass@host/mcp":             "",
+		"":                                    "",
+	} {
+		if got := redactURL(in); got != want {
+			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+var liveSessionLine = regexp.MustCompile(`Session: (\S+) \((\d+) messages\)`)
+
+// A /models switch in the REPL reaches the engine before the next turn, lands
+// in profiles.json and the session index, and leaves the running session
+// (history, background task, id) untouched.
+func TestInteractiveModelsLiveSwitchKeepsSession(t *testing.T) {
+	ws, _, _ := setupEnv(t, "en")
+	var mu sync.Mutex
+	var chatModels []string
+	chatStep := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"alpha","owned_by":"demo"},{"id":"beta","owned_by":"demo"}]}`)
+		case "/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			m, _ := body["model"].(string)
+			chatModels = append(chatModels, m)
+			idx := chatStep
+			chatStep++
+			mu.Unlock()
+			switch idx {
+			case 0:
+				sseHandler("", "", []model.ToolCall{
+					toolCall("bg_1", "background_run", `{"command":"echo task-live && sleep 30"}`),
+				})(w, r)
+			case 1:
+				sseHandler("task started", "", nil)(w, r)
+			case 2:
+				sseHandler("hello from beta", "", nil)(w, r)
+			default:
+				http.Error(w, "unexpected chat call", http.StatusInternalServerError)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	configureProfile(t, srv.URL, "mock-model")
+
+	// status (baseline) -> turn 1 with a background task -> /models: Down picks
+	// "beta" -> turn 2 -> status -> /tasks: Enter inspects task-1, Enter kills it
+	// -> /sessions shows the switched model on the same session -> exit.
+	script := "/status\rstart task\r/models\r\x1b[B\rhello again\r/status\r/tasks\r\r\r/sessions\r/exit\r"
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--auto"}, script)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	assertNoForbiddenCLI(t, out)
+	if strings.Contains(stderr, "warning") {
+		t.Errorf("stderr = %q, want no warnings", stderr)
+	}
+
+	for _, want := range []string{
+		"Fetching available models...",
+		"Switched model to: beta",
+		"task started",
+		"hello from beta",
+		"task-1 [running]",
+		"killed task-1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Same session before and after the switch; the model line follows the switch.
+	sessions := liveSessionLine.FindAllStringSubmatch(out, -1)
+	if len(sessions) != 2 {
+		t.Fatalf("status lines = %v, want two (before and after the switch):\n%s", sessions, out)
+	}
+	if sessions[0][1] != sessions[1][1] {
+		t.Errorf("session id changed across the switch: %s -> %s", sessions[0][1], sessions[1][1])
+	}
+	if sessions[0][2] != "0" || sessions[1][2] != "6" {
+		t.Errorf("message counts = %s then %s, want 0 then 6", sessions[0][2], sessions[1][2])
+	}
+	if first, switched := strings.Index(out, "Model: mock-model"), strings.Index(out, "Model: beta"); first < 0 || switched < first {
+		t.Errorf("status must show mock-model before the switch and beta after (indices %d, %d):\n%s", first, switched, out)
+	}
+	if strings.Count(out, "Model: beta") != 1 || strings.Count(out, "Model: mock-model") != 1 {
+		t.Errorf("unexpected model lines:\n%s", out)
+	}
+	if want := "* " + sessions[1][1] + "  start task  [beta]  6 msgs"; !strings.Contains(out, want) {
+		t.Errorf("sessions list missing %q:\n%s", want, out)
+	}
+
+	// The request after the switch carries the new model; the ones before do not.
+	mu.Lock()
+	gotModels := append([]string(nil), chatModels...)
+	mu.Unlock()
+	if want := []string{"mock-model", "mock-model", "beta"}; !reflect.DeepEqual(gotModels, want) {
+		t.Errorf("chat request models = %v, want %v", gotModels, want)
+	}
+
+	pf, err := config.LoadProfiles()
+	if err != nil {
+		t.Fatalf("LoadProfiles: %v", err)
+	}
+	if active, ok := pf.ActiveProfile(); !ok || active.Model != "beta" || active.Name != "test" {
+		t.Errorf("active profile after the switch = %+v", active)
+	}
+
+	st, err := store.Open()
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	list, err := st.List()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("List: %v, %+v", err, list)
+	}
+	if meta := list[0]; meta.ID != sessions[1][1] || meta.Model != "beta" || meta.MessageCount != 6 {
+		t.Errorf("session index after the switch = %+v", meta)
+	}
+	loaded, err := st.LoadMessages(sessions[1][1])
+	if err != nil || len(loaded) != 6 {
+		t.Fatalf("stored messages = %d, %v", len(loaded), err)
+	}
+	if loaded[0].Role != "user" || loaded[0].Content != "start task" || loaded[5].Role != "assistant" || loaded[5].Content != "hello from beta" {
+		t.Errorf("stored transcript changed across the switch: %+v", loaded)
+	}
+}
+
+// Ctrl+C during a slow /models fetch aborts the discovery only: the localized
+// cancelled notice is printed, no fallback picker opens, and the REPL keeps
+// running on the same model.
+func TestInteractiveSigintAbortsModelDiscovery(t *testing.T) {
+	ws, _, _ := setupEnv(t, "en")
+	started := make(chan struct{}, 1)
+	reqCanceled := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		select {
+		case reqCanceled <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+	configureProfile(t, srv.URL, "mock-model")
+
+	pr, pw := io.Pipe()
+	var out, stderr bytes.Buffer
+	term := ui.NewTestTerminal(pr, &out, 100, 30, false)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"-C", ws}, term, &out, &stderr)
+	}()
+
+	if _, err := io.WriteString(pw, "/models\r"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("model discovery did not reach the server")
+	}
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+	select {
+	case <-reqCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("discovery request was not canceled by SIGINT")
+	}
+	if _, err := io.WriteString(pw, "/status\r/exit\r"); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("REPL did not exit after SIGINT + /exit")
+	}
+
+	got := out.String()
+	if !strings.Contains(got, i18n.T("en", "cancelled")) {
+		t.Errorf("output missing localized cancelled notice:\n%s", got)
+	}
+	for _, unwanted := range []string{i18n.T("en", "models_fallback", ""), "Model discovery unavailable", i18n.T("en", "models_title"), "Switched model to:"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("aborted discovery printed %q:\n%s", unwanted, got)
+		}
+	}
+	if !strings.Contains(got, "Model: mock-model") {
+		t.Errorf("model changed by the aborted discovery:\n%s", got)
+	}
+	if !strings.Contains(got, i18n.T("en", "goodbye")) {
+		t.Errorf("REPL did not return to the prompt after SIGINT:\n%s", got)
+	}
+	if strings.Contains(stderr.String(), "warning") {
+		t.Errorf("stderr = %q, want no warnings", stderr.String())
+	}
+
+	// The canceled fetch is not retried on the alternate endpoint.
+	mu.Lock()
+	gotPaths := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(gotPaths) != 1 || gotPaths[0] != "/models" {
+		t.Errorf("requested paths = %v, want only [/models]", gotPaths)
+	}
+	pf, err := config.LoadProfiles()
+	if err != nil {
+		t.Fatalf("LoadProfiles: %v", err)
+	}
+	if active, ok := pf.ActiveProfile(); !ok || active.Model != "mock-model" {
+		t.Errorf("profile changed by the aborted discovery: %+v", active)
+	}
+	assertNoForbiddenCLI(t, got)
+}
+
+func TestMCPStatusShowsTransportAndRedactsURL(t *testing.T) {
+	ws, _, _ := setupEnv(t, "en")
+	cfg := config.MCPConfig{MCPServers: map[string]config.MCPServerConfig{
+		"remote": {URL: "http://user:pass@127.0.0.1:1234/mcp", Disabled: true},
+	}}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeConfigFile(t, filepath.Join(ws, ".lyonex", "mcp.json"), string(data))
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "/mcps\r\r/status\r/exit\r")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	for _, want := range []string{
+		"  remote: connected=false disabled=true tools=0 transport=http url=http://127.0.0.1:1234/mcp error=\"\"\n",
+		"    remote: disabled\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out+stderr, "user:pass") {
+		t.Errorf("MCP URL credentials leaked:\n%s%s", out, stderr)
 	}
 }

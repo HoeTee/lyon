@@ -59,29 +59,65 @@ type TurnResult struct {
 }
 
 type Engine struct {
-	Client           *model.Client
-	Registry         *tools.Registry
-	Perms            *permissions.Manager
-	Store            *store.Store
-	SessionID        string
-	Model            string
-	Workspace        string
-	Lang             string
-	Skills           []skills.Skill
-	Agents           []agents.AgentDef
-	HooksManager     *hooks.Manager
-	SystemOverride   string
-	Tasks            *tools.TaskManager
-	Todos            *tools.TodoStore
-	AskQuestion      tools.QuestionHandler
-	Approve          ApproveFunc
-	Messages         []model.Message
-	TotalUsage       model.Usage
-	DelegateDepth    int
-	MaxStepOverride  int
-	AutoCompactChars int
+	Client            *model.Client
+	Registry          *tools.Registry
+	Perms             *permissions.Manager
+	Store             *store.Store
+	SessionID         string
+	Model             string
+	Workspace         string
+	Lang              string
+	Skills            []skills.Skill
+	Agents            []agents.AgentDef
+	HooksManager      *hooks.Manager
+	SystemOverride    string
+	Tasks             *tools.TaskManager
+	Todos             *tools.TodoStore
+	AskQuestion       tools.QuestionHandler
+	Approve           ApproveFunc
+	Messages          []model.Message
+	TotalUsage        model.Usage
+	DelegateDepth     int
+	MaxStepOverride   int
+	AutoCompactChars  int
+	AutoCompactTokens int
 
+	// modelMu guards Client and Model once the engine is running, so a live
+	// model switch from another goroutine never races an in-flight turn.
+	modelMu sync.RWMutex
 	usageMu sync.Mutex
+}
+
+// errModelClientNotConfigured is returned by RunTurn when no client is set.
+var errModelClientNotConfigured = errors.New("model client is not configured")
+
+// SetModel switches the model used for every later request of this engine.
+func (e *Engine) SetModel(name string) {
+	e.modelMu.Lock()
+	e.Model = name
+	e.modelMu.Unlock()
+}
+
+// CurrentModel returns the model the next request will use.
+func (e *Engine) CurrentModel() string {
+	e.modelMu.RLock()
+	defer e.modelMu.RUnlock()
+	return e.Model
+}
+
+// SetClient replaces the model client used for every later request.
+func (e *Engine) SetClient(c *model.Client) {
+	e.modelMu.Lock()
+	e.Client = c
+	e.modelMu.Unlock()
+}
+
+// CurrentClient returns the client the next request will use, or nil when
+// none is configured.
+func (e *Engine) CurrentClient() *model.Client {
+	e.modelMu.RLock()
+	defer e.modelMu.RUnlock()
+	return e.Client
 }
 
 // BuildSystemPrompt assembles the system prompt for the engine.
@@ -196,9 +232,9 @@ func (e *Engine) appendMessage(msg model.Message) error {
 	return nil
 }
 
-func (e *Engine) ensureToolResponses(assistantIdx int, calls []model.ToolCall) {
+func (e *Engine) ensureToolResponses(assistantIdx int, calls []model.ToolCall) error {
 	if len(calls) == 0 || assistantIdx < 0 || assistantIdx >= len(e.Messages) {
-		return
+		return nil
 	}
 	answered := make(map[string]bool, len(calls))
 	for _, m := range e.Messages[assistantIdx+1:] {
@@ -210,13 +246,32 @@ func (e *Engine) ensureToolResponses(assistantIdx int, calls []model.ToolCall) {
 		if answered[tc.ID] {
 			continue
 		}
-		_ = e.appendMessage(model.Message{
+		if err := e.appendMessage(model.Message{
 			Role:       "tool",
 			ToolCallID: tc.ID,
 			Name:       tc.Function.Name,
 			Content:    "Tool execution interrupted before completion.",
-		})
+		}); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func (e *Engine) clearWAL() {
+	if e.Store != nil && e.SessionID != "" {
+		_ = e.Store.ClearWAL(e.SessionID)
+	}
+}
+
+func (e *Engine) interruptTools(idx int, calls []model.ToolCall, cause error) error {
+	if err := e.ensureToolResponses(idx, calls); err != nil {
+		return errors.Join(cause, err)
+	}
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		e.clearWAL()
+	}
+	return cause
 }
 
 func (e *Engine) addUsage(u model.Usage) {
@@ -270,13 +325,15 @@ func (e *Engine) buildRequestMessages() []model.Message {
 }
 
 func formatToolResult(text string, err error) string {
-	if err == nil {
-		return text
+	if err != nil {
+		if strings.TrimSpace(text) == "" {
+			text = ""
+		} else {
+			text += "\n"
+		}
+		text += "Error: " + err.Error()
 	}
-	if strings.TrimSpace(text) == "" {
-		return "Error: " + err.Error()
-	}
-	return text + "\nError: " + err.Error()
+	return TrimHeadTail(text, DefaultMaxToolOutputChars)
 }
 
 func imageMessage(toolName string, images []tools.ImageAttachment) model.Message {
@@ -301,9 +358,10 @@ func imageMessage(toolName string, images []tools.ImageAttachment) model.Message
 }
 
 type toolExecResult struct {
-	text string
-	rich tools.RichOutput
-	err  error
+	text   string
+	rich   tools.RichOutput
+	err    error
+	walErr error
 }
 
 type parallelToolCall struct {
@@ -366,8 +424,8 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 	if e.Todos == nil {
 		e.Todos = tools.NewTodoStore()
 	}
-	if e.Client == nil {
-		return nil, errors.New("model client is not configured")
+	if e.CurrentClient() == nil {
+		return nil, errModelClientNotConfigured
 	}
 
 	maxSteps := MaxSteps
@@ -381,16 +439,17 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 
 	for step := 0; step < maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
+			e.clearWAL()
 			return nil, err
 		}
 
 		e.maybeAutoCompact(ctx)
 		if err := ctx.Err(); err != nil {
+			e.clearWAL()
 			return nil, err
 		}
 
 		req := model.ChatRequest{
-			Model:    e.Model,
 			Messages: e.buildRequestMessages(),
 		}
 		if e.Registry != nil {
@@ -413,7 +472,13 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 			}
 		}
 
-		resp, err := e.Client.StreamChat(ctx, req, func(ev model.StreamEvent) {
+		client := e.CurrentClient()
+		if client == nil {
+			e.clearWAL()
+			return nil, errModelClientNotConfigured
+		}
+		req.Model = e.CurrentModel()
+		resp, err := client.StreamChat(ctx, req, func(ev model.StreamEvent) {
 			switch ev.Type {
 			case model.StreamThinking:
 				if ev.Delta == "" {
@@ -440,9 +505,11 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 		})
 		finishThinking()
 		if err != nil {
+			e.clearWAL()
 			return nil, err
 		}
 		if resp == nil {
+			e.clearWAL()
 			return nil, errors.New("empty model response")
 		}
 
@@ -462,6 +529,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 		assistantIdx := len(e.Messages) - 1
 
 		if len(resp.ToolCalls) == 0 {
+			e.clearWAL()
 			return &TurnResult{
 				Response:  resp.Content,
 				Reasoning: resp.ReasoningContent,
@@ -481,8 +549,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 		calls := resp.ToolCalls
 		for i := 0; i < len(calls); {
 			if err := ctx.Err(); err != nil {
-				e.ensureToolResponses(assistantIdx, calls)
-				return nil, err
+				return nil, e.interruptTools(assistantIdx, calls, err)
 			}
 
 			tc := calls[i]
@@ -495,8 +562,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 					Name:       tc.Function.Name,
 					Content:    "unknown tool: " + tc.Function.Name,
 				}); err != nil {
-					e.ensureToolResponses(assistantIdx, calls)
-					return nil, err
+					return nil, e.interruptTools(assistantIdx, calls, err)
 				}
 				i++
 				continue
@@ -520,8 +586,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 				}
 				if len(batch) >= 2 {
 					if err := e.runParallelToolBatch(ctx, batch, hooks, &pendingImages); err != nil {
-						e.ensureToolResponses(assistantIdx, calls)
-						return nil, err
+						return nil, e.interruptTools(assistantIdx, calls, err)
 					}
 					i = j
 					continue
@@ -529,8 +594,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 			}
 
 			if err := e.runSequentialToolCall(ctx, tc, tool, rawArgs, hooks, &pendingImages); err != nil {
-				e.ensureToolResponses(assistantIdx, calls)
-				return nil, err
+				return nil, e.interruptTools(assistantIdx, calls, err)
 			}
 			i++
 		}
@@ -542,6 +606,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 		}
 	}
 
+	e.clearWAL()
 	return &TurnResult{
 		Response: i18n.T(e.Lang, "max_steps_reached", maxSteps),
 		Steps:    maxSteps,
@@ -616,63 +681,94 @@ func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, t
 		return nil
 	}
 
+	if err := e.recordToolStart(tc, rawArgs); err != nil {
+		return err
+	}
 	if hooks.OnToolStart != nil {
 		hooks.OnToolStart(tc.Function.Name, rawArgs)
 	}
-
-	if e.HooksManager != nil {
-		if preErr := e.HooksManager.RunPreTool(execCtx, tc.Function.Name, rawArgs, e.Workspace); preErr != nil {
-			errMsg := formatToolResult("", fmt.Errorf("blocked by pre_tool hook: %w", preErr))
-			if hooks.OnToolEnd != nil {
-				hooks.OnToolEnd(tc.Function.Name, errMsg, preErr)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return e.appendMessage(model.Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Content:    errMsg,
-			})
-		}
+	result := e.runApprovedTool(execCtx, tc, tool, rawArgs)
+	if err := e.publishToolResult(tc, result, hooks, pendingImages); err != nil {
+		return err
 	}
+	return ctx.Err()
+}
 
-	resultText, richOutput, execErr := e.executeToolCall(execCtx, tool, rawArgs)
-	resultText = formatToolResult(resultText, execErr)
+func (e *Engine) recordToolStart(tc model.ToolCall, args json.RawMessage) error {
+	if e.Store == nil || e.SessionID == "" || strings.TrimSpace(tc.ID) == "" {
+		return nil
+	}
+	return e.Store.RecordWAL(e.SessionID, store.WALEntry{
+		ToolCallID: tc.ID,
+		ToolName:   tc.Function.Name,
+		Status:     store.WALStatusRunning,
+		Args:       truncateUTF8Bytes(string(args), 4<<10),
+	})
+}
 
-	if e.HooksManager != nil {
-		notes := e.HooksManager.RunPostTool(execCtx, tc.Function.Name, rawArgs, resultText, execErr, e.Workspace)
+func (e *Engine) recordToolEnd(id, output string, execErr error) error {
+	if e.Store == nil || e.SessionID == "" || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	entry := store.WALEntry{ToolCallID: id, Status: store.WALStatusOK, Output: truncateUTF8Bytes(output, 8<<10)}
+	if execErr != nil {
+		entry.Status = store.WALStatusError
+		entry.Error = truncateUTF8Bytes(execErr.Error(), 8<<10)
+	}
+	return e.Store.RecordWAL(e.SessionID, entry)
+}
+
+func (e *Engine) runApprovedTool(ctx context.Context, tc model.ToolCall, tool tools.Tool, args json.RawMessage) toolExecResult {
+	var result toolExecResult
+	name := tc.Function.Name
+	preErr := e.HooksManager.RunPreTool(ctx, name, args, e.Workspace)
+	if preErr != nil {
+		result.err = fmt.Errorf("blocked by pre_tool hook: %w", preErr)
+	} else {
+		result.text, result.rich, result.err = e.executeToolCall(ctx, tool, args)
+	}
+	result.walErr = e.recordToolEnd(tc.ID, result.text, result.err)
+	result.text = formatToolResult(result.text, result.err)
+	if preErr == nil {
+		notes := e.HooksManager.RunPostTool(ctx, name, args, result.text, result.err, e.Workspace)
 		if len(notes) > 0 {
-			resultText += "\n[post_tool hook]\n" + strings.Join(notes, "\n")
+			result.text = TrimHeadTail(result.text+"\n[post_tool hook]\n"+strings.Join(notes, "\n"), DefaultMaxToolOutputChars)
 		}
 	}
+	return result
+}
 
+func (e *Engine) publishToolResult(tc model.ToolCall, result toolExecResult, hooks Hooks, pendingImages *[]model.Message) error {
+	if result.walErr != nil {
+		return result.walErr
+	}
 	if hooks.OnToolEnd != nil {
-		hooks.OnToolEnd(tc.Function.Name, resultText, execErr)
+		hooks.OnToolEnd(tc.Function.Name, result.text, result.err)
 	}
 
 	if err := e.appendMessage(model.Message{
 		Role:       "tool",
 		ToolCallID: tc.ID,
 		Name:       tc.Function.Name,
-		Content:    resultText,
+		Content:    result.text,
 	}); err != nil {
 		return err
 	}
 
-	if len(richOutput.Images) > 0 {
-		*pendingImages = append(*pendingImages, imageMessage(tc.Function.Name, richOutput.Images))
-	}
-	if execErr != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if len(result.rich.Images) > 0 {
+		*pendingImages = append(*pendingImages, imageMessage(tc.Function.Name, result.rich.Images))
 	}
 	return nil
 }
 
 func (e *Engine) runParallelToolBatch(ctx context.Context, batch []parallelToolCall, hooks Hooks, pendingImages *[]model.Message) error {
 	for _, call := range batch {
-		if hooks.OnToolStart != nil {
+		if err := e.recordToolStart(call.tc, call.rawArgs); err != nil {
+			return err
+		}
+	}
+	if hooks.OnToolStart != nil {
+		for _, call := range batch {
 			hooks.OnToolStart(call.tc.Function.Name, call.rawArgs)
 		}
 	}
@@ -684,49 +780,17 @@ func (e *Engine) runParallelToolBatch(ctx context.Context, batch []parallelToolC
 		go func(k int) {
 			defer wg.Done()
 			call := batch[k]
-			if e.HooksManager != nil {
-				if preErr := e.HooksManager.RunPreTool(ctx, call.tc.Function.Name, call.rawArgs, e.Workspace); preErr != nil {
-					results[k] = toolExecResult{err: fmt.Errorf("blocked by pre_tool hook: %w", preErr)}
-					return
-				}
-			}
-			text, richOutput, execErr := e.executeToolCall(ctx, call.tool, call.rawArgs)
-			if e.HooksManager != nil {
-				notes := e.HooksManager.RunPostTool(ctx, call.tc.Function.Name, call.rawArgs, formatToolResult(text, execErr), execErr, e.Workspace)
-				if len(notes) > 0 {
-					if text != "" {
-						text += "\n"
-					}
-					text += "[post_tool hook]\n" + strings.Join(notes, "\n")
-				}
-			}
-			results[k] = toolExecResult{text: text, rich: richOutput, err: execErr}
+			results[k] = e.runApprovedTool(ctx, call.tc, call.tool, call.rawArgs)
 		}(k)
 	}
 	wg.Wait()
 
 	for k, call := range batch {
-		result := results[k]
-		resultText := formatToolResult(result.text, result.err)
-		if hooks.OnToolEnd != nil {
-			hooks.OnToolEnd(call.tc.Function.Name, resultText, result.err)
-		}
-		if err := e.appendMessage(model.Message{
-			Role:       "tool",
-			ToolCallID: call.tc.ID,
-			Name:       call.tc.Function.Name,
-			Content:    resultText,
-		}); err != nil {
+		if err := e.publishToolResult(call.tc, results[k], hooks, pendingImages); err != nil {
 			return err
 		}
-		if len(result.rich.Images) > 0 {
-			*pendingImages = append(*pendingImages, imageMessage(call.tc.Function.Name, result.rich.Images))
-		}
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return nil
+	return ctx.Err()
 }
 
 func (e *Engine) lookupTool(name string) (tools.Tool, bool) {

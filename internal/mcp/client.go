@@ -83,13 +83,116 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+func (e *rpcError) Error() string {
+	return fmt.Sprintf("mcp error %d: %s", e.Code, e.Message)
+}
+
 type rpcResult struct {
 	result json.RawMessage
 	err    error
 }
 
+// rpcRequest is the wire form of an outgoing message. ID 0 means notification,
+// so omitempty drops the id member for notifications.
+type rpcRequest struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      int64  `json:"id,omitempty"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+func marshalRPC(id int64, method string, params any) ([]byte, error) {
+	data, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+	if err != nil {
+		return nil, fmt.Errorf("marshal rpc %s: %w", method, err)
+	}
+	return data, nil
+}
+
+type mcpTransport interface {
+	request(ctx context.Context, method string, params any) (json.RawMessage, error)
+	notify(method string, params any) error
+	close() error
+}
+
+// Client speaks MCP over one transport.
 type Client struct {
-	name   string
+	name      string
+	transport mcpTransport
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func transportKind(cfg config.MCPServerConfig) string {
+	hasCmd := strings.TrimSpace(cfg.Command) != ""
+	hasURL := strings.TrimSpace(cfg.URL) != ""
+	switch {
+	case hasURL && !hasCmd:
+		return "http"
+	case hasCmd && !hasURL:
+		return "stdio"
+	default:
+		return ""
+	}
+}
+
+func StartClient(ctx context.Context, name string, cfg config.MCPServerConfig) (*Client, error) {
+	var transport mcpTransport
+	var err error
+	hasCmd := strings.TrimSpace(cfg.Command) != ""
+	hasURL := strings.TrimSpace(cfg.URL) != ""
+	switch {
+	case hasCmd && hasURL:
+		return nil, fmt.Errorf("mcp server %q: command and url are mutually exclusive", name)
+	case !hasCmd && !hasURL:
+		return nil, fmt.Errorf("mcp server %q: command or url is required", name)
+	case hasURL:
+		transport, err = newHTTPTransport(cfg)
+	default:
+		transport, err = newStdioTransport(cfg)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("mcp server %q: %w", name, err)
+	}
+
+	c := &Client{name: name, transport: transport}
+
+	_, err = transport.request(ctx, "initialize", map[string]any{
+		"protocolVersion": "2024-11-05",
+		"capabilities":    map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "lyonex",
+			"version": "0.3.0",
+		},
+	})
+	if err != nil {
+		_ = c.Close()
+		return nil, c.withStderr("initialize", err)
+	}
+
+	if err := transport.notify("notifications/initialized", nil); err != nil {
+		_ = c.Close()
+		return nil, c.withStderr("initialized notification", err)
+	}
+
+	return c, nil
+}
+
+func (c *Client) withStderr(stage string, err error) error {
+	tail := ""
+	if t, ok := c.transport.(*stdioTransport); ok {
+		tail = strings.TrimSpace(t.stderr.String())
+	}
+	if tail != "" {
+		return fmt.Errorf("mcp server %q %s: %w (stderr: %s)", c.name, stage, err, tail)
+	}
+	return fmt.Errorf("mcp server %q %s: %w", c.name, stage, err)
+}
+
+// stdioTransport runs one MCP server as a child process and exchanges
+// newline-delimited (or LSP-framed) JSON-RPC over its stdin and stdout.
+type stdioTransport struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
@@ -104,16 +207,9 @@ type Client struct {
 
 	readerDone chan struct{}
 	waitDone   chan struct{}
-
-	closeOnce sync.Once
-	closeErr  error
 }
 
-func StartClient(ctx context.Context, name string, cfg config.MCPServerConfig) (*Client, error) {
-	if strings.TrimSpace(cfg.Command) == "" {
-		return nil, fmt.Errorf("mcp server %q: command is required", name)
-	}
-
+func newStdioTransport(cfg config.MCPServerConfig) (*stdioTransport, error) {
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	cmd.Env = mergeEnv(os.Environ(), cfg.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -123,21 +219,20 @@ func StartClient(ctx context.Context, name string, cfg config.MCPServerConfig) (
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, fmt.Errorf("mcp server %q: stdin pipe: %w", name, err)
+		return nil, fmt.Errorf("stdin pipe: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return nil, fmt.Errorf("mcp server %q: stdout pipe: %w", name, err)
+		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
-		return nil, fmt.Errorf("mcp server %q: start: %w", name, err)
+		return nil, fmt.Errorf("start: %w", err)
 	}
 
-	c := &Client{
-		name:       name,
+	t := &stdioTransport{
 		cmd:        cmd,
 		stdin:      stdin,
 		stdout:     stdout,
@@ -147,34 +242,14 @@ func StartClient(ctx context.Context, name string, cfg config.MCPServerConfig) (
 		waitDone:   make(chan struct{}),
 	}
 
-	go c.readLoop(bufio.NewReader(stdout))
+	go t.readLoop(bufio.NewReader(stdout))
 	go func() {
-		<-c.readerDone
+		<-t.readerDone
 		_ = cmd.Wait()
-		close(c.waitDone)
+		close(t.waitDone)
 	}()
 
-	_, err = c.request(ctx, "initialize", map[string]any{
-		"protocolVersion": "2024-11-05",
-		"capabilities":    map[string]any{},
-		"clientInfo": map[string]any{
-			"name":    "lyonex",
-			"version": "0.2.0",
-		},
-	})
-	if err != nil {
-		startErr := c.withStderr("initialize", err)
-		_ = c.Close()
-		return nil, startErr
-	}
-
-	if err := c.notify("notifications/initialized", nil); err != nil {
-		startErr := c.withStderr("initialized notification", err)
-		_ = c.Close()
-		return nil, startErr
-	}
-
-	return c, nil
+	return t, nil
 }
 
 func mergeEnv(base []string, overrides map[string]string) []string {
@@ -199,36 +274,28 @@ func mergeEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
-func (c *Client) withStderr(stage string, err error) error {
-	tail := strings.TrimSpace(c.stderr.String())
-	if tail != "" {
-		return fmt.Errorf("mcp server %q %s: %w (stderr: %s)", c.name, stage, err, tail)
-	}
-	return fmt.Errorf("mcp server %q %s: %w", c.name, stage, err)
-}
-
-func (c *Client) readLoop(r *bufio.Reader) {
-	defer close(c.readerDone)
+func (t *stdioTransport) readLoop(r *bufio.Reader) {
+	defer close(t.readerDone)
 	for {
 		line, err := r.ReadString('\n')
 		if len(line) > 0 {
-			if perr := c.processLine(r, line); perr != nil {
-				c.failPending(perr)
+			if perr := t.processLine(r, line); perr != nil {
+				t.failPending(perr)
 				return
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				c.failPending(errors.New("mcp server closed stdout"))
+				t.failPending(errors.New("mcp server closed stdout"))
 			} else {
-				c.failPending(fmt.Errorf("read mcp stdout: %w", err))
+				t.failPending(fmt.Errorf("read mcp stdout: %w", err))
 			}
 			return
 		}
 	}
 }
 
-func (c *Client) processLine(r *bufio.Reader, line string) error {
+func (t *stdioTransport) processLine(r *bufio.Reader, line string) error {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return nil
@@ -264,11 +331,11 @@ func (c *Client) processLine(r *bufio.Reader, line string) error {
 		if _, err := io.ReadFull(r, body); err != nil {
 			return fmt.Errorf("read lsp body: %w", err)
 		}
-		c.handlePayload(body)
+		t.handlePayload(body)
 		return nil
 	}
 	if trimmed[0] == '{' || trimmed[0] == '[' {
-		c.handlePayload([]byte(trimmed))
+		t.handlePayload([]byte(trimmed))
 	}
 	return nil
 }
@@ -288,7 +355,7 @@ func parseContentLength(line string) (int, bool) {
 	return n, true
 }
 
-func (c *Client) handlePayload(data []byte) {
+func (t *stdioTransport) handlePayload(data []byte) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return
@@ -299,21 +366,21 @@ func (c *Client) handlePayload(data []byte) {
 			return
 		}
 		for _, item := range batch {
-			c.handleMessage(item)
+			t.handleMessage(item)
 		}
 		return
 	}
-	c.handleMessage(trimmed)
+	t.handleMessage(trimmed)
 }
 
-func (c *Client) handleMessage(data []byte) {
+func (t *stdioTransport) handleMessage(data []byte) {
 	var msg rpcMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
 	}
 	if msg.Method != "" {
 		if len(msg.ID) > 0 && !isNullRaw(msg.ID) {
-			c.respondServerRequest(&msg)
+			t.respondServerRequest(&msg)
 		}
 		return
 	}
@@ -323,20 +390,20 @@ func (c *Client) handleMessage(data []byte) {
 	}
 	res := rpcResult{result: msg.Result}
 	if msg.Error != nil {
-		res.err = fmt.Errorf("mcp error %d: %s", msg.Error.Code, msg.Error.Message)
+		res.err = msg.Error
 	}
-	c.mu.Lock()
-	ch, exists := c.pending[id]
+	t.mu.Lock()
+	ch, exists := t.pending[id]
 	if exists {
-		delete(c.pending, id)
+		delete(t.pending, id)
 	}
-	c.mu.Unlock()
+	t.mu.Unlock()
 	if exists {
 		ch <- res
 	}
 }
 
-func (c *Client) respondServerRequest(msg *rpcMessage) {
+func (t *stdioTransport) respondServerRequest(msg *rpcMessage) {
 	var payload any
 	if msg.Method == "ping" {
 		payload = map[string]any{
@@ -358,7 +425,7 @@ func (c *Client) respondServerRequest(msg *rpcMessage) {
 	if err != nil {
 		return
 	}
-	_ = c.writeLine(data)
+	_ = t.writeLine(data)
 }
 
 func isNullRaw(raw json.RawMessage) bool {
@@ -385,49 +452,41 @@ func parseRPCID(raw json.RawMessage) (int64, bool) {
 	return 0, false
 }
 
-func (c *Client) writeLine(data []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+func (t *stdioTransport) writeLine(data []byte) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	buf := make([]byte, 0, len(data)+1)
 	buf = append(buf, data...)
 	buf = append(buf, '\n')
-	_, err := c.stdin.Write(buf)
+	_, err := t.stdin.Write(buf)
 	return err
 }
 
-func (c *Client) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+func (t *stdioTransport) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
 		return nil, errors.New("mcp client closed")
 	}
-	c.nextID++
-	id := c.nextID
+	t.nextID++
+	id := t.nextID
 	ch := make(chan rpcResult, 1)
-	c.pending[id] = ch
-	c.mu.Unlock()
+	t.pending[id] = ch
+	t.mu.Unlock()
 
-	payload := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"method":  method,
-	}
-	if params != nil {
-		payload["params"] = params
-	}
-	data, err := json.Marshal(payload)
+	data, err := marshalRPC(id, method, params)
 	if err != nil {
-		c.removePending(id)
+		t.removePending(id)
 		return nil, err
 	}
-	if err := c.writeLine(data); err != nil {
-		c.removePending(id)
+	if err := t.writeLine(data); err != nil {
+		t.removePending(id)
 		return nil, fmt.Errorf("write mcp request %s: %w", method, err)
 	}
 
 	select {
 	case <-ctx.Done():
-		c.removePending(id)
+		t.removePending(id)
 		return nil, ctx.Err()
 	case res := <-ch:
 		if res.err != nil {
@@ -437,36 +496,35 @@ func (c *Client) request(ctx context.Context, method string, params any) (json.R
 	}
 }
 
-func (c *Client) notify(method string, params any) error {
-	payload := map[string]any{
-		"jsonrpc": "2.0",
-		"method":  method,
+func (t *stdioTransport) notify(method string, params any) error {
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
+		return errors.New("mcp client closed")
 	}
-	if params != nil {
-		payload["params"] = params
-	}
-	data, err := json.Marshal(payload)
+	data, err := marshalRPC(0, method, params)
 	if err != nil {
 		return err
 	}
-	if err := c.writeLine(data); err != nil {
+	if err := t.writeLine(data); err != nil {
 		return fmt.Errorf("write mcp notification %s: %w", method, err)
 	}
 	return nil
 }
 
-func (c *Client) removePending(id int64) {
-	c.mu.Lock()
-	delete(c.pending, id)
-	c.mu.Unlock()
+func (t *stdioTransport) removePending(id int64) {
+	t.mu.Lock()
+	delete(t.pending, id)
+	t.mu.Unlock()
 }
 
-func (c *Client) failPending(err error) {
-	c.mu.Lock()
-	c.closed = true
-	pending := c.pending
-	c.pending = make(map[int64]chan rpcResult)
-	c.mu.Unlock()
+func (t *stdioTransport) failPending(err error) {
+	t.mu.Lock()
+	t.closed = true
+	pending := t.pending
+	t.pending = make(map[int64]chan rpcResult)
+	t.mu.Unlock()
 	for _, ch := range pending {
 		ch <- rpcResult{err: err}
 	}
@@ -481,7 +539,7 @@ func (c *Client) ListTools(ctx context.Context) ([]MCPToolInfo, error) {
 		if cursor != "" {
 			params["cursor"] = cursor
 		}
-		raw, err := c.request(ctx, "tools/list", params)
+		raw, err := c.transport.request(ctx, "tools/list", params)
 		if err != nil {
 			return nil, err
 		}
@@ -514,7 +572,7 @@ func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage
 	if len(trimmedArgs) > 0 && !bytes.Equal(trimmedArgs, []byte("null")) {
 		argsObj = trimmedArgs
 	}
-	raw, err := c.request(ctx, "tools/call", map[string]any{
+	raw, err := c.transport.request(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": argsObj,
 	})
@@ -589,31 +647,31 @@ func base64ByteLen(data string) int {
 }
 
 func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.closeOnce.Do(func() {
-		if c.stdin != nil {
-			_ = c.stdin.Close()
-		}
-
-		exited := false
-		select {
-		case <-c.waitDone:
-			exited = true
-		case <-time.After(closeGracePeriod):
-		}
-		if !exited {
-			if c.cmd != nil && c.cmd.Process != nil {
-				_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
-			}
-			select {
-			case <-c.waitDone:
-			case <-time.After(killWaitTimeout):
-				c.closeErr = errors.New("timed out waiting for mcp server to exit")
-			}
-		}
-		c.failPending(errors.New("mcp client closed"))
-		if c.stdout != nil {
-			_ = c.stdout.Close()
+		if c.transport != nil {
+			c.closeErr = c.transport.close()
 		}
 	})
 	return c.closeErr
+}
+
+func (t *stdioTransport) close() error {
+	_ = t.stdin.Close()
+	defer t.stdout.Close()
+	defer t.failPending(errors.New("mcp client closed"))
+	select {
+	case <-t.waitDone:
+		return nil
+	case <-time.After(closeGracePeriod):
+		_ = syscall.Kill(-t.cmd.Process.Pid, syscall.SIGKILL)
+	}
+	select {
+	case <-t.waitDone:
+		return nil
+	case <-time.After(killWaitTimeout):
+		return errors.New("timed out waiting for mcp server to exit")
+	}
 }

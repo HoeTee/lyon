@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +46,13 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Message)
 }
 
+const DefaultMaxRetries = 6
+
+const (
+	maxRetryDelay      = 16 * time.Second
+	maxRetryAfterDelay = 30 * time.Second
+)
+
 type Client struct {
 	BaseURL        string
 	APIKey         string
@@ -65,7 +73,7 @@ func NewClient(baseURL, apiKey, api, lang string) *Client {
 		API:            strings.ToLower(strings.TrimSpace(api)),
 		Lang:           i18n.NormalizeLang(lang),
 		HTTPClient:     &http.Client{Timeout: 5 * time.Minute},
-		MaxRetries:     3,
+		MaxRetries:     DefaultMaxRetries,
 		RetryBaseDelay: 500 * time.Millisecond,
 	}
 }
@@ -118,9 +126,13 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			var quota *QuotaError
+			if errors.As(err, &quota) {
+				return nil, err
+			}
 			lastErr = err
 			if attempt < retries {
-				if err := sleepCtx(ctx, baseDelay<<attempt); err != nil {
+				if err := sleepCtx(ctx, retryBackoff(baseDelay, attempt, "")); err != nil {
 					return nil, err
 				}
 				continue
@@ -143,7 +155,7 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 
 		if isTransientStatus(resp.StatusCode) && attempt < retries {
 			lastErr = parsedErr
-			if err := sleepCtx(ctx, baseDelay<<attempt); err != nil {
+			if err := sleepCtx(ctx, retryBackoff(baseDelay, attempt, resp.Header.Get("Retry-After"))); err != nil {
 				return nil, err
 			}
 			continue
@@ -153,7 +165,30 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 	return nil, lastErr
 }
 
+func retryBackoff(base time.Duration, attempt int, retryAfterHeader string) time.Duration {
+	d := max(base, 0)
+	for ; attempt > 0 && d > 0 && d < maxRetryDelay; attempt-- {
+		d *= 2
+	}
+	d = min(d, maxRetryDelay)
+	header := strings.TrimSpace(retryAfterHeader)
+	if header == "" {
+		return d
+	}
+	if secs, err := strconv.ParseUint(header, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		secs = min(secs, uint64(maxRetryAfterDelay/time.Second))
+		return max(d, time.Duration(secs)*time.Second)
+	}
+	if at, err := http.ParseTime(header); err == nil {
+		return max(d, min(time.Until(at), maxRetryAfterDelay))
+	}
+	return d
+}
+
 func sleepCtx(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {

@@ -16,6 +16,8 @@ import (
 type ServerStatus struct {
 	Name      string
 	Command   string
+	URL       string
+	Transport string
 	Disabled  bool
 	Connected bool
 	ToolCount int
@@ -45,9 +47,11 @@ func StartAll(ctx context.Context, servers map[string]config.MCPServerConfig) (*
 	for _, name := range names {
 		cfg := servers[name]
 		status := ServerStatus{
-			Name:     name,
-			Command:  cfg.Command,
-			Disabled: cfg.Disabled,
+			Name:      name,
+			Command:   cfg.Command,
+			URL:       cfg.URL,
+			Transport: transportKind(cfg),
+			Disabled:  cfg.Disabled,
 		}
 		if cfg.Disabled {
 			m.statuses[name] = status

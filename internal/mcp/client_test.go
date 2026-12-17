@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -64,6 +66,18 @@ func TestHelperMCPServer(t *testing.T) {
 
 		switch req.Method {
 		case "initialize":
+			if os.Getenv("GO_LYONEX_TEST_MCP_INIT_FAIL") == "1" {
+				fmt.Fprintln(os.Stderr, "helper init failed on request")
+				writeMessage(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error": map[string]any{
+						"code":    -1,
+						"message": "helper initialize refused",
+					},
+				})
+				continue
+			}
 			if os.Getenv("GO_LYONEX_TEST_MCP_SEND_PING") == "1" {
 				writeMessage(map[string]any{
 					"jsonrpc": "2.0",
@@ -430,7 +444,7 @@ func TestCloseKillsProcessGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartClient: %v", err)
 	}
-	pid := c.cmd.Process.Pid
+	pid := c.transport.(*stdioTransport).cmd.Process.Pid
 	if err := syscall.Kill(pid, 0); err != nil {
 		t.Fatalf("helper process %d not alive after start: %v", pid, err)
 	}
@@ -443,5 +457,110 @@ func TestCloseKillsProcessGroup(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestStartClientInitializeErrorIncludesStderrTail(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := StartClient(ctx, "noisy", helperServerConfig(t, map[string]string{
+		"GO_LYONEX_TEST_MCP_INIT_FAIL": "1",
+	}))
+	want := `mcp server "noisy" initialize: mcp error -1: helper initialize refused (stderr: helper init failed on request)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("StartClient error = %v, want %q", err, want)
+	}
+}
+
+func TestClientHTTPResponseLimit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, media := range []string{"application/json", "text/event-stream"} {
+		t.Run(media, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", media)
+				chunk := strings.Repeat(" ", 64<<10)
+				for range (16 << 20) / len(chunk) {
+					if _, err := fmt.Fprint(w, chunk); err != nil {
+						return
+					}
+				}
+				fmt.Fprint(w, "\n")
+			}))
+			defer srv.Close()
+			_, err := StartClient(t.Context(), "large", config.MCPServerConfig{URL: srv.URL})
+			if err == nil || !strings.Contains(err.Error(), "16 MiB") {
+				t.Fatalf("expected response size error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestClientConcurrentHTTPStreams(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const calls = 8
+	ids := make(chan string, calls)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		session := r.Header.Get("Mcp-Session-Id")
+		if r.Method == http.MethodDelete {
+			if session != "updated" {
+				t.Errorf("DELETE session = %q", session)
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req rpcMessage
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "initial")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{}}`, req.ID)
+		case "notifications/initialized":
+			w.Header().Set("Mcp-Session-Id", "ready")
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			if session != "ready" && session != "updated" {
+				t.Errorf("tools/list session = %q", session)
+			}
+			ids <- string(req.ID)
+			w.Header().Set("Mcp-Session-Id", "updated")
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, `data: {"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}`+"\n\n", req.ID)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+	c, err := StartClient(ctx, "streams", config.MCPServerConfig{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, calls)
+	for range calls {
+		go func() {
+			_, err := c.ListTools(ctx)
+			done <- err
+		}()
+	}
+	for range calls {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for len(ids) > 0 {
+		seen[<-ids] = true
+	}
+	if len(seen) != calls {
+		t.Errorf("unexpected request IDs: %v", seen)
 	}
 }

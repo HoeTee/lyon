@@ -195,7 +195,7 @@ func TestMidTurnCancellationPreservesCompletedToolAndSynthesizesMissing(t *testi
 }
 
 func TestInTurnAutoCompactTriggersAboveThreshold(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 	ws := t.TempDir()
 	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
 	if err != nil {

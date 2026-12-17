@@ -2,10 +2,12 @@
 /lyonex
 *.db
 *.db-*
+*.wal.jsonl
 profiles.json
 mcp.json
 hooks.json
 permissions.json
+trusted.json
 pinned.json
 *.key
 keys/

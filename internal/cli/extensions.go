@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -41,7 +42,11 @@ func (a *app) reloadLocal() error {
 	a.agents, a.engine.Agents = defs, defs
 	herr := a.hooks.Reload(a.workspace)
 	if herr != nil && a.hooks.Workspace() != a.workspace {
-		a.hooks = &hooks.Manager{}
+		a.hooks, _ = hooks.LoadGlobal(a.workspace)
+		if a.hooks == nil {
+			a.hooks = &hooks.Manager{}
+			a.hooks.SetWorkspace(a.workspace)
+		}
 		a.engine.HooksManager = a.hooks
 	}
 	return errors.Join(serr, aerr, herr)
@@ -110,7 +115,14 @@ func (a *app) cmdMCPs(arg string) error {
 		fmt.Fprintf(a.stdout, "MCP servers (%d)\n", len(statuses))
 		var items []ui.SelectItem
 		for _, s := range statuses {
-			fmt.Fprintf(a.stdout, "  %s: connected=%t disabled=%t tools=%d error=%q\n", s.Name, s.Connected, s.Disabled, s.ToolCount, s.Error)
+			line := fmt.Sprintf("  %s: connected=%t disabled=%t tools=%d", s.Name, s.Connected, s.Disabled, s.ToolCount)
+			if s.Transport != "" {
+				line += " transport=" + s.Transport
+			}
+			if redacted := redactURL(s.URL); redacted != "" {
+				line += " url=" + redacted
+			}
+			fmt.Fprintf(a.stdout, "%s error=%q\n", line, s.Error)
 			items = append(items, ui.SelectItem{Label: s.Name})
 		}
 		items = append(items, ui.SelectItem{Label: "Reload MCP servers"})
@@ -137,6 +149,15 @@ func (a *app) cmdMCPs(arg string) error {
 	return nil
 }
 
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	u.User = nil
+	return u.String()
+}
+
 func (a *app) cmdPlugins(arg string) error {
 	if !strings.EqualFold(strings.TrimSpace(arg), "reload") {
 		pre, post := a.hooks.Rules()
@@ -153,7 +174,7 @@ func (a *app) cmdPlugins(arg string) error {
 }
 
 func (a *app) cmdSwarm(goal string) error {
-	if a.engine.Client == nil {
+	if a.engine.CurrentClient() == nil {
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
 		return nil
 	}

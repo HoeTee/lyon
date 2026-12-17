@@ -92,7 +92,7 @@ func (a *app) cmdMemory(cmd, arg string) error {
 }
 
 func (a *app) cmdFork(title string) error {
-	meta, err := a.store.Create(a.workspace, a.engine.Model, title)
+	meta, err := a.store.Create(a.workspace, a.engine.CurrentModel(), title)
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func (a *app) cmdPin(item string, remove bool) error {
 		}
 		pins = slices.Delete(pins, index, index+1)
 	} else {
-		modelName := strings.TrimSpace(a.engine.Model)
+		modelName := strings.TrimSpace(a.engine.CurrentModel())
 		if modelName == "" {
 			modelName = strings.TrimSpace(a.profile.Model)
 		}
@@ -173,7 +173,7 @@ func (a *app) cmdExport(target string) error {
 		return err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Lyonex session %s\n\nModel: %s\n", a.engine.SessionID, a.engine.Model)
+	fmt.Fprintf(&b, "# Lyonex session %s\n\nModel: %s\n", a.engine.SessionID, a.engine.CurrentModel())
 	for _, m := range a.engine.Messages {
 		fmt.Fprintf(&b, "\n## %s", m.Role)
 		if m.Name != "" {

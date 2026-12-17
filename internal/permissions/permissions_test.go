@@ -1,10 +1,80 @@
 package permissions
 
 import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/king-ly01/lyonex/internal/sandbox"
 )
+
+// isolateConfig points XDG_CONFIG_HOME at a fresh temp dir so no test reads or writes the real config.
+func isolateConfig(t *testing.T) string {
+	t.Helper()
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	return cfg
+}
+
+func globalPolicyPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "lyonex", "permissions.json")
+}
+
+func writeGlobalPolicy(t *testing.T, body string) {
+	t.Helper()
+	path := globalPolicyPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeProjectPolicy writes <ws>/.lyonex/permissions.json directly, which keeps ws untrusted
+// unlike SetRule(ScopeProject, ...), which auto-trusts the workspace.
+func writeProjectPolicy(t *testing.T, ws, body string) {
+	t.Helper()
+	path := filepath.Join(ws, ".lyonex", "permissions.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readTrustedFile(t *testing.T) []string {
+	t.Helper()
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "lyonex", "trusted.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read trusted.json: %v", err)
+	}
+	var tf struct {
+		Workspaces []string `json:"workspaces"`
+	}
+	if err := json.Unmarshal(data, &tf); err != nil {
+		t.Fatalf("trusted.json is not {\"workspaces\":[...]}: %v\n%s", err, data)
+	}
+	return tf.Workspaces
+}
+
+func mustCanonical(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
 
 func TestPrecedenceAndPlanMode(t *testing.T) {
 	cfgTmp := t.TempDir()
@@ -31,7 +101,7 @@ func TestPrecedenceAndPlanMode(t *testing.T) {
 		t.Fatalf("SetRule global shell: %v", err)
 	}
 
-	// Set project write=deny (overrides global)
+	// Set project write=deny; saving project policy auto-trusts the workspace.
 	if err := m.SetRule(ScopeProject, CapWrite, Deny); err != nil {
 		t.Fatalf("SetRule project: %v", err)
 	}
@@ -48,7 +118,7 @@ func TestPrecedenceAndPlanMode(t *testing.T) {
 		t.Errorf("global shell deny should apply: got %s, want deny", d)
 	}
 
-	// Reload without CLI override -> project deny should win over global allow
+	// Reload without CLI override -> trusted project deny wins over global allow
 	m3, err := NewManager(wsTmp, CLIOverrides{})
 	if err != nil {
 		t.Fatalf("NewManager reload 2: %v", err)
@@ -70,7 +140,7 @@ func TestPrecedenceAndPlanMode(t *testing.T) {
 	}
 }
 
-func TestProjectCannotRelaxGlobalDenyAndReloadWorkspace(t *testing.T) {
+func TestGlobalDenyHoldsForTrustedProjectAndReloadWorkspace(t *testing.T) {
 	cfgTmp := t.TempDir()
 	ws1 := t.TempDir()
 	ws2 := t.TempDir()
@@ -83,7 +153,7 @@ func TestProjectCannotRelaxGlobalDenyAndReloadWorkspace(t *testing.T) {
 	if err := m.SetRule(ScopeGlobal, CapShell, Deny); err != nil {
 		t.Fatalf("SetRule global shell deny: %v", err)
 	}
-	// Untrusted project tries to relax shell=allow and override default write=allow.
+	// Saving project policy auto-trusts ws1, but even a trusted project cannot relax a global deny.
 	if err := m.SetRule(ScopeProject, CapShell, Allow); err != nil {
 		t.Fatalf("SetRule project shell allow: %v", err)
 	}
@@ -95,11 +165,14 @@ func TestProjectCannotRelaxGlobalDenyAndReloadWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager reload: %v", err)
 	}
+	if !mReloaded.IsTrusted() {
+		t.Fatalf("ws1 should be trusted after saving project policy")
+	}
 	if got := mReloaded.EffectiveRule(CapShell); got != Deny {
-		t.Errorf("project must NOT relax global explicit deny: got %s, want deny", got)
+		t.Errorf("trusted project must NOT relax global explicit deny: got %s, want deny", got)
 	}
 	if got := mReloaded.EffectiveRule(CapWrite); got != Allow {
-		t.Errorf("project should override default ask: got %s, want allow", got)
+		t.Errorf("trusted project should override default ask: got %s, want allow", got)
 	}
 
 	// ws2 has project write=deny; ReloadWorkspace switches project policy immediately.
@@ -177,5 +250,774 @@ func TestSandboxStrictnessPrecedence(t *testing.T) {
 	}
 	if got := m4.EffectiveSandbox(); got != sandbox.ModeReadOnly {
 		t.Fatalf("session sandbox override = %s, want read-only", got)
+	}
+}
+
+func TestSandboxStaysStricterRegardlessOfTrust(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	writeGlobalPolicy(t, `{"sandbox":"read-only"}`)
+	writeProjectPolicy(t, ws, `{"sandbox":"off"}`)
+
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.IsTrusted() {
+		t.Fatal("workspace with a hand-written policy must start untrusted")
+	}
+	if got := m.EffectiveSandbox(); got != sandbox.ModeReadOnly {
+		t.Fatalf("untrusted project off over global read-only = %s, want read-only", got)
+	}
+	if err := TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.EffectiveSandbox(); got != sandbox.ModeReadOnly {
+		t.Fatalf("trust must not relax the sandbox baseline, got %s, want read-only", got)
+	}
+
+	// Without a global setting the baseline is workspace-write for trusted and untrusted alike.
+	if err := os.Remove(globalPolicyPath(t)); err != nil {
+		t.Fatal(err)
+	}
+	mTrusted, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mTrusted.EffectiveSandbox(); got != sandbox.ModeWorkspaceWrite {
+		t.Fatalf("trusted project off over default baseline = %s, want workspace-write", got)
+	}
+	if err := RevokeWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+	mUntrusted, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mUntrusted.EffectiveSandbox(); got != sandbox.ModeWorkspaceWrite {
+		t.Fatalf("untrusted project off over default baseline = %s, want workspace-write", got)
+	}
+}
+
+func TestUntrustedProjectOnlyTightensRules(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+
+	cases := []struct {
+		name, global, project string
+		cap                   Capability
+		want                  Decision
+	}{
+		{"project allow cannot relax default ask", "", `{"rules":{"write":"allow"}}`, CapWrite, Ask},
+		{"project ask tightens default allow", "", `{"rules":{"read":"ask"}}`, CapRead, Ask},
+		{"project deny beats default ask", "", `{"rules":{"shell":"deny"}}`, CapShell, Deny},
+		{"invalid project value is ignored", "", `{"rules":{"web":"sometimes"}}`, CapWeb, Ask},
+		{"project allow matches global allow", `{"rules":{"shell":"allow"}}`, `{"rules":{"shell":"allow"}}`, CapShell, Allow},
+		{"project ask tightens global allow", `{"rules":{"shell":"allow"}}`, `{"rules":{"shell":"ask"}}`, CapShell, Ask},
+		{"project allow cannot relax global ask", `{"rules":{"write":"ask"}}`, `{"rules":{"write":"allow"}}`, CapWrite, Ask},
+		{"project allow cannot relax global deny", `{"rules":{"web":"deny"}}`, `{"rules":{"web":"allow"}}`, CapWeb, Deny},
+		{"project missing keeps global deny", `{"rules":{"web":"deny"}}`, `{"mode":"auto"}`, CapWeb, Deny},
+		{"invalid global value falls back to default", `{"rules":{"web":"sometimes"}}`, `{"rules":{"web":"allow"}}`, CapWeb, Ask},
+		{"invalid global value falls back to default without project rule", `{"rules":{"read":"sometimes"}}`, `{}`, CapRead, Allow},
+		{"invalid both sides ignored", `{"rules":{"mcp":"sometimes"}}`, `{"rules":{"mcp":"sometimes"}}`, CapMCP, Ask},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Remove(globalPolicyPath(t)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if tc.global != "" {
+				writeGlobalPolicy(t, tc.global)
+			}
+			writeProjectPolicy(t, ws, tc.project)
+
+			m, err := NewManager(ws, CLIOverrides{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.IsTrusted() {
+				t.Fatal("hand-written project policy must leave the workspace untrusted")
+			}
+			if got := m.EffectiveRule(tc.cap); got != tc.want {
+				t.Fatalf("global=%s project=%s: EffectiveRule(%s) = %s, want %s", tc.global, tc.project, tc.cap, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUntrustedProjectModeOnlyTightens(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+
+	cases := []struct {
+		name, global, project string
+		want                  Mode
+	}{
+		{"project plan tightens default auto", "", `{"mode":"plan"}`, ModePlan},
+		{"project auto keeps default auto", "", `{"mode":"auto"}`, ModeAuto},
+		{"invalid project mode is ignored", "", `{"mode":"yolo"}`, ModeAuto},
+		{"project auto cannot relax global plan", `{"mode":"plan"}`, `{"mode":"auto"}`, ModePlan},
+		{"invalid project mode keeps global plan", `{"mode":"plan"}`, `{"mode":"yolo"}`, ModePlan},
+		{"invalid global mode falls back to auto", `{"mode":"yolo"}`, `{"mode":"auto"}`, ModeAuto},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Remove(globalPolicyPath(t)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if tc.global != "" {
+				writeGlobalPolicy(t, tc.global)
+			}
+			writeProjectPolicy(t, ws, tc.project)
+
+			m, err := NewManager(ws, CLIOverrides{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := m.EffectiveMode(); got != tc.want {
+				t.Fatalf("global=%s project=%s: EffectiveMode = %s, want %s", tc.global, tc.project, got, tc.want)
+			}
+			wantDecision := Ask
+			if tc.want == ModePlan {
+				wantDecision = Deny
+			}
+			if d, blocked := m.Evaluate(CapWrite); d != wantDecision || blocked != (tc.want == ModePlan) {
+				t.Fatalf("mode %s: Evaluate(write) = (%s, %v), want (%s, %v)", tc.want, d, blocked, wantDecision, tc.want == ModePlan)
+			}
+		})
+	}
+}
+
+func TestTrustedProjectOverridesExceptGlobalDeny(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	writeGlobalPolicy(t, `{"mode":"plan","rules":{"shell":"allow","web":"deny"}}`)
+	writeProjectPolicy(t, ws, `{"mode":"auto","rules":{"write":"allow","read":"ask","shell":"ask","web":"allow"}}`)
+
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRules := func(stage string, want map[Capability]Decision, wantMode Mode) {
+		t.Helper()
+		for cap, dec := range want {
+			if got := m.EffectiveRule(cap); got != dec {
+				t.Errorf("%s: %s = %s, want %s", stage, cap, got, dec)
+			}
+		}
+		if got := m.EffectiveMode(); got != wantMode {
+			t.Errorf("%s: mode = %s, want %s", stage, got, wantMode)
+		}
+	}
+
+	assertRules("untrusted", map[Capability]Decision{CapWrite: Ask, CapRead: Ask, CapShell: Ask, CapWeb: Deny}, ModePlan)
+	if err := TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+	assertRules("trusted", map[Capability]Decision{CapWrite: Allow, CapRead: Ask, CapShell: Ask, CapWeb: Deny}, ModeAuto)
+	if err := RevokeWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+	assertRules("revoked", map[Capability]Decision{CapWrite: Ask, CapRead: Ask, CapShell: Ask, CapWeb: Deny}, ModePlan)
+}
+
+func TestSessionAndCLIBeatProjectAndIgnoreInvalidValues(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	writeProjectPolicy(t, ws, `{"mode":"plan","rules":{"write":"deny","read":"deny"}}`)
+
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetRule(ScopeSession, CapWrite, Decision("sometimes")); err != nil {
+		t.Fatal(err)
+	}
+	m.SetSessionMode(Mode("yolo"))
+	if got := m.EffectiveRule(CapWrite); got != Deny {
+		t.Fatalf("invalid session rule must be ignored: write = %s, want deny", got)
+	}
+	if got := m.EffectiveMode(); got != ModePlan {
+		t.Fatalf("invalid session mode must be ignored: mode = %s, want plan", got)
+	}
+	if err := m.SetRule(ScopeSession, CapWrite, Allow); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.EffectiveRule(CapWrite); got != Allow {
+		t.Fatalf("valid session rule must beat untrusted project deny: write = %s, want allow", got)
+	}
+	m.SetSessionMode(ModeAuto)
+	if got := m.EffectiveMode(); got != ModeAuto {
+		t.Fatalf("valid session mode must beat project plan: mode = %s, want auto", got)
+	}
+
+	mCLI, err := NewManager(ws, CLIOverrides{AllowWrite: true, Plan: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mCLI.EffectiveRule(CapWrite); got != Allow {
+		t.Fatalf("CLI rule must beat project deny: write = %s, want allow", got)
+	}
+	if got := mCLI.EffectiveMode(); got != ModePlan {
+		t.Fatalf("CLI mode must beat project auto: mode = %s, want plan", got)
+	}
+}
+
+func TestProjectSaveAutoTrustsWorkspace(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.IsTrusted() {
+		t.Fatal("fresh workspace must not be trusted")
+	}
+	// Session and global changes say nothing about the workspace, so they must not trust it.
+	changes := []func() error{
+		func() error { return m.SetRule(ScopeSession, CapWeb, Allow) },
+		func() error { return m.SetRule(ScopeGlobal, CapWeb, Allow) },
+		func() error { return m.SetSandbox(ScopeSession, sandbox.ModeOff) },
+		func() error { return m.SetSandbox(ScopeGlobal, sandbox.ModeOff) },
+	}
+	for _, change := range changes {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		if m.IsTrusted() {
+			t.Fatal("session/global change must not trust the workspace")
+		}
+	}
+	if list, err := TrustedWorkspaces(); err != nil || len(list) != 0 {
+		t.Fatalf("trusted list after session/global changes = %v, %v; want empty", list, err)
+	}
+
+	// A project rule save trusts the workspace, and the rule then applies without a reload.
+	if err := m.SetRule(ScopeProject, CapWrite, Allow); err != nil {
+		t.Fatalf("SetRule project: %v", err)
+	}
+	if !m.IsTrusted() {
+		t.Fatal("SetRule(ScopeProject) must auto-trust the workspace")
+	}
+	if got := m.EffectiveRule(CapWrite); got != Allow {
+		t.Fatalf("after auto-trust write = %s, want allow", got)
+	}
+	if list, err := TrustedWorkspaces(); err != nil || !reflect.DeepEqual(list, []string{mustCanonical(t, ws)}) {
+		t.Fatalf("trusted list = %v, %v; want [%s]", list, err, mustCanonical(t, ws))
+	}
+	if got := readTrustedFile(t); !reflect.DeepEqual(got, []string{mustCanonical(t, ws)}) {
+		t.Fatalf("trusted.json workspaces = %v, want [%s]", got, mustCanonical(t, ws))
+	}
+
+	// Revoking clamps the same project rule live.
+	if err := m.RevokeCurrent(); err != nil {
+		t.Fatalf("RevokeCurrent: %v", err)
+	}
+	if m.IsTrusted() {
+		t.Fatal("RevokeCurrent must drop trust")
+	}
+	if got := m.EffectiveRule(CapWrite); got != Ask {
+		t.Fatalf("after revoke untrusted project allow = %s, want ask", got)
+	}
+
+	// A project sandbox save trusts the workspace too.
+	if err := m.SetSandbox(ScopeProject, sandbox.ModeReadOnly); err != nil {
+		t.Fatalf("SetSandbox project: %v", err)
+	}
+	if !m.IsTrusted() {
+		t.Fatal("SetSandbox(ScopeProject) must auto-trust the workspace")
+	}
+	if got := m.EffectiveRule(CapWrite); got != Allow {
+		t.Fatalf("after sandbox auto-trust write = %s, want allow", got)
+	}
+}
+
+func TestFailedProjectSaveDoesNotTrust(t *testing.T) {
+	isolateConfig(t)
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := NewManager(notADir, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetRule(ScopeProject, CapWrite, Allow); err == nil {
+		t.Fatal("SetRule(ScopeProject) on a non-directory must fail")
+	}
+	if err := m.SetSandbox(ScopeProject, sandbox.ModeOff); err == nil {
+		t.Fatal("SetSandbox(ScopeProject) on a non-directory must fail")
+	}
+	if m.IsTrusted() {
+		t.Fatal("a failed project save must not trust the workspace")
+	}
+	if list, err := TrustedWorkspaces(); err != nil || len(list) != 0 {
+		t.Fatalf("trusted list = %v, %v; want empty", list, err)
+	}
+
+	mEmpty, err := NewManager("", CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mEmpty.SetRule(ScopeProject, CapWrite, Allow); err == nil {
+		t.Fatal("SetRule(ScopeProject) without a workspace must fail")
+	}
+	if err := mEmpty.SetSandbox(ScopeProject, sandbox.ModeOff); err == nil {
+		t.Fatal("SetSandbox(ScopeProject) without a workspace must fail")
+	}
+	if mEmpty.IsTrusted() {
+		t.Fatal("empty workspace must not be trusted")
+	}
+}
+
+func TestReloadWorkspaceUpdatesTrust(t *testing.T) {
+	isolateConfig(t)
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+	writeProjectPolicy(t, ws1, `{"rules":{"write":"allow"}}`)
+	writeProjectPolicy(t, ws2, `{"rules":{"write":"allow"}}`)
+	if err := TrustWorkspace(ws1); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := NewManager(ws1, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.IsTrusted() || m.EffectiveRule(CapWrite) != Allow {
+		t.Fatalf("ws1: trusted=%v write=%s, want true allow", m.IsTrusted(), m.EffectiveRule(CapWrite))
+	}
+	if err := m.ReloadWorkspace(ws2); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsTrusted() || m.EffectiveRule(CapWrite) != Ask {
+		t.Fatalf("ws2: trusted=%v write=%s, want false ask", m.IsTrusted(), m.EffectiveRule(CapWrite))
+	}
+	if err := m.TrustCurrent(); err != nil {
+		t.Fatalf("TrustCurrent: %v", err)
+	}
+	if !m.IsTrusted() || m.EffectiveRule(CapWrite) != Allow {
+		t.Fatalf("ws2 after TrustCurrent: trusted=%v write=%s, want true allow", m.IsTrusted(), m.EffectiveRule(CapWrite))
+	}
+	if got, want := readTrustedFile(t), []string{mustCanonical(t, ws1), mustCanonical(t, ws2)}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("trusted.json = %v, want %v", got, want)
+	}
+	if err := m.RevokeCurrent(); err != nil {
+		t.Fatalf("RevokeCurrent: %v", err)
+	}
+	if got, want := readTrustedFile(t), []string{mustCanonical(t, ws1)}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("trusted.json after RevokeCurrent = %v, want %v", got, want)
+	}
+	if m.IsTrusted() {
+		t.Fatal("RevokeCurrent must drop trust for the active workspace")
+	}
+}
+
+func TestTrustStoreRoundTripAndFileMode(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	trustPath := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "lyonex", "trusted.json")
+
+	if trusted, err := IsWorkspaceTrusted(ws); err != nil || trusted {
+		t.Fatalf("fresh workspace: trusted=%v err=%v, want false nil", trusted, err)
+	}
+	if list, err := TrustedWorkspaces(); err != nil || list == nil || len(list) != 0 {
+		t.Fatalf("fresh list = %#v, %v; want empty non-nil", list, err)
+	}
+	if err := RevokeWorkspace(ws); err != nil {
+		t.Fatalf("revoke on a missing store: %v", err)
+	}
+	if _, err := os.Stat(trustPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("revoke on a missing store must not create trusted.json: %v", err)
+	}
+
+	if err := TrustWorkspace(ws); err != nil {
+		t.Fatalf("TrustWorkspace: %v", err)
+	}
+	if trusted, err := IsWorkspaceTrusted(ws); err != nil || !trusted {
+		t.Fatalf("after trust: trusted=%v err=%v, want true nil", trusted, err)
+	}
+	info, err := os.Stat(trustPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("trusted.json mode = %o, want 600", got)
+	}
+	dirInfo, err := os.Stat(filepath.Dir(trustPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o700 {
+		t.Errorf("config dir mode = %o, want 700", got)
+	}
+	if got := readTrustedFile(t); !reflect.DeepEqual(got, []string{mustCanonical(t, ws)}) {
+		t.Fatalf("trusted.json = %v, want [%s]", got, mustCanonical(t, ws))
+	}
+	before, err := os.ReadFile(trustPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Trusting again is a no-op.
+	if err := TrustWorkspace(ws); err != nil {
+		t.Fatalf("TrustWorkspace again: %v", err)
+	}
+	if after, _ := os.ReadFile(trustPath); string(after) != string(before) {
+		t.Fatalf("re-trust rewrote the file:\n%s\n%s", before, after)
+	}
+	if list, err := TrustedWorkspaces(); err != nil || !reflect.DeepEqual(list, []string{mustCanonical(t, ws)}) {
+		t.Fatalf("list after re-trust = %v, %v", list, err)
+	}
+
+	if err := RevokeWorkspace(ws); err != nil {
+		t.Fatalf("RevokeWorkspace: %v", err)
+	}
+	if trusted, err := IsWorkspaceTrusted(ws); err != nil || trusted {
+		t.Fatalf("after revoke: trusted=%v err=%v, want false nil", trusted, err)
+	}
+	if got := readTrustedFile(t); got == nil || len(got) != 0 {
+		t.Fatalf("trusted.json after revoke = %#v, want empty list", got)
+	}
+	if err := RevokeWorkspace(ws); err != nil {
+		t.Fatalf("RevokeWorkspace again: %v", err)
+	}
+	if list, err := TrustedWorkspaces(); err != nil || len(list) != 0 {
+		t.Fatalf("list after second revoke = %v, %v", list, err)
+	}
+}
+
+func TestTrustStoreResolvesSymlinks(t *testing.T) {
+	isolateConfig(t)
+	real := mustCanonical(t, t.TempDir())
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := TrustWorkspace(link); err != nil {
+		t.Fatalf("TrustWorkspace via symlink: %v", err)
+	}
+	if got := readTrustedFile(t); !reflect.DeepEqual(got, []string{real}) {
+		t.Fatalf("trusted.json = %v, want the resolved path [%s]", got, real)
+	}
+	for _, query := range []string{real, link} {
+		if trusted, err := IsWorkspaceTrusted(query); err != nil || !trusted {
+			t.Errorf("IsWorkspaceTrusted(%s) = %v, %v; want true", query, trusted, err)
+		}
+	}
+
+	if err := RevokeWorkspace(real); err != nil {
+		t.Fatalf("RevokeWorkspace via real path: %v", err)
+	}
+	for _, query := range []string{real, link} {
+		if trusted, err := IsWorkspaceTrusted(query); err != nil || trusted {
+			t.Errorf("after revoke IsWorkspaceTrusted(%s) = %v, %v; want false", query, trusted, err)
+		}
+	}
+}
+
+func TestTrustStoreMissingPathFallsBackToAbsolutePath(t *testing.T) {
+	isolateConfig(t)
+	parent := t.TempDir()
+	missing := filepath.Join(parent, "not-created-yet")
+
+	if err := TrustWorkspace(missing); err != nil {
+		t.Fatalf("TrustWorkspace on a missing path: %v", err)
+	}
+	if got := readTrustedFile(t); !reflect.DeepEqual(got, []string{missing}) {
+		t.Fatalf("trusted.json = %v, want [%s]", got, missing)
+	}
+	t.Chdir(parent)
+	for _, query := range []string{"not-created-yet", "./not-created-yet/", filepath.Join("..", filepath.Base(parent), "not-created-yet")} {
+		if trusted, err := IsWorkspaceTrusted(query); err != nil || !trusted {
+			t.Errorf("IsWorkspaceTrusted(%q) = %v, %v; want true", query, trusted, err)
+		}
+		if err := TrustWorkspace(query); err != nil {
+			t.Errorf("TrustWorkspace(%q): %v", query, err)
+		}
+	}
+	if got := readTrustedFile(t); !reflect.DeepEqual(got, []string{missing}) {
+		t.Fatalf("alternate spellings must not add entries: %v", got)
+	}
+
+	if err := os.Mkdir(missing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if trusted, err := IsWorkspaceTrusted(missing); err != nil || !trusted {
+		t.Fatalf("after creating the dir: trusted=%v err=%v, want true nil", trusted, err)
+	}
+}
+
+func TestTrustStoreIsSortedUniqueAndCanonical(t *testing.T) {
+	isolateConfig(t)
+	root := t.TempDir()
+	dirB := filepath.Join(root, "b")
+	dirA := filepath.Join(root, "a")
+	dirC := filepath.Join(root, "c")
+	for _, d := range []string{dirB, dirA, dirC} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkC := filepath.Join(root, "c-link")
+	if err := os.Symlink(dirC, linkC); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+
+	for _, ws := range []string{dirB, dirA, linkC, dirA + string(filepath.Separator), "b", "./a"} {
+		if err := TrustWorkspace(ws); err != nil {
+			t.Fatalf("TrustWorkspace(%q): %v", ws, err)
+		}
+	}
+	want := []string{dirA, dirB, dirC}
+	if got := readTrustedFile(t); !reflect.DeepEqual(got, want) {
+		t.Fatalf("trusted.json = %v, want sorted unique %v", got, want)
+	}
+	if list, err := TrustedWorkspaces(); err != nil || !reflect.DeepEqual(list, want) {
+		t.Fatalf("TrustedWorkspaces = %v, %v; want %v", list, err, want)
+	}
+
+	// A hand-edited file is normalized on read: blanks dropped, duplicates merged, sorted.
+	handEdited := `{"workspaces":["` + dirB + `","","` + linkC + `","  ","` + dirA + `","` + dirB + `"]}`
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "lyonex", "trusted.json")
+	if err := os.WriteFile(path, []byte(handEdited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := TrustedWorkspaces(); err != nil || !reflect.DeepEqual(list, want) {
+		t.Fatalf("hand-edited list = %v, %v; want %v", list, err, want)
+	}
+}
+
+func TestTrustStoreRejectsSymlinkLoops(t *testing.T) {
+	isolateConfig(t)
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a")
+	b := filepath.Join(dir, "b")
+	if err := os.Symlink(b, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(a, b); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := TrustWorkspace(a); err == nil {
+		t.Error("TrustWorkspace on a symlink loop must fail")
+	}
+	if trusted, err := IsWorkspaceTrusted(a); err == nil || trusted {
+		t.Errorf("IsWorkspaceTrusted on a symlink loop = %v, %v; want error and false", trusted, err)
+	}
+	if err := RevokeWorkspace(a); err == nil {
+		t.Error("RevokeWorkspace on a symlink loop must fail")
+	}
+	m, err := NewManager(a, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.IsTrusted() {
+		t.Error("IsTrusted must fail closed on a symlink loop")
+	}
+	if err := m.TrustCurrent(); err == nil {
+		t.Error("TrustCurrent on a symlink loop must fail")
+	}
+	if err := m.RevokeCurrent(); err == nil {
+		t.Error("RevokeCurrent on a symlink loop must fail")
+	}
+	if list, err := TrustedWorkspaces(); err != nil || len(list) != 0 {
+		t.Fatalf("failed trust calls must not write entries: %v, %v", list, err)
+	}
+}
+
+func TestTrustStoreRejectsBlankWorkspaces(t *testing.T) {
+	isolateConfig(t)
+	for _, ws := range []string{"", "   ", "\t\n"} {
+		if err := TrustWorkspace(ws); err == nil {
+			t.Errorf("TrustWorkspace(%q) must fail", ws)
+		}
+		if err := RevokeWorkspace(ws); err == nil {
+			t.Errorf("RevokeWorkspace(%q) must fail", ws)
+		}
+		if trusted, err := IsWorkspaceTrusted(ws); err == nil || trusted {
+			t.Errorf("IsWorkspaceTrusted(%q) = %v, %v; want error and false", ws, trusted, err)
+		}
+	}
+	m, err := NewManager("", CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.IsTrusted() {
+		t.Error("IsTrusted on an empty workspace must be false")
+	}
+	if err := m.TrustCurrent(); err == nil {
+		t.Error("TrustCurrent on an empty workspace must fail")
+	}
+	if err := m.RevokeCurrent(); err == nil {
+		t.Error("RevokeCurrent on an empty workspace must fail")
+	}
+	if list, err := TrustedWorkspaces(); err != nil || len(list) != 0 {
+		t.Fatalf("rejected calls must not write entries: %v, %v", list, err)
+	}
+}
+
+func TestTrustStoreCorruptFileFailsClosed(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "lyonex", "trusted.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, body := range []string{"", "{not json", `{"workspaces":"nope"}`, `{"workspaces":[1,2]}`} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := TrustedWorkspaces(); err == nil {
+			t.Errorf("TrustedWorkspaces with %q must fail", body)
+		}
+		if trusted, err := IsWorkspaceTrusted(ws); err == nil || trusted {
+			t.Errorf("IsWorkspaceTrusted with %q = %v, %v; want error and false", body, trusted, err)
+		}
+		if err := TrustWorkspace(ws); err == nil {
+			t.Errorf("TrustWorkspace with %q must fail", body)
+		}
+		if err := RevokeWorkspace(ws); err == nil {
+			t.Errorf("RevokeWorkspace with %q must fail", body)
+		}
+		m, err := NewManager(ws, CLIOverrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.IsTrusted() {
+			t.Errorf("IsTrusted with %q must fail closed", body)
+		}
+		if after, err := os.ReadFile(path); err != nil || string(after) != body {
+			t.Errorf("a corrupt store must not be silently replaced: %q, %v", after, err)
+		}
+	}
+
+	// A valid file with no workspaces, including an unknown key, means nothing is trusted.
+	for _, body := range []string{`{}`, `{"workspaces":null}`, `{"workspaces":[]}`, `{"trusted":[]}`} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if list, err := TrustedWorkspaces(); err != nil || len(list) != 0 {
+			t.Errorf("TrustedWorkspaces with %q = %v, %v; want empty", body, list, err)
+		}
+		if trusted, err := IsWorkspaceTrusted(ws); err != nil || trusted {
+			t.Errorf("IsWorkspaceTrusted with %q = %v, %v; want false nil", body, trusted, err)
+		}
+		m, err := NewManager(ws, CLIOverrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.IsTrusted() {
+			t.Errorf("IsTrusted with %q must be false", body)
+		}
+	}
+}
+
+func TestTrustStoreConfigDirErrorFailsClosed(t *testing.T) {
+	// Without XDG_CONFIG_HOME or HOME, config.ConfigDir fails, so nothing can reach a real path.
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "")
+	ws := t.TempDir()
+
+	if err := TrustWorkspace(ws); err == nil {
+		t.Error("TrustWorkspace must fail when the config dir is unavailable")
+	}
+	if err := RevokeWorkspace(ws); err == nil {
+		t.Error("RevokeWorkspace must fail when the config dir is unavailable")
+	}
+	if list, err := TrustedWorkspaces(); err == nil || list != nil {
+		t.Errorf("TrustedWorkspaces = %v, %v; want error", list, err)
+	}
+	if trusted, err := IsWorkspaceTrusted(ws); err == nil || trusted {
+		t.Errorf("IsWorkspaceTrusted = %v, %v; want error and false", trusted, err)
+	}
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.IsTrusted() {
+		t.Error("IsTrusted must fail closed when the config dir is unavailable")
+	}
+	if err := m.SetRule(ScopeProject, CapWrite, Allow); err == nil {
+		t.Error("SetRule(ScopeProject) must report the failed auto-trust")
+	}
+	if m.IsTrusted() {
+		t.Error("failed auto-trust must leave the workspace untrusted")
+	}
+}
+
+func TestTrustStoreConcurrentWritesAreSerialized(t *testing.T) {
+	isolateConfig(t)
+	const n = 16
+	dirs := make([]string, n)
+	for i := range dirs {
+		dirs[i] = t.TempDir()
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i, dir := range dirs {
+		wg.Add(1)
+		go func(i int, dir string) {
+			defer wg.Done()
+			errs[i] = TrustWorkspace(dir)
+		}(i, dir)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("TrustWorkspace(%s): %v", dirs[i], err)
+		}
+	}
+
+	list, err := TrustedWorkspaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != n || !sort.StringsAreSorted(list) {
+		t.Fatalf("trusted list has %d sorted=%v entries, want %d sorted", len(list), sort.StringsAreSorted(list), n)
+	}
+	for _, dir := range dirs {
+		if trusted, err := IsWorkspaceTrusted(dir); err != nil || !trusted {
+			t.Errorf("IsWorkspaceTrusted(%s) = %v, %v; want true", dir, trusted, err)
+		}
+	}
+	if got := readTrustedFile(t); !reflect.DeepEqual(got, list) {
+		t.Fatalf("trusted.json = %v, want %v", got, list)
+	}
+}
+
+func TestManagerWorkspaceTrustDoesNotLeakAcrossWorkspaces(t *testing.T) {
+	isolateConfig(t)
+	trusted := t.TempDir()
+	untrusted := t.TempDir()
+	writeProjectPolicy(t, trusted, `{"rules":{"write":"allow"}}`)
+	writeProjectPolicy(t, untrusted, `{"rules":{"write":"allow"}}`)
+	if err := TrustWorkspace(trusted); err != nil {
+		t.Fatal(err)
+	}
+
+	mTrusted, err := NewManager(trusted, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mUntrusted, err := NewManager(untrusted, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mTrusted.IsTrusted() || mTrusted.EffectiveRule(CapWrite) != Allow {
+		t.Fatalf("trusted ws: trusted=%v write=%s, want true allow", mTrusted.IsTrusted(), mTrusted.EffectiveRule(CapWrite))
+	}
+	if mUntrusted.IsTrusted() || mUntrusted.EffectiveRule(CapWrite) != Ask {
+		t.Fatalf("untrusted ws: trusted=%v write=%s, want false ask", mUntrusted.IsTrusted(), mUntrusted.EffectiveRule(CapWrite))
+	}
+	if strings.Contains(strings.Join(readTrustedFile(t), "\n"), untrusted) {
+		t.Fatal("untrusted workspace must not appear in trusted.json")
 	}
 }

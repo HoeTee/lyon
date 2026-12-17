@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -28,6 +29,40 @@ func isolateConfigEnv(t *testing.T) string {
 }
 
 func TestLoadMCPConfigs(t *testing.T) {
+	t.Run("HTTPOverrideKeepsOnlyEnvironmentName", func(t *testing.T) {
+		home, ws := isolateConfigEnv(t), t.TempDir()
+		t.Setenv("TEST_MCP_TOKEN", "runtime-only-value")
+		files := map[string]string{
+			filepath.Join(home, "lyonex", "mcp.json"): `{"mcpServers":{"local":{"command":"helper"},"shared":{"command":"old"}}}`,
+			filepath.Join(ws, ".lyonex", "mcp.json"):  `{"mcpServers":{"shared":{"url":"https://example.com/mcp","bearer_env":"TEST_MCP_TOKEN","headers":{"X-Project":"demo"}}}}`,
+		}
+		for path, data := range files {
+			if err := os.MkdirAll(filepath.Dir(path), DirMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(data), FileMode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := LoadMCPConfigs(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := MCPServerConfig{URL: "https://example.com/mcp", BearerEnv: "TEST_MCP_TOKEN", Headers: map[string]string{"X-Project": "demo"}}
+		if !reflect.DeepEqual(got["shared"], want) || got["local"].Command != "helper" {
+			t.Fatal("HTTP override did not replace the old server or preserve the local server")
+		}
+		data, err := json.Marshal(got)
+		if err != nil || strings.Contains(string(data), os.Getenv("TEST_MCP_TOKEN")) || !strings.Contains(string(data), `"bearer_env":"TEST_MCP_TOKEN"`) {
+			t.Fatalf("config serialization failed or exposed a runtime value: %v", err)
+		}
+		for path, original := range files {
+			if data, err := os.ReadFile(path); err != nil || string(data) != original {
+				t.Fatalf("config changed during load: %s (%v)", path, err)
+			}
+		}
+	})
+
 	t.Run("MissingFilesReturnsEmptyMap", func(t *testing.T) {
 		isolateConfigEnv(t)
 		ws := t.TempDir()

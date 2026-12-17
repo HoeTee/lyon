@@ -68,19 +68,24 @@ type Manager struct {
 	workspace string
 }
 
-// Load reads hooks.json from the config dir and then from <workspace>/.lyonex.
-// A missing file is skipped; any other read or parse error fails the load.
-// Disabled and blank rules are kept so Rules reports them; they are skipped
-// only when running.
-func Load(workspace string) (*Manager, error) {
+// LoadGlobal loads only global rules and runs them in workspace by default.
+func LoadGlobal(workspace string) (*Manager, error) {
 	m := &Manager{workspace: workspace}
 	if dir, err := config.ConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
 		pre, post, err := loadFile(filepath.Join(dir, "hooks.json"), ScopeGlobal)
 		if err != nil {
 			return nil, err
 		}
-		m.preTool = append(m.preTool, pre...)
-		m.postTool = append(m.postTool, post...)
+		m.preTool, m.postTool = pre, post
+	}
+	return m, nil
+}
+
+// Load reads global rules followed by rules from <workspace>/.lyonex/hooks.json.
+func Load(workspace string) (*Manager, error) {
+	m, err := LoadGlobal(workspace)
+	if err != nil {
+		return nil, err
 	}
 	if workspace != "" {
 		pre, post, err := loadFile(filepath.Join(workspace, ".lyonex", "hooks.json"), ScopeProject)
@@ -93,8 +98,8 @@ func Load(workspace string) (*Manager, error) {
 	return m, nil
 }
 
-// Reload re-reads both hook files and swaps them in only when the whole load
-// succeeds. The workspace is used as given, even when empty.
+// Reload preserves both rules and workspace on failure. Call SetWorkspace to
+// reuse the previous rules in a new directory or LoadGlobal to drop project rules.
 func (m *Manager) Reload(workspace string) error {
 	if m == nil {
 		return errors.New("hooks: reload of nil manager")
@@ -119,7 +124,17 @@ func (m *Manager) Rules() (pre, post []LoadedRule) {
 	return append([]LoadedRule(nil), m.preTool...), append([]LoadedRule(nil), m.postTool...)
 }
 
-// Workspace returns the workspace the rules were loaded for.
+// SetWorkspace changes the default working directory without reloading rules.
+func (m *Manager) SetWorkspace(workspace string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.workspace = workspace
+	m.mu.Unlock()
+}
+
+// Workspace returns the default working directory for hooks.
 func (m *Manager) Workspace() string {
 	if m == nil {
 		return ""
@@ -200,7 +215,7 @@ func (m *Manager) RunPostTool(ctx context.Context, toolName string, args json.Ra
 
 // snapshot returns the rules of one phase and the directory to run them in.
 // The rule slices are immutable, so they are safe to use after the unlock.
-// An empty workspace falls back to the one the rules were loaded for.
+// An empty workspace uses the manager's current default.
 func (m *Manager) snapshot(post bool, workspace string) ([]LoadedRule, string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -215,12 +216,9 @@ func (e *Engine) delegate(ctx context.Context, rawReq tools.DelegateRequest) (st
 	if e.Registry != nil {
 		childReg = e.Registry.CloneWithout("delegate", "task", "ask_question")
 	}
-	childModel := e.Model
-	childSys := ""
+	var modelOverride, childSys string
 	if customAgent != nil {
-		if strings.TrimSpace(customAgent.Model) != "" {
-			childModel = strings.TrimSpace(customAgent.Model)
-		}
+		modelOverride = strings.TrimSpace(customAgent.Model)
 		childSys = customAgent.SystemPrompt
 		if len(customAgent.Tools) > 0 {
 			childReg = filterRegistryTools(childReg, customAgent.Tools)
@@ -242,8 +240,8 @@ func (e *Engine) delegate(ctx context.Context, rawReq tools.DelegateRequest) (st
 			}
 		}
 		child := &Engine{
-			Client:          e.Client,
-			Model:           childModel,
+			Client:          e.CurrentClient(),
+			Model:           cmp.Or(modelOverride, e.CurrentModel()),
 			Workspace:       e.Workspace,
 			Lang:            e.Lang,
 			Skills:          e.Skills,
@@ -316,8 +314,8 @@ func (e *Engine) delegate(ctx context.Context, rawReq tools.DelegateRequest) (st
 	defer childTasks.KillAll()
 
 	child := &Engine{
-		Client:          e.Client,
-		Model:           childModel,
+		Client:          e.CurrentClient(),
+		Model:           cmp.Or(modelOverride, e.CurrentModel()),
 		Workspace:       wtDir,
 		Lang:            e.Lang,
 		Skills:          e.Skills,

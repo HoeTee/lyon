@@ -49,3 +49,60 @@ func TestTranslationsAndPromptHint(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustStringsAreDirectAndFormatCleanly(t *testing.T) {
+	plain := []string{"cmd_trust", "trust_action_allow", "trust_action_revoke"}
+	withWorkspace := []string{"trust_status_trusted", "trust_status_untrusted", "trust_allowed", "trust_revoked"}
+
+	if len(catalog) != len(languages) {
+		t.Fatalf("catalog has %d languages, want %d", len(catalog), len(languages))
+	}
+	for _, l := range AllLanguages() {
+		direct, ok := catalog[l.Code]
+		if !ok {
+			t.Errorf("%s has no direct catalog", l.Code)
+			continue
+		}
+		for _, key := range plain {
+			tmpl, ok := direct[key]
+			if !ok || strings.TrimSpace(tmpl) == "" {
+				t.Errorf("%s: %s missing from the direct catalog", l.Code, key)
+				continue
+			}
+			if strings.Contains(tmpl, "%") {
+				t.Errorf("%s: %s must not contain format verbs: %q", l.Code, key, tmpl)
+			}
+			if got := T(l.Code, key); got != tmpl {
+				t.Errorf("%s: T(%s) = %q, want the direct string %q", l.Code, key, got, tmpl)
+			}
+		}
+		for _, key := range withWorkspace {
+			tmpl, ok := direct[key]
+			if !ok || strings.TrimSpace(tmpl) == "" {
+				t.Errorf("%s: %s missing from the direct catalog", l.Code, key)
+				continue
+			}
+			if n := strings.Count(tmpl, "%"); n != 1 || !strings.Contains(tmpl, "%s") {
+				t.Errorf("%s: %s must contain exactly one %%s verb: %q", l.Code, key, tmpl)
+				continue
+			}
+			got := T(l.Code, key, "/ws/demo")
+			if !strings.Contains(got, "/ws/demo") || strings.Contains(got, "%!") {
+				t.Errorf("%s: %s did not format cleanly: %q", l.Code, key, got)
+			}
+		}
+		for _, pair := range [][2]string{
+			{"trust_status_trusted", "trust_status_untrusted"},
+			{"trust_allowed", "trust_revoked"},
+			{"trust_action_allow", "trust_action_revoke"},
+		} {
+			if direct[pair[0]] == direct[pair[1]] {
+				t.Errorf("%s: %s and %s are identical", l.Code, pair[0], pair[1])
+			}
+		}
+	}
+
+	if got := T("en", "trust_status_untrusted", "/ws"); !strings.Contains(got, "tighten") || !strings.Contains(got, "/trust") {
+		t.Errorf("English trust_status_untrusted must explain tighten-only and point at /trust: %q", got)
+	}
+}

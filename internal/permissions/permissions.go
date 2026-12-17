@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/king-ly01/lyonex/internal/config"
 	"github.com/king-ly01/lyonex/internal/sandbox"
@@ -144,22 +145,70 @@ func NewManager(workspace string, cli CLIOverrides) (*Manager, error) {
 	return m, nil
 }
 
-// EffectiveMode returns the resolved mode using precedence:
-// Session > CLI > Project > Global > Default (auto).
-func (m *Manager) EffectiveMode() Mode {
-	if m.session.Mode != "" {
-		return m.session.Mode
+func validDecision(d Decision) bool {
+	return d == Allow || d == Ask || d == Deny
+}
+
+func validMode(mode Mode) bool {
+	return mode == ModeAuto || mode == ModePlan
+}
+
+// decisionStrictness returns a relative ordering where higher values are more restrictive.
+func decisionStrictness(d Decision) int {
+	switch d {
+	case Deny:
+		return 2
+	case Ask:
+		return 1
+	default:
+		return 0
 	}
-	if m.cli.Mode != "" {
-		return m.cli.Mode
+}
+
+// stricterDecision returns whichever valid decision is more restrictive: Deny > Ask > Allow.
+func stricterDecision(a, b Decision) Decision {
+	if decisionStrictness(a) > decisionStrictness(b) {
+		return a
 	}
-	if m.project.Mode != "" {
-		return m.project.Mode
-	}
-	if m.global.Mode != "" {
-		return m.global.Mode
+	return b
+}
+
+// stricterMode returns whichever valid mode is more restrictive: plan > auto.
+func stricterMode(a, b Mode) Mode {
+	if a == ModePlan || b == ModePlan {
+		return ModePlan
 	}
 	return ModeAuto
+}
+
+// isUntrustedWorkspace reports whether project policy must be clamped to the baseline:
+// a non-empty workspace that is not in the trusted list. Trust lookup failures fail closed.
+func (m *Manager) isUntrustedWorkspace() bool {
+	return m.workspace != "" && !m.IsTrusted()
+}
+
+// EffectiveMode returns the resolved mode using precedence:
+// valid Session > CLI > Project vs valid Global/Default (auto). Invalid values are ignored.
+// A trusted project overrides the global mode; an untrusted non-empty workspace may only
+// tighten it (plan > auto).
+func (m *Manager) EffectiveMode() Mode {
+	if validMode(m.session.Mode) {
+		return m.session.Mode
+	}
+	if validMode(m.cli.Mode) {
+		return m.cli.Mode
+	}
+	baseline := ModeAuto
+	if validMode(m.global.Mode) {
+		baseline = m.global.Mode
+	}
+	if !validMode(m.project.Mode) {
+		return baseline
+	}
+	if m.isUntrustedWorkspace() {
+		return stricterMode(m.project.Mode, baseline)
+	}
+	return m.project.Mode
 }
 
 // SetSessionMode sets the mode for the current session.
@@ -168,30 +217,35 @@ func (m *Manager) SetSessionMode(mode Mode) {
 }
 
 // EffectiveRule returns the resolved decision for a capability (ignoring plan-mode override).
-// Precedence: Session > CLI > Global Deny > Project > Global > Default.
-// Project policy can tighten or override default Ask, but cannot relax an explicit global Deny.
+// Precedence: valid Session > CLI > global Deny > Project vs valid Global/Default baseline.
+// Invalid values are ignored. A trusted project overrides the baseline; an untrusted
+// non-empty workspace may only tighten it (Deny > Ask > Allow). An explicit global Deny
+// is never overridden.
 func (m *Manager) EffectiveRule(cap Capability) Decision {
-	if d, ok := m.session.Rules[cap]; ok && d != "" {
+	if d, ok := m.session.Rules[cap]; ok && validDecision(d) {
 		return d
 	}
-	if d, ok := m.cli.Rules[cap]; ok && d != "" {
+	if d, ok := m.cli.Rules[cap]; ok && validDecision(d) {
 		return d
 	}
-	globalRule, hasGlobal := m.global.Rules[cap]
-	if hasGlobal && globalRule == Deny {
+	baseline := Ask
+	if d, ok := DefaultPolicy().Rules[cap]; ok {
+		baseline = d
+	}
+	if d, ok := m.global.Rules[cap]; ok && validDecision(d) {
+		baseline = d
+	}
+	project, ok := m.project.Rules[cap]
+	if !ok || !validDecision(project) {
+		return baseline
+	}
+	if baseline == Deny {
 		return Deny
 	}
-	if d, ok := m.project.Rules[cap]; ok && d != "" {
-		return d
+	if m.isUntrustedWorkspace() {
+		return stricterDecision(project, baseline)
 	}
-	if hasGlobal && globalRule != "" {
-		return globalRule
-	}
-	def := DefaultPolicy()
-	if d, ok := def.Rules[cap]; ok {
-		return d
-	}
-	return Ask
+	return project
 }
 
 // ReloadWorkspace switches the active workspace and reloads project-level permissions
@@ -230,14 +284,17 @@ func (m *Manager) SetRule(scope Scope, cap Capability, dec Decision) error {
 		m.session.Rules[cap] = dec
 		return nil
 	case ScopeProject:
-		if m.project.Rules == nil {
-			m.project.Rules = make(map[Capability]Decision)
-		}
-		m.project.Rules[cap] = dec
-		if m.workspace == "" {
+		if strings.TrimSpace(m.workspace) == "" {
 			return errors.New("no workspace configured for project permissions")
 		}
-		return savePolicyFile(filepath.Join(m.workspace, ".lyonex", "permissions.json"), m.project)
+		next := m.project
+		nextRules := make(map[Capability]Decision, len(m.project.Rules)+1)
+		for k, v := range m.project.Rules {
+			nextRules[k] = v
+		}
+		nextRules[cap] = dec
+		next.Rules = nextRules
+		return m.saveProjectPolicy(next)
 	case ScopeGlobal:
 		if m.global.Rules == nil {
 			m.global.Rules = make(map[Capability]Decision)
@@ -251,6 +308,19 @@ func (m *Manager) SetRule(scope Scope, cap Capability, dec Decision) error {
 	default:
 		return errors.New("unknown permission scope")
 	}
+}
+
+// saveProjectPolicy persists next as the project policy and, because editing it is an
+// explicit act of trust in this workspace, records the workspace as trusted.
+func (m *Manager) saveProjectPolicy(next PolicyFile) error {
+	if strings.TrimSpace(m.workspace) == "" {
+		return errors.New("no workspace configured for project permissions")
+	}
+	if err := savePolicyFile(filepath.Join(m.workspace, ".lyonex", "permissions.json"), next); err != nil {
+		return err
+	}
+	m.project = next
+	return TrustWorkspace(m.workspace)
 }
 
 // EffectiveSummary returns a map of all capabilities to their effective decisions.
@@ -305,11 +375,12 @@ func (m *Manager) SetSandbox(scope Scope, mode sandbox.Mode) error {
 		m.session.Sandbox = parsed
 		return nil
 	case ScopeProject:
-		m.project.Sandbox = parsed
-		if m.workspace == "" {
+		if strings.TrimSpace(m.workspace) == "" {
 			return errors.New("no workspace configured for project permissions")
 		}
-		return savePolicyFile(filepath.Join(m.workspace, ".lyonex", "permissions.json"), m.project)
+		next := m.project
+		next.Sandbox = parsed
+		return m.saveProjectPolicy(next)
 	case ScopeGlobal:
 		m.global.Sandbox = parsed
 		cfgDir, err := config.ConfigDir()

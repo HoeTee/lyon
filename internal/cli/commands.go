@@ -27,6 +27,7 @@ func (a *app) slashCommands() []ui.SlashCommand {
 		{Name: "/connect", Description: i18n.T(a.lang, "cmd_connect")},
 		{Name: "/models", Aliases: []string{"/model"}, Description: i18n.T(a.lang, "cmd_models")},
 		{Name: "/permissions", Aliases: []string{"/perm"}, Description: i18n.T(a.lang, "cmd_permissions")},
+		{Name: "/trust", Description: i18n.T(a.lang, "cmd_trust")},
 		{Name: "/language", Aliases: []string{"/lang"}, Description: i18n.T(a.lang, "cmd_language")},
 		{Name: "/mode", Description: i18n.T(a.lang, "cmd_mode")},
 		{Name: "/new", Description: i18n.T(a.lang, "cmd_new")},
@@ -99,6 +100,8 @@ func (a *app) handleSlashCommand(line string) bool {
 		a.cmdModels(arg)
 	case "/permissions":
 		a.cmdPermissions()
+	case "/trust":
+		a.cmdTrust(arg)
 	case "/language":
 		a.cmdLanguage(arg)
 	case "/mode":
@@ -204,11 +207,8 @@ func (a *app) setLanguage(code string) {
 	code = i18n.NormalizeLang(code)
 	a.lang = code
 	a.engine.Lang = code
-	if a.client != nil {
-		a.client.Lang = code
-	}
-	if a.engine.Client != nil {
-		a.engine.Client.Lang = code
+	if c := a.engine.CurrentClient(); c != nil {
+		c.Lang = code
 	}
 	if err := config.SaveLanguage(code); err != nil {
 		fmt.Fprintf(a.stderr, "warning: save language: %v\n", err)
@@ -330,6 +330,55 @@ func (a *app) cmdPermissions() {
 		return
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "perm_saved", string(scope), string(cap), string(decision)))
+}
+
+func (a *app) cmdTrust(arg string) {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "allow", "yes", "trust", "on":
+		a.applyTrust(true)
+		return
+	case "revoke", "deny", "untrust", "off", "remove":
+		a.applyTrust(false)
+		return
+	case "":
+	default:
+		fmt.Fprint(a.stdout, "Usage: /trust [allow|revoke]\n")
+		return
+	}
+	trusted := a.perms.IsTrusted()
+	if trusted {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "trust_status_trusted", a.workspace))
+	} else {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "trust_status_untrusted", a.workspace))
+	}
+	if a.term == nil || !a.term.TTY() {
+		return
+	}
+	_, item, canceled, err := a.term.SelectOne(i18n.T(a.lang, "cmd_trust"), []ui.SelectItem{
+		{Label: i18n.T(a.lang, "trust_action_allow"), Value: "allow", Selected: trusted},
+		{Label: i18n.T(a.lang, "trust_action_revoke"), Value: "revoke", Selected: !trusted},
+		{Label: "Done", Value: "__done__"},
+	}, false)
+	if err != nil {
+		fmt.Fprintln(a.stdout, err.Error())
+		return
+	}
+	if canceled || item.Value == "__done__" {
+		return
+	}
+	a.applyTrust(item.Value == "allow")
+}
+
+func (a *app) applyTrust(allow bool) {
+	apply, key := a.perms.RevokeCurrent, "trust_revoked"
+	if allow {
+		apply, key = a.perms.TrustCurrent, "trust_allowed"
+	}
+	if err := apply(); err != nil {
+		fmt.Fprintln(a.stdout, strings.TrimSpace(err.Error()))
+		return
+	}
+	fmt.Fprintln(a.stdout, i18n.T(a.lang, key, a.workspace))
 }
 
 func (a *app) cmdConnect() {
@@ -468,8 +517,8 @@ func (a *app) cmdConnect() {
 	}
 	a.profile = p
 	a.client = model.NewClient(p.BaseURL, resolvedKey, p.API, a.lang)
-	a.engine.Client = a.client
-	a.engine.Model = p.Model
+	a.engine.SetClient(a.client)
+	a.engine.SetModel(p.Model)
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "connect_saved", p.Name, p.BaseURL, p.Model))
 }
 
@@ -478,18 +527,35 @@ func (a *app) cmdModels(arg string) {
 		a.applyModel(arg)
 		return
 	}
-	if a.client == nil {
+	client := a.engine.CurrentClient()
+	if client == nil {
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
 		return
 	}
-	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_fetching"))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	models, err := a.client.ListModels(ctx)
+	a.signals.setCancel(cancel)
+	if a.signals.isTerminated() {
+		a.signals.clearCancel()
+		cancel()
+		return
+	}
+	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_fetching"))
+	models, err := client.ListModels(ctx)
+	cancelled := ctx.Err() == context.Canceled || errors.Is(err, context.Canceled)
+	a.signals.clearCancel()
 	cancel()
+
+	if a.signals.isTerminated() {
+		return
+	}
+	if cancelled {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
+		return
+	}
 
 	if err == nil && len(models) > 0 {
 		items := make([]ui.SelectItem, 0, len(models)+1)
-		current := a.engine.Model
+		current := a.engine.CurrentModel()
 		if current == "" {
 			current = a.profile.Model
 		}
@@ -548,7 +614,7 @@ func (a *app) cmdModels(arg string) {
 }
 
 func (a *app) promptCustomModel() {
-	value, lineCanceled, lineErr := a.term.ReadLine(i18n.T(a.lang, "models_manual_prompt")+": ", a.engine.Model, false)
+	value, lineCanceled, lineErr := a.term.ReadLine(i18n.T(a.lang, "models_manual_prompt")+": ", a.engine.CurrentModel(), false)
 	if lineErr != nil {
 		fmt.Fprintln(a.stdout, lineErr.Error())
 		return
@@ -577,7 +643,7 @@ func (a *app) fallbackModelItems() []ui.SelectItem {
 		seen[id] = struct{}{}
 		items = append(items, ui.SelectItem{Label: id, Description: desc, Value: id, Selected: selected})
 	}
-	current := a.engine.Model
+	current := a.engine.CurrentModel()
 	if current == "" {
 		current = a.profile.Model
 	}
@@ -601,7 +667,9 @@ func (a *app) applyModel(newModel string) {
 	if newModel == "" {
 		return
 	}
-	a.engine.Model = newModel
+	// Live switch: the engine picks the new model up before its next request.
+	// Messages, tasks and the session id stay as they are.
+	a.engine.SetModel(newModel)
 	a.profile.Model = newModel
 	if pf, err := config.LoadProfiles(); err == nil {
 		updated := false
@@ -641,11 +709,16 @@ func (a *app) applyModel(newModel string) {
 			}
 		}
 	}
+	if a.store != nil && strings.TrimSpace(a.engine.SessionID) != "" {
+		if err := a.store.UpdateModel(a.engine.SessionID, newModel); err != nil && !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(a.stderr, "warning: update session model: %v\n", err)
+		}
+	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_switched", newModel))
 }
 
 func (a *app) cmdNew() {
-	meta, err := a.store.Create(a.workspace, a.engine.Model, "")
+	meta, err := a.store.Create(a.workspace, a.engine.CurrentModel(), "")
 	if err != nil {
 		fmt.Fprintf(a.stdout, "Failed to create session: %v\n", err)
 		return
@@ -726,17 +799,20 @@ func (a *app) cmdResume(arg string) {
 		meta = m
 	}
 
-	msgs, err := a.store.LoadMessages(meta.ID)
+	msgs, recovered, err := a.store.RecoverWAL(meta.ID)
 	if err != nil {
 		fmt.Fprintf(a.stdout, "Failed to load session %q: %v\n", meta.ID, err)
 		return
+	}
+	if len(recovered) > 0 {
+		fmt.Fprintf(a.stdout, "Recovered %d interrupted tool WAL record(s) for session %s.\n", len(recovered), meta.ID)
 	}
 	a.engine.SessionID = meta.ID
 	a.engine.Messages = msgs
 	a.engine.TotalUsage = model.Usage{}
 	a.undoStack, a.redoStack = nil, nil
-	if strings.TrimSpace(a.engine.Model) == "" && strings.TrimSpace(meta.Model) != "" {
-		a.engine.Model = meta.Model
+	if strings.TrimSpace(a.engine.CurrentModel()) == "" && strings.TrimSpace(meta.Model) != "" {
+		a.engine.SetModel(meta.Model)
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_resumed", meta.ID, len(msgs)))
 }
@@ -981,7 +1057,7 @@ func (a *app) cmdStatus() {
 		provider = "(none)"
 	}
 	fmt.Fprintf(a.stdout, "  Provider: %s\n", provider)
-	fmt.Fprintf(a.stdout, "  Model: %s\n", a.engine.Model)
+	fmt.Fprintf(a.stdout, "  Model: %s\n", a.engine.CurrentModel())
 	apiMode := strings.TrimSpace(a.profile.API)
 	if apiMode == "" {
 		apiMode = "chat"
@@ -991,6 +1067,11 @@ func (a *app) cmdStatus() {
 		fmt.Fprintf(a.stdout, "  Base URL: %s\n", a.profile.BaseURL)
 	}
 	fmt.Fprintf(a.stdout, "  Workspace: %s\n", a.workspace)
+	if a.perms.IsTrusted() {
+		fmt.Fprintln(a.stdout, "  Trust: trusted")
+	} else {
+		fmt.Fprintln(a.stdout, "  Trust: untrusted")
+	}
 	fmt.Fprintf(a.stdout, "  Mode: %s\n", a.perms.EffectiveMode())
 	pre, post := a.hooks.Rules()
 	fmt.Fprintf(a.stdout, "  Sandbox: %s\n  Hooks: %d pre_tool, %d post_tool\n  Agents: %d\n", a.perms.EffectiveSandbox(), len(pre), len(post), len(a.agents))
@@ -1015,6 +1096,9 @@ func (a *app) cmdStatus() {
 				state = "disabled"
 			} else if status.Connected {
 				state = fmt.Sprintf("connected (%d tools)", status.ToolCount)
+				if status.Transport != "" {
+					state += " [" + status.Transport + "]"
+				}
 			} else if status.Error != "" {
 				state = "error: " + status.Error
 			}

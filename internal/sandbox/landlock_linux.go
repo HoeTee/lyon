@@ -42,7 +42,7 @@ func DetectABI() (int, error) {
 
 // Supported reports whether the running kernel supports Landlock sandboxing.
 func Supported() bool {
-	_, err := DetectABI()
+	_, err := detectABI()
 	return err == nil
 }
 
@@ -81,9 +81,9 @@ func ApplyLandlock(mode Mode, workspace string) error {
 	if mode == ModeWorkspaceWrite && workspace == "" {
 		return errors.New("sandbox: workspace cannot be empty")
 	}
-	abi, err := DetectABI()
+	abi, err := detectABI()
 	if err != nil {
-		return err
+		return unavailableError(err)
 	}
 	fsAll := uint64(fsRefer - 1)
 	if abi >= 2 {

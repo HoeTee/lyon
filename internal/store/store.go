@@ -60,11 +60,43 @@ func (s *Store) indexPath() string {
 	return filepath.Join(s.dir, "index.json")
 }
 
+// validateID rejects session ids that are empty or could escape the store
+// directory (separators, backslashes and "..").
+func validateID(id string) error {
+	if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return errors.New("invalid session id")
+	}
+	return nil
+}
+
 func (s *Store) sessionPath(id string) (string, error) {
-	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "..") {
-		return "", errors.New("invalid session id")
+	if err := validateID(id); err != nil {
+		return "", err
 	}
 	return filepath.Join(s.dir, id+".jsonl"), nil
+}
+
+// writeFileAtomic durably replaces path with data: config.WriteFileSecure
+// writes a 0600 temp file in the same directory, fsyncs and closes it, then
+// renames it over path; the directory is then fsynced (best effort) so the
+// rename survives a crash.
+func writeFileAtomic(path string, data []byte) error {
+	if err := config.WriteFileSecure(path, data); err != nil {
+		return err
+	}
+	fsyncDir(filepath.Dir(path))
+	return nil
+}
+
+// fsyncDir flushes directory entries of dir. Failures are ignored: callers
+// only use it to make an already-atomic rename or removal durable.
+func fsyncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 func (s *Store) loadIndexLocked() ([]SessionMeta, error) {
@@ -91,7 +123,7 @@ func (s *Store) saveIndexLocked(list []SessionMeta) error {
 		return err
 	}
 	data = append(data, '\n')
-	return config.WriteFileSecure(s.indexPath(), data)
+	return writeFileAtomic(s.indexPath(), data)
 }
 
 // Create creates a new session and adds it to index.json.
@@ -116,7 +148,7 @@ func (s *Store) Create(workDir, modelName, title string) (*SessionMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := config.WriteFileSecure(p, nil); err != nil {
+	if err := writeFileAtomic(p, nil); err != nil {
 		return nil, err
 	}
 
@@ -131,11 +163,10 @@ func (s *Store) Create(workDir, modelName, title string) (*SessionMeta, error) {
 	return &meta, nil
 }
 
-// AppendMessage appends a message line to the session JSONL and updates index metadata.
+// AppendMessage appends a message line to the session JSONL, fsyncs it and updates index metadata.
 func (s *Store) AppendMessage(id string, msg model.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	p, err := s.sessionPath(id)
 	if err != nil {
 		return err
@@ -150,13 +181,16 @@ func (s *Store) AppendMessage(id string, msg model.Message) error {
 	if err != nil {
 		return err
 	}
-	_, werr := f.Write(line)
-	cerr := f.Close()
-	if werr != nil {
-		return werr
+	if _, err := f.Write(line); err != nil {
+		_ = f.Close()
+		return err
 	}
-	if cerr != nil {
-		return cerr
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
 	}
 
 	list, err := s.loadIndexLocked()
@@ -168,7 +202,7 @@ func (s *Store) AppendMessage(id string, msg model.Message) error {
 			list[i].UpdatedAt = time.Now().UTC()
 			list[i].MessageCount++
 			if (list[i].Title == "" || list[i].Title == "New Session") && msg.Role == "user" && msg.Content != "" {
-				list[i].Title = truncateTitle(msg.Content, 48)
+				list[i].Title = truncateRunes(msg.Content, 48)
 			}
 			break
 		}
@@ -176,11 +210,14 @@ func (s *Store) AppendMessage(id string, msg model.Message) error {
 	return s.saveIndexLocked(list)
 }
 
-// ReplaceMessages atomically rewrites the session JSONL (used by /compact).
+// ReplaceMessages atomically rewrites the session JSONL (used by /compact) and updates index metadata.
 func (s *Store) ReplaceMessages(id string, msgs []model.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.replaceMessagesLocked(id, msgs)
+}
 
+func (s *Store) replaceMessagesLocked(id string, msgs []model.Message) error {
 	p, err := s.sessionPath(id)
 	if err != nil {
 		return err
@@ -194,7 +231,7 @@ func (s *Store) ReplaceMessages(id string, msgs []model.Message) error {
 		buf.Write(b)
 		buf.WriteByte('\n')
 	}
-	if err := config.WriteFileSecure(p, []byte(buf.String())); err != nil {
+	if err := writeFileAtomic(p, []byte(buf.String())); err != nil {
 		return err
 	}
 
@@ -202,21 +239,49 @@ func (s *Store) ReplaceMessages(id string, msgs []model.Message) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	for i := range list {
 		if list[i].ID == id {
-			list[i].UpdatedAt = time.Now().UTC()
+			list[i].UpdatedAt = now
 			list[i].MessageCount = len(msgs)
-			break
+			return s.saveIndexLocked(list)
 		}
 	}
+	list = append(list, SessionMeta{ID: id, Title: "New Session", CreatedAt: now, UpdatedAt: now, MessageCount: len(msgs)})
 	return s.saveIndexLocked(list)
+}
+
+// UpdateModel records the model a session now runs on and refreshes UpdatedAt
+// so a live switch shows in /sessions and survives a later resume. The
+// transcript is untouched. A missing session returns os.ErrNotExist.
+func (s *Store) UpdateModel(id, modelName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := validateID(id); err != nil {
+		return err
+	}
+	list, err := s.loadIndexLocked()
+	if err != nil {
+		return err
+	}
+	for i := range list {
+		if list[i].ID == id {
+			list[i].Model = modelName
+			list[i].UpdatedAt = time.Now().UTC()
+			return s.saveIndexLocked(list)
+		}
+	}
+	return os.ErrNotExist
 }
 
 // LoadMessages reads all messages from a session JSONL file.
 func (s *Store) LoadMessages(id string) ([]model.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.loadMessagesLocked(id)
+}
 
+func (s *Store) loadMessagesLocked(id string) ([]model.Message, error) {
 	p, err := s.sessionPath(id)
 	if err != nil {
 		return nil, err
@@ -277,7 +342,8 @@ func (s *Store) Get(idOrPrefix string) (*SessionMeta, error) {
 	return nil, os.ErrNotExist
 }
 
-func truncateTitle(s string, maxRunes int) string {
+// truncateRunes collapses newlines and caps s at maxRunes runes, ending with an ellipsis when cut.
+func truncateRunes(s string, maxRunes int) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
 	runes := []rune(s)
 	if len(runes) <= maxRunes {

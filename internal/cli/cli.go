@@ -32,7 +32,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/ui"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 type cliOptions struct {
 	Sandbox      string
@@ -199,9 +199,15 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 	hooksMgr, herr := hooks.Load(workspace)
 	if herr != nil {
 		fmt.Fprintf(stderr, "warning: load hooks: %v\n", herr)
+		var gerr error
+		hooksMgr, gerr = hooks.LoadGlobal(workspace)
+		if gerr != nil && gerr.Error() != herr.Error() {
+			fmt.Fprintf(stderr, "warning: load hooks: %v\n", gerr)
+		}
 	}
 	if hooksMgr == nil {
 		hooksMgr = &hooks.Manager{}
+		hooksMgr.SetWorkspace(workspace)
 	}
 	loadedAgents, aerr := agents.Discover(workspace)
 	if aerr != nil {
@@ -210,10 +216,13 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 	tasks := tools.NewTaskManager()
 	defer tasks.KillAll()
 
-	meta, initialMessages, err := loadInitialSession(st, workspace, profile.Model, opts.Resume, opts.Continue)
+	meta, initialMessages, recovered, err := loadInitialSession(st, workspace, profile.Model, opts.Resume, opts.Continue)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
+	}
+	if len(recovered) > 0 {
+		fmt.Fprintf(stderr, "Recovered %d interrupted tool WAL record(s) into session %s.\n", len(recovered), meta.ID)
 	}
 
 	modelName := profile.Model
@@ -359,7 +368,7 @@ Options:
   -C, --workdir <dir>   Set the workspace directory
 
 Interactive commands:
-  /help /connect /models /permissions /language /mode /new /sessions
+  /help /connect /models /permissions /trust /language /mode /new /sessions
   /resume /compact /diff /cd /tasks /skills /clear /status /exit
   /hooks /agents /mcps (/mcp) /swarm /plugins /memory /remember /forget
   /undo /redo /fork /pin /unpin /export /worktrees /update
@@ -389,41 +398,41 @@ func resolveWorkspace(workdir string) (string, error) {
 	return abs, nil
 }
 
-func loadInitialSession(st *store.Store, workspace, modelName, resumeID string, continueLast bool) (*store.SessionMeta, []model.Message, error) {
+func loadInitialSession(st *store.Store, workspace, modelName, resumeID string, continueLast bool) (*store.SessionMeta, []model.Message, []store.WALEntry, error) {
 	if strings.TrimSpace(resumeID) != "" {
 		meta, err := st.Get(resumeID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resume session %q: %w", resumeID, err)
+			return nil, nil, nil, fmt.Errorf("resume session %q: %w", resumeID, err)
 		}
-		msgs, err := st.LoadMessages(meta.ID)
+		msgs, recovered, err := st.RecoverWAL(meta.ID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
+			return nil, nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
 		}
-		return meta, msgs, nil
+		return meta, msgs, recovered, nil
 	}
 	if continueLast {
 		list, err := st.List()
 		if err != nil {
-			return nil, nil, fmt.Errorf("list sessions: %w", err)
+			return nil, nil, nil, fmt.Errorf("list sessions: %w", err)
 		}
 		if len(list) > 0 {
 			meta := list[0]
-			msgs, err := st.LoadMessages(meta.ID)
+			msgs, recovered, err := st.RecoverWAL(meta.ID)
 			if err != nil {
-				return nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
+				return nil, nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
 			}
-			return &meta, msgs, nil
+			return &meta, msgs, recovered, nil
 		}
 	}
 	meta, err := st.Create(workspace, modelName, "")
 	if err != nil {
-		return nil, nil, fmt.Errorf("create session: %w", err)
+		return nil, nil, nil, fmt.Errorf("create session: %w", err)
 	}
-	return meta, nil, nil
+	return meta, nil, nil, nil
 }
 
 func (a *app) runHeadless(prompt string) int {
-	if a.client == nil {
+	if a.engine.CurrentClient() == nil {
 		fmt.Fprintln(a.stderr, i18n.T(a.lang, "no_model_hint"))
 		return 1
 	}
@@ -555,7 +564,7 @@ func (a *app) runInteractive() int {
 }
 
 func (a *app) runAgentTurn(userPrompt string) {
-	if a.engine.Client == nil {
+	if a.engine.CurrentClient() == nil {
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
 		return
 	}
@@ -692,7 +701,7 @@ func (a *app) bannerInfo() ui.BannerInfo {
 	}
 	modelName := ""
 	if a.engine != nil {
-		modelName = a.engine.Model
+		modelName = a.engine.CurrentModel()
 	}
 	return ui.BannerInfo{
 		Version:    Version,
@@ -705,6 +714,6 @@ func (a *app) bannerInfo() ui.BannerInfo {
 		Lang:       a.lang,
 		MCPCount:   mcpCount,
 		SkillCount: len(a.skills),
-		Configured: a.client != nil,
+		Configured: a.engine != nil && a.engine.CurrentClient() != nil,
 	}
 }

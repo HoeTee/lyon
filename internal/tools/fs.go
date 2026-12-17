@@ -2,12 +2,15 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,12 +27,47 @@ const (
 
 // --- read_file ---
 
+const maxImageBytes = 4 * 1024 * 1024
+
+// imageKind describes one image format keyed by file extension. match is the
+// authoritative magic-header check; unknownSniff is the one other content type
+// http.DetectContentType may report for the format. Its WebP signature needs
+// 14 bytes ("WEBPVP"), so a shorter RIFF/WEBP header reports application/octet-stream.
+type imageKind struct {
+	mime         string
+	match        func([]byte) bool
+	unknownSniff string
+}
+
+var imageKinds = map[string]imageKind{
+	".png":  {mime: "image/png", match: hasSig("\x89PNG\r\n\x1a\n")},
+	".jpg":  {mime: "image/jpeg", match: hasSig("\xff\xd8\xff")},
+	".jpeg": {mime: "image/jpeg", match: hasSig("\xff\xd8\xff")},
+	".webp": {mime: "image/webp", match: isWebP, unknownSniff: "application/octet-stream"},
+	".gif":  {mime: "image/gif", match: isGIF},
+}
+
+func hasSig(sig string) func([]byte) bool {
+	prefix := []byte(sig)
+	return func(data []byte) bool { return bytes.HasPrefix(data, prefix) }
+}
+
+func isGIF(data []byte) bool {
+	return bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))
+}
+
+func isWebP(data []byte) bool {
+	return len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && string(data[8:12]) == "WEBP"
+}
+
 type ReadFileTool struct{}
+
+var _ RichTool = (*ReadFileTool)(nil)
 
 func (t *ReadFileTool) Name() string                       { return "read_file" }
 func (t *ReadFileTool) Capability() permissions.Capability { return permissions.CapRead }
 func (t *ReadFileTool) Description() string {
-	return "Read a text file inside the workspace, optionally specifying 1-indexed start_line and end_line."
+	return "Read a workspace file. Text files come back with 1-indexed line numbers, optionally limited to start_line and end_line. Local images (.png, .jpg, .jpeg, .webp, .gif, up to 4 MiB) are returned directly as multimodal visual input."
 }
 func (t *ReadFileTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -43,31 +81,38 @@ func (t *ReadFileTool) Parameters() json.RawMessage {
 	}`)
 }
 
-func (t *ReadFileTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) (string, error) {
+func (t *ReadFileTool) ExecuteRich(ctx context.Context, raw json.RawMessage, env *Env) (RichOutput, error) {
+	if env == nil {
+		return RichOutput{}, errors.New("workspace environment is required")
+	}
 	var args struct {
 		Path      string `json:"path"`
 		StartLine int    `json:"start_line"`
 		EndLine   int    `json:"end_line"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
-		return "", err
+		return RichOutput{}, err
 	}
 	p, err := ResolveSafePath(env.Workspace, args.Path)
 	if err != nil {
-		return "", err
+		return RichOutput{}, err
 	}
 	f, err := OpenReadNoFollow(p)
 	if err != nil {
-		return "", err
+		return RichOutput{}, err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return "", err
+		return RichOutput{}, err
 	}
 	if info.IsDir() {
-		return "", fmt.Errorf("%q is a directory", args.Path)
+		return RichOutput{}, fmt.Errorf("%q is a directory", args.Path)
+	}
+
+	if kind, ok := imageKinds[strings.ToLower(filepath.Ext(p))]; ok {
+		return readImage(f, args.Path, info, kind)
 	}
 
 	start := args.StartLine
@@ -99,15 +144,46 @@ func (t *ReadFileTool) Execute(ctx context.Context, raw json.RawMessage, env *En
 		shown++
 	}
 	if err := scanner.Err(); err != nil {
-		return "", err
+		return RichOutput{}, err
 	}
 	if truncated {
 		fmt.Fprintf(&out, "... (truncated at line %d; pass start_line/end_line to read more)\n", lineNum)
 	}
 	if shown == 0 {
-		return "(empty or out of range)", nil
+		return RichOutput{Text: "(empty or out of range)"}, nil
 	}
-	return out.String(), nil
+	return RichOutput{Text: out.String()}, nil
+}
+
+func (t *ReadFileTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) (string, error) {
+	out, err := t.ExecuteRich(ctx, raw, env)
+	return out.Text, err
+}
+
+func readImage(f *os.File, path string, info fs.FileInfo, kind imageKind) (RichOutput, error) {
+	if size := info.Size(); size > maxImageBytes {
+		return RichOutput{}, fmt.Errorf("%s: image is %d bytes, exceeding the 4 MiB limit", path, size)
+	} else if info.Mode().IsRegular() && size == 0 {
+		return RichOutput{}, fmt.Errorf("%s: image is empty (0 bytes)", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
+	if err != nil {
+		return RichOutput{}, err
+	}
+	if len(data) > maxImageBytes {
+		return RichOutput{}, fmt.Errorf("%s: image exceeds the 4 MiB limit", path)
+	}
+	if len(data) == 0 {
+		return RichOutput{}, fmt.Errorf("%s: image is empty (0 bytes)", path)
+	}
+	sniffed := http.DetectContentType(data)
+	if !kind.match(data) || (sniffed != kind.mime && sniffed != kind.unknownSniff) {
+		return RichOutput{}, fmt.Errorf("%s: not a valid %s file (detected %s)", path, kind.mime, sniffed)
+	}
+	return RichOutput{
+		Text:   fmt.Sprintf("[image: %s (%s, %d bytes)]", path, kind.mime, len(data)),
+		Images: []ImageAttachment{{MIMEType: kind.mime, Base64Data: base64.StdEncoding.EncodeToString(data)}},
+	}, nil
 }
 
 // --- write_file ---

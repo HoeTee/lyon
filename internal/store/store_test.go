@@ -1,18 +1,127 @@
 package store
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/king-ly01/lyonex/internal/model"
 )
 
-func TestSessionPersistence(t *testing.T) {
+// newTestStore opens a store isolated in temporary XDG directories.
+func newTestStore(t *testing.T) *Store {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-
 	st, err := Open()
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	return st
+}
+
+func newTestSession(t *testing.T, st *Store) string {
+	t.Helper()
+	meta, err := st.Create(t.TempDir(), "test-model", "wal test")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	return meta.ID
+}
+
+func walFile(st *Store, id string) string {
+	return filepath.Join(st.dir, id+walSuffix)
+}
+
+// writeRawWAL writes a WAL file verbatim to simulate foreign or damaged content.
+func writeRawWAL(t *testing.T, st *Store, id, content string) {
+	t.Helper()
+	if err := os.WriteFile(walFile(st, id), []byte(content), 0o600); err != nil {
+		t.Fatalf("write WAL: %v", err)
+	}
+}
+
+func mustRecord(t *testing.T, st *Store, id string, entry WALEntry) {
+	t.Helper()
+	if err := st.RecordWAL(id, entry); err != nil {
+		t.Fatalf("RecordWAL %s: %v", entry.ToolCallID, err)
+	}
+}
+
+func mustAppend(t *testing.T, st *Store, id string, msg model.Message) {
+	t.Helper()
+	if err := st.AppendMessage(id, msg); err != nil {
+		t.Fatalf("AppendMessage %s: %v", msg.Role, err)
+	}
+}
+
+func assertNoTempFiles(t *testing.T, st *Store) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(st.dir, ".tmp-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("temporary files left behind: %v", matches)
+	}
+}
+
+func assertFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", filepath.Base(path), err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != want {
+		t.Fatalf("%s has mode %v, want %v", filepath.Base(path), info.Mode().Perm(), want)
+	}
+}
+
+func assertWALRemoved(t *testing.T, st *Store, id string) {
+	t.Helper()
+	if _, err := os.Stat(walFile(st, id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WAL for %s still present: %v", id, err)
+	}
+	if entries, err := st.ReadWAL(id); err != nil || entries != nil {
+		t.Fatalf("ReadWAL after removal: %+v, %v", entries, err)
+	}
+}
+
+func toolCall(id, name, args string) model.ToolCall {
+	return model.ToolCall{ID: id, Type: "function", Function: model.FunctionCall{Name: name, Arguments: args}}
+}
+
+func sameMessages(a, b []model.Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.Role != y.Role || x.Content != y.Content || x.ToolCallID != y.ToolCallID || x.Name != y.Name || len(x.ToolCalls) != len(y.ToolCalls) {
+			return false
+		}
+		for j := range x.ToolCalls {
+			if x.ToolCalls[j].ID != y.ToolCalls[j].ID || x.ToolCalls[j].Function != y.ToolCalls[j].Function {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+const (
+	runningResult = "Recovered from interrupted session: tool shell was running when session ended (possible partial side effects)."
+	missingResult = "Recovered from interrupted session: tool unknown_tool did not complete before session ended."
+)
+
+func TestSessionPersistence(t *testing.T) {
+	st := newTestStore(t)
 
 	meta, err := st.Create("/tmp/ws", "gpt-4o", "")
 	if err != nil {
@@ -48,5 +157,776 @@ func TestSessionPersistence(t *testing.T) {
 	msgs2, err := st.LoadMessages(meta.ID)
 	if err != nil || len(msgs2) != 1 {
 		t.Fatalf("after compact: %v, len=%d", err, len(msgs2))
+	}
+	if list, _ := st.List(); len(list) != 1 || list[0].MessageCount != 1 {
+		t.Fatalf("index not updated by ReplaceMessages: %+v", list)
+	}
+}
+
+func TestUpdateModel(t *testing.T) {
+	st := newTestStore(t)
+	first, err := st.Create("/tmp/ws", "old-model", "switch me")
+	if err != nil {
+		t.Fatalf("Create first: %v", err)
+	}
+	mustAppend(t, st, first.ID, model.Message{Role: "user", Content: "keep this message"})
+	if err := st.AppendMessage(first.ID, model.Message{Role: "assistant", Content: "ok"}); err != nil {
+		t.Fatalf("AppendMessage assistant: %v", err)
+	}
+	// A newer session starts first in the list until the switch refreshes UpdatedAt.
+	second, err := st.Create("/tmp/ws", "other-model", "newer session")
+	if err != nil {
+		t.Fatalf("Create second: %v", err)
+	}
+	if list, _ := st.List(); len(list) != 2 || list[0].ID != second.ID {
+		t.Fatalf("setup order: %+v", list)
+	}
+	transcript, err := os.ReadFile(filepath.Join(st.dir, first.ID+".jsonl"))
+	if err != nil {
+		t.Fatalf("read transcript: %v", err)
+	}
+
+	before := time.Now().UTC()
+	if err := st.UpdateModel(first.ID, "new-model"); err != nil {
+		t.Fatalf("UpdateModel: %v", err)
+	}
+	after := time.Now().UTC()
+
+	got, err := st.Get(first.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Model != "new-model" || got.MessageCount != 2 || got.Title != "switch me" || got.WorkDir != "/tmp/ws" {
+		t.Errorf("meta after UpdateModel = %+v", got)
+	}
+	if got.UpdatedAt.Before(before) || got.UpdatedAt.After(after) {
+		t.Errorf("UpdatedAt %v not refreshed between %v and %v", got.UpdatedAt, before, after)
+	}
+	if list, _ := st.List(); len(list) != 2 || list[0].ID != first.ID || list[0].Model != "new-model" || list[1].ID != second.ID || list[1].Model != "other-model" {
+		t.Errorf("List after UpdateModel = %+v, want %s first", list, first.ID)
+	}
+	assertFileMode(t, st.indexPath(), 0o600)
+	assertNoTempFiles(t, st)
+
+	// The switch is persisted in index.json and leaves the transcript alone.
+	data, err := os.ReadFile(st.indexPath())
+	if err != nil {
+		t.Fatalf("read index: %v", err)
+	}
+	var parsed []SessionMeta
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("parse index: %v", err)
+	}
+	if len(parsed) != 2 || parsed[0].ID != first.ID || parsed[0].Model != "new-model" || parsed[1].Model != "other-model" {
+		t.Errorf("index.json = %+v", parsed)
+	}
+	if again, err := os.ReadFile(filepath.Join(st.dir, first.ID+".jsonl")); err != nil || string(again) != string(transcript) {
+		t.Errorf("transcript changed by UpdateModel: %q (err=%v)", again, err)
+	}
+	if msgs, err := st.LoadMessages(first.ID); err != nil || len(msgs) != 2 || msgs[0].Content != "keep this message" {
+		t.Errorf("messages after UpdateModel = %+v, %v", msgs, err)
+	}
+
+	// Idempotent, and the second session is untouched.
+	if err := st.UpdateModel(first.ID, "new-model"); err != nil {
+		t.Fatalf("repeat UpdateModel: %v", err)
+	}
+	if other, err := st.Get(second.ID); err != nil || other.Model != "other-model" || other.MessageCount != 0 {
+		t.Errorf("second session changed: %+v, %v", other, err)
+	}
+
+	for _, bad := range []string{"", "a/b", `a\b`, "..", "a..b"} {
+		if err := st.UpdateModel(bad, "x"); err == nil {
+			t.Errorf("UpdateModel accepted id %q", bad)
+		}
+	}
+	for _, missing := range []string{"no-such-session", first.ID[:len(first.ID)-1]} {
+		if err := st.UpdateModel(missing, "x"); err == nil || !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("UpdateModel(%q) = %v, want os.ErrNotExist (prefix must not match)", missing, err)
+		}
+	}
+	if list, err := st.List(); err != nil || len(list) != 2 || list[0].Model != "new-model" || list[1].Model != "other-model" {
+		t.Errorf("rejected updates changed the index: %+v, %v", list, err)
+	}
+	if ents, err := os.ReadDir(st.dir); err != nil || len(ents) != 3 {
+		t.Errorf("store directory has %d entries, want 3 (index + 2 transcripts): %v", len(ents), err)
+	}
+
+	// A broken index surfaces the read error and writes nothing.
+	indexData := data
+	if err := os.WriteFile(st.indexPath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateModel(second.ID, "x"); err == nil {
+		t.Fatal("UpdateModel with a broken index succeeded")
+	}
+	if broken, _ := os.ReadFile(st.indexPath()); string(broken) != "{" {
+		t.Errorf("broken index was overwritten: %q", broken)
+	}
+	if err := os.WriteFile(st.indexPath(), indexData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertNoTempFiles(t, st)
+}
+
+func TestWALEntryJSONShape(t *testing.T) {
+	newTestStore(t)
+	if WALStatusRunning != "running" || WALStatusOK != "ok" || WALStatusError != "error" {
+		t.Fatalf("unexpected status values: %q %q %q", WALStatusRunning, WALStatusOK, WALStatusError)
+	}
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	minimal, err := json.Marshal(WALEntry{ToolCallID: "c1", ToolName: "shell", Status: WALStatusRunning, UpdatedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"tool_call_id":"c1","tool_name":"shell","status":"running","updated_at":"2026-01-02T03:04:05Z"}`; string(minimal) != want {
+		t.Fatalf("minimal JSON:\n got %s\nwant %s", minimal, want)
+	}
+
+	full, err := json.Marshal(WALEntry{ToolCallID: "c1", ToolName: "shell", Args: `{"command":"ls"}`, Status: WALStatusError, Output: "out", Error: "boom", UpdatedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"tool_call_id":"c1","tool_name":"shell","args":"{\"command\":\"ls\"}","status":"error","output":"out","error":"boom","updated_at":"2026-01-02T03:04:05Z"}`
+	if string(full) != want {
+		t.Fatalf("full JSON:\n got %s\nwant %s", full, want)
+	}
+
+	var back WALEntry
+	if err := json.Unmarshal(full, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.ToolCallID != "c1" || back.ToolName != "shell" || back.Args != `{"command":"ls"}` || back.Status != WALStatusError || back.Output != "out" || back.Error != "boom" || !back.UpdatedAt.Equal(at) {
+		t.Fatalf("round trip mismatch: %+v", back)
+	}
+}
+
+func TestRecordWALCollapseAndRead(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+
+	before := time.Now().UTC()
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Args: `{"command":"ls"}`, Status: WALStatusRunning})
+	after := time.Now().UTC()
+
+	entries, err := st.ReadWAL(id)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ReadWAL: %v, %+v", err, entries)
+	}
+	got := entries[0]
+	if got.ToolCallID != "a" || got.ToolName != "shell" || got.Args != `{"command":"ls"}` || got.Status != WALStatusRunning || got.Output != "" || got.Error != "" {
+		t.Fatalf("unexpected entry: %+v", got)
+	}
+	if got.UpdatedAt.Before(before) || got.UpdatedAt.After(after) {
+		t.Fatalf("UpdatedAt %v not defaulted to now between %v and %v", got.UpdatedAt, before, after)
+	}
+	if _, offset := got.UpdatedAt.Zone(); offset != 0 {
+		t.Fatalf("UpdatedAt not in UTC: %v", got.UpdatedAt)
+	}
+
+	// A second call keeps first-seen order; finishing the first omits name and args.
+	mustRecord(t, st, id, WALEntry{ToolCallID: "b", ToolName: "read_file", Args: `{"path":"x"}`, Status: WALStatusRunning})
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", Status: WALStatusOK, Output: "a.txt"})
+	entries, err = st.ReadWAL(id)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("ReadWAL: %v, %+v", err, entries)
+	}
+	if a := entries[0]; a.ToolCallID != "a" || a.ToolName != "shell" || a.Args != `{"command":"ls"}` || a.Status != WALStatusOK || a.Output != "a.txt" || a.UpdatedAt.Before(got.UpdatedAt) {
+		t.Fatalf("first entry not updated in place: %+v", a)
+	}
+	if b := entries[1]; b.ToolCallID != "b" || b.ToolName != "read_file" || b.Args != `{"path":"x"}` || b.Status != WALStatusRunning {
+		t.Fatalf("second entry moved or changed: %+v", b)
+	}
+
+	// An explicit UpdatedAt is kept.
+	at := time.Date(2025, 5, 6, 7, 8, 9, 0, time.UTC)
+	mustRecord(t, st, id, WALEntry{ToolCallID: "b", Status: WALStatusError, Error: "boom", UpdatedAt: at})
+	entries, err = st.ReadWAL(id)
+	if err != nil || len(entries) != 2 || !entries[1].UpdatedAt.Equal(at) || entries[1].Status != WALStatusError || entries[1].Error != "boom" || entries[1].ToolName != "read_file" || entries[1].Args != `{"path":"x"}` {
+		t.Fatalf("explicit UpdatedAt or preserved fields lost: %+v, %v", entries, err)
+	}
+
+	// The file holds exactly one current line per entry.
+	data, err := os.ReadFile(walFile(st, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("WAL has %d lines, want 2: %q", len(lines), data)
+	}
+	for i, line := range lines {
+		var e WALEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil || e.ToolCallID != entries[i].ToolCallID || e.Status != entries[i].Status {
+			t.Fatalf("line %d = %q does not match %+v: %v", i, line, entries[i], err)
+		}
+	}
+	assertNoTempFiles(t, st)
+}
+
+func TestReadWALIgnoresBadLines(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+
+	if entries, err := st.ReadWAL(id); err != nil || entries != nil {
+		t.Fatalf("missing WAL: %+v, %v", entries, err)
+	}
+	writeRawWAL(t, st, id, "")
+	if entries, err := st.ReadWAL(id); err != nil || entries != nil {
+		t.Fatalf("empty WAL: %+v, %v", entries, err)
+	}
+	writeRawWAL(t, st, id, "\n\n   \n{not json}\n[1,2]\n{\"tool_call_id\":\"\",\"tool_name\":\"x\",\"status\":\"ok\"}\n{\"tool_call_id\":\"y\",\"status\":5}\n")
+	if entries, err := st.ReadWAL(id); err != nil || entries != nil {
+		t.Fatalf("WAL with only unusable lines: %+v, %v", entries, err)
+	}
+
+	const a1 = `{"tool_call_id":"a","tool_name":"shell","args":"{\"c\":1}","status":"running","updated_at":"2026-01-01T00:00:00Z"}`
+	const b1 = `{"tool_call_id":"b","tool_name":"read","status":"running","updated_at":"2026-01-01T00:00:01Z"}`
+	const a2 = `{"tool_call_id":"a","status":"ok","output":"done","updated_at":"2026-01-01T00:00:02Z"}`
+	const c1 = `{"tool_call_id":"c","tool_name":"w","status":"ok","updated_at":"2026-01-01T00:00:03Z"}`
+	// Bad lines between good ones, a duplicate collapsed to the latest at its first position, and a final line without a newline.
+	writeRawWAL(t, st, id, "{corrupt}\n"+a1+"\n\n"+b1+"\n"+a2+"\n"+c1)
+	entries, err := st.ReadWAL(id)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("ReadWAL: %v, %+v", err, entries)
+	}
+	if a := entries[0]; a.ToolCallID != "a" || a.ToolName != "shell" || a.Args != `{"c":1}` || a.Status != WALStatusOK || a.Output != "done" || !a.UpdatedAt.Equal(time.Date(2026, 1, 1, 0, 0, 2, 0, time.UTC)) {
+		t.Fatalf("duplicate not collapsed to latest with name/args preserved: %+v", a)
+	}
+	if b := entries[1]; b.ToolCallID != "b" || b.ToolName != "read" || b.Status != WALStatusRunning {
+		t.Fatalf("entry order changed: %+v", entries)
+	}
+	if c := entries[2]; c.ToolCallID != "c" || c.ToolName != "w" || c.Status != WALStatusOK || !c.UpdatedAt.Equal(time.Date(2026, 1, 1, 0, 0, 3, 0, time.UTC)) {
+		t.Fatalf("last line without newline not parsed: %+v", c)
+	}
+
+	// A truncated tail is dropped without losing what precedes it.
+	writeRawWAL(t, st, id, a1+"\n"+`{"tool_call_id":"b","tool_name":"re`)
+	entries, err = st.ReadWAL(id)
+	if err != nil || len(entries) != 1 || entries[0].ToolCallID != "a" || entries[0].Status != WALStatusRunning {
+		t.Fatalf("truncated tail: %+v, %v", entries, err)
+	}
+
+	// Recording rewrites a clean file that drops the bad lines.
+	writeRawWAL(t, st, id, "{corrupt}\n"+a1+"\n")
+	mustRecord(t, st, id, WALEntry{ToolCallID: "z", ToolName: "x", Status: WALStatusOK, UpdatedAt: time.Date(2026, 1, 1, 0, 0, 4, 0, time.UTC)})
+	data, err := os.ReadFile(walFile(st, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n"); len(lines) != 2 {
+		t.Fatalf("WAL not rewritten cleanly: %q", data)
+	}
+	var first, last WALEntry
+	_ = json.Unmarshal([]byte(strings.Split(string(data), "\n")[0]), &first)
+	_ = json.Unmarshal([]byte(strings.Split(string(data), "\n")[1]), &last)
+	if first.ToolCallID != "a" || first.Status != WALStatusRunning || first.Args != `{"c":1}` || last.ToolCallID != "z" || last.Status != WALStatusOK {
+		t.Fatalf("unexpected rewritten entries: %+v, %+v", first, last)
+	}
+}
+
+func TestWALValidation(t *testing.T) {
+	st := newTestStore(t)
+	for _, id := range []string{"", "a/b", `a\b`, "..", "a..b", "./x"} {
+		if err := st.RecordWAL(id, WALEntry{ToolCallID: "c", ToolName: "t", Status: WALStatusOK}); err == nil {
+			t.Errorf("RecordWAL accepted id %q", id)
+		}
+		if entries, err := st.ReadWAL(id); err == nil || entries != nil {
+			t.Errorf("ReadWAL accepted id %q: %+v, %v", id, entries, err)
+		}
+		if err := st.ClearWAL(id); err == nil {
+			t.Errorf("ClearWAL accepted id %q", id)
+		}
+		if msgs, entries, err := st.RecoverWAL(id); err == nil || msgs != nil || entries != nil {
+			t.Errorf("RecoverWAL accepted id %q: %+v, %+v, %v", id, msgs, entries, err)
+		}
+		if err := st.AppendMessage(id, model.Message{Role: "user", Content: "x"}); err == nil {
+			t.Errorf("AppendMessage accepted id %q", id)
+		}
+		if _, err := st.LoadMessages(id); err == nil {
+			t.Errorf("LoadMessages accepted id %q", id)
+		}
+		if err := st.ReplaceMessages(id, nil); err == nil {
+			t.Errorf("ReplaceMessages accepted id %q", id)
+		}
+	}
+	if ents, err := os.ReadDir(st.dir); err != nil || len(ents) != 0 {
+		t.Fatalf("rejected ids touched the store directory: %v, %v", ents, err)
+	}
+
+	id := newTestSession(t, st)
+	for name, entry := range map[string]WALEntry{
+		"no id":      {ToolName: "t", Status: WALStatusOK},
+		"blank id":   {ToolCallID: "  ", ToolName: "t", Status: WALStatusOK},
+		"no status":  {ToolCallID: "c", ToolName: "t"},
+		"bad status": {ToolCallID: "c", ToolName: "t", Status: "pending"},
+		"no name":    {ToolCallID: "c", Status: WALStatusOK},
+	} {
+		if err := st.RecordWAL(id, entry); err == nil {
+			t.Errorf("%s: accepted %+v", name, entry)
+		}
+	}
+	if entries, err := st.ReadWAL(id); err != nil || entries != nil {
+		t.Fatalf("rejected entries were written: %+v, %v", entries, err)
+	}
+	if _, err := os.Stat(walFile(st, id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WAL file created for rejected entries: %v", err)
+	}
+
+	// Once a named entry exists, updates may omit the name.
+	mustRecord(t, st, id, WALEntry{ToolCallID: "c", ToolName: "shell", Status: WALStatusRunning})
+	mustRecord(t, st, id, WALEntry{ToolCallID: "c", Status: WALStatusOK})
+	if entries, err := st.ReadWAL(id); err != nil || len(entries) != 1 || entries[0].ToolName != "shell" {
+		t.Fatalf("name not preserved on update: %+v, %v", entries, err)
+	}
+}
+
+func TestWALFilesArePrivateAndAtomic(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	session := filepath.Join(st.dir, id+".jsonl")
+
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Status: WALStatusRunning})
+	assertFileMode(t, walFile(st, id), 0o600)
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", Status: WALStatusOK, Output: "done"})
+	assertFileMode(t, walFile(st, id), 0o600)
+
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
+	assertFileMode(t, session, 0o600)
+	assertFileMode(t, st.indexPath(), 0o600)
+	if err := st.ReplaceMessages(id, []model.Message{{Role: "user", Content: "replaced"}}); err != nil {
+		t.Fatal(err)
+	}
+	assertFileMode(t, session, 0o600)
+	assertFileMode(t, st.indexPath(), 0o600)
+	assertNoTempFiles(t, st)
+
+	// A WAL left by a failure is overwritten atomically, not appended to.
+	writeRawWAL(t, st, id, "garbage\n")
+	mustRecord(t, st, id, WALEntry{ToolCallID: "b", ToolName: "read_file", Status: WALStatusRunning})
+	data, err := os.ReadFile(walFile(st, id))
+	if err != nil || strings.Count(string(data), "\n") != 1 || strings.HasPrefix(string(data), "garbage") {
+		t.Fatalf("WAL not rewritten atomically: %q, %v", data, err)
+	}
+	assertNoTempFiles(t, st)
+}
+
+func TestRecordWALConcurrent(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	const n = 16
+
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			call := fmt.Sprintf("call_%02d", i)
+			if err := st.RecordWAL(id, WALEntry{ToolCallID: call, ToolName: "shell", Args: fmt.Sprintf(`{"i":%d}`, i), Status: WALStatusRunning}); err != nil {
+				t.Errorf("RecordWAL start %s: %v", call, err)
+				return
+			}
+			if _, err := st.ReadWAL(id); err != nil {
+				t.Errorf("ReadWAL during recording: %v", err)
+			}
+			if err := st.RecordWAL(id, WALEntry{ToolCallID: call, Status: WALStatusOK, Output: "done " + call}); err != nil {
+				t.Errorf("RecordWAL end %s: %v", call, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	entries, err := st.ReadWAL(id)
+	if err != nil || len(entries) != n {
+		t.Fatalf("ReadWAL: %v, len=%d", err, len(entries))
+	}
+	seen := make(map[string]bool, n)
+	for _, e := range entries {
+		if e.Status != WALStatusOK || e.ToolName != "shell" || e.Args == "" || e.Output != "done "+e.ToolCallID || e.UpdatedAt.IsZero() {
+			t.Errorf("lost update: %+v", e)
+		}
+		seen[e.ToolCallID] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("duplicates after concurrent recording: %d unique ids", len(seen))
+	}
+	data, err := os.ReadFile(walFile(st, id))
+	if err != nil || strings.Count(string(data), "\n") != n {
+		t.Fatalf("WAL lines: %q, %v", data, err)
+	}
+	assertNoTempFiles(t, st)
+}
+
+func TestClearWAL(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	other := newTestSession(t, st)
+
+	if err := st.ClearWAL(id); err != nil {
+		t.Fatalf("ClearWAL of missing WAL: %v", err)
+	}
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Status: WALStatusRunning})
+	mustRecord(t, st, other, WALEntry{ToolCallID: "b", ToolName: "read_file", Status: WALStatusRunning})
+	if err := st.ClearWAL(id); err != nil {
+		t.Fatalf("ClearWAL: %v", err)
+	}
+	assertWALRemoved(t, st, id)
+	if err := st.ClearWAL(id); err != nil {
+		t.Fatalf("second ClearWAL: %v", err)
+	}
+	if entries, err := st.ReadWAL(other); err != nil || len(entries) != 1 {
+		t.Fatalf("other session's WAL affected: %+v, %v", entries, err)
+	}
+}
+
+func TestWALUnreadable(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
+	if err := os.Mkdir(walFile(st, id), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReadWAL(id); err == nil {
+		t.Fatal("ReadWAL of a directory succeeded")
+	}
+	if err := st.RecordWAL(id, WALEntry{ToolCallID: "a", ToolName: "shell", Status: WALStatusRunning}); err == nil {
+		t.Fatal("RecordWAL over a directory succeeded")
+	}
+	if msgs, entries, err := st.RecoverWAL(id); err == nil || msgs != nil || entries != nil {
+		t.Fatalf("RecoverWAL of a directory: %+v, %+v, %v", msgs, entries, err)
+	}
+	if msgs, err := st.LoadMessages(id); err != nil || len(msgs) != 1 {
+		t.Fatalf("transcript changed by failed recovery: %+v, %v", msgs, err)
+	}
+}
+
+func TestRecoverWALWithoutWAL(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
+	mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("a", "shell", `{}`)}})
+
+	want, err := st.LoadMessages(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, entries, err := st.RecoverWAL(id)
+	if err != nil || entries != nil || !sameMessages(msgs, want) {
+		t.Fatalf("RecoverWAL without WAL: %+v, %+v, %v", msgs, entries, err)
+	}
+	if msgs, _ := st.LoadMessages(id); len(msgs) != 2 {
+		t.Fatalf("unanswered call repaired without a WAL: %+v", msgs)
+	}
+	if _, _, err := st.RecoverWAL("no-such-session"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing WAL and session: %v", err)
+	}
+}
+
+func TestRecoverWALEmptyWAL(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
+	before, err := st.LoadMessages(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range []string{"", "\n \n{corrupt}\n"} {
+		writeRawWAL(t, st, id, content)
+		msgs, entries, err := st.RecoverWAL(id)
+		if err != nil || entries != nil || !sameMessages(msgs, before) {
+			t.Fatalf("RecoverWAL with WAL %q: %+v, %+v, %v", content, msgs, entries, err)
+		}
+		assertWALRemoved(t, st, id)
+	}
+
+	// An empty WAL next to a session that was never created just disappears.
+	writeRawWAL(t, st, "ghost", "")
+	msgs, entries, err := st.RecoverWAL("ghost")
+	if err != nil || entries != nil || msgs != nil {
+		t.Fatalf("RecoverWAL empty WAL without session: %+v, %+v, %v", msgs, entries, err)
+	}
+	assertWALRemoved(t, st, "ghost")
+	if _, err := os.Stat(filepath.Join(st.dir, "ghost.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty WAL recovery created a session file: %v", err)
+	}
+}
+
+func TestRecoverWALMissingSession(t *testing.T) {
+	st := newTestStore(t)
+	mustRecord(t, st, "ghost", WALEntry{ToolCallID: "a", ToolName: "shell", Args: `{"command":"ls"}`, Status: WALStatusRunning})
+
+	msgs, entries, err := st.RecoverWAL("ghost")
+	if err != nil || len(entries) != 1 || entries[0].ToolCallID != "a" || entries[0].Status != WALStatusRunning || entries[0].ToolName != "shell" || entries[0].Args != `{"command":"ls"}` {
+		t.Fatalf("entries: %+v, %v", entries, err)
+	}
+	if len(msgs) != 1 || msgs[0].Role != "system" || !strings.Contains(msgs[0].Content, "shell (a) running") {
+		t.Fatalf("messages: %+v", msgs)
+	}
+	assertWALRemoved(t, st, "ghost")
+	persisted, err := st.LoadMessages("ghost")
+	if err != nil || !sameMessages(persisted, msgs) {
+		t.Fatalf("summary not persisted: %+v, %v", persisted, err)
+	}
+	meta, err := st.Get("ghost")
+	if err != nil || meta.MessageCount != 1 || meta.UpdatedAt.IsZero() {
+		t.Fatalf("missing recovery metadata: %+v, %v", meta, err)
+	}
+	if msgs, entries, err := st.RecoverWAL("ghost"); err != nil || entries != nil || !sameMessages(msgs, persisted) {
+		t.Fatalf("second recovery changed the session: %+v, %+v, %v", msgs, entries, err)
+	}
+}
+
+func TestRecoverWALRepairsTrailingCalls(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "run the task"})
+	mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{
+		toolCall("ok_call", "shell", `{"command":"make"}`),
+		toolCall("empty_call", "read_file", `{"path":"notes.txt"}`),
+		toolCall("err_call", "write_file", `{"path":"out.txt"}`),
+		toolCall("run_call", "shell", "{\n  \"command\": \"sleep 10\"\n}"),
+		toolCall("missing_call", "unknown_tool", `{"x":1}`),
+	}})
+	original, err := st.LoadMessages(id)
+	if err != nil || len(original) != 2 {
+		t.Fatalf("setup: %v, %+v", err, original)
+	}
+
+	// The engine records a start, then an end that omits name and args.
+	start := func(call, name, args string) {
+		mustRecord(t, st, id, WALEntry{ToolCallID: call, ToolName: name, Args: args, Status: WALStatusRunning})
+	}
+	start("ok_call", "shell", `{"command":"make"}`)
+	mustRecord(t, st, id, WALEntry{ToolCallID: "ok_call", Status: WALStatusOK, Output: "wrote 3 lines"})
+	start("empty_call", "read_file", `{"path":"notes.txt"}`)
+	mustRecord(t, st, id, WALEntry{ToolCallID: "empty_call", Status: WALStatusOK})
+	start("err_call", "write_file", `{"path":"out.txt"}`)
+	mustRecord(t, st, id, WALEntry{ToolCallID: "err_call", Status: WALStatusError, Error: "exit status 1", Output: "partial\noutput"})
+	start("run_call", "shell", "{\n  \"command\": \"sleep 10\"\n}")
+	pending, err := st.ReadWAL(id)
+	if err != nil || len(pending) != 4 {
+		t.Fatalf("setup WAL: %v, %+v", err, pending)
+	}
+
+	since := time.Now().UTC()
+	msgs, entries, err := st.RecoverWAL(id)
+	if err != nil || len(entries) != 4 || len(msgs) != 8 {
+		t.Fatalf("RecoverWAL: %d entries, %d messages, %v", len(entries), len(msgs), err)
+	}
+	if !sameMessages(msgs[:2], original) {
+		t.Fatalf("existing messages changed: %+v", msgs[:2])
+	}
+	want := []model.Message{
+		{Role: "tool", ToolCallID: "ok_call", Name: "shell", Content: "Recovered from interrupted session: tool shell completed before session ended.\n\nwrote 3 lines"},
+		{Role: "tool", ToolCallID: "empty_call", Name: "read_file", Content: "Recovered from interrupted session: tool read_file completed before session ended (no output)."},
+		{Role: "tool", ToolCallID: "err_call", Name: "write_file", Content: "Recovered from interrupted session: tool write_file failed before session ended.\n\nError: exit status 1\n\nOutput: partial\noutput"},
+		{Role: "tool", ToolCallID: "run_call", Name: "shell", Content: runningResult},
+		{Role: "tool", ToolCallID: "missing_call", Name: "unknown_tool", Content: missingResult},
+	}
+	if !sameMessages(msgs[2:7], want) {
+		t.Fatalf("repaired tool results:\n got %+v\nwant %+v", msgs[2:7], want)
+	}
+	if entries[0].Status != WALStatusOK || entries[1].Status != WALStatusOK || entries[2].Status != WALStatusError || entries[3].Status != WALStatusRunning || entries[3].ToolName != "shell" || entries[2].ToolName != "write_file" {
+		t.Fatalf("returned entries: %+v", entries)
+	}
+
+	summary := msgs[7]
+	if summary.Role != "system" {
+		t.Fatalf("last message is %q, want the system summary", summary.Role)
+	}
+	lines := strings.Split(summary.Content, "\n")
+	if len(lines) != 5 {
+		t.Fatalf("summary should have a header and one line per entry: %q", summary.Content)
+	}
+	if lines[0] != "Recovered from an interrupted session. 4 tool call(s) were recorded before it ended:" {
+		t.Fatalf("summary header: %q", lines[0])
+	}
+	for _, want := range []string{
+		`- shell (ok_call) ok; args: {"command":"make"}; output: wrote 3 lines`,
+		`- read_file (empty_call) ok; args: {"path":"notes.txt"}`,
+		`- write_file (err_call) error; args: {"path":"out.txt"}; error: exit status 1; output: partial output`,
+		`- shell (run_call) running; args: { "command": "sleep 10" }`,
+	} {
+		if !containsLine(lines, want) {
+			t.Errorf("summary lacks %q: %q", want, summary.Content)
+		}
+	}
+
+	assertWALRemoved(t, st, id)
+	persisted, err := st.LoadMessages(id)
+	if err != nil || !sameMessages(persisted, msgs) {
+		t.Fatalf("repaired transcript not persisted: %+v, %v", persisted, err)
+	}
+	list, err := st.List()
+	if err != nil || len(list) != 1 || list[0].MessageCount != 8 || list[0].UpdatedAt.Before(since) || list[0].Title != "wal test" {
+		t.Fatalf("index not updated (count/time) or title changed: %+v, %v", list, err)
+	}
+	assertNoTempFiles(t, st)
+}
+
+func containsLine(lines []string, want string) bool {
+	for _, l := range lines {
+		if l == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRecoverWALTrailingOnly(t *testing.T) {
+	t.Run("answered calls are left alone", func(t *testing.T) {
+		st := newTestStore(t)
+		id := newTestSession(t, st)
+		mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+		mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("a", "shell", `{"command":"ls"}`), toolCall("b", "shell", `{"command":"make"}`)}})
+		mustAppend(t, st, id, model.Message{Role: "tool", ToolCallID: "a", Name: "shell", Content: "already answered"})
+		mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Args: `{"command":"ls"}`, Status: WALStatusOK, Output: "done"})
+		mustRecord(t, st, id, WALEntry{ToolCallID: "b", ToolName: "shell", Args: `{"command":"make"}`, Status: WALStatusRunning})
+
+		msgs, entries, err := st.RecoverWAL(id)
+		if err != nil || len(entries) != 2 || len(msgs) != 5 {
+			t.Fatalf("RecoverWAL: %d entries, %d messages, %v", len(entries), len(msgs), err)
+		}
+		if msgs[2].Content != "already answered" || msgs[3].Role != "tool" || msgs[3].ToolCallID != "b" || msgs[3].Content != runningResult {
+			t.Fatalf("wrong calls repaired: %+v", msgs[2:4])
+		}
+		if !strings.Contains(msgs[4].Content, "shell (a) ok") || !strings.Contains(msgs[4].Content, "shell (b) running") {
+			t.Fatalf("summary must list every entry: %q", msgs[4].Content)
+		}
+		assertWALRemoved(t, st, id)
+	})
+
+	t.Run("only the current turn is repaired", func(t *testing.T) {
+		st := newTestStore(t)
+		id := newTestSession(t, st)
+		mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+		mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("c", "shell", `{}`)}})
+		mustAppend(t, st, id, model.Message{Role: "user", Content: "never mind, just answer"})
+		mustAppend(t, st, id, model.Message{Role: "assistant", Content: "sure"})
+		mustRecord(t, st, id, WALEntry{ToolCallID: "c", ToolName: "shell", Status: WALStatusRunning})
+
+		msgs, entries, err := st.RecoverWAL(id)
+		if err != nil || len(entries) != 1 || len(msgs) != 5 {
+			t.Fatalf("RecoverWAL: %d entries, %d messages, %v", len(entries), len(msgs), err)
+		}
+		if msgs[4].Role != "system" || !strings.Contains(msgs[4].Content, "shell (c) running") {
+			t.Fatalf("expected only a summary for an abandoned call: %+v", msgs)
+		}
+		for _, m := range msgs {
+			if m.Role == "tool" {
+				t.Fatalf("abandoned call got a tool result: %+v", msgs)
+			}
+		}
+		assertWALRemoved(t, st, id)
+	})
+
+	t.Run("fully answered turn still records a summary", func(t *testing.T) {
+		st := newTestStore(t)
+		id := newTestSession(t, st)
+		mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+		mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("a", "shell", `{}`)}})
+		mustAppend(t, st, id, model.Message{Role: "tool", ToolCallID: "a", Name: "shell", Content: "done"})
+		mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Status: WALStatusOK, Output: "done"})
+
+		msgs, entries, err := st.RecoverWAL(id)
+		if err != nil || len(entries) != 1 || len(msgs) != 4 || msgs[2].Content != "done" || msgs[3].Role != "system" {
+			t.Fatalf("RecoverWAL: %+v, %+v, %v", msgs, entries, err)
+		}
+		assertWALRemoved(t, st, id)
+	})
+}
+
+func TestRecoverWALRetryAndFailures(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+	mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("a", "shell", `{"command":"make"}`)}})
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Args: `{"command":"make"}`, Status: WALStatusRunning})
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", Status: WALStatusError, Error: "boom", Output: "partial"})
+	walData, err := os.ReadFile(walFile(st, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := st.indexPath()
+	indexData, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Persisting fails: nothing is reported as recovered and the WAL is kept for a retry.
+	if err := os.WriteFile(index, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, entries, err := st.RecoverWAL(id)
+	if err == nil || msgs != nil || entries != nil {
+		t.Fatalf("RecoverWAL with a broken index: %+v, %+v, %v", msgs, entries, err)
+	}
+	if entries, err := st.ReadWAL(id); err != nil || len(entries) != 1 || entries[0].Status != WALStatusError {
+		t.Fatalf("WAL not kept after failure: %+v, %v", entries, err)
+	}
+	if _, err := os.Stat(walFile(st, id)); err != nil {
+		t.Fatalf("WAL removed after failed persist: %v", err)
+	}
+
+	// The retry after the index is fixed repairs everything exactly once.
+	if err := os.WriteFile(index, indexData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, entries, err = st.RecoverWAL(id)
+	if err != nil || len(entries) != 1 || len(msgs) != 4 {
+		t.Fatalf("retry: %d entries, %d messages, %v", len(entries), len(msgs), err)
+	}
+	if msgs[2].Role != "tool" || msgs[2].ToolCallID != "a" || msgs[2].Content != "Recovered from interrupted session: tool shell failed before session ended.\n\nError: boom\n\nOutput: partial" || msgs[3].Role != "system" {
+		t.Fatalf("retry repaired wrongly: %+v", msgs)
+	}
+	assertWALRemoved(t, st, id)
+
+	// Retrying after success is a no-op.
+	again, entries, err := st.RecoverWAL(id)
+	if err != nil || entries != nil || !sameMessages(again, msgs) {
+		t.Fatalf("repeat recovery changed the session: %+v, %+v, %v", again, entries, err)
+	}
+
+	// A crash between persisting and removing the WAL leaves the same WAL on disk; nothing is added twice.
+	writeRawWAL(t, st, id, string(walData))
+	again, entries, err = st.RecoverWAL(id)
+	if err != nil || len(entries) != 1 || !sameMessages(again, msgs) {
+		t.Fatalf("recovery after a crash before removal duplicated messages: %+v, %+v, %v", again, entries, err)
+	}
+	if persisted, err := st.LoadMessages(id); err != nil || !sameMessages(persisted, msgs) {
+		t.Fatalf("persisted transcript diverged: %+v, %v", persisted, err)
+	}
+	if list, err := st.List(); err != nil || list[0].MessageCount != 4 {
+		t.Fatalf("index count after retry: %+v, %v", list, err)
+	}
+	assertWALRemoved(t, st, id)
+	assertNoTempFiles(t, st)
+}
+
+func TestRecoverySummaryPreviews(t *testing.T) {
+	newTestStore(t)
+	summary := recoverySummary([]WALEntry{{
+		ToolCallID: "c", ToolName: "shell", Status: WALStatusError,
+		Args:   "{\n\t\"cmd\": \"a   b\"\n}",
+		Error:  "line one\nline two\ttabbed",
+		Output: strings.Repeat("界", 400),
+	}})
+	lines := strings.Split(summary, "\n")
+	if len(lines) != 2 {
+		t.Fatalf("summary must be one line per entry: %q", summary)
+	}
+	if lines[0] != "Recovered from an interrupted session. 1 tool call(s) were recorded before it ended:" {
+		t.Fatalf("header: %q", lines[0])
+	}
+	if !strings.HasPrefix(lines[1], `- shell (c) error; args: { "cmd": "a b" }; error: line one line two tabbed; output: `) {
+		t.Fatalf("values not flattened to one line: %q", lines[1])
+	}
+	if !strings.HasSuffix(lines[1], strings.Repeat("界", 159)+"…") || strings.Contains(lines[1], strings.Repeat("界", 160)) {
+		t.Fatalf("long output not truncated with an ellipsis: %q", lines[1])
+	}
+
+	if got := recoverySummary(nil); got != "Recovered from an interrupted session. 0 tool call(s) were recorded before it ended:" {
+		t.Fatalf("empty summary: %q", got)
 	}
 }

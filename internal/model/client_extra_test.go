@@ -448,3 +448,402 @@ func TestListModels404WhenV1ModelsMissing(t *testing.T) {
 		}
 	})
 }
+
+func isolateXDGDirs(t *testing.T) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+}
+
+type failingRoundTripper struct {
+	failures int32
+	failure  error
+	calls    atomic.Int32
+	timesMu  sync.Mutex
+	times    []time.Time
+	next     http.RoundTripper
+}
+
+func (f *failingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.timesMu.Lock()
+	f.times = append(f.times, time.Now())
+	f.timesMu.Unlock()
+	if f.calls.Add(1) <= f.failures {
+		return nil, f.failure
+	}
+	return f.next.RoundTrip(req)
+}
+
+func TestNewClientRetryDefaults(t *testing.T) {
+	isolateXDGDirs(t)
+
+	c := NewClient("", "", "", "en")
+	if DefaultMaxRetries != 6 {
+		t.Errorf("DefaultMaxRetries = %d, want 6", DefaultMaxRetries)
+	}
+	if c.MaxRetries != 6 {
+		t.Errorf("MaxRetries = %d, want 6", c.MaxRetries)
+	}
+	if c.RetryBaseDelay != 500*time.Millisecond {
+		t.Errorf("RetryBaseDelay = %v, want 500ms", c.RetryBaseDelay)
+	}
+}
+
+func TestRetryBackoffProgression(t *testing.T) {
+	isolateXDGDirs(t)
+	for base, delaysMS := range map[time.Duration][]time.Duration{
+		500 * time.Millisecond: {500, 1000, 2000, 4000, 8000, 16000, 16000},
+		20 * time.Millisecond:  {20, 40, 80, 160, 320, 640, 1280, 2560, 5120, 10240, 16000},
+		20 * time.Second:       {16000},
+	} {
+		for attempt, ms := range delaysMS {
+			if got := retryBackoff(base, attempt, ""); got != ms*time.Millisecond {
+				t.Errorf("base %v, attempt %d: got %v, want %dms", base, attempt, got, ms)
+			}
+		}
+		if got := retryBackoff(base, 100, ""); got != 16*time.Second {
+			t.Errorf("base %v, attempt 100: got %v, want 16s", base, got)
+		}
+	}
+}
+
+func TestRetryBackoffHonoursRetryAfterHeader(t *testing.T) {
+	isolateXDGDirs(t)
+
+	now := time.Now()
+	in20s := now.Add(20 * time.Second).UTC().Format(http.TimeFormat)
+	in5min := now.Add(5 * time.Minute).UTC().Format(http.TimeFormat)
+	anHourAgo := now.Add(-time.Hour).UTC().Format(http.TimeFormat)
+
+	cases := []struct {
+		name    string
+		base    time.Duration
+		attempt int
+		header  string
+		min     time.Duration
+		max     time.Duration
+	}{
+		{
+			name:   "delta_seconds_larger_than_backoff_wins",
+			base:   20 * time.Millisecond,
+			header: "7",
+			min:    7 * time.Second,
+			max:    7 * time.Second,
+		},
+		{
+			name:   "delta_seconds_capped_at_30s",
+			base:   20 * time.Millisecond,
+			header: "120",
+			min:    30 * time.Second,
+			max:    30 * time.Second,
+		},
+		{
+			name:   "delta_seconds_beyond_uint64_capped_at_30s",
+			base:   20 * time.Millisecond,
+			header: "184467440737095516160",
+			min:    30 * time.Second,
+			max:    30 * time.Second,
+		},
+		{
+			name:   "delta_seconds_overflowing_duration_capped_at_30s",
+			base:   20 * time.Millisecond,
+			header: "18446744074",
+			min:    30 * time.Second,
+			max:    30 * time.Second,
+		},
+		{
+			name:   "delta_seconds_zero_loses_to_backoff",
+			base:   20 * time.Millisecond,
+			header: "0",
+			min:    20 * time.Millisecond,
+			max:    20 * time.Millisecond,
+		},
+		{
+			name:    "delta_seconds_smaller_than_capped_backoff_loses",
+			base:    20 * time.Millisecond,
+			attempt: 10,
+			header:  "7",
+			min:     16 * time.Second,
+			max:     16 * time.Second,
+		},
+		{
+			name:    "delta_seconds_larger_than_capped_backoff_wins",
+			base:    20 * time.Millisecond,
+			attempt: 10,
+			header:  "20",
+			min:     20 * time.Second,
+			max:     20 * time.Second,
+		},
+		{
+			name:   "http_date_wins",
+			base:   20 * time.Millisecond,
+			header: in20s,
+			min:    18 * time.Second, // HTTP dates omit fractional seconds.
+			max:    20 * time.Second,
+		},
+		{
+			name:   "http_date_capped_at_30s",
+			base:   20 * time.Millisecond,
+			header: in5min,
+			min:    30 * time.Second,
+			max:    30 * time.Second,
+		},
+		{
+			name:   "http_date_in_the_past_loses_to_backoff",
+			base:   20 * time.Millisecond,
+			header: anHourAgo,
+			min:    20 * time.Millisecond,
+			max:    20 * time.Millisecond,
+		},
+		{
+			name:   "empty_header_uses_backoff",
+			base:   20 * time.Millisecond,
+			header: "",
+			min:    20 * time.Millisecond,
+			max:    20 * time.Millisecond,
+		},
+		{
+			name:   "malformed_header_uses_backoff",
+			base:   20 * time.Millisecond,
+			header: "soon",
+			min:    20 * time.Millisecond,
+			max:    20 * time.Millisecond,
+		},
+		{
+			name:   "negative_delta_uses_backoff",
+			base:   20 * time.Millisecond,
+			header: "-3",
+			min:    20 * time.Millisecond,
+			max:    20 * time.Millisecond,
+		},
+		{
+			name:   "fractional_delta_uses_backoff",
+			base:   20 * time.Millisecond,
+			header: "1.5",
+			min:    20 * time.Millisecond,
+			max:    20 * time.Millisecond,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := retryBackoff(tc.base, tc.attempt, tc.header)
+			if got < tc.min || got > tc.max {
+				t.Errorf("retryBackoff(%v, %d, %q) = %v, want [%v, %v]", tc.base, tc.attempt, tc.header, got, tc.min, tc.max)
+			}
+		})
+	}
+}
+
+func TestRetrySixAlternating429And503ThenSuccess(t *testing.T) {
+	isolateXDGDirs(t)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n <= 6 {
+			status := http.StatusTooManyRequests
+			if n%2 == 0 {
+				status = http.StatusServiceUnavailable
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":{"code":"try_later","message":"busy"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok-after-six"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL+"/v1", "", "chat", "en")
+	c.RetryBaseDelay = time.Millisecond
+
+	resp, err := c.StreamChat(context.Background(), ChatRequest{
+		Model:    "m",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected recovery on the 7th request, got: %v", err)
+	}
+	if resp.Content != "ok-after-six" {
+		t.Errorf("Content = %q, want ok-after-six", resp.Content)
+	}
+	if got := hits.Load(); got != 7 {
+		t.Errorf("hits = %d, want 7 (1 initial + 6 retries)", got)
+	}
+}
+
+func TestRetrySevenTransientFailuresReturnLastAPIError(t *testing.T) {
+	isolateXDGDirs(t)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		status := http.StatusServiceUnavailable
+		if n%2 == 1 {
+			status = http.StatusTooManyRequests
+		}
+		w.WriteHeader(status)
+		_, _ = fmt.Fprintf(w, `{"error":{"code":"try_later","message":"busy %d"}}`, n)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL+"/v1", "", "chat", "en")
+	c.RetryBaseDelay = time.Millisecond
+
+	_, err := c.StreamChat(context.Background(), ChatRequest{
+		Model:    "m",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *APIError after 7 failed requests, got %T: %v", err, err)
+	}
+	if apiErr.StatusCode != http.StatusTooManyRequests || apiErr.Message != "busy 7" {
+		t.Errorf("expected the 7th and final error to surface, got %+v", apiErr)
+	}
+	if got := hits.Load(); got != 7 {
+		t.Errorf("hits = %d, want 7 (1 initial + 6 retries)", got)
+	}
+}
+
+func TestRetryTransportErrorsUsePlainBackoff(t *testing.T) {
+	isolateXDGDirs(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok-after-transport"}}]}`))
+	}))
+	defer srv.Close()
+
+	rt := &failingRoundTripper{failures: 2, failure: errors.New("connection refused"), next: http.DefaultTransport}
+	c := NewClient(srv.URL+"/v1", "", "chat", "en")
+	c.HTTPClient.Transport = rt
+	c.RetryBaseDelay = 20 * time.Millisecond
+
+	resp, err := c.StreamChat(context.Background(), ChatRequest{
+		Model:    "m",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected recovery after transport errors, got: %v", err)
+	}
+	if resp.Content != "ok-after-transport" {
+		t.Errorf("Content = %q, want ok-after-transport", resp.Content)
+	}
+	if got := rt.calls.Load(); got != 3 {
+		t.Errorf("RoundTrip calls = %d, want 3 (2 failures + 1 success)", got)
+	}
+
+	rt.timesMu.Lock()
+	defer rt.timesMu.Unlock()
+	if len(rt.times) != 3 {
+		t.Fatalf("expected 3 RoundTrip timestamps, got %d", len(rt.times))
+	}
+	gap1 := rt.times[1].Sub(rt.times[0])
+	gap2 := rt.times[2].Sub(rt.times[1])
+	if gap1 < 15*time.Millisecond {
+		t.Errorf("first retry backoff too short: %v (want >= 15ms)", gap1)
+	}
+	if gap2 < 30*time.Millisecond {
+		t.Errorf("second retry backoff too short: %v (want >= 30ms)", gap2)
+	}
+}
+
+func TestTransportQuotaErrorStopsRetries(t *testing.T) {
+	isolateXDGDirs(t)
+	rt := &failingRoundTripper{failures: 7, failure: &QuotaError{Code: "quota_exhausted"}}
+	c := NewClient("http://example.invalid/v1", "", "chat", "en")
+	c.HTTPClient.Transport = rt
+	c.RetryBaseDelay = time.Millisecond
+	_, err := c.ListModels(context.Background())
+	var quota *QuotaError
+	if !errors.As(err, &quota) || rt.calls.Load() != 1 {
+		t.Fatalf("got %v after %d attempts, want quota error after one", err, rt.calls.Load())
+	}
+}
+
+func TestRetryWaitsForRetryAfterHeader(t *testing.T) {
+	isolateXDGDirs(t)
+
+	var mu sync.Mutex
+	var times []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		n := len(times)
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"back in a second"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok-after-retry-after"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL+"/v1", "", "chat", "en")
+	c.RetryBaseDelay = 20 * time.Millisecond
+
+	resp, err := c.StreamChat(context.Background(), ChatRequest{
+		Model:    "m",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected recovery after Retry-After, got: %v", err)
+	}
+	if resp.Content != "ok-after-retry-after" {
+		t.Errorf("Content = %q, want ok-after-retry-after", resp.Content)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(times) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(times))
+	}
+	gap := times[1].Sub(times[0])
+	if gap < time.Second {
+		t.Errorf("second request arrived after %v, want >= 1s per Retry-After", gap)
+	}
+	if gap > 5*time.Second {
+		t.Errorf("second request arrived after %v, want about 1s", gap)
+	}
+}
+
+func TestRetryWaitIsCancellable(t *testing.T) {
+	isolateXDGDirs(t)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"back in 30s"}}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL+"/v1", "", "chat", "en")
+	c.RetryBaseDelay = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(200*time.Millisecond, cancel)
+	defer timer.Stop()
+
+	start := time.Now()
+	_, err := c.StreamChat(ctx, ChatRequest{
+		Model:    "m",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, nil)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %T: %v", err, err)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("StreamChat took %v to return; cancellation during the Retry-After wait was not honoured", elapsed)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("hits = %d, want 1 (no retry after cancellation)", got)
+	}
+}

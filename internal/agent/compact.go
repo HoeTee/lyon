@@ -4,90 +4,328 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/king-ly01/lyonex/internal/model"
 )
 
 const (
-	compactRecentMessages   = 4
+	compactRecentMessages = 4
+
+	// DefaultAutoCompactTokens is the estimated prompt-token budget that triggers
+	// automatic compaction when neither AutoCompactChars nor AutoCompactTokens
+	// holds a positive value.
+	DefaultAutoCompactTokens = 50_000
+
+	// DefaultMaxToolOutputChars bounds the runes kept from a single tool output.
+	DefaultMaxToolOutputChars = 24_000
+
+	// DefaultAutoCompactChars is the character budget available to callers that
+	// prefer the character based trigger over the token based default.
 	DefaultAutoCompactChars = 200_000
+
+	// transcriptLineChars bounds each message line of a summarizer transcript
+	// and of the deterministic summary.
+	transcriptLineChars = 200
+
+	// prunedToolBodyChars is the head/tail excerpt kept when an earlier tool
+	// body is pruned after a summarizer failure.
+	prunedToolBodyChars = 200
 )
 
-func estimateMessageChars(msgs []model.Message) int {
+// TrimHeadTail bounds s to at most maxChars runes while keeping the beginning
+// and the end of the text. Dropped runes are replaced by one marker of the form
+// "\n...[trimmed N chars]...\n" whose N is the exact number of runes removed.
+// When the marker cannot fit, the leading maxChars runes are returned instead.
+func TrimHeadTail(s string, maxChars int) string {
+	if maxChars <= 0 {
+		return ""
+	}
+	total := utf8.RuneCountInString(s)
+	if total <= maxChars {
+		return s
+	}
+	// The marker width grows with the digit count of the trimmed total, so
+	// settle on a count whose own marker leaves exactly that many runes out.
+	keep := maxChars
+	var marker string
+	for {
+		marker = fmt.Sprintf("\n...[trimmed %d chars]...\n", total-keep)
+		if keep+len(marker) == maxChars {
+			break
+		}
+		keep = maxChars - len(marker)
+		if keep < 0 {
+			return string([]rune(s)[:maxChars])
+		}
+	}
+	head, tail := 0, len(s)
+	for range keep / 2 {
+		_, size := utf8.DecodeRuneInString(s[head:])
+		head += size
+	}
+	for range keep - keep/2 {
+		_, size := utf8.DecodeLastRuneInString(s[:tail])
+		tail -= size
+	}
+	return s[:head] + marker + s[tail:]
+}
+
+// EstimateTokens approximates the prompt tokens needed for msgs: each rune in
+// the Han, Hiragana, Katakana and Hangul scripts counts as one token, every
+// other rune as a quarter of a token, plus four tokens of framing per message
+// and 1000 tokens per image.
+func EstimateTokens(msgs []model.Message) int {
 	total := 0
 	for _, m := range msgs {
-		total += len(m.Content) + len(m.ReasoningContent)
-		for _, tc := range m.ToolCalls {
-			total += len(tc.Function.Name) + len(tc.Function.Arguments)
-		}
-		for _, cp := range m.ContentParts {
-			total += len(cp.Text)
-			if cp.ImageURL != nil {
-				total += 4000
-			}
+		total += messageTokenQuarters(m)
+	}
+	return (total + 2) / 4
+}
+
+func textTokenQuarters(s string) int {
+	total := 0
+	for _, r := range s {
+		if denseTokenRune(r) {
+			total += 4
+		} else {
+			total++
 		}
 	}
 	return total
 }
 
+func denseTokenRune(r rune) bool {
+	return r > 0x7F && (unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+		unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r))
+}
+
+func messageTokenQuarters(m model.Message) int {
+	total := 4*4 + textTokenQuarters(m.Content) + textTokenQuarters(m.ReasoningContent)
+	for _, tc := range m.ToolCalls {
+		total += textTokenQuarters(tc.Function.Name) + textTokenQuarters(tc.Function.Arguments)
+	}
+	for _, cp := range m.ContentParts {
+		total += textTokenQuarters(cp.Text)
+		if cp.ImageURL != nil {
+			total += 4 * 1000
+		}
+	}
+	return total
+}
+
+func messageChars(m model.Message) int {
+	total := len(m.Content) + len(m.ReasoningContent)
+	for _, tc := range m.ToolCalls {
+		total += len(tc.Function.Name) + len(tc.Function.Arguments)
+	}
+	for _, cp := range m.ContentParts {
+		total += len(cp.Text)
+		if cp.ImageURL != nil {
+			total += 4000
+		}
+	}
+	return total
+}
+
+func estimateMessageChars(msgs []model.Message) int {
+	total := 0
+	for _, m := range msgs {
+		total += messageChars(m)
+	}
+	return total
+}
+
+// autoCompactLimits returns the character and token budgets for automatic
+// compaction; a zero budget is disabled. The token default applies only when
+// neither budget is configured with a positive value.
+func (e *Engine) autoCompactLimits() (charLimit int, tokenLimit int) {
+	charLimit = max(e.AutoCompactChars, 0)
+	tokenLimit = max(e.AutoCompactTokens, 0)
+	if charLimit == 0 && tokenLimit == 0 {
+		tokenLimit = DefaultAutoCompactTokens
+	}
+	return charLimit, tokenLimit
+}
+
+func withinAutoCompactBudget(chars, tokens, charLimit, tokenLimit int) bool {
+	if charLimit > 0 && chars > charLimit {
+		return false
+	}
+	if tokenLimit > 0 && tokens > tokenLimit {
+		return false
+	}
+	return true
+}
+
+// maybeAutoCompact compacts the history in place once it exceeds the character
+// or token budget. The model summary is tried first; when the summarizer fails
+// or returns nothing, the oldest bulky tool bodies are pruned until the history
+// fits again, and only a deterministic summary is used when pruning cannot get
+// there. Persistence is best effort and everything stops on cancellation.
 func (e *Engine) maybeAutoCompact(ctx context.Context) {
-	if len(e.Messages) <= 6 {
+	if ctx.Err() != nil || len(e.Messages) <= 6 {
 		return
 	}
-	threshold := e.AutoCompactChars
-	if threshold <= 0 {
-		threshold = DefaultAutoCompactChars
-	}
-	if estimateMessageChars(e.Messages) <= threshold {
+	charLimit, tokenLimit := e.autoCompactLimits()
+	if (charLimit == 0 || estimateMessageChars(e.Messages) <= charLimit) &&
+		(tokenLimit == 0 || EstimateTokens(e.Messages) <= tokenLimit) {
 		return
 	}
-	_, _, _ = e.Compact(ctx)
+	_, _, _ = e.compact(ctx, compactOptions{auto: true, charLimit: charLimit, tokenLimit: tokenLimit})
+}
+
+// compactOptions selects the automatic behaviour and carries the resolved
+// budgets that pruning has to satisfy.
+type compactOptions struct {
+	auto       bool
+	charLimit  int
+	tokenLimit int
 }
 
 // Compact summarizes older messages and keeps the most recent messages intact.
+// It is the manual entry point: the model summary is tried first, a
+// deterministic summary is used when the model is unavailable or fails, and a
+// persistence error leaves the in-memory history untouched.
 func (e *Engine) Compact(ctx context.Context) (beforeCount int, afterCount int, err error) {
+	return e.compact(ctx, compactOptions{})
+}
+
+func (e *Engine) compact(ctx context.Context, opts compactOptions) (beforeCount int, afterCount int, err error) {
 	beforeCount = len(e.Messages)
 	if beforeCount <= 6 {
 		return beforeCount, beforeCount, nil
 	}
 
-	split := beforeCount - compactRecentMessages
-	for split > 1 && (e.Messages[split].Role == "tool" || (e.Messages[split].Role == "user" && len(e.Messages[split].ContentParts) > 0)) {
-		split--
-	}
-
+	split := splitRecentIndex(e.Messages)
 	older := e.Messages[:split]
-	recent := e.Messages[split:]
 
 	summary := ""
-	if e.Client != nil && strings.TrimSpace(e.Model) != "" {
+	if e.CurrentClient() != nil && strings.TrimSpace(e.CurrentModel()) != "" {
 		summary = e.summarizeWithModel(ctx, older)
 	}
-	if strings.TrimSpace(summary) == "" {
-		summary = deterministicSummary(older)
+	if err := ctx.Err(); err != nil {
+		return beforeCount, beforeCount, err
 	}
-
-	compacted := make([]model.Message, 0, len(recent)+1)
-	compacted = append(compacted, model.Message{Role: "system", Content: summary})
-	compacted = append(compacted, recent...)
-
-	if e.Store != nil && e.SessionID != "" {
-		persisted := make([]model.Message, len(compacted))
-		for i, m := range compacted {
-			persisted[i] = persistableMessage(m)
-		}
-		if err := e.Store.ReplaceMessages(e.SessionID, persisted); err != nil {
+	if strings.TrimSpace(summary) != "" {
+		compacted := withSummary(summary, e.Messages[split:])
+		if err := e.commitCompacted(compacted, opts.auto); err != nil {
 			return beforeCount, beforeCount, err
 		}
+		return beforeCount, len(compacted), nil
 	}
-	e.Messages = compacted
-	return beforeCount, len(e.Messages), nil
+
+	// The summarizer is unavailable, failed or returned nothing.
+	if opts.auto {
+		if pruned, ok := pruneEarlierToolOutputs(e.Messages, split, opts.charLimit, opts.tokenLimit); ok {
+			_ = e.commitCompacted(pruned, true)
+			return beforeCount, len(pruned), nil
+		}
+	}
+	compacted := withSummary(deterministicSummary(older), e.Messages[split:])
+	if err := e.commitCompacted(compacted, opts.auto); err != nil {
+		return beforeCount, beforeCount, err
+	}
+	return beforeCount, len(compacted), nil
+}
+
+// splitRecentIndex returns the first index of the messages kept verbatim by a
+// compaction. It backs off so the kept part never starts with an orphaned tool
+// result or an image-only user message.
+func splitRecentIndex(msgs []model.Message) int {
+	split := len(msgs) - compactRecentMessages
+	for split > 1 && (msgs[split].Role == "tool" || (msgs[split].Role == "user" && len(msgs[split].ContentParts) > 0)) {
+		split--
+	}
+	return split
+}
+
+func withSummary(summary string, recent []model.Message) []model.Message {
+	compacted := make([]model.Message, 0, len(recent)+1)
+	compacted = append(compacted, model.Message{Role: "system", Content: summary})
+	return append(compacted, recent...)
+}
+
+// commitCompacted persists the history and then swaps it into memory. With
+// bestEffort set the in-memory history is updated even when the store rejects
+// the write; otherwise the error is returned and memory keeps the old history.
+func (e *Engine) commitCompacted(msgs []model.Message, bestEffort bool) error {
+	err := e.persistMessages(msgs)
+	if err != nil && !bestEffort {
+		return err
+	}
+	e.Messages = msgs
+	return nil
+}
+
+func (e *Engine) persistMessages(msgs []model.Message) error {
+	if e.Store == nil || e.SessionID == "" {
+		return nil
+	}
+	persisted := make([]model.Message, len(msgs))
+	for i, m := range msgs {
+		persisted[i] = persistableMessage(m)
+	}
+	return e.Store.ReplaceMessages(e.SessionID, persisted)
+}
+
+// pruneEarlierToolOutputs replaces the bodies of the oldest bulky tool messages
+// before split with a marker plus a short excerpt until the history fits the
+// budgets again. Message count, order and metadata are preserved. It reports
+// false when pruning cannot bring the history within budget.
+func pruneEarlierToolOutputs(msgs []model.Message, split, charLimit, tokenLimit int) ([]model.Message, bool) {
+	pruned := append([]model.Message(nil), msgs...)
+	chars := 0
+	quarters := 0
+	for _, m := range pruned {
+		chars += messageChars(m)
+		if tokenLimit > 0 {
+			quarters += messageTokenQuarters(m)
+		}
+	}
+	for i := 0; i < split; i++ {
+		if pruned[i].Role != "tool" {
+			continue
+		}
+		body := prunedToolBody(pruned[i].Content)
+		if body == "" {
+			continue
+		}
+		chars += len(body) - len(pruned[i].Content)
+		if tokenLimit > 0 {
+			quarters += textTokenQuarters(body) - textTokenQuarters(pruned[i].Content)
+		}
+		pruned[i].Content = body
+		if withinAutoCompactBudget(chars, (quarters+2)/4, charLimit, tokenLimit) {
+			return pruned, true
+		}
+	}
+	return nil, false
+}
+
+// prunedToolBody shrinks a bulky tool body to a marker plus a head/tail excerpt.
+// It returns "" when the body is too short for the replacement to be smaller.
+func prunedToolBody(content string) string {
+	if content == "" || strings.HasPrefix(content, "[pruned earlier tool output ") {
+		return ""
+	}
+	body := fmt.Sprintf("[pruned earlier tool output (%d chars) after summarizer failure]\n%s",
+		utf8.RuneCountInString(content), TrimHeadTail(content, prunedToolBodyChars))
+	if len(body) >= len(content) || utf8.RuneCountInString(body) >= utf8.RuneCountInString(content) {
+		return ""
+	}
+	return body
 }
 
 func (e *Engine) summarizeWithModel(ctx context.Context, older []model.Message) string {
 	transcript := formatTranscript(older)
+	client := e.CurrentClient()
+	if client == nil {
+		return ""
+	}
 	req := model.ChatRequest{
-		Model: e.Model,
+		Model: e.CurrentModel(),
 		Messages: []model.Message{
 			{
 				Role:    "system",
@@ -99,7 +337,7 @@ func (e *Engine) summarizeWithModel(ctx context.Context, older []model.Message) 
 			},
 		},
 	}
-	resp, err := e.Client.StreamChat(ctx, req, nil)
+	resp, err := client.StreamChat(ctx, req, nil)
 	if err != nil || resp == nil {
 		return ""
 	}
@@ -140,15 +378,7 @@ func messageLine(m model.Message) string {
 		text = "tool_calls: " + strings.Join(names, ", ")
 	}
 	text = strings.Join(strings.Fields(text), " ")
-	return truncateRunes(text, 200)
-}
-
-func truncateRunes(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes]) + "..."
+	return TrimHeadTail(text, transcriptLineChars)
 }
 
 func deterministicSummary(older []model.Message) string {
