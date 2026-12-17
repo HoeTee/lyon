@@ -51,7 +51,7 @@ func TestWebSearchTool(t *testing.T) {
 		ddgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			seenQuery = r.URL.Query().Get("q")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = fmt.Fprint(w, `<!doctype html>
+			_, _ = fmt.Fprintf(w, "%s", `<!doctype html>
 <html><body>
 <div class="result">
   <a class="result__a" href="/l/?kh=-1&amp;uddg=https%3A%2F%2Fexample.org%2Fdocs%3Fa%3D1%26b%3D2">Go <b>Documentation</b> &amp; Guide</a>
