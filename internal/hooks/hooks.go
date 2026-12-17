@@ -38,6 +38,10 @@ const (
 	maxHookOutputBytes = 64 * 1024
 )
 
+// ErrUntrustedProjectHook is returned when refusing to run a project-scoped hook
+// in an untrusted workspace.
+var ErrUntrustedProjectHook = errors.New("refusing to execute project hook in untrusted workspace")
+
 // HookRule is one hook command from hooks.json.
 type HookRule struct {
 	Matcher   string `json:"matcher"`
@@ -62,10 +66,21 @@ type LoadedRule struct {
 // Manager holds the loaded rules. They are never edited in place; Load and
 // Reload build a new set and the mutex only guards the swap.
 type Manager struct {
-	mu        sync.RWMutex
-	preTool   []LoadedRule
-	postTool  []LoadedRule
-	workspace string
+	mu             sync.RWMutex
+	preTool        []LoadedRule
+	postTool       []LoadedRule
+	workspace      string
+	trustCheck     func() bool
+	projectAllowed bool
+}
+
+// HasProjectFile reports whether <workspace>/.lyonex/hooks.json exists as a non-directory file.
+func HasProjectFile(workspace string) bool {
+	if strings.TrimSpace(workspace) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(workspace, ".lyonex", "hooks.json"))
+	return err == nil && !info.IsDir()
 }
 
 // LoadGlobal loads only global rules and runs them in workspace by default.
@@ -83,10 +98,17 @@ func LoadGlobal(workspace string) (*Manager, error) {
 
 // Load reads global rules followed by rules from <workspace>/.lyonex/hooks.json.
 func Load(workspace string) (*Manager, error) {
+	return LoadWithTrust(workspace, true)
+}
+
+// LoadWithTrust loads global rules and, when projectTrusted is true, also loads
+// rules from <workspace>/.lyonex/hooks.json.
+func LoadWithTrust(workspace string, projectTrusted bool) (*Manager, error) {
 	m, err := LoadGlobal(workspace)
-	if err != nil {
-		return nil, err
+	if err != nil || !projectTrusted {
+		return m, err
 	}
+	m.projectAllowed = true
 	if workspace != "" {
 		pre, post, err := loadFile(filepath.Join(workspace, ".lyonex", "hooks.json"), ScopeProject)
 		if err != nil {
@@ -104,14 +126,49 @@ func (m *Manager) Reload(workspace string) error {
 	if m == nil {
 		return errors.New("hooks: reload of nil manager")
 	}
-	next, err := Load(workspace)
+	m.mu.RLock()
+	check := m.trustCheck
+	m.mu.RUnlock()
+	return m.ReloadWithTrust(workspace, check == nil || check())
+}
+
+// ReloadWithTrust reloads rules for workspace using the explicit projectTrusted flag,
+// preserving trustCheck across reloads and preserving prior state on failure.
+func (m *Manager) ReloadWithTrust(workspace string, projectTrusted bool) error {
+	if m == nil {
+		return errors.New("hooks: reload of nil manager")
+	}
+	next, err := LoadWithTrust(workspace, projectTrusted)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	m.preTool, m.postTool, m.workspace = next.preTool, next.postTool, next.workspace
+	m.projectAllowed = next.projectAllowed
 	m.mu.Unlock()
 	return nil
+}
+
+// SetTrustCheck registers an optional runtime predicate consulted before
+// executing or reloading project-scoped hooks.
+func (m *Manager) SetTrustCheck(fn func() bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.trustCheck = fn
+	m.mu.Unlock()
+}
+
+// ProjectAllowed reports whether project-scoped hooks are currently allowed to run.
+func (m *Manager) ProjectAllowed() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	allowed, check := m.projectAllowed, m.trustCheck
+	m.mu.RUnlock()
+	return allowed && (check == nil || check())
 }
 
 // Rules returns copies of the loaded pre_tool and post_tool rules in run order.
@@ -154,7 +211,7 @@ func (m *Manager) RunPreTool(ctx context.Context, toolName string, args json.Raw
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rules, ws := m.snapshot(false, workspace)
+	rules, ws, allowProject := m.snapshot(false, workspace)
 	event := hookEvent{
 		Event:     EventPreTool,
 		Tool:      toolName,
@@ -165,7 +222,7 @@ func (m *Manager) RunPreTool(ctx context.Context, toolName string, args json.Raw
 		if !rule.appliesTo(toolName) {
 			continue
 		}
-		out, err := runHook(ctx, rule.HookRule, event)
+		out, err := runHook(ctx, rule, event, allowProject)
 		if err != nil {
 			return hookError(EventPreTool, rule.HookRule, out, err)
 		}
@@ -183,7 +240,7 @@ func (m *Manager) RunPostTool(ctx context.Context, toolName string, args json.Ra
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rules, ws := m.snapshot(true, workspace)
+	rules, ws, allowProject := m.snapshot(true, workspace)
 	errText := ""
 	if execErr != nil {
 		errText = execErr.Error()
@@ -201,7 +258,7 @@ func (m *Manager) RunPostTool(ctx context.Context, toolName string, args json.Ra
 		if !rule.appliesTo(toolName) {
 			continue
 		}
-		out, err := runHook(ctx, rule.HookRule, event)
+		out, err := runHook(ctx, rule, event, allowProject)
 		if err != nil {
 			results = append(results, hookError(EventPostTool, rule.HookRule, out, err).Error())
 			continue
@@ -216,9 +273,9 @@ func (m *Manager) RunPostTool(ctx context.Context, toolName string, args json.Ra
 // snapshot returns the rules of one phase and the directory to run them in.
 // The rule slices are immutable, so they are safe to use after the unlock.
 // An empty workspace uses the manager's current default.
-func (m *Manager) snapshot(post bool, workspace string) ([]LoadedRule, string) {
+func (m *Manager) snapshot(post bool, workspace string) ([]LoadedRule, string, bool) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	allowed, check := m.projectAllowed, m.trustCheck
 	rules := m.preTool
 	if post {
 		rules = m.postTool
@@ -226,7 +283,8 @@ func (m *Manager) snapshot(post bool, workspace string) ([]LoadedRule, string) {
 	if workspace == "" {
 		workspace = m.workspace
 	}
-	return rules, workspace
+	m.mu.RUnlock()
+	return rules, workspace, allowed && (check == nil || check())
 }
 
 // loadFile reads one hooks.json. Only a missing file is tolerated.
@@ -325,7 +383,10 @@ func hookError(event string, rule HookRule, output string, err error) error {
 // runHook runs one hook with /bin/sh -c in workspace, feeds it the event on
 // stdin and returns its trimmed combined output. The whole process group is
 // killed when the hook exceeds its timeout or the context ends.
-func runHook(ctx context.Context, rule HookRule, event hookEvent) (string, error) {
+func runHook(ctx context.Context, rule LoadedRule, event hookEvent, allowProject bool) (string, error) {
+	if rule.Scope == ScopeProject && !allowProject {
+		return "", fmt.Errorf("%w: %s", ErrUntrustedProjectHook, rule.SourcePath)
+	}
 	payload, err := json.Marshal(event)
 	if err != nil {
 		return "", fmt.Errorf("encode event: %w", err)

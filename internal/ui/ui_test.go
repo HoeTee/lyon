@@ -39,7 +39,7 @@ func assertNoForbiddenSeqs(t *testing.T, out string) {
 
 func TestRenderBanner(t *testing.T) {
 	info := BannerInfo{
-		Version:    "0.4.1",
+		Version:    "0.4.2",
 		Provider:   "demo-provider",
 		Model:      "demo-model",
 		API:        "chat",
@@ -56,7 +56,7 @@ func TestRenderBanner(t *testing.T) {
 		t.Fatalf("plain banner must not contain ANSI escapes: %q", plain)
 	}
 	for _, want := range []string{
-		"Lyonex 0.4.1 · Go",
+		"Lyonex 0.4.2 · Go",
 		"██",
 		"demo-provider",
 		"demo-model",
@@ -78,7 +78,7 @@ func TestRenderBanner(t *testing.T) {
 	if !strings.Contains(colored, "\x1b[") {
 		t.Fatalf("colored banner should contain ANSI color codes")
 	}
-	for _, want := range []string{"Lyonex 0.4.1 · Go", "██", "▀", "/workspace/sample"} {
+	for _, want := range []string{"Lyonex 0.4.2 · Go", "██", "▀", "/workspace/sample"} {
 		if !strings.Contains(colored, want) {
 			t.Errorf("colored banner missing %q:\n%s", want, colored)
 		}
@@ -87,7 +87,7 @@ func TestRenderBanner(t *testing.T) {
 
 	configured := BannerInfo{Lang: "en", Configured: true}
 	out := RenderBanner(configured, false)
-	if !strings.Contains(out, "Lyonex 0.4.1 · Go") {
+	if !strings.Contains(out, "Lyonex 0.4.2 · Go") {
 		t.Errorf("default version missing: %s", out)
 	}
 	if strings.Contains(out, "No model configured yet") {
@@ -569,6 +569,150 @@ func TestSelectOne(t *testing.T) {
 			t.Fatalf("idx=%d canceled=%v err=%v", idx, canceled, err)
 		}
 	})
+}
+
+func TestSelectOneWithAction(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	items := []SelectItem{
+		{Label: "alpha", Value: "alpha"},
+		{Label: "deepseek-chat", Value: "deepseek-chat"},
+		{Label: "m-delta", Value: "m-delta"},
+	}
+	type want struct {
+		idx      int
+		label    string
+		action   rune
+		canceled bool
+	}
+	ttyCases := []struct {
+		name     string
+		input    string
+		keys     []rune
+		filter   bool
+		selected int
+		want     want
+		wantOut  string
+	}{
+		{name: "down then d acts on item 1", input: "\x1b[Bd", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{1, "deepseek-chat", 'd', false}},
+		{name: "uppercase key matches lowercase binding", input: "\x1b[BD", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{1, "deepseek-chat", 'd', false}},
+		{name: "lowercase key matches uppercase binding and reports lowercase", input: "d", keys: []rune{'D'}, filter: true, selected: -1,
+			want: want{0, "alpha", 'd', false}},
+		{name: "bound key acts on the preselected item", input: "d", keys: []rune{'d'}, filter: true, selected: 2,
+			want: want{2, "m-delta", 'd', false}},
+		{name: "bound key acts without a filter", input: "\x1b[Bd", keys: []rune{'d'}, filter: false, selected: -1,
+			want: want{1, "deepseek-chat", 'd', false}},
+		{name: "unbound key does nothing without a filter", input: "\x1b[Bq\r", keys: []rune{'d'}, filter: false, selected: -1,
+			want: want{1, "deepseek-chat", 0, false}},
+		{name: "ctrl-d fires bound d on an empty filter", input: "\x04", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{0, "alpha", 'd', false}},
+		{name: "ctrl-d fires bound d after down", input: "\x1b[B\x04", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{1, "deepseek-chat", 'd', false}},
+		{name: "explicit ctrl-d binding", input: "\x04", keys: []rune{'\x04'}, filter: true, selected: -1,
+			want: want{0, "alpha", '\x04', false}},
+		{name: "ctrl-d uses d when both are bound", input: "\x04", keys: []rune{'d', '\x04'}, filter: true, selected: -1,
+			want: want{0, "alpha", 'd', false}},
+		{name: "unicode shortcut", input: "É", keys: []rune{'é'}, filter: true, selected: -1,
+			want: want{0, "alpha", 'é', false}},
+		{name: "d still fires when ctrl-d is bound too", input: "d", keys: []rune{'d', '\x04'}, filter: true, selected: -1,
+			want: want{0, "alpha", 'd', false}},
+		{name: "ctrl-d with only an explicit binding does not fire on d", input: "d\r", keys: []rune{'\x04'}, filter: true, selected: -1,
+			want: want{1, "deepseek-chat", 0, false}, wantOut: "Filter: d"},
+		{name: "slash filter then ctrl-d", input: "/deepseek\x04", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{1, "deepseek-chat", 'd', false}, wantOut: "Filter: /deepseek"},
+		{name: "slash filter then enter is a plain selection", input: "/m-delta\r", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{2, "m-delta", 0, false}},
+		{name: "typed filter ending in d then enter", input: "m-delta\r", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{2, "m-delta", 0, false}, wantOut: "Filter: m-delta"},
+		{name: "bound key types into a non-empty filter", input: "/d\r", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{1, "deepseek-chat", 0, false}, wantOut: "Filter: /d"},
+		{name: "enter stays a plain selection", input: "\x1b[B\r", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{1, "deepseek-chat", 0, false}},
+		{name: "ctrl-d with no match does nothing", input: "/zz\x04\x7f\x7f\r", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{0, "alpha", 0, false}},
+		{name: "ctrl-d cancels an empty filter without binding", input: "\x04", keys: nil, filter: true, selected: -1,
+			want: want{-1, "", 0, true}},
+		{name: "ctrl-d is a no-op on a non-empty filter without binding", input: "/\x04\r", keys: nil, filter: true, selected: -1,
+			want: want{0, "alpha", 0, false}},
+		{name: "esc cancels with a binding", input: "\x1b", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{-1, "", 0, true}},
+		{name: "ctrl-c cancels a filtered picker with a binding", input: "/x\x03", keys: []rune{'d'}, filter: true, selected: -1,
+			want: want{-1, "", 0, true}},
+	}
+	for _, tc := range ttyCases {
+		t.Run("tty "+tc.name, func(t *testing.T) {
+			list := append([]SelectItem(nil), items...)
+			if tc.selected >= 0 {
+				list[tc.selected].Selected = true
+			}
+			var out bytes.Buffer
+			term := NewTestTerminal(bytes.NewBufferString(tc.input), &out, 80, 24, false)
+			idx, item, action, canceled, err := term.SelectOneWithAction("Pick", list, tc.filter, tc.keys...)
+			if err != nil {
+				t.Fatalf("err=%v", err)
+			}
+			if idx != tc.want.idx || item.Label != tc.want.label || action != tc.want.action || canceled != tc.want.canceled {
+				t.Fatalf("got idx=%d item=%+v action=%q canceled=%v, want %+v", idx, item, action, canceled, tc.want)
+			}
+			if tc.wantOut != "" && !strings.Contains(out.String(), tc.wantOut) {
+				t.Errorf("output missing %q: %q", tc.wantOut, out.String())
+			}
+			assertNoForbiddenSeqs(t, out.String())
+		})
+	}
+
+	term := NewTestTerminal(strings.NewReader("\x04"), nil, 80, 24, false)
+	if idx, _, canceled, err := term.SelectOne("Pick", items, true); err != nil || !canceled || idx != -1 {
+		t.Fatalf("SelectOne Ctrl+D: idx=%d canceled=%v err=%v", idx, canceled, err)
+	}
+	plainCases := []struct {
+		name     string
+		input    string
+		keys     []rune
+		selected int
+		want     want
+	}{
+		{name: "short prefix", input: "d 2\n", keys: []rune{'d'}, selected: -1, want: want{1, "deepseek-chat", 'd', false}},
+		{name: "default prefix", input: "default 2\n", keys: []rune{'d'}, selected: -1, want: want{1, "deepseek-chat", 'd', false}},
+		{name: "mixed case prefix", input: "DeFaUlt 2\n", keys: []rune{'D'}, selected: -1, want: want{1, "deepseek-chat", 'd', false}},
+		{name: "number alone is a plain selection", input: "2\n", keys: []rune{'d'}, selected: -1, want: want{1, "deepseek-chat", 0, false}},
+		{name: "number then action", input: "2d\n", keys: []rune{'d'}, selected: -1, want: want{1, "deepseek-chat", 'd', false}},
+		{name: "number space action", input: "2 d\n", keys: []rune{'d'}, selected: -1, want: want{1, "deepseek-chat", 'd', false}},
+		{name: "number space uppercase action", input: "3 D\n", keys: []rune{'d'}, selected: -1, want: want{2, "m-delta", 'd', false}},
+		{name: "last item is in bounds", input: "3d\n", keys: []rune{'d'}, selected: -1, want: want{2, "m-delta", 'd', false}},
+		{name: "zero is out of bounds", input: "0d\n", keys: []rune{'d'}, selected: -1, want: want{0, "alpha", 0, false}},
+		{name: "past the end is out of bounds", input: "9d\n", keys: []rune{'d'}, selected: -1, want: want{0, "alpha", 0, false}},
+		{name: "action on a number out of bounds keeps the default", input: "9d\n", keys: []rune{'d'}, selected: 2, want: want{2, "m-delta", 0, false}},
+		{name: "empty line selects the default", input: "\n", keys: []rune{'d'}, selected: 2, want: want{2, "m-delta", 0, false}},
+		{name: "exact label is a plain selection", input: "m-delta\n", keys: []rune{'d'}, selected: -1, want: want{2, "m-delta", 0, false}},
+		{name: "unbound letter falls back to the default", input: "d\n", keys: nil, selected: -1, want: want{0, "alpha", 0, false}},
+		{name: "eof cancels", input: "", keys: []rune{'d'}, selected: -1, want: want{-1, "", 0, true}},
+	}
+	for _, tc := range plainCases {
+		t.Run("non-tty "+tc.name, func(t *testing.T) {
+			list := append([]SelectItem(nil), items...)
+			if tc.selected >= 0 {
+				list[tc.selected].Selected = true
+			}
+			var out bytes.Buffer
+			term := NewTerminal(bytes.NewBufferString(tc.input), &out, badFD, badFD)
+			idx, item, action, canceled, err := term.SelectOneWithAction("Pick", list, true, tc.keys...)
+			if err != nil {
+				t.Fatalf("err=%v", err)
+			}
+			if idx != tc.want.idx || item.Label != tc.want.label || action != tc.want.action || canceled != tc.want.canceled {
+				t.Fatalf("got idx=%d item=%+v action=%q canceled=%v, want %+v", idx, item, action, canceled, tc.want)
+			}
+			for _, line := range []string{"Pick\n", "1. alpha\n", "2. deepseek-chat\n", "3. m-delta\n"} {
+				if !strings.Contains(out.String(), line) {
+					t.Errorf("listing missing %q: %q", line, out.String())
+				}
+			}
+		})
+	}
 }
 
 func TestReadLine(t *testing.T) {

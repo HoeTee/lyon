@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,7 +53,7 @@ func (c *AttachClient) do(ctx context.Context, path string, input any, status in
 	if res.StatusCode == status {
 		return res.Body, nil
 	}
-	res.Body.Close()
+	defer res.Body.Close()
 	switch res.StatusCode {
 	case 409:
 		return nil, ErrConflict
@@ -60,9 +61,13 @@ func (c *AttachClient) do(ctx context.Context, path string, input any, status in
 		return nil, ErrQueueFull
 	case 503:
 		return nil, ErrHostClosed
-	default:
+	}
+	msg, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	msg = bytes.TrimSpace(msg)
+	if len(msg) == 0 {
 		return nil, fmt.Errorf("%s: %s", path, res.Status)
 	}
+	return nil, fmt.Errorf("%s: %s: %s", path, res.Status, msg)
 }
 
 func (c *AttachClient) State(ctx context.Context) (*StateSnapshot, error) {
@@ -99,6 +104,8 @@ func (c *AttachClient) stream(ctx context.Context, events chan<- Event) error {
 	defer body.Close()
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(nil, 16<<20)
+	// A host may replay events this client already saw; snapshots carry state and always pass.
+	var lastSeq uint64
 	for scanner.Scan() {
 		data, ok := bytes.CutPrefix(scanner.Bytes(), []byte("data:"))
 		if !ok {
@@ -107,6 +114,12 @@ func (c *AttachClient) stream(ctx context.Context, events chan<- Event) error {
 		var ev Event
 		if err := json.Unmarshal(data, &ev); err != nil {
 			return err
+		}
+		if ev.Seq > 0 {
+			if ev.Seq <= lastSeq && ev.Type != EventSnapshot {
+				continue
+			}
+			lastSeq = max(lastSeq, ev.Seq)
 		}
 		select {
 		case events <- ev:
@@ -152,3 +165,29 @@ func (c *AttachClient) SendQuestion(ctx context.Context, reqID string, resp tool
 }
 
 func (c *AttachClient) Cancel(ctx context.Context) error { return c.post(ctx, "cancel", response{}) }
+
+// Compact asks the host to compact its history. The counts come back even when
+// the host reports a failure in err.
+func (c *AttachClient) Compact(ctx context.Context) (before, after int, err error) {
+	body, err := c.do(ctx, "compact", actorRequest{Actor: c.ActorID}, 200)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer body.Close()
+	var r CompactResult
+	if err := json.NewDecoder(body).Decode(&r); err != nil {
+		return 0, 0, err
+	}
+	if r.Error != "" {
+		return r.Before, r.After, errors.New(r.Error)
+	}
+	return r.Before, r.After, nil
+}
+
+func (c *AttachClient) SetEffort(ctx context.Context, effort string) error {
+	body, err := c.do(ctx, "effort", effortRequest{Effort: effort}, 200)
+	if err != nil {
+		return err
+	}
+	return body.Close()
+}

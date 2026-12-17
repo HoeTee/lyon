@@ -195,6 +195,26 @@ func TestTrimHeadTail(t *testing.T) {
 	})
 }
 
+func TestAutoCompactIgnoresLocalThinking(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	msgs := prunableHistory(100)
+	chars, tokens := estimateMessageChars(msgs), EstimateTokens(msgs)
+	before := msgs[1]
+	msgs[1].LyonThinking = strings.Repeat("思", 1<<20)
+	msgs[1].LyonElapsedMS = 1<<63 - 1
+	if messageChars(msgs[1]) != messageChars(before) || messageTokenQuarters(msgs[1]) != messageTokenQuarters(before) ||
+		EstimateTokens(msgs) != tokens || overBudget(msgs, chars, tokens) {
+		t.Fatal("local thinking changed the prompt budget")
+	}
+	fs := newFakeServer(t)
+	e := &Engine{Messages: cloneMessages(msgs), AutoCompactChars: chars, AutoCompactTokens: tokens, Client: fs.client(), Model: "mock-model"}
+	e.maybeAutoCompact(context.Background())
+	if fs.callCount() != 0 || !reflect.DeepEqual(e.Messages, msgs) {
+		t.Fatal("local thinking triggered compaction")
+	}
+}
+
 func TestEstimateTokens(t *testing.T) {
 	isolateAgentTest(t)
 
@@ -644,7 +664,8 @@ func TestAutoCompactPrunesOldestToolBodiesWhenSummarizerFails(t *testing.T) {
 			if err != nil {
 				t.Fatalf("store.Create: %v", err)
 			}
-			if err := st.ReplaceMessages(meta.ID, orig); err != nil {
+			rev, err := st.ReplaceMessages(meta.ID, orig, meta.Revision)
+			if err != nil {
 				t.Fatalf("ReplaceMessages: %v", err)
 			}
 
@@ -661,6 +682,7 @@ func TestAutoCompactPrunesOldestToolBodiesWhenSummarizerFails(t *testing.T) {
 				Model:             "mock-model",
 				Store:             st,
 				SessionID:         meta.ID,
+				StoreRevision:     rev,
 				Messages:          cloneMessages(orig),
 				AutoCompactChars:  tc.chars,
 				AutoCompactTokens: tc.tokens,
@@ -865,7 +887,8 @@ func TestCompactStopsOnContextCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Create: %v", err)
 	}
-	if err := st.ReplaceMessages(meta.ID, orig); err != nil {
+	rev, err := st.ReplaceMessages(meta.ID, orig, meta.Revision)
+	if err != nil {
 		t.Fatalf("ReplaceMessages: %v", err)
 	}
 
@@ -880,6 +903,7 @@ func TestCompactStopsOnContextCancellation(t *testing.T) {
 		Model:            "mock-model",
 		Store:            st,
 		SessionID:        meta.ID,
+		StoreRevision:    rev,
 		Messages:         cloneMessages(orig),
 		AutoCompactChars: 6000,
 	}
@@ -901,6 +925,71 @@ func TestCompactStopsOnContextCancellation(t *testing.T) {
 	}
 }
 
+func TestSharedHistoryGuards(t *testing.T) {
+	isolateAgentTest(t)
+	st, err := store.OpenDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := st.Create(t.TempDir(), "model-a", "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := prunableHistory(5000)
+	rev, err := st.ReplaceMessages(meta.ID, orig, meta.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := newFakeServer(t)
+	e := &Engine{
+		Store: st, SessionID: meta.ID, StoreRevision: rev,
+		Messages: cloneMessages(orig), ReadOnlyHistory: true,
+		AutoCompactChars: 6000, Client: fs.client(), Model: "model-a",
+	}
+	checkHistory := func(want []model.Message, wantRev int64) {
+		t.Helper()
+		disk, diskRev, err := st.LoadMessagesWithRevision(meta.ID)
+		if err != nil || diskRev != wantRev || !reflect.DeepEqual(disk, want) {
+			t.Fatalf("unexpected disk history: revision %d, messages %d, err %v", diskRev, len(disk), err)
+		}
+		if e.StoreRevision != rev || !reflect.DeepEqual(e.Messages, orig) {
+			t.Fatal("rejected operation changed engine history")
+		}
+	}
+	if _, _, err := e.Compact(t.Context()); !errors.Is(err, ErrReadOnlySession) {
+		t.Fatalf("read-only compact: %v", err)
+	}
+	e.maybeAutoCompact(t.Context())
+	if _, err := e.RunTurn(t.Context(), "blocked", Hooks{}); !errors.Is(err, ErrReadOnlySession) {
+		t.Fatalf("read-only turn: %v", err)
+	}
+	if err := e.appendMessage(model.Message{Role: "user"}); !errors.Is(err, ErrReadOnlySession) {
+		t.Fatalf("read-only append: %v", err)
+	}
+	if err := e.commitCompacted(nil, true); !errors.Is(err, ErrReadOnlySession) {
+		t.Fatalf("read-only best-effort compact: %v", err)
+	}
+	if fs.callCount() != 0 {
+		t.Fatal("read-only history triggered a model request")
+	}
+	checkHistory(orig, rev)
+
+	e.ReadOnlyHistory = false
+	e.SetClient(nil)
+	newer := model.Message{Role: "user", Content: "concurrent append"}
+	if err := st.AppendMessage(meta.ID, newer); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.Compact(t.Context()); !errors.Is(err, store.ErrRevisionConflict) {
+		t.Fatalf("stale compact: %v", err)
+	}
+	checkHistory(append(orig, newer), rev+1)
+	if _, _, err := e.compact(t.Context(), compactOptions{auto: true, charLimit: 6000}); !errors.Is(err, store.ErrRevisionConflict) {
+		t.Fatalf("stale auto-prune: %v", err)
+	}
+	checkHistory(append(orig, newer), rev+1)
+}
+
 func TestManualCompactDoesNotPrune(t *testing.T) {
 	isolateAgentTest(t)
 
@@ -917,7 +1006,7 @@ func TestManualCompactDoesNotPrune(t *testing.T) {
 	fs := newFakeServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		http.Error(w, "upstream failure", http.StatusInternalServerError)
 	})
-	e := &Engine{Client: fs.client(), Model: "mock-model", Store: st, SessionID: meta.ID, Messages: cloneMessages(orig), AutoCompactChars: 6000}
+	e := &Engine{Client: fs.client(), Model: "mock-model", Store: st, SessionID: meta.ID, StoreRevision: meta.Revision, Messages: cloneMessages(orig), AutoCompactChars: 6000}
 	before, after, err := e.Compact(context.Background())
 	if err != nil {
 		t.Fatalf("Compact: %v", err)
@@ -1061,7 +1150,8 @@ func TestRunTurnContinuesWhenAutoCompactSummarizerFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.ReplaceMessages(meta.ID, orig); err != nil {
+	rev, err := st.ReplaceMessages(meta.ID, orig, meta.Revision)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -1077,6 +1167,7 @@ func TestRunTurnContinuesWhenAutoCompactSummarizerFails(t *testing.T) {
 		Model:             "mock-model",
 		Store:             st,
 		SessionID:         meta.ID,
+		StoreRevision:     rev,
 		Messages:          cloneMessages(orig),
 		AutoCompactTokens: 1500,
 	}

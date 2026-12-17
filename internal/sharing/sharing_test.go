@@ -3,10 +3,13 @@ package sharing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 
 func setup(t *testing.T) context.Context {
 	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -73,7 +77,7 @@ func TestDescriptorAndAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for file, mode := range map[string]os.FileMode{"": 0700, "demo.lock": 0600, "demo.json": 0600} {
+	for file, mode := range map[string]os.FileMode{"": 0700, "demo.lock": 0600, "demo.host.lock": 0600, "demo.json": 0600} {
 		info, err := os.Stat(filepath.Join(dir, file))
 		if err != nil {
 			t.Fatal(err)
@@ -82,7 +86,7 @@ func TestDescriptorAndAuth(t *testing.T) {
 			t.Errorf("%s: %o", file, info.Mode().Perm())
 		}
 	}
-	for _, path := range []string{"state", "events", "messages", "approvals", "questions", "cancel"} {
+	for _, path := range []string{"state", "events", "messages", "approvals", "questions", "cancel", "compact", "effort"} {
 		method := "POST"
 		if path == "state" || path == "events" {
 			method = "GET"
@@ -244,6 +248,315 @@ func TestFirstResponder(t *testing.T) {
 	s, err := a.State(ctx)
 	if err != nil || s.PendingApproval != nil || s.PendingQuestion != nil {
 		t.Fatal(s, err)
+	}
+}
+
+func TestLifecycleHostLockPreventsSplitBrainOnProbeTimeout(t *testing.T) {
+	ctx := setup(t)
+	const id = "lifecycle"
+	checkHeld := func(want bool) {
+		t.Helper()
+		if held, err := IsHostLockHeld(id); err != nil || held != want {
+			t.Fatalf("held = %v, want %v, err = %v", held, want, err)
+		}
+	}
+	checkHeld(false)
+	first, err := AcquireOrAttach(ctx, id, time.Second, func() (*Host, error) {
+		return NewHost(HostConfig{SessionID: id})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Host.Close()
+	checkHeld(true)
+	if _, err := AcquireHostLock(id); !errors.Is(err, ErrHostLockHeld) {
+		t.Fatalf("competing lock: %v", err)
+	}
+	calls := 0
+	makeHost := func() (*Host, error) {
+		calls++
+		return start(t, HostConfig{SessionID: id}), nil
+	}
+	probeWhileStateBlocked := func() error {
+		first.Host.mu.Lock()
+		defer first.Host.mu.Unlock()
+		_, err := AcquireOrAttach(ctx, id, 25*time.Millisecond, makeHost)
+		return err
+	}
+	err = probeWhileStateBlocked()
+	if !errors.Is(err, ErrHostLockHeld) || calls != 0 {
+		t.Fatalf("slow probe: calls=%d err=%v", calls, err)
+	}
+	if d, err := LoadDescriptor(id); err != nil || d != first.Descriptor {
+		t.Fatalf("lost live descriptor: %v", err)
+	}
+	if err := first.Host.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkHeld(false)
+	dir, err := RuntimeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, id+".host.lock")); err != nil {
+		t.Fatal(err)
+	}
+	release, err := AcquireHostLock(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	checkHeld(true)
+	if _, err := AcquireOrAttach(ctx, id, time.Second, makeHost); !errors.Is(err, ErrHostLockHeld) || calls != 0 {
+		t.Fatalf("lock without descriptor: calls=%d err=%v", calls, err)
+	}
+	path := filepath.Join(dir, id+".json")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireOrAttach(ctx, id, time.Second, makeHost); !errors.Is(err, ErrHostLockHeld) || calls != 0 {
+		t.Fatalf("lock with invalid descriptor: calls=%d err=%v", calls, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "{" {
+		t.Fatalf("changed invalid descriptor while lock held: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := AcquireOrAttach(ctx, id, time.Second, makeHost)
+	if err != nil || next.Mode != ModeHost || calls != 1 {
+		t.Fatalf("takeover: calls=%d err=%v", calls, err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	checkHeld(true)
+}
+
+func TestHostFactoryFailureReleasesLock(t *testing.T) {
+	ctx := setup(t)
+	dir, err := RuntimeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, factory := range []func() (*Host, error){
+		func() (*Host, error) { return nil, errors.New("failed to start") },
+		func() (*Host, error) { return nil, nil },
+		func() (*Host, error) { return NewHost(HostConfig{SessionID: "wrong"}) },
+		func() (*Host, error) {
+			if err := os.Mkdir(filepath.Join(dir, "retry.json"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			return NewHost(HostConfig{SessionID: "retry"})
+		},
+	} {
+		if _, err := AcquireOrAttach(ctx, "retry", time.Second, factory); err == nil {
+			t.Fatal("accepted invalid factory result")
+		}
+		if held, err := IsHostLockHeld("retry"); err != nil || held {
+			t.Fatalf("lock after failed start: held=%v err=%v", held, err)
+		}
+	}
+}
+
+func TestCompactAndEffortRPC(t *testing.T) {
+	ctx := setup(t)
+	h := start(t, HostConfig{SessionID: "rpc",
+		OnCompact: func(_ context.Context, actor string) (int, int, error) {
+			if actor != "peer" {
+				return 9, 8, errors.New("compact failed")
+			}
+			return 9, 2, nil
+		},
+		OnEffort: func(effort string) error {
+			if effort != "high" {
+				return errors.New("unsupported effort")
+			}
+			return nil
+		},
+	})
+	c := NewAttachClient(h.Descriptor())
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{
+		{"compact", "", 200}, {"cancel", "", 200}, {"effort", "", 400},
+		{"compact", "{", 400}, {"cancel", "{", 400}, {"effort", "{", 400},
+		{"compact", "{}x", 400}, {"cancel", "{}{}", 400}, {"effort", `{"effort":"high"}x`, 400},
+	} {
+		d := h.Descriptor()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+d.Addr+"/v1/"+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+d.Token)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != tc.status {
+			t.Errorf("%s body %q: %s", tc.path, tc.body, res.Status)
+		}
+	}
+	if before, after, err := c.Compact(ctx); before != 9 || after != 8 || err == nil || err.Error() != "compact failed" {
+		t.Fatal(before, after, err)
+	}
+	c.ActorID = "peer"
+	if before, after, err := c.Compact(ctx); before != 9 || after != 2 || err != nil {
+		t.Fatal(before, after, err)
+	}
+	if err := c.SetEffort(ctx, "high"); err != nil {
+		t.Fatal(err)
+	}
+	for _, effort := range []string{"unknown", ""} {
+		if err := c.SetEffort(ctx, effort); err == nil || !strings.Contains(err.Error(), "unsupported effort") {
+			t.Fatalf("lost effort error: %v", err)
+		}
+	}
+	bare := NewAttachClient(start(t, HostConfig{SessionID: "bare"}).Descriptor())
+	_, _, err := bare.Compact(ctx)
+	for _, err := range []error{err, bare.SetEffort(ctx, "high")} {
+		if err == nil || !strings.Contains(err.Error(), "501") {
+			t.Fatalf("missing callback: %v", err)
+		}
+	}
+	events, _ := c.Subscribe(ctx)
+	receive(t, ctx, events)
+	for _, terminal := range []string{"post", EventCancel, EventTurnDone} {
+		done := make(chan error, 2)
+		go func() {
+			_, _, err := h.RequestApproval(ctx, "write", "write", "", nil)
+			done <- err
+		}()
+		go func() {
+			_, _, err := h.RequestQuestion(ctx, tools.QuestionRequest{Question: "name?"}, nil)
+			done <- err
+		}()
+		for range 2 {
+			if ev := receive(t, ctx, events); ev.Type != EventApprovalRequest && ev.Type != EventQuestionRequest {
+				t.Fatal(ev)
+			}
+		}
+		switch terminal {
+		case "post":
+			if err := c.Cancel(ctx); err != nil {
+				t.Fatal(err)
+			}
+		case EventCancel:
+			h.BroadcastCancel(c.ActorID)
+		case EventTurnDone:
+			h.Broadcast(Event{Type: terminal, Actor: c.ActorID})
+		}
+		want := map[string]bool{EventApprovalResolved: true, EventQuestionResolved: true}
+		for range 2 {
+			if err := receive(t, ctx, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s: %v", terminal, err)
+			}
+			ev := receive(t, ctx, events)
+			if !want[ev.Type] || ev.Actor != c.ActorID || ev.Error != context.Canceled.Error() {
+				t.Fatal(terminal, ev)
+			}
+			delete(want, ev.Type)
+		}
+		if terminal != "post" {
+			if ev := receive(t, ctx, events); ev.Type != terminal || ev.Actor != c.ActorID {
+				t.Fatal(ev)
+			}
+		}
+		if s, err := c.State(ctx); err != nil || s.PendingApproval != nil || s.PendingQuestion != nil {
+			t.Fatalf("%s: pending state %+v err=%v", terminal, s, err)
+		}
+	}
+}
+
+func TestCompactDuringShutdown(t *testing.T) {
+	ctx := setup(t)
+	drained := make(chan struct{})
+	turn := make(chan struct{}, 1)
+	compact := make(chan context.Context, 1)
+	cfg := HostConfig{SessionID: "shutdown",
+		OnTurn: func(context.Context, TurnRequest) {
+			turn <- struct{}{}
+			<-drained
+		},
+		OnCompact: func(c context.Context, _ string) (int, int, error) {
+			compact <- c
+			<-c.Done()
+			return 0, 0, c.Err()
+		},
+	}
+	link, err := AcquireOrAttach(ctx, cfg.SessionID, time.Second, func() (*Host, error) { return NewHost(cfg) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := link.Host
+	defer h.Close()
+	defer close(drained)
+	if err := h.SubmitLocalPrompt("work"); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, ctx, turn)
+	c := NewAttachClient(h.Descriptor())
+	done := make(chan error, 1)
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		_, _, err := c.Compact(request)
+		done <- err
+	}()
+	clientCall := receive(t, ctx, compact)
+	cancel()
+	if err := receive(t, ctx, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("client cancellation: %v", err)
+	}
+	select {
+	case <-clientCall.Done():
+	case <-ctx.Done():
+		t.Fatal("client cancellation did not reach compact")
+	}
+	go func() {
+		_, _, err := c.Compact(ctx)
+		done <- err
+	}()
+	inflight := receive(t, ctx, compact)
+	go h.Close()
+	if err := receive(t, ctx, done); err == nil || inflight.Err() != context.Canceled {
+		t.Fatalf("compact not canceled by shutdown: %v", err)
+	}
+	if held, err := IsHostLockHeld(cfg.SessionID); err != nil || !held {
+		t.Fatalf("lock lost while draining: %v", err)
+	}
+	_, _, err = c.Compact(ctx)
+	for _, err := range []error{err, c.SetEffort(ctx, "high"), c.Cancel(ctx)} {
+		if !errors.Is(err, ErrHostClosed) {
+			t.Fatalf("during shutdown: %v", err)
+		}
+	}
+}
+
+func TestStreamSeqDedup(t *testing.T) {
+	ctx := setup(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		send := func(typ string, seq int) {
+			fmt.Fprintf(w, "data: {\"type\":%q,\"seq\":%d}\n\n", typ, seq)
+		}
+		send(EventSnapshot, 2)
+		for _, seq := range []int{1, 2, 3, 3, 4} {
+			send(EventTextDelta, seq)
+		}
+		send(EventHostClosing, 5)
+	}))
+	defer srv.Close()
+	events, errs := NewAttachClient(Descriptor{Addr: srv.Listener.Addr().String()}).Subscribe(ctx)
+	for i, typ := range []string{EventSnapshot, EventTextDelta, EventTextDelta, EventHostClosing} {
+		if ev := receive(t, ctx, events); ev.Type != typ || ev.Seq != uint64(i+2) {
+			t.Fatalf("event %d: %s seq=%d", i, ev.Type, ev.Seq)
+		}
+	}
+	if err := receive(t, ctx, errs); !errors.Is(err, ErrHostClosed) {
+		t.Fatal(err)
 	}
 }
 

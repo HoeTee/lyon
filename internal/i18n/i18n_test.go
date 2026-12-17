@@ -1,6 +1,8 @@
 package i18n
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -152,5 +154,120 @@ func TestToolLimitAndModelCacheStringsAreDirect(t *testing.T) {
 				t.Errorf("%s: %s left a format verb behind: %q", l.Code, k.key, got)
 			}
 		}
+	}
+}
+
+func TestCatalogKeysAndVerbsMatchEnglish(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	verbs := regexp.MustCompile(`%%|%(\[[0-9]+\])?[+#0 -]*([0-9]+|\*)?(\.([0-9]+|\*)?)?[a-zA-Z]|%`)
+	zh, en := catalog["zh-CN"], catalog["en"]
+	for key := range en {
+		if _, ok := zh[key]; !ok {
+			t.Errorf("en has %s but zh-CN does not", key)
+		}
+	}
+	for lang, entries := range catalog {
+		for key, tmpl := range entries {
+			if strings.ContainsAny(tmpl, "{}") {
+				t.Errorf("%s: %s contains braces that fmt.Sprintf cannot fill: %q", lang, key, tmpl)
+			}
+			ref, ok := en[key]
+			if !ok {
+				t.Errorf("%s: %s has no English entry to compare against", lang, key)
+				continue
+			}
+			if got, want := verbs.FindAllString(tmpl, -1), verbs.FindAllString(ref, -1); !slices.Equal(got, want) {
+				t.Errorf("%s: %s has verbs %q, English has %q: %q vs %q", lang, key, got, want, tmpl, ref)
+			}
+		}
+	}
+}
+
+func TestEffortThinkingAndDefaultModelStrings(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	for lang, want := range map[string]string{
+		"zh-CN": "当前目录暂无会话。",
+		"zh-TW": "目前目錄暫無工作階段。",
+		"en":    "No saved sessions in current directory.",
+	} {
+		if got := T(lang, "no_sessions"); got != want {
+			t.Errorf("%s: no_sessions = %q, want %q", lang, got, want)
+		}
+	}
+
+	effort := []string{"cmd_effort", "effort_title", "effort_switched"}
+	thinking := []string{"cmd_thinking", "thinking_title", "thinking_switched_on", "thinking_switched_off"}
+	for lang, terms := range map[string][2]string{
+		"zh-CN": {"推理强度", "思考显示"},
+		"zh-TW": {"推理強度", "思考顯示"},
+		"en":    {"effort", "thinking"},
+	} {
+		direct := catalog[lang]
+		for _, group := range []struct {
+			keys        []string
+			term, other string
+		}{
+			{effort, strings.ToLower(terms[0]), strings.ToLower(terms[1])},
+			{thinking, strings.ToLower(terms[1]), strings.ToLower(terms[0])},
+		} {
+			for _, key := range group.keys {
+				tmpl, ok := direct[key]
+				if !ok || strings.TrimSpace(tmpl) == "" {
+					t.Errorf("%s: %s missing from the direct catalog", lang, key)
+					continue
+				}
+				if lower := strings.ToLower(tmpl); !strings.Contains(lower, group.term) || strings.Contains(lower, group.other) {
+					t.Errorf("%s: %s must say %q and not %q: %q", lang, key, group.term, group.other, tmpl)
+				}
+			}
+		}
+		for _, key := range []string{"cmd_effort", "cmd_thinking", "effort_title", "thinking_title", "thinking_switched_on", "thinking_switched_off"} {
+			tmpl, ok := direct[key]
+			if !ok || strings.TrimSpace(tmpl) == "" {
+				t.Errorf("%s: %s missing from the direct catalog", lang, key)
+				continue
+			}
+			if strings.Contains(tmpl, "%") {
+				t.Errorf("%s: %s must not contain format verbs: %q", lang, key, tmpl)
+				continue
+			}
+			if got := T(lang, key); got != tmpl {
+				t.Errorf("%s: T(%s) = %q, want the direct string %q", lang, key, got, tmpl)
+			}
+		}
+		for _, key := range []string{"effort_switched", "models_saved_default"} {
+			tmpl, ok := direct[key]
+			if !ok || strings.TrimSpace(tmpl) == "" {
+				t.Errorf("%s: %s missing from the direct catalog", lang, key)
+				continue
+			}
+			if n := strings.Count(tmpl, "%"); n != 1 || !strings.Contains(tmpl, "%s") {
+				t.Errorf("%s: %s must contain exactly one %%s verb: %q", lang, key, tmpl)
+				continue
+			}
+			got := T(lang, key, "high")
+			if !strings.Contains(got, "high") || strings.Contains(got, "%") {
+				t.Errorf("%s: %s did not format cleanly: %q", lang, key, got)
+			}
+		}
+		for _, pair := range [][2]string{
+			{"cmd_effort", "cmd_thinking"},
+			{"effort_title", "thinking_title"},
+			{"effort_switched", "thinking_switched_on"},
+			{"thinking_switched_on", "thinking_switched_off"},
+			{"thinking_title", "thinking_switched_on"},
+		} {
+			if direct[pair[0]] == "" || direct[pair[0]] == direct[pair[1]] {
+				t.Errorf("%s: %s and %s are identical or missing: %q / %q", lang, pair[0], pair[1], direct[pair[0]], direct[pair[1]])
+			}
+		}
+	}
+
+	if got := T("en", "models_saved_default", "demo-model"); got != "Saved default model: demo-model" {
+		t.Errorf("en models_saved_default = %q", got)
 	}
 }

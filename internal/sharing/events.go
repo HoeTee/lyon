@@ -24,7 +24,15 @@ const (
 	EventQuestionResolved = "question_resolved"
 	EventTurnDone         = "turn_done"
 	EventHostClosing      = "host_closing"
+	EventCancel           = "cancel"
 )
+
+// CompactResult reports a host compaction; Error is set when it failed partway.
+type CompactResult struct {
+	Before int    `json:"before"`
+	After  int    `json:"after"`
+	Error  string `json:"error,omitempty"`
+}
 
 type PendingApproval struct {
 	ID         string                 `json:"id"`

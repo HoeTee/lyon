@@ -2,11 +2,13 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,7 +29,17 @@ type SessionMeta struct {
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	MessageCount int       `json:"message_count"`
+	// Revision counts the transcript rewrites. Create sets it to 1, every
+	// append or ReplaceMessages adds one, and a session the index does not
+	// list (or one saved before the field existed) reads as 0. It is the
+	// token ReplaceMessages compares against.
+	Revision int64 `json:"revision,omitempty"`
 }
+
+// ErrRevisionConflict is returned by ReplaceMessages when the session's
+// index revision no longer equals the expected one, so a stale writer loses
+// before touching any file.
+var ErrRevisionConflict = errors.New("session store revision conflict")
 
 type Store struct {
 	dir string
@@ -174,6 +186,7 @@ func (s *Store) Create(workDir, modelName, title string) (*SessionMeta, error) {
 			Model:     modelName,
 			CreatedAt: now,
 			UpdatedAt: now,
+			Revision:  1,
 		}
 		if meta.Title == "" {
 			meta.Title = "New Session"
@@ -202,17 +215,26 @@ func (s *Store) Create(workDir, modelName, title string) (*SessionMeta, error) {
 
 // AppendMessage appends a message line to the session JSONL, fsyncs it and updates index metadata.
 func (s *Store) AppendMessage(id string, msg model.Message) error {
+	_, err := s.AppendMessageWithRevision(id, msg)
+	return err
+}
+
+// AppendMessageWithRevision is AppendMessage returning the session's new index
+// revision: one more than the revision stored there, or 1 when the index
+// lists the session without a revision or does not list it at all.
+func (s *Store) AppendMessageWithRevision(id string, msg model.Message) (int64, error) {
 	p, err := s.sessionPath(id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	line, err := json.Marshal(msg)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	line = append(line, '\n')
 
-	return s.withFileLock(func() error {
+	var rev int64
+	err = s.withFileLock(func() error {
 		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, config.FileMode)
 		if err != nil {
 			return err
@@ -233,63 +255,111 @@ func (s *Store) AppendMessage(id string, msg model.Message) error {
 		if err != nil {
 			return err
 		}
-		for i := range list {
-			if list[i].ID == id {
-				list[i].UpdatedAt = time.Now().UTC()
-				list[i].MessageCount++
-				if (list[i].Title == "" || list[i].Title == "New Session") && msg.Role == "user" && msg.Content != "" {
-					list[i].Title = truncateRunes(msg.Content, 48)
-				}
-				break
+		rev = 1
+		if i := indexOfSession(list, id); i >= 0 {
+			list[i].UpdatedAt = time.Now().UTC()
+			list[i].MessageCount++
+			list[i].Revision++
+			rev = list[i].Revision
+			if (list[i].Title == "" || list[i].Title == "New Session") && msg.Role == "user" && msg.Content != "" {
+				list[i].Title = truncateRunes(msg.Content, 48)
 			}
 		}
 		return s.saveIndexLocked(list)
 	})
-}
-
-// ReplaceMessages atomically rewrites the session JSONL (used by /compact) and updates index metadata.
-func (s *Store) ReplaceMessages(id string, msgs []model.Message) error {
-	if _, err := s.sessionPath(id); err != nil {
-		return err
+	if err != nil {
+		return 0, err
 	}
-	return s.withFileLock(func() error {
-		return s.replaceMessagesLocked(id, msgs)
-	})
+	return rev, nil
 }
 
-func (s *Store) replaceMessagesLocked(id string, msgs []model.Message) error {
+// ReplaceMessages atomically rewrites the session JSONL (used by /compact)
+// and updates index metadata, but only while the session's index revision
+// still equals expectedRevision. It returns the new revision, one higher. A
+// stale expectation fails with ErrRevisionConflict before any file is
+// written; a session the index does not list has revision 0.
+func (s *Store) ReplaceMessages(id string, msgs []model.Message, expectedRevision int64) (int64, error) {
+	if _, err := s.sessionPath(id); err != nil {
+		return 0, err
+	}
+	var rev int64
+	err := s.withFileLock(func() error {
+		var err error
+		rev, err = s.replaceMessagesLocked(id, msgs, expectedRevision)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
+// replaceMessagesLocked is ReplaceMessages' body; the caller holds the file lock.
+func (s *Store) replaceMessagesLocked(id string, msgs []model.Message, expectedRevision int64) (int64, error) {
 	p, err := s.sessionPath(id)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	// The index is read first so a broken one leaves the transcript untouched.
+	// The index is read first so a broken one leaves the transcript untouched,
+	// and the revision is checked before anything is written.
 	list, err := s.loadIndexLocked()
 	if err != nil {
-		return err
+		return 0, err
+	}
+	i := indexOfSession(list, id)
+	if i < 0 {
+		if expectedRevision != 0 {
+			return 0, fmt.Errorf("%w: session missing (got 0, want %d)", ErrRevisionConflict, expectedRevision)
+		}
+	} else if cur := list[i].Revision; cur != expectedRevision {
+		return 0, fmt.Errorf("%w: got %d, want %d", ErrRevisionConflict, cur, expectedRevision)
 	}
 	var buf strings.Builder
 	for _, m := range msgs {
 		b, err := json.Marshal(m)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		buf.Write(b)
 		buf.WriteByte('\n')
 	}
 	if err := writeFileAtomic(p, []byte(buf.String())); err != nil {
-		return err
+		return 0, err
 	}
 
+	newRev := expectedRevision + 1
 	now := time.Now().UTC()
+	if i < 0 {
+		list = append(list, SessionMeta{ID: id, Title: "New Session", CreatedAt: now, UpdatedAt: now, MessageCount: len(msgs), Revision: newRev})
+	} else {
+		list[i].UpdatedAt = now
+		list[i].MessageCount = len(msgs)
+		list[i].Revision = newRev
+	}
+	return newRev, s.saveIndexLocked(list)
+}
+
+// indexOfSession returns the position of id in the index, or -1.
+func indexOfSession(list []SessionMeta, id string) int {
 	for i := range list {
 		if list[i].ID == id {
-			list[i].UpdatedAt = now
-			list[i].MessageCount = len(msgs)
-			return s.saveIndexLocked(list)
+			return i
 		}
 	}
-	list = append(list, SessionMeta{ID: id, Title: "New Session", CreatedAt: now, UpdatedAt: now, MessageCount: len(msgs)})
-	return s.saveIndexLocked(list)
+	return -1
+}
+
+// revisionLocked returns the session's index revision, 0 for a session the
+// index does not list; the caller holds the file lock.
+func (s *Store) revisionLocked(id string) (int64, error) {
+	list, err := s.loadIndexLocked()
+	if err != nil {
+		return 0, err
+	}
+	if i := indexOfSession(list, id); i >= 0 {
+		return list[i].Revision, nil
+	}
+	return 0, nil
 }
 
 // UpdateModel records the model a session now runs on and refreshes UpdatedAt
@@ -329,6 +399,32 @@ func (s *Store) LoadMessages(id string) ([]model.Message, error) {
 	return msgs, err
 }
 
+// LoadMessagesWithRevision is LoadMessages returning the session's index
+// revision read under the same lock, so the pair is one snapshot that
+// ReplaceMessages can compare against. A session the index does not list has
+// revision 0. A broken index is an error: the revision is unknown, so a
+// later compare-and-swap could not be trusted.
+func (s *Store) LoadMessagesWithRevision(id string) ([]model.Message, int64, error) {
+	if _, err := s.sessionPath(id); err != nil {
+		return nil, 0, err
+	}
+	var msgs []model.Message
+	var rev int64
+	err := s.withFileLock(func() error {
+		var err error
+		msgs, err = s.loadMessagesLocked(id)
+		if err != nil {
+			return err
+		}
+		rev, err = s.revisionLocked(id)
+		return err
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return msgs, rev, nil
+}
+
 func (s *Store) loadMessagesLocked(id string) ([]model.Message, error) {
 	p, err := s.sessionPath(id)
 	if err != nil {
@@ -340,21 +436,37 @@ func (s *Store) loadMessagesLocked(id string) ([]model.Message, error) {
 	}
 	defer f.Close()
 
+	// bufio.Reader has no line limit, so a long reasoning or tool output
+	// line never fails the read, and a final line without a newline counts.
 	var msgs []model.Message
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	r := bufio.NewReader(f)
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if m, ok := parseMessageLine(line); ok {
+			msgs = append(msgs, m)
 		}
-		var m model.Message
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			continue
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return msgs, rerr
 		}
-		msgs = append(msgs, m)
 	}
-	return msgs, scanner.Err()
+	return msgs, nil
+}
+
+// parseMessageLine decodes one transcript line. Blank and corrupt lines are
+// skipped.
+func parseMessageLine(line []byte) (model.Message, bool) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return model.Message{}, false
+	}
+	var m model.Message
+	if err := json.Unmarshal(line, &m); err != nil {
+		return model.Message{}, false
+	}
+	return m, true
 }
 
 // List returns all sessions sorted by UpdatedAt descending.

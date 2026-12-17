@@ -22,11 +22,16 @@ import (
 	"github.com/king-ly01/lyonex/internal/sandbox"
 )
 
-func newTestEnv(t *testing.T) (*Env, string) {
+func isolateToolDirs(t *testing.T) {
 	t.Helper()
-	// Isolate every directory read_file and load_skill may reach outside the workspace.
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+}
+
+func newTestEnv(t *testing.T) (*Env, string) {
+	t.Helper()
+	isolateToolDirs(t)
 	ws := t.TempDir()
 	realWS, err := filepath.EvalSymlinks(ws)
 	if err != nil {
@@ -476,12 +481,40 @@ func TestListFindGrepTools(t *testing.T) {
 		t.Errorf("unexpected regex grep output:\n%s", reOut)
 	}
 
-	// Invalid regex returns error.
-	if _, err := grepTool.Execute(ctx, mustJSON(t, map[string]any{
-		"query": "[unclosed",
-		"regex": true,
-	}), env); err == nil {
-		t.Errorf("expected invalid regex error")
+	invalid, err := grepTool.Execute(ctx, json.RawMessage(`{"query":"[unclosed","regex":true}`), env)
+	if err != nil || invalid != "(no matches)" {
+		t.Errorf("invalid pattern = %q, %v; want no matches", invalid, err)
+	}
+}
+
+func TestReadFileNumbersUnterminatedLastLine(t *testing.T) {
+	env, ws := newTestEnv(t)
+	if err := os.WriteFile(filepath.Join(ws, "lines.txt"), []byte("first\nsecond"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := (&ReadFileTool{}).Execute(context.Background(), json.RawMessage(`{"path":"lines.txt"}`), env)
+	if err != nil || out != "1: first\n2: second\n" {
+		t.Fatalf("full read = %q, %v", out, err)
+	}
+}
+
+func TestGrepSearchModes(t *testing.T) {
+	env, ws := newTestEnv(t)
+	if err := os.WriteFile(filepath.Join(ws, "input"), []byte("Foo\nBar\nFoo|Bar\nfunc(\nFUNC(\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ args, want string }{
+		{`{"query":"Foo|Bar"}`, "input:1: Foo\ninput:2: Bar\ninput:3: Foo|Bar\n"},
+		{`{"query":"Foo|Bar","regex":false}`, "input:3: Foo|Bar\n"},
+		{`{"query":"foo|bar","regex":false,"case_insensitive":true}`, "input:3: Foo|Bar\n"},
+		{`{"query":"func("}`, "input:4: func(\n"},
+		{`{"query":"func(","regex":true}`, "input:4: func(\n"},
+		{`{"query":"Func(","case_insensitive":true}`, "input:4: func(\ninput:5: FUNC(\n"},
+	} {
+		out, err := (&GrepSearchTool{}).Execute(context.Background(), json.RawMessage(tc.args), env)
+		if err != nil || out != tc.want {
+			t.Errorf("grep_search(%s) = %q, %v; want %q", tc.args, out, err, tc.want)
+		}
 	}
 }
 
@@ -713,6 +746,7 @@ func TestReadFileGlobalSkillAllowlist(t *testing.T) {
 	}
 	t.Setenv("HOME", homeLink)
 	t.Setenv("XDG_CONFIG_HOME", xdgLink)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	env := &Env{Workspace: ws}
 
 	type fixture struct {
@@ -848,6 +882,7 @@ func TestLoadSkillToolCompatGlobalSkills(t *testing.T) {
 	ws := filepath.Join(root, "workspace")
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 
 	global := map[string]string{
 		"config-skill": skillFixture(t, filepath.Join(xdg, "lyonex", "skills"), "config-skill", "body"),
@@ -886,6 +921,24 @@ func TestLoadSkillToolCompatGlobalSkills(t *testing.T) {
 	}
 	if out, err := tool.Execute(ctx, mustJSON(t, map[string]any{"name": "agents-skill"}), env); err != nil || !strings.Contains(out, "Path: "+global["agents-skill"]+"\n") {
 		t.Errorf("load_skill agents-skill = (%q, %v), want the global copy", out, err)
+	}
+}
+
+func TestShellToolExecuteRich(t *testing.T) {
+	env, _ := newTestEnv(t)
+	for _, tc := range []struct {
+		command, text string
+		isError       bool
+	}{
+		{"echo 'exit code 2'; exit 0", "exit code 2", false},
+		{"exit 2", "exit code 2", true},
+		{"echo failed >&2; exit 2", "exit code 2\nfailed", true},
+	} {
+		args := mustJSON(t, map[string]string{"command": tc.command})
+		out, err := (&ShellTool{}).ExecuteRich(context.Background(), args, env)
+		if err != nil || out.Text != tc.text || out.IsError != tc.isError {
+			t.Errorf("ExecuteRich(%q) = %+v, %v; want text %q, IsError %t", tc.command, out, err, tc.text, tc.isError)
+		}
 	}
 }
 
@@ -931,10 +984,13 @@ func TestShellTool(t *testing.T) {
 		env, realWS := newTestEnv(t)
 		pidFile := filepath.Join(realWS, "timeout_child.pid")
 
-		_, err := shell.Execute(ctx, mustJSON(t, map[string]any{
-			"command":         fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile),
+		out, err := shell.ExecuteRich(ctx, mustJSON(t, map[string]any{
+			"command":         fmt.Sprintf("echo started; sleep 30 & echo $! > %q; wait", pidFile),
 			"timeout_seconds": 1,
 		}), env)
+		if !out.IsError || out.Text != "started" {
+			t.Errorf("timeout output = %+v, want started with IsError", out)
+		}
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Fatalf("expected timeout error, got: %v", err)
 		}
@@ -950,12 +1006,12 @@ func TestShellTool(t *testing.T) {
 		defer cancel()
 
 		type execResult struct {
-			out string
+			out RichOutput
 			err error
 		}
 		ch := make(chan execResult, 1)
 		go func() {
-			out, err := shell.Execute(runCtx, mustJSON(t, map[string]any{
+			out, err := shell.ExecuteRich(runCtx, mustJSON(t, map[string]any{
 				"command":         fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile),
 				"timeout_seconds": 30,
 			}), env)
@@ -967,14 +1023,93 @@ func TestShellTool(t *testing.T) {
 
 		select {
 		case res := <-ch:
-			if res.err == nil || !strings.Contains(res.err.Error(), "cancelled") {
-				t.Fatalf("expected cancellation error, got out=%q err=%v", res.out, res.err)
+			if !res.out.IsError || res.err == nil || !strings.Contains(res.err.Error(), "cancelled") {
+				t.Fatalf("expected cancellation error, got out=%+v err=%v", res.out, res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("ShellTool did not return promptly after ctx cancellation")
 		}
 		waitProcessGone(t, childPID, 2*time.Second)
 	})
+}
+
+func TestShellTimeoutWithGrandchildHoldingPipe(t *testing.T) {
+	env, realWS := newTestEnv(t)
+	env.Sandbox = sandbox.ModeOff
+	pidFile := filepath.Join(realWS, "detached_grandchild.pid")
+
+	command := `setsid sh -c 'echo $$ > detached_grandchild.pid; exec sleep 30' & sleep 30`
+	args := mustJSON(t, map[string]any{
+		"command":         command,
+		"timeout_seconds": 1,
+	})
+
+	type execResult struct {
+		out     string
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan execResult, 1)
+	go func() {
+		start := time.Now()
+		out, err := (&ShellTool{}).Execute(context.Background(), args, env)
+		done <- execResult{out: out, err: err, elapsed: time.Since(start)}
+	}()
+
+	grandchildPID := waitForPIDFile(t, pidFile, 3*time.Second)
+	t.Cleanup(func() {
+		_ = syscall.Kill(-grandchildPID, syscall.SIGKILL)
+		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
+	})
+
+	select {
+	case res := <-done:
+		if res.err == nil || !strings.Contains(res.err.Error(), "timed out") {
+			t.Fatalf("expected timeout error, got out=%q err=%v", res.out, res.err)
+		}
+		if res.elapsed >= 5*time.Second {
+			t.Fatalf("1s timeout returned after %v, want well under 5s; the detached grandchild kept cmd.Wait blocked on the output pipe", res.elapsed)
+		}
+		if !processAlive(grandchildPID) {
+			t.Fatalf("detached grandchild pid=%d did not survive the process-group kill", grandchildPID)
+		}
+		t.Logf("1s timeout with a pipe-holding detached grandchild returned in %v", res.elapsed)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ShellTool.Execute did not return within 10s of a 1s timeout; the setsid grandchild holds the output pipe open")
+	}
+}
+
+func TestTaskManagerWaitDelayWithGrandchildHoldingPipe(t *testing.T) {
+	isolateToolDirs(t)
+	ws := t.TempDir()
+	tm := NewTaskManager()
+	defer tm.KillAll()
+
+	pidFile := filepath.Join(ws, "bg_grandchild.pid")
+	start := time.Now()
+	snap, err := tm.StartWithSandbox(ws, `setsid sh -c 'echo $$ > bg_grandchild.pid; exec sleep 30' &`, sandbox.ModeOff)
+	if err != nil {
+		t.Fatalf("StartWithSandbox: %v", err)
+	}
+
+	grandchildPID := waitForPIDFile(t, pidFile, 3*time.Second)
+	t.Cleanup(func() {
+		_ = syscall.Kill(-grandchildPID, syscall.SIGKILL)
+		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
+	})
+
+	ended := waitForTaskEnd(t, tm, snap.ID)
+	elapsed := time.Since(start)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("background wait finished after %v, want under 5s via WaitDelay", elapsed)
+	}
+	if ended.Status == TaskRunning {
+		t.Fatalf("task still running after waitForTaskEnd: %+v", ended)
+	}
+	assertSlots(t, tm, 0)
+	if !processAlive(grandchildPID) {
+		t.Fatalf("detached grandchild pid=%d did not outlive parent exit", grandchildPID)
+	}
 }
 
 func TestBoundedBuffer(t *testing.T) {
@@ -1245,7 +1380,7 @@ func isLimitError(err error) bool {
 // rolls its reservation back, and kill/status/list can race starters without losing
 // or double-counting a slot. Run with -race for the lock-order evidence.
 func TestTaskManagerMaxBackgroundTasksLimit(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateToolDirs(t)
 	ctx := context.Background()
 	ws := t.TempDir()
 	tm := NewTaskManager()
@@ -1421,6 +1556,7 @@ func TestTaskManagerMaxBackgroundTasksLimit(t *testing.T) {
 // finished-task history cap: beyond MaxCompletedBackgroundTasks the oldest
 // finished tasks are pruned while running tasks, however old, are never dropped.
 func TestTaskManagerSessionAndCompletedHistoryCap(t *testing.T) {
+	isolateToolDirs(t)
 	ctx := context.Background()
 	ws := t.TempDir()
 	tm := NewTaskManager()

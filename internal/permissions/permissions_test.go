@@ -15,11 +15,11 @@ import (
 	"github.com/king-ly01/lyonex/internal/sandbox"
 )
 
-// isolateConfig points XDG_CONFIG_HOME at a fresh temp dir so no test reads or writes the real config.
 func isolateConfig(t *testing.T) string {
 	t.Helper()
 	cfg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfg)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	return cfg
 }
 
@@ -1283,5 +1283,280 @@ func TestManagerWorkspaceTrustDoesNotLeakAcrossWorkspaces(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(readTrustedFile(t), "\n"), untrusted) {
 		t.Fatal("untrusted workspace must not appear in trusted.json")
+	}
+}
+
+func TestCloneForDelegateNilAndZeroValueManager(t *testing.T) {
+	isolateConfig(t)
+	var nilManager *Manager
+	if got := nilManager.CloneForDelegate(t.TempDir(), false, true); got != nil {
+		t.Fatalf("nil manager clone = %v, want nil", got)
+	}
+
+	var zero Manager
+	child := zero.CloneForDelegate(t.TempDir(), false, true)
+	if got := child.SessionID(); got != defaultSessionID {
+		t.Errorf("zero-value manager clone SessionID = %q, want %q", got, defaultSessionID)
+	}
+	want := map[Capability]Decision{CapRead: Allow, CapWrite: Allow, CapShell: Ask, CapWeb: Ask, CapMCP: Ask}
+	for _, cap := range AllCapabilities {
+		if got, blocked := child.Evaluate(cap); got != want[cap] || blocked {
+			t.Errorf("zero-value manager clone Evaluate(%s) = (%s, %v), want (%s, false)", cap, got, blocked, want[cap])
+		}
+	}
+}
+
+func TestCloneForDelegateWorktreeChildStaysUnderParent(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	wt := t.TempDir()
+	writeGlobalPolicy(t, `{"sandbox":"read-only","rules":{"shell":"deny","web":"deny","read":"deny"}}`)
+
+	// The parent runs with --allow-write and a session mcp deny.
+	m, err := NewManager(ws, CLIOverrides{AllowWrite: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetSessionID("sess-wt")
+	if err := m.SetRule(ScopeSession, CapMCP, Deny); err != nil {
+		t.Fatal(err)
+	}
+
+	child := m.CloneForDelegate(wt, false, true)
+	if child == nil || child == m {
+		t.Fatalf("worktree clone = %v, want a new manager", child)
+	}
+	if got := child.SessionID(); got != "sess-wt" {
+		t.Errorf("clone SessionID = %q, want the parent's sess-wt", got)
+	}
+	if got := child.workspace; got != wt {
+		t.Errorf("clone workspace = %q, want %q", got, wt)
+	}
+	if !reflect.DeepEqual(child.project, PolicyFile{}) {
+		t.Errorf("clone project = %+v, want empty: the worktree's own policy file is not loaded", child.project)
+	}
+	if got, want := child.cli, (PolicyFile{Sandbox: sandbox.ModeReadOnly}); !reflect.DeepEqual(got, want) {
+		t.Errorf("clone cli = %+v, want only the parent's effective sandbox %+v", got, want)
+	}
+	if got, want := child.global, m.global; !reflect.DeepEqual(got, want) {
+		t.Errorf("clone global = %+v, want the parent's verbatim %+v", got, want)
+	}
+	if got := child.EffectiveSandbox(); got != sandbox.ModeReadOnly {
+		t.Errorf("clone sandbox = %s, want the parent's read-only", got)
+	}
+	if got := child.EffectiveMode(); got != ModeAuto {
+		t.Errorf("clone mode = %s, want the parent's auto", got)
+	}
+	// Global denies survive both the worktree write grant and the parent's
+	// --allow-write, and the parent's session mcp deny is carried as well.
+	want := map[Capability]Decision{CapRead: Deny, CapWrite: Allow, CapShell: Deny, CapWeb: Deny, CapMCP: Deny}
+	for _, cap := range AllCapabilities {
+		if got := child.EffectiveRule(cap); got != want[cap] {
+			t.Errorf("clone %s = %s, want %s", cap, got, want[cap])
+		}
+		if got, blocked := child.Evaluate(cap); got != want[cap] || blocked {
+			t.Errorf("clone Evaluate(%s) = (%s, %v), want (%s, false)", cap, got, blocked, want[cap])
+		}
+	}
+
+	// A global deny also beats a looser parent session rule.
+	if err := m.SetRule(ScopeSession, CapShell, Allow); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.EffectiveRule(CapShell); got != Allow {
+		t.Fatalf("parent session shell = %s, want allow", got)
+	}
+	if got := m.CloneForDelegate(wt, false, true).EffectiveRule(CapShell); got != Deny {
+		t.Errorf("clone shell under a parent session allow = %s, want deny from the global policy", got)
+	}
+
+	// Without the global deny, shell stays at the parent's ask instead of being granted
+	// alongside write.
+	writeGlobalPolicy(t, `{"rules":{"web":"deny"}}`)
+	asking, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	askingChild := asking.CloneForDelegate(wt, false, true)
+	want = map[Capability]Decision{CapRead: Allow, CapWrite: Allow, CapShell: Ask, CapWeb: Deny, CapMCP: Ask}
+	for _, cap := range AllCapabilities {
+		if got, blocked := askingChild.Evaluate(cap); got != want[cap] || blocked {
+			t.Errorf("asking clone Evaluate(%s) = (%s, %v), want (%s, false)", cap, got, blocked, want[cap])
+		}
+	}
+
+	// The write grant stops at a parent that denies write, runs in plan mode, or sits
+	// under a global write deny, even when its own CLI allows write.
+	cases := []struct {
+		name     string
+		global   string
+		cli      CLIOverrides
+		session  func(t *testing.T, m *Manager)
+		wantMode Mode
+	}{
+		{"session write deny", `{"rules":{"web":"deny"}}`, CLIOverrides{AllowWrite: true}, func(t *testing.T, m *Manager) {
+			if err := m.SetRule(ScopeSession, CapWrite, Deny); err != nil {
+				t.Fatal(err)
+			}
+		}, ModeAuto},
+		{"parent plan mode", `{"rules":{"web":"deny"}}`, CLIOverrides{AllowWrite: true, Plan: true}, nil, ModePlan},
+		{"global write deny", `{"rules":{"write":"deny"}}`, CLIOverrides{AllowWrite: true}, nil, ModeAuto},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeGlobalPolicy(t, tc.global)
+			parent, err := NewManager(ws, tc.cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.session != nil {
+				tc.session(t, parent)
+			}
+			c := parent.CloneForDelegate(wt, false, true)
+			if got := c.EffectiveRule(CapWrite); got != Deny {
+				t.Errorf("clone write = %s, want deny", got)
+			}
+			if got, blocked := c.Evaluate(CapWrite); got != Deny || blocked != (tc.wantMode == ModePlan) {
+				t.Errorf("clone Evaluate(write) = (%s, %v), want (deny, %v)", got, blocked, tc.wantMode == ModePlan)
+			}
+			if got := c.EffectiveMode(); got != tc.wantMode {
+				t.Errorf("clone mode = %s, want %s", got, tc.wantMode)
+			}
+		})
+	}
+}
+
+func TestCloneForDelegatePlanChildStaysUnderParent(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	writeGlobalPolicy(t, `{"rules":{"web":"deny"}}`)
+	writeProjectPolicy(t, ws, `{"rules":{"read":"deny"}}`)
+	if err := TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	// The parent may write and run shell, and denies mcp for this session only.
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetSessionID("sess-plan")
+	for _, cap := range []Capability{CapWrite, CapShell} {
+		if err := m.SetRule(ScopeSession, cap, Allow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.SetRule(ScopeSession, CapMCP, Deny); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetSandbox(ScopeSession, sandbox.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	if got, blocked := m.Evaluate(CapWrite); got != Allow || blocked {
+		t.Fatalf("parent Evaluate(write) = (%s, %v), want (allow, false)", got, blocked)
+	}
+
+	child := m.CloneForDelegate(ws, true, false)
+	if got := child.SessionID(); got != "sess-plan" {
+		t.Errorf("clone SessionID = %q, want the parent's sess-plan", got)
+	}
+	if got := child.EffectiveMode(); got != ModePlan {
+		t.Errorf("clone mode = %s, want forced plan", got)
+	}
+	if !reflect.DeepEqual(child.project, PolicyFile{}) {
+		t.Errorf("clone project = %+v, want empty", child.project)
+	}
+	if got := child.EffectiveSandbox(); got != sandbox.ModeOff {
+		t.Errorf("clone sandbox = %s, want the parent's session sandbox", got)
+	}
+	// The parent's decisions are carried as rules, including the project read deny
+	// and the session mcp deny, and plan mode is what caps write and shell.
+	wantRules := map[Capability]Decision{CapRead: Deny, CapWrite: Allow, CapShell: Allow, CapWeb: Deny, CapMCP: Deny}
+	wantBlocked := map[Capability]bool{CapWrite: true, CapShell: true}
+	for _, cap := range AllCapabilities {
+		if got := child.EffectiveRule(cap); got != wantRules[cap] {
+			t.Errorf("clone rule %s = %s, want the parent's %s", cap, got, wantRules[cap])
+		}
+		if got, blocked := child.Evaluate(cap); got != Deny || blocked != wantBlocked[cap] {
+			t.Errorf("clone Evaluate(%s) = (%s, %v), want (deny, %v)", cap, got, blocked, wantBlocked[cap])
+		}
+	}
+
+	// The parent keeps its own rights, and an unforced clone inherits its auto mode.
+	if got, blocked := m.Evaluate(CapWrite); got != Allow || blocked {
+		t.Errorf("after cloning parent Evaluate(write) = (%s, %v), want (allow, false)", got, blocked)
+	}
+	if got := m.EffectiveMode(); got != ModeAuto {
+		t.Errorf("after cloning parent mode = %s, want auto", got)
+	}
+	if got := m.CloneForDelegate(ws, false, false).EffectiveMode(); got != ModeAuto {
+		t.Errorf("unforced clone mode = %s, want the parent's auto", got)
+	}
+
+	// With both flags the write rule is clamped against the parent's mode only, and
+	// the forced plan mode is what blocks it.
+	both := m.CloneForDelegate(ws, true, true)
+	if got := both.EffectiveRule(CapWrite); got != Allow {
+		t.Errorf("forced plan + worktree grant write rule = %s, want the parent's allow", got)
+	}
+	if got, blocked := both.Evaluate(CapWrite); got != Deny || !blocked {
+		t.Errorf("forced plan + worktree grant Evaluate(write) = (%s, %v), want (deny, true)", got, blocked)
+	}
+	if got := both.EffectiveMode(); got != ModePlan {
+		t.Errorf("forced plan + worktree grant mode = %s, want plan", got)
+	}
+}
+
+func TestCloneForDelegateSharesNoStateWithParent(t *testing.T) {
+	isolateConfig(t)
+	writeGlobalPolicy(t, `{"rules":{"web":"allow"}}`)
+	m, err := NewManager(t.TempDir(), CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetSessionID("shared-id")
+
+	child := m.CloneForDelegate(t.TempDir(), false, true)
+	if child.SessionID() != "shared-id" {
+		t.Fatalf("clone SessionID = %q, want the parent's shared-id", child.SessionID())
+	}
+
+	// Child-side changes stay in the child.
+	if err := child.SetRule(ScopeSession, CapShell, Allow); err != nil {
+		t.Fatal(err)
+	}
+	child.SetSessionMode(ModePlan)
+	if err := child.SetSandbox(ScopeSession, sandbox.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	child.global.Rules[CapWeb] = Deny
+	if got := m.EffectiveRule(CapShell); got != Ask {
+		t.Errorf("parent shell after child session rule = %s, want ask", got)
+	}
+	if got := m.EffectiveMode(); got != ModeAuto {
+		t.Errorf("parent mode after child mode change = %s, want auto", got)
+	}
+	if got := m.EffectiveSandbox(); got != sandbox.ModeWorkspaceWrite {
+		t.Errorf("parent sandbox after child sandbox change = %s, want workspace-write", got)
+	}
+	if got := m.EffectiveRule(CapWeb); got != Allow {
+		t.Errorf("parent web after child global edit = %s, want allow", got)
+	}
+
+	// Parent-side changes do not reach a clone already taken. The child goes back to
+	// auto first so a leaked mode change would be visible.
+	child.SetSessionMode(ModeAuto)
+	if err := m.SetRule(ScopeSession, CapMCP, Deny); err != nil {
+		t.Fatal(err)
+	}
+	m.SetSessionMode(ModePlan)
+	if got := child.EffectiveRule(CapMCP); got != Ask {
+		t.Errorf("clone mcp after parent session rule = %s, want ask", got)
+	}
+	if got := child.EffectiveMode(); got != ModeAuto {
+		t.Errorf("clone mode after parent mode change = %s, want auto", got)
+	}
+	if got := child.EffectiveRule(CapShell); got != Allow {
+		t.Errorf("clone shell after parent changes = %s, want the allow the child set itself", got)
 	}
 }

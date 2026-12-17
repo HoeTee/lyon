@@ -18,6 +18,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/hooks"
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/mcp"
+	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/skills"
 	"github.com/king-ly01/lyonex/internal/tools"
 	"github.com/king-ly01/lyonex/internal/ui"
@@ -39,41 +40,98 @@ func (a *app) confirmAction(label string) (bool, error) {
 	return index == 1, err
 }
 
+func (a *app) untrustedProjectExtensions() (hasHooks, hasMCP bool) {
+	if a == nil || a.workspace == "" {
+		return false, false
+	}
+	if a.perms != nil && a.perms.IsTrusted() {
+		return false, false
+	}
+	return hooks.HasProjectFile(a.workspace), config.HasProjectMCPConfig(a.workspace)
+}
+
+func (a *app) untrustedProjectNotice() string {
+	hasHooks, hasMCP := a.untrustedProjectExtensions()
+	if !hasHooks && !hasMCP {
+		return ""
+	}
+	kind := "project MCP servers"
+	switch {
+	case hasHooks && hasMCP:
+		kind = "project hooks and MCP servers"
+	case hasHooks:
+		kind = "project hooks"
+	}
+	return fmt.Sprintf("untrusted workspace disabled %s in %s (run /trust to enable)", kind, a.workspace)
+}
+
+func (a *app) promptTrustForProjectExtensions(kind string) (bool, error) {
+	if a == nil || a.perms == nil {
+		return false, nil
+	}
+	if a.perms.IsTrusted() {
+		return true, nil
+	}
+	if notice := a.untrustedProjectNotice(); notice != "" {
+		fmt.Fprintln(a.stdout, "Notice: "+notice)
+	}
+	if a.term == nil || !a.term.TTY() {
+		return false, nil
+	}
+	ok, err := a.confirmAction("Trust workspace and enable " + kind)
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := a.perms.TrustCurrent(); err != nil {
+		return false, err
+	}
+	fmt.Fprintln(a.stdout, i18n.T(a.lang, "trust_allowed", a.workspace))
+	return true, nil
+}
+
 func (a *app) reloadLocal() error {
 	loaded, serr := skills.Discover(a.workspace)
 	a.skills, a.engine.Skills = loaded, loaded
 	defs, aerr := agents.Discover(a.workspace)
 	a.agents, a.engine.Agents = defs, defs
-	herr := a.hooks.Reload(a.workspace)
+	trusted := a.perms != nil && a.perms.IsTrusted()
+	herr := a.hooks.ReloadWithTrust(a.workspace, trusted)
 	if herr != nil && a.hooks.Workspace() != a.workspace {
 		a.hooks, _ = hooks.LoadGlobal(a.workspace)
 		if a.hooks == nil {
 			a.hooks = &hooks.Manager{}
 			a.hooks.SetWorkspace(a.workspace)
 		}
+		if a.perms != nil {
+			a.hooks.SetTrustCheck(a.perms.IsTrusted)
+		}
 		a.engine.HooksManager = a.hooks
+	}
+	if !trusted && errors.Is(herr, hooks.ErrUntrustedProjectHook) {
+		herr = nil
 	}
 	return errors.Join(serr, aerr, herr)
 }
 
-func mcpConfigFingerprint(cfg map[string]config.MCPServerConfig) string {
+type canonicalMCPServer struct {
+	Name      string   `json:"name"`
+	Command   string   `json:"command,omitempty"`
+	Args      []string `json:"args,omitempty"`
+	Env       []string `json:"env,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	BearerEnv string   `json:"bearer_env,omitempty"`
+	Headers   []string `json:"headers,omitempty"`
+	Disabled  bool     `json:"disabled,omitempty"`
+}
+
+func canonicalMCPServers(cfg map[string]config.MCPServerConfig) []canonicalMCPServer {
 	names := make([]string, 0, len(cfg))
 	for name := range cfg {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 
-	type canonicalServer struct {
-		Name      string   `json:"name"`
-		Command   string   `json:"command,omitempty"`
-		Args      []string `json:"args,omitempty"`
-		Env       []string `json:"env,omitempty"`
-		URL       string   `json:"url,omitempty"`
-		BearerEnv string   `json:"bearer_env,omitempty"`
-		Headers   []string `json:"headers,omitempty"`
-		Disabled  bool     `json:"disabled,omitempty"`
-	}
-	entries := make([]canonicalServer, 0, len(names))
+	entries := make([]canonicalMCPServer, 0, len(names))
 	for _, name := range names {
 		srv := cfg[name]
 		envPairs := make([]string, 0, len(srv.Env))
@@ -86,7 +144,7 @@ func mcpConfigFingerprint(cfg map[string]config.MCPServerConfig) string {
 			headerPairs = append(headerPairs, k+":"+v)
 		}
 		slices.Sort(headerPairs)
-		entries = append(entries, canonicalServer{
+		entries = append(entries, canonicalMCPServer{
 			Name:      name,
 			Command:   srv.Command,
 			Args:      srv.Args,
@@ -97,16 +155,40 @@ func mcpConfigFingerprint(cfg map[string]config.MCPServerConfig) string {
 			Disabled:  srv.Disabled,
 		})
 	}
-	raw, _ := json.Marshal(entries)
+	return entries
+}
+
+func mcpConfigFingerprint(globalCfg, projectCfg map[string]config.MCPServerConfig, trusted bool) string {
+	payload := struct {
+		Trusted bool                 `json:"trusted"`
+		Global  []canonicalMCPServer `json:"global,omitempty"`
+		Project []canonicalMCPServer `json:"project,omitempty"`
+	}{
+		Trusted: trusted,
+		Global:  canonicalMCPServers(globalCfg),
+		Project: canonicalMCPServers(projectCfg),
+	}
+	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
 
 func (a *app) syncMCP(force bool) error {
-	cfg, err := config.LoadMCPConfigs(a.workspace)
+	trusted := a.perms != nil && a.perms.IsTrusted()
+	globalCfg, gerr := config.LoadGlobalMCPConfigs()
+	var projectCfg map[string]config.MCPServerConfig
+	var perr error
+	if trusted {
+		projectCfg, perr = config.LoadProjectMCPConfigs(a.workspace)
+	} else if config.HasProjectMCPConfig(a.workspace) {
+		if parsed, err := config.LoadProjectMCPConfigs(a.workspace); err == nil {
+			projectCfg = parsed
+		}
+	}
+	err := errors.Join(gerr, perr)
 	fp := ""
 	if err == nil {
-		fp = mcpConfigFingerprint(cfg)
+		fp = mcpConfigFingerprint(globalCfg, projectCfg, trusted)
 		if !force && a.mcpLoaded && a.mcp != nil && fp == a.mcpFingerprint {
 			return nil
 		}
@@ -119,8 +201,11 @@ func (a *app) syncMCP(force bool) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	mgr, errs := mcp.StartAll(ctx, cfg)
+	mgr, errs := mcp.StartAllWithTrust(ctx, globalCfg, projectCfg, trusted)
 	for _, startErr := range errs {
+		if !trusted && errors.Is(startErr, mcp.ErrUntrustedProjectMCP) {
+			continue
+		}
 		err = errors.Join(err, fmt.Errorf("MCP server: %w", startErr))
 	}
 	a.mcp = mgr
@@ -152,12 +237,28 @@ func (a *app) cmdHooks(arg string) error {
 		}
 		show("pre_tool", pre)
 		show("post_tool", post)
+		if notice := a.untrustedProjectNotice(); notice != "" {
+			fmt.Fprintln(a.stdout, "Notice: "+notice)
+		}
 		if ok, err := a.confirmAction("Reload hooks"); !ok {
 			return err
 		}
 	}
-	if err := a.hooks.Reload(a.workspace); err != nil {
-		return err
+	trusted := a.perms != nil && a.perms.IsTrusted()
+	if hooks.HasProjectFile(a.workspace) && !trusted {
+		var err error
+		trusted, err = a.promptTrustForProjectExtensions("project hooks")
+		if err != nil {
+			return err
+		}
+		if trusted {
+			_ = a.syncMCP(true)
+		}
+	}
+	if err := a.hooks.ReloadWithTrust(a.workspace, trusted); err != nil {
+		if trusted || !errors.Is(err, hooks.ErrUntrustedProjectHook) {
+			return err
+		}
 	}
 	fmt.Fprintln(a.stdout, "Hooks reloaded")
 	return nil
@@ -194,6 +295,9 @@ func (a *app) cmdMCPs(arg string) error {
 			items = append(items, ui.SelectItem{Label: s.Name})
 		}
 		items = append(items, ui.SelectItem{Label: "Reload MCP servers"})
+		if notice := a.untrustedProjectNotice(); notice != "" {
+			fmt.Fprintln(a.stdout, "Notice: "+notice)
+		}
 		i, err := a.selectAction("MCP servers", items)
 		if i < 0 {
 			return err
@@ -208,6 +312,17 @@ func (a *app) cmdMCPs(arg string) error {
 				}
 			}
 			return nil
+		}
+	} else if notice := a.untrustedProjectNotice(); notice != "" && !config.HasProjectMCPConfig(a.workspace) {
+		fmt.Fprintln(a.stdout, "Notice: "+notice)
+	}
+	if config.HasProjectMCPConfig(a.workspace) && a.perms != nil && !a.perms.IsTrusted() {
+		trusted, err := a.promptTrustForProjectExtensions("project MCP servers")
+		if err != nil {
+			return err
+		}
+		if trusted {
+			_ = a.hooks.ReloadWithTrust(a.workspace, true)
 		}
 	}
 	if err := a.reloadMCP(); err != nil {
@@ -230,7 +345,15 @@ func (a *app) cmdPlugins(arg string) error {
 	if !strings.EqualFold(strings.TrimSpace(arg), "reload") {
 		pre, post := a.hooks.Rules()
 		fmt.Fprintf(a.stdout, "Lyonex native extensions\n  MCP servers: %d (/mcps)\n  Hooks: %d pre_tool, %d post_tool (/hooks)\n  Custom Agents: %d (/agents)\n  Skills: %d (/skills)\n", len(a.mcp.ServerStatuses()), len(pre), len(post), len(a.agents), len(a.skills))
+		if notice := a.untrustedProjectNotice(); notice != "" {
+			fmt.Fprintln(a.stdout, "Notice: "+notice)
+		}
 		if ok, err := a.confirmAction("Reload all extensions"); !ok {
+			return err
+		}
+	}
+	if hasHooks, hasMCP := a.untrustedProjectExtensions(); hasHooks || hasMCP {
+		if _, err := a.promptTrustForProjectExtensions("project extensions"); err != nil {
 			return err
 		}
 	}
@@ -241,20 +364,56 @@ func (a *app) cmdPlugins(arg string) error {
 	return err
 }
 
+func messageText(m model.Message) string {
+	if text := strings.TrimSpace(m.Content); text != "" {
+		return text
+	}
+	var parts []string
+	for _, p := range m.ContentParts {
+		if t := strings.TrimSpace(p.Text); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+func defaultSwarmGoal(msgs []model.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "user" {
+			continue
+		}
+		text := messageText(msgs[i])
+		if text == "" {
+			continue
+		}
+		const maxRunes = 240
+		if runes := []rune(text); len(runes) > maxRunes {
+			text = string(runes[:maxRunes]) + "..."
+		}
+		return "Continue and complete the active session task with parallel worker coordination based on the conversation so far. Latest user request: " + text
+	}
+	return "Continue and complete the active session task with parallel worker coordination based on the current conversation context."
+}
+
 func (a *app) cmdSwarm(goal string) error {
 	if a.engine.CurrentClient() == nil {
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
 		return nil
 	}
+	goal = strings.TrimSpace(goal)
 	if goal == "" {
-		if !a.term.TTY() {
-			return errors.New("usage: /swarm <goal>")
+		if len(a.engine.Messages) > 0 {
+			goal = defaultSwarmGoal(a.engine.Messages)
+		} else {
+			if !a.term.TTY() {
+				return errors.New("usage: /swarm <goal>")
+			}
+			value, cancel, err := a.term.ReadLine("Swarm goal: ", "", false)
+			if err != nil || cancel || strings.TrimSpace(value) == "" {
+				return err
+			}
+			goal = strings.TrimSpace(value)
 		}
-		value, cancel, err := a.term.ReadLine("Swarm goal: ", "", false)
-		if err != nil || cancel || strings.TrimSpace(value) == "" {
-			return err
-		}
-		goal = strings.TrimSpace(value)
 	}
 	a.runAgentTurn(`Act as the swarm coordinator.
 1. Break the goal into sub-tasks and track them with update_tasks.

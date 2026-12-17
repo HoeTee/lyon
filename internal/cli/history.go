@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/king-ly01/lyonex/internal/agent"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/tools"
 )
@@ -217,6 +218,9 @@ func (a *app) cmdHistory(redo bool) error {
 		from, to = to, from
 		action = "Redo"
 	}
+	if a.isAttachedClient() || (a.engine != nil && a.engine.ReadOnlyHistory) {
+		return fmt.Errorf("cannot %s: %w", strings.ToLower(action), agent.ErrReadOnlySession)
+	}
 	n := len(*from)
 	if n == 0 {
 		fmt.Fprintln(a.stdout, "Nothing to "+strings.ToLower(action))
@@ -257,9 +261,11 @@ func (a *app) cmdHistory(redo bool) error {
 		}
 	}
 	if a.store != nil && a.engine.SessionID != "" {
-		if err := a.store.ReplaceMessages(a.engine.SessionID, persistableMessages(msgs)); err != nil {
+		rev, err := a.store.ReplaceMessages(a.engine.SessionID, persistableMessages(msgs), a.engine.StoreRevision)
+		if err != nil {
 			return rollback(changes, err)
 		}
+		a.engine.StoreRevision = rev
 	}
 	a.engine.Messages = cloneMessages(msgs)
 	*from = slices.Delete(*from, n-1, n)

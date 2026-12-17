@@ -201,15 +201,12 @@ func (e *Engine) delegate(ctx context.Context, rawReq tools.DelegateRequest) (st
 	if !isWorktree {
 		childPerms := e.Perms
 		if !isAuto {
-			var sbOverride permissions.CLIOverrides
-			sbOverride.Plan = true
-			if e.Perms != nil {
-				sbOverride.Sandbox = e.Perms.EffectiveSandbox()
-			}
-			var perr error
-			childPerms, perr = permissions.NewManager(e.Workspace, sbOverride)
-			if perr != nil {
-				return "", perr
+			childPerms = e.Perms.CloneForDelegate(e.Workspace, true, false)
+			if childPerms == nil {
+				childPerms, err = permissions.NewManager(e.Workspace, permissions.CLIOverrides{Plan: true})
+				if err != nil {
+					return "", err
+				}
 			}
 		}
 		child := &Engine{
@@ -270,18 +267,12 @@ func (e *Engine) delegate(ctx context.Context, rawReq tools.DelegateRequest) (st
 		_, _ = e.runGit(context.Background(), repoRoot, "worktree", "prune")
 	}()
 
-	allowWeb := e.Perms != nil && e.Perms.EffectiveRule(permissions.CapWeb) == permissions.Allow
-	sbOverride := permissions.CLIOverrides{
-		AllowWrite: true,
-		AllowShell: true,
-		AllowWeb:   allowWeb,
-	}
-	if e.Perms != nil {
-		sbOverride.Sandbox = e.Perms.EffectiveSandbox()
-	}
-	childPerms, err := permissions.NewManager(wtDir, sbOverride)
-	if err != nil {
-		return "", err
+	childPerms := e.Perms.CloneForDelegate(wtDir, false, true)
+	if childPerms == nil {
+		childPerms, err = permissions.NewManager(wtDir, permissions.CLIOverrides{})
+		if err != nil {
+			return "", err
+		}
 	}
 	childTasks := tools.NewTaskManager()
 	defer childTasks.KillAll()
@@ -297,6 +288,7 @@ func (e *Engine) delegate(ctx context.Context, rawReq tools.DelegateRequest) (st
 		SystemOverride:  childSys,
 		Perms:           childPerms,
 		Registry:        childReg,
+		Approve:         e.Approve,
 		Tasks:           childTasks,
 		DelegateDepth:   e.DelegateDepth + 1,
 		MaxStepOverride: childSteps,

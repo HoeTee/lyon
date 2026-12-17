@@ -29,7 +29,9 @@ type Message struct {
 	Content          string        `json:"content,omitempty"`
 	ContentParts     []ContentPart `json:"content_parts,omitempty"`
 	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	ReasoningSource  string        `json:"reasoning_source,omitempty"`
 	LyonThinking     string        `json:"lyon_thinking,omitempty"`
+	LyonElapsedMS    int64         `json:"lyon_elapsed_ms,omitempty"` // thinking duration; persisted, never sent upstream
 	ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
 	ToolCallID       string        `json:"tool_call_id,omitempty"`
 	Name             string        `json:"name,omitempty"`
@@ -72,11 +74,15 @@ type ChatRequest struct {
 	Tools           []ToolDef
 	Temperature     *float64
 	ReasoningEffort string // "low", "medium" or "high"; empty and "none" send nothing
+	// SessionID keys the provider-side prompt cache for a session. The
+	// Responses API receives it as prompt_cache_key; blank sends nothing.
+	SessionID string
 }
 
 type ChatResponse struct {
 	Content          string
 	ReasoningContent string
+	ReasoningSource  string
 	ToolCalls        []ToolCall
 	Usage            Usage
 }

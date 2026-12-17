@@ -72,11 +72,8 @@ func toolFailureSignature(name string, rawArgs json.RawMessage) string {
 	return name + "\x00" + trimmed
 }
 
-func isToolFailure(toolName string, res toolExecResult, blocked bool) bool {
-	if blocked || res.err != nil {
-		return true
-	}
-	return toolName == "shell" && strings.HasPrefix(res.text, "exit code ")
+func isToolFailure(res toolExecResult, blocked bool) bool {
+	return blocked || !res.ok
 }
 
 type circuitBreakerState struct {

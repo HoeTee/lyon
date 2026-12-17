@@ -53,6 +53,82 @@ func load(t *testing.T, workspace string) *hooks.Manager {
 	return m
 }
 
+func TestLoadWithTrustGlobalOnly(t *testing.T) {
+	ws, global, project := setup(t)
+	if hooks.HasProjectFile(ws) || hooks.HasProjectFile(" ") {
+		t.Fatal("unexpected project file")
+	}
+	write(t, global, `{"pre_tool":[{"command":"echo global > ran"}]}`)
+	for _, data := range []string{`{"pre_tool":[{"command":"echo project > ran"}]}`, `{`} {
+		write(t, project, data)
+		m, err := hooks.LoadWithTrust(ws, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pre, _ := m.Rules(); !hooks.HasProjectFile(ws) || m.ProjectAllowed() || len(pre) != 1 || pre[0].Scope != hooks.ScopeGlobal {
+			t.Fatalf("unexpected project access: %v", pre)
+		}
+		if err := m.RunPreTool(t.Context(), "tool", nil, ""); err != nil || read(t, filepath.Join(ws, "ran")) != "global\n" {
+			t.Fatalf("expected only global hook: %v", err)
+		}
+	}
+}
+
+func TestLiveProjectTrust(t *testing.T) {
+	ws, global, project := setup(t)
+	write(t, global, `{"pre_tool":[{"command":"printf global_pre >> global_ran"}],"post_tool":[{"command":"echo global_post"}]}`)
+	write(t, project, `{"pre_tool":[{"command":"printf pre >> ran"}],"post_tool":[{"command":"printf post >> ran"}]}`)
+	m := load(t, ws)
+	trusted := false
+	m.SetTrustCheck(func() bool {
+		m.SetWorkspace(ws)
+		return trusted
+	})
+	ctx := t.Context()
+	if err := m.RunPreTool(ctx, "tool", nil, ""); !errors.Is(err, hooks.ErrUntrustedProjectHook) || !strings.Contains(err.Error(), project) {
+		t.Fatalf("pre hook refusal: %v", err)
+	}
+	if read(t, filepath.Join(ws, "global_ran")) != "global_pre" {
+		t.Fatalf("expected global pre hook to still run before project refusal")
+	}
+	if got := m.RunPostTool(ctx, "tool", nil, "", nil, ""); len(got) != 2 || got[0] != "global_post" || !strings.Contains(got[1], hooks.ErrUntrustedProjectHook.Error()) {
+		t.Fatalf("post hook results: %v", got)
+	}
+	marker := filepath.Join(ws, "ran")
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) || m.ProjectAllowed() {
+		t.Fatalf("project hook allowed: %v", err)
+	}
+	if err := m.Reload(ws); err != nil || m.ProjectAllowed() {
+		t.Fatalf("untrusted reload: %v", err)
+	}
+	if pre, _ := m.Rules(); len(pre) != 1 || pre[0].Scope != hooks.ScopeGlobal {
+		t.Fatalf("untrusted reload did not drop project rules: %+v", pre)
+	}
+	other := t.TempDir()
+	write(t, filepath.Join(other, ".lyonex", "hooks.json"), `{`)
+	trusted = true
+	if err := m.ReloadWithTrust(other, true); err == nil || m.Workspace() != ws || m.ProjectAllowed() {
+		t.Fatal("failed reload changed manager state")
+	}
+	if err := m.ReloadWithTrust(ws, true); err != nil || !m.ProjectAllowed() {
+		t.Fatalf("trusted reload: %v", err)
+	}
+	if err := m.RunPreTool(ctx, "tool", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	trusted = false
+	if m.ProjectAllowed() {
+		t.Fatal("reload lost live trust check")
+	}
+	trusted = true
+	if err := m.Reload(ws); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.RunPostTool(ctx, "tool", nil, "", nil, ""); len(got) != 1 || got[0] != "global_post" || read(t, marker) != "prepost" {
+		t.Fatalf("trusted hooks: %v", got)
+	}
+}
+
 func TestLoadAndReload(t *testing.T) {
 	ws, global, project := setup(t)
 	m := load(t, ws)

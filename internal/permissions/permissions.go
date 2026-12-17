@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -370,6 +371,48 @@ func (m *Manager) evaluateRLocked(cap Capability) (Decision, bool) {
 	return m.effectiveRuleRLocked(cap), false
 }
 
+// CloneForDelegate snapshots the parent's policy without trusting the child's workspace.
+// Worktree approval covers writes only. Global denies always take precedence.
+func (m *Manager) CloneForDelegate(workspace string, forcePlanMode, allowWorktreeWrite bool) *Manager {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	parentMode := m.effectiveModeRLocked()
+	rules := make(map[Capability]Decision, len(AllCapabilities))
+	for _, cap := range AllCapabilities {
+		switch {
+		case m.global.Rules[cap] == Deny:
+			rules[cap] = Deny
+		case allowWorktreeWrite && cap == CapWrite:
+			if m.effectiveRuleRLocked(CapWrite) == Deny || parentMode == ModePlan {
+				rules[CapWrite] = Deny
+			} else {
+				rules[CapWrite] = Allow
+			}
+		default:
+			rules[cap] = m.effectiveRuleRLocked(cap)
+		}
+	}
+	mode := parentMode
+	if forcePlanMode {
+		mode = ModePlan
+	}
+
+	child := &Manager{
+		workspace: workspace,
+		global:    m.global,
+		cli:       PolicyFile{Sandbox: m.effectiveSandboxRLocked()},
+		sessionID: m.sessionID,
+		session:   PolicyFile{Mode: mode, Rules: rules},
+	}
+	child.global.Rules = maps.Clone(m.global.Rules)
+	child.syncSessionLocked()
+	return child
+}
+
 // SetRule sets a capability rule in the specified scope and persists if project or global.
 func (m *Manager) SetRule(scope Scope, cap Capability, dec Decision) error {
 	m.mu.Lock()
@@ -453,7 +496,11 @@ func normalizedSandboxOrEmpty(raw sandbox.Mode) sandbox.Mode {
 func (m *Manager) EffectiveSandbox() sandbox.Mode {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.effectiveSandboxRLocked()
+}
 
+// effectiveSandboxRLocked is EffectiveSandbox for a caller that already holds m.mu.
+func (m *Manager) effectiveSandboxRLocked() sandbox.Mode {
 	if s := normalizedSandboxOrEmpty(m.session.Sandbox); s != "" {
 		return s
 	}

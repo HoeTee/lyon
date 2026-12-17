@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/king-ly01/lyonex/internal/i18n"
@@ -61,6 +63,11 @@ type Client struct {
 	HTTPClient     *http.Client
 	MaxRetries     int
 	RetryBaseDelay time.Duration
+
+	// responsesUnsupported remembers a 404/405 from /responses so later calls
+	// go straight to chat completions. It must not be copied by value, which
+	// makes Client non-copyable too: clone with CloneWithMaxRetries.
+	responsesUnsupported atomic.Bool
 }
 
 func NewClient(baseURL, apiKey, api, lang string) *Client {
@@ -72,10 +79,59 @@ func NewClient(baseURL, apiKey, api, lang string) *Client {
 		APIKey:         strings.TrimSpace(apiKey),
 		API:            strings.ToLower(strings.TrimSpace(api)),
 		Lang:           i18n.NormalizeLang(lang),
-		HTTPClient:     &http.Client{Timeout: 5 * time.Minute},
+		HTTPClient:     &http.Client{Timeout: 5 * time.Minute, Transport: newTransport()},
 		MaxRetries:     DefaultMaxRetries,
 		RetryBaseDelay: 500 * time.Millisecond,
 	}
+}
+
+// newTransport builds the connection pool every client dials through: the
+// stdlib tuning with a wider per-host idle pool and TCP_NODELAY set explicitly,
+// so streamed deltas never wait in the kernel on Nagle's algorithm.
+func newTransport() *http.Transport {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetNoDelay(true)
+			}
+			return conn, nil
+		},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+// CloneWithMaxRetries returns a client for the same endpoint that retries at
+// most maxRetries times, sharing the HTTP pool, the backoff base and the
+// remembered /responses availability. The fields are copied one by one because
+// Client holds an atomic flag and must not be copied by value.
+func (c *Client) CloneWithMaxRetries(maxRetries int) *Client {
+	if c == nil {
+		return nil
+	}
+	clone := &Client{
+		BaseURL:        c.BaseURL,
+		APIKey:         c.APIKey,
+		API:            c.API,
+		Lang:           c.Lang,
+		HTTPClient:     c.HTTPClient,
+		MaxRetries:     maxRetries,
+		RetryBaseDelay: c.RetryBaseDelay,
+	}
+	if c.responsesUnsupported.Load() {
+		clone.responsesUnsupported.Store(true)
+	}
+	return clone
 }
 
 // NormalizeBaseURL trims whitespace/slashes and strips accidental endpoint suffixes.
@@ -94,6 +150,22 @@ func NormalizeBaseURL(raw string) string {
 		}
 	}
 	return s
+}
+
+func (c *Client) ReasoningSource(modelName string) string {
+	if c == nil {
+		return ""
+	}
+	u, err := url.Parse(NormalizeBaseURL(c.BaseURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	api := strings.ToLower(strings.TrimSpace(c.API))
+	if api == "" {
+		api = "chat"
+	}
+	base := strings.ToLower(u.Scheme + "://" + u.Host + u.EscapedPath())
+	return base + "|" + api + "|" + strings.ToLower(strings.TrimSpace(modelName))
 }
 
 func isBareHostPath(base string) bool {
@@ -333,11 +405,29 @@ func (c *Client) fetchModelsURL(ctx context.Context, endpoint string) ([]ModelIn
 }
 
 // StreamChat streams a chat completion using either Chat Completions API or Responses API.
+//
+// Providers without a /responses endpoint answer it with 404 or 405. Such an
+// answer is remembered on the client and falls back to chat completions at
+// once; every later call on this client skips /responses.
 func (c *Client) StreamChat(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (*ChatResponse, error) {
-	if c.API == "responses" {
-		return c.streamResponses(ctx, req, onEvent)
+	if c.API == "responses" && !c.responsesUnsupported.Load() {
+		resp, err := c.streamResponses(ctx, req, onEvent)
+		if !isResponsesUnsupported(err) {
+			return resp, err
+		}
+		c.responsesUnsupported.Store(true)
 	}
 	return c.streamChatCompletions(ctx, req, onEvent)
+}
+
+// isResponsesUnsupported reports whether err is the APIError a provider
+// returns when it does not implement /responses.
+func isResponsesUnsupported(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusMethodNotAllowed
 }
 
 // reasoningEffort returns the effort to send on the wire, or "" when the
@@ -352,7 +442,11 @@ func (r ChatRequest) reasoningEffort() string {
 
 func (c *Client) streamChatCompletions(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (*ChatResponse, error) {
 	endpoint := NormalizeBaseURL(c.BaseURL) + "/chat/completions"
+	curSource := c.ReasoningSource(req.Model)
 
+	// Wire messages are built field by field: lyon_thinking, lyon_elapsed_ms
+	// and reasoning_source are local bookkeeping and never leave the process.
+	// Only reasoning_content is replayed, and only to the source that produced it.
 	wireMsgs := make([]map[string]any, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		wm := map[string]any{
@@ -363,7 +457,7 @@ func (c *Client) streamChatCompletions(ctx context.Context, req ChatRequest, onE
 		} else if m.Content != "" || len(m.ToolCalls) == 0 {
 			wm["content"] = m.Content
 		}
-		if m.ReasoningContent != "" {
+		if m.ReasoningContent != "" && m.ReasoningSource != "" && m.ReasoningSource == curSource {
 			wm["reasoning_content"] = m.ReasoningContent
 		}
 		if len(m.ToolCalls) > 0 {
@@ -416,11 +510,15 @@ func (c *Client) streamChatCompletions(ctx context.Context, req ChatRequest, onE
 
 	// Handle non-streaming JSON fallback if server returned application/json
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	parse := parseChatSSEWithLang
 	if strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/event-stream") {
-		return parseNonStreamingChatWithLang(resp.Body, onEvent, c.Lang)
+		parse = parseNonStreamingChatWithLang
 	}
-
-	return parseChatSSEWithLang(resp.Body, onEvent, c.Lang)
+	result, err := parse(resp.Body, onEvent, c.Lang)
+	if result != nil {
+		result.ReasoningSource = curSource
+	}
+	return result, err
 }
 
 func parseNonStreamingChat(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, error) {
@@ -617,6 +715,9 @@ func parseChatSSEWithLang(r io.Reader, onEvent func(StreamEvent), lang string) (
 }
 
 // streamResponses implements OpenAI Responses API (/responses) SSE streaming.
+// Like the chat wire, the input is built field by field so the local-only
+// message fields (lyon_thinking, lyon_elapsed_ms, reasoning_source) stay home;
+// previous reasoning is not replayed on this API at all.
 func (c *Client) streamResponses(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (*ChatResponse, error) {
 	endpoint := NormalizeBaseURL(c.BaseURL) + "/responses"
 
@@ -708,6 +809,9 @@ func (c *Client) streamResponses(ctx context.Context, req ChatRequest, onEvent f
 	if effort := req.reasoningEffort(); effort != "" {
 		bodyMap["reasoning"] = map[string]any{"effort": effort}
 	}
+	if sessionID := strings.TrimSpace(req.SessionID); sessionID != "" {
+		bodyMap["prompt_cache_key"] = "lyonex:" + sessionID
+	}
 
 	payload, err := json.Marshal(bodyMap)
 	if err != nil {
@@ -727,7 +831,11 @@ func (c *Client) streamResponses(ctx context.Context, req ChatRequest, onEvent f
 	}
 	defer resp.Body.Close()
 
-	return parseResponsesSSEWithLang(resp.Body, onEvent, c.Lang)
+	result, err := parseResponsesSSEWithLang(resp.Body, onEvent, c.Lang)
+	if result != nil {
+		result.ReasoningSource = c.ReasoningSource(req.Model)
+	}
+	return result, err
 }
 
 func parseResponsesSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, error) {

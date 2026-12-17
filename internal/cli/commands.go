@@ -12,11 +12,14 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/king-ly01/lyonex/internal/agent"
 	"github.com/king-ly01/lyonex/internal/config"
+	"github.com/king-ly01/lyonex/internal/hooks"
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
 	"github.com/king-ly01/lyonex/internal/sandbox"
+	"github.com/king-ly01/lyonex/internal/sharing"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
 	"github.com/king-ly01/lyonex/internal/ui"
@@ -27,6 +30,8 @@ func (a *app) slashCommands() []ui.SlashCommand {
 		{Name: "/help", Aliases: []string{"/?"}, Description: i18n.T(a.lang, "cmd_help")},
 		{Name: "/connect", Description: i18n.T(a.lang, "cmd_connect")},
 		{Name: "/models", Aliases: []string{"/model"}, Description: i18n.T(a.lang, "cmd_models"), TakesArg: true},
+		{Name: "/effort", Description: i18n.T(a.lang, "cmd_effort"), TakesArg: true},
+		{Name: "/thinking", Aliases: []string{"/think"}, Description: i18n.T(a.lang, "cmd_thinking"), TakesArg: true},
 		{Name: "/permissions", Aliases: []string{"/perm"}, Description: i18n.T(a.lang, "cmd_permissions"), TakesArg: true},
 		{Name: "/trust", Description: i18n.T(a.lang, "cmd_trust"), TakesArg: true},
 		{Name: "/language", Aliases: []string{"/lang"}, Description: i18n.T(a.lang, "cmd_language"), TakesArg: true},
@@ -72,6 +77,8 @@ func normalizeCommandName(token string) string {
 		return "/help"
 	case "/model":
 		return "/models"
+	case "/think":
+		return "/thinking"
 	case "/perm":
 		return "/permissions"
 	case "/lang":
@@ -99,6 +106,10 @@ func (a *app) handleSlashCommand(line string) bool {
 		a.cmdConnect()
 	case "/models":
 		a.cmdModels(arg)
+	case "/effort":
+		a.cmdEffort(arg)
+	case "/thinking":
+		a.cmdThinking(arg)
 	case "/permissions":
 		a.cmdPermissions()
 	case "/trust":
@@ -169,12 +180,137 @@ func (a *app) handleSlashCommand(line string) bool {
 
 func (a *app) cmdHelp() {
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "help_title"))
+	modelName := ""
+	effortRaw := ""
+	if a.engine != nil {
+		modelName = strings.TrimSpace(a.engine.CurrentModel())
+		effortRaw = a.engine.CurrentReasoningEffort()
+	}
+	if modelName == "" {
+		modelName = "(none)"
+	}
+	effort := effortDisplay(effortRaw)
+	thinking := "off"
+	if a.showThinkingEnabled() {
+		thinking = "on"
+	}
+	mode := "ask"
+	if a.perms != nil && a.perms.EffectiveMode() != "" {
+		mode = string(a.perms.EffectiveMode())
+	}
+	fmt.Fprintf(a.stdout, "  %-10s %-24s  %-10s %s\n", "Model:", modelName, "Effort:", effort)
+	fmt.Fprintf(a.stdout, "  %-10s %-24s  %-10s %s\n", "Thinking:", thinking, "Mode:", mode)
 	for _, cmd := range a.slashCommands() {
 		names := cmd.Name
 		if len(cmd.Aliases) > 0 {
 			names += " (" + strings.Join(cmd.Aliases, ", ") + ")"
 		}
 		fmt.Fprintf(a.stdout, "  %-30s %s\n", names, cmd.Description)
+	}
+}
+
+func normalizeEffort(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none", "off", "default":
+		return "none", true
+	case "low":
+		return "low", true
+	case "medium", "med":
+		return "medium", true
+	case "high":
+		return "high", true
+	default:
+		return "", false
+	}
+}
+
+func effortDisplay(raw string) string {
+	norm, ok := normalizeEffort(raw)
+	if !ok || norm == "" {
+		return "none"
+	}
+	return norm
+}
+
+func (a *app) cmdEffort(arg string) {
+	arg = strings.TrimSpace(arg)
+	if arg != "" {
+		norm, ok := normalizeEffort(arg)
+		if !ok {
+			current := ""
+			if a.engine != nil {
+				current = a.engine.CurrentReasoningEffort()
+			}
+			fmt.Fprintf(a.stdout, "Usage: /effort [none|low|medium|high] (current: %s)\n", effortDisplay(current))
+			return
+		}
+		a.applyEffort(norm)
+		return
+	}
+	currentRaw := ""
+	if a.engine != nil {
+		currentRaw = a.engine.CurrentReasoningEffort()
+	}
+	current := effortDisplay(currentRaw)
+	items := []ui.SelectItem{
+		{Label: "none", Description: "use model default", Value: "none", Selected: current == "none"},
+		{Label: "low", Description: "light reasoning", Value: "low", Selected: current == "low"},
+		{Label: "medium", Description: "balanced reasoning", Value: "medium", Selected: current == "medium"},
+		{Label: "high", Description: "deep reasoning", Value: "high", Selected: current == "high"},
+	}
+	_, item, canceled, err := a.term.SelectOne(i18n.T(a.lang, "effort_title"), items, false)
+	if err != nil {
+		fmt.Fprintln(a.stdout, err.Error())
+		return
+	}
+	if canceled {
+		return
+	}
+	a.applyEffort(item.Value)
+}
+
+func (a *app) applyEffort(effort string) {
+	norm, ok := normalizeEffort(effort)
+	if !ok {
+		return
+	}
+	if a.isAttachedClient() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := a.shareClient.SetEffort(ctx, norm)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(a.stdout, "Failed to update host effort: %v\n", err)
+			return
+		}
+	}
+	if a.engine != nil {
+		a.engine.SetReasoningEffort(norm)
+	}
+	fmt.Fprintln(a.stdout, i18n.T(a.lang, "effort_switched", norm))
+}
+
+func (a *app) cmdThinking(arg string) {
+	var target bool
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "", "toggle":
+		target = !a.showThinkingEnabled()
+	case "on", "true", "yes", "enable", "show", "1":
+		target = true
+	case "off", "false", "no", "disable", "hide", "0":
+		target = false
+	default:
+		cur := "off"
+		if a.showThinkingEnabled() {
+			cur = "on"
+		}
+		fmt.Fprintf(a.stdout, "Usage: /thinking [on|off|toggle] (current: %s)\n", cur)
+		return
+	}
+	a.setShowThinking(target)
+	if target {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "thinking_switched_on"))
+	} else {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "thinking_switched_off"))
 	}
 }
 
@@ -306,6 +442,9 @@ func (a *app) cmdPermissions() {
 			fmt.Fprintln(a.stdout, err)
 		} else if !canceled {
 			fmt.Fprintln(a.stdout, i18n.T(a.lang, "perm_saved", string(scope), "sandbox", item.Value))
+			if scope == permissions.ScopeProject {
+				a.syncWorkspaceTrust(true)
+			}
 		}
 		return
 	}
@@ -331,6 +470,9 @@ func (a *app) cmdPermissions() {
 		return
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "perm_saved", string(scope), string(cap), string(decision)))
+	if scope == permissions.ScopeProject {
+		a.syncWorkspaceTrust(true)
+	}
 }
 
 func (a *app) cmdTrust(arg string) {
@@ -370,6 +512,19 @@ func (a *app) cmdTrust(arg string) {
 	a.applyTrust(item.Value == "allow")
 }
 
+func (a *app) syncWorkspaceTrust(trusted bool) {
+	if a.hooks != nil {
+		if err := a.hooks.ReloadWithTrust(a.workspace, trusted); err != nil {
+			if trusted || !errors.Is(err, hooks.ErrUntrustedProjectHook) {
+				fmt.Fprintf(a.stderr, "warning: reload hooks: %v\n", err)
+			}
+		}
+	}
+	if err := a.syncMCP(true); err != nil {
+		fmt.Fprintf(a.stderr, "warning: reload MCP: %v\n", err)
+	}
+}
+
 func (a *app) applyTrust(allow bool) {
 	apply, key := a.perms.RevokeCurrent, "trust_revoked"
 	if allow {
@@ -380,6 +535,7 @@ func (a *app) applyTrust(allow bool) {
 		return
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, key, a.workspace))
+	a.syncWorkspaceTrust(allow)
 }
 
 func (a *app) cmdConnect() {
@@ -630,10 +786,11 @@ type modelRefresh struct {
 // listModels fetches a model listing with at most one retry: the cache keeps
 // what it had, so the chat backoff schedule would only stall the picker.
 func listModels(ctx context.Context, client *model.Client) ([]model.ModelInfo, error) {
-	listing := *client
-	if listing.MaxRetries > 1 {
-		listing.MaxRetries = 1
+	maxRetries := client.MaxRetries
+	if maxRetries > 1 {
+		maxRetries = 1
 	}
+	listing := client.CloneWithMaxRetries(maxRetries)
 	return listing.ListModels(ctx)
 }
 
@@ -804,14 +961,44 @@ func (a *app) cmdModelsRefresh() bool {
 	return true
 }
 
+func (a *app) currentModelSpec() string {
+	modelID := ""
+	if a.engine != nil {
+		modelID = strings.TrimSpace(a.engine.CurrentModel())
+	}
+	if modelID == "" {
+		modelID = strings.TrimSpace(a.profile.Model)
+	}
+	if modelID == "" {
+		return ""
+	}
+	if name := strings.TrimSpace(a.profile.Name); name != "" {
+		return modelPickerValue(name, modelID)
+	}
+	return modelID
+}
+
 func (a *app) cmdModels(arg string) {
 	arg = strings.TrimSpace(arg)
 	if arg != "" {
-		if strings.EqualFold(arg, "refresh") {
+		fields := strings.Fields(arg)
+		if len(fields) == 1 && strings.EqualFold(fields[0], "refresh") {
 			a.cmdModelsRefresh()
 			return
 		}
-		a.applyModel(arg)
+		if len(fields) > 0 && strings.EqualFold(fields[0], "default") {
+			target := strings.TrimSpace(strings.TrimPrefix(arg, fields[0]))
+			if target == "" {
+				target = a.currentModelSpec()
+				if target == "" {
+					fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
+					return
+				}
+			}
+			a.applyModelWithPersistence(target, true)
+			return
+		}
+		a.applyModelWithPersistence(arg, false)
 		return
 	}
 	for a.modelPicker() {
@@ -856,7 +1043,7 @@ func (a *app) modelPicker() bool {
 		}
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_fallback", reason))
 		items := append(a.fallbackModelItems(), ui.SelectItem{Label: i18n.T(a.lang, "question_custom"), Value: modelPickerCustom})
-		_, item, canceled, selErr := a.term.SelectOne(i18n.T(a.lang, "models_title"), items, true)
+		_, item, action, canceled, selErr := a.term.SelectOneWithAction(i18n.T(a.lang, "models_title"), items, true, 'd')
 		if selErr != nil {
 			fmt.Fprintln(a.stdout, selErr.Error())
 			return false
@@ -864,10 +1051,11 @@ func (a *app) modelPicker() bool {
 		if canceled {
 			return false
 		}
+		persistDefault := action == 'd'
 		if item.Value == modelPickerCustom {
-			a.promptCustomModel()
+			a.promptCustomModel(persistDefault)
 		} else {
-			a.applyModel(item.Value)
+			a.applyModelWithPersistence(item.Value, persistDefault)
 		}
 		return false
 	}
@@ -905,7 +1093,7 @@ func (a *app) modelPicker() bool {
 	items = append(items,
 		ui.SelectItem{Label: i18n.T(a.lang, "models_cache_refresh_label"), Value: modelPickerRefresh},
 		ui.SelectItem{Label: i18n.T(a.lang, "question_custom"), Value: modelPickerCustom})
-	_, item, canceled, selErr := a.term.SelectOne(i18n.T(a.lang, "models_title"), items, true)
+	_, item, action, canceled, selErr := a.term.SelectOneWithAction(i18n.T(a.lang, "models_title"), items, true, 'd')
 	if selErr != nil {
 		fmt.Fprintln(a.stdout, selErr.Error())
 		return false
@@ -913,13 +1101,14 @@ func (a *app) modelPicker() bool {
 	if canceled {
 		return false
 	}
+	persistDefault := action == 'd'
 	switch item.Value {
 	case modelPickerRefresh:
 		return a.cmdModelsRefresh() && a.term.TTY() && !a.signals.isTerminated()
 	case modelPickerCustom:
-		a.promptCustomModel()
+		a.promptCustomModel(persistDefault)
 	default:
-		a.applyModel(item.Value)
+		a.applyModelWithPersistence(item.Value, persistDefault)
 	}
 	return false
 }
@@ -1028,7 +1217,7 @@ func profileDescription(p config.Profile, owner string) string {
 	return strings.Join(parts, " · ")
 }
 
-func (a *app) promptCustomModel() {
+func (a *app) promptCustomModel(persistDefault bool) {
 	value, lineCanceled, lineErr := a.term.ReadLine(i18n.T(a.lang, "models_manual_prompt")+": ", a.engine.CurrentModel(), false)
 	if lineErr != nil {
 		fmt.Fprintln(a.stdout, lineErr.Error())
@@ -1041,7 +1230,7 @@ func (a *app) promptCustomModel() {
 	if value == "" {
 		return
 	}
-	a.applyModel(value)
+	a.applyModelWithPersistence(value, persistDefault)
 }
 
 func (a *app) fallbackModelItems() []ui.SelectItem {
@@ -1084,6 +1273,10 @@ func (a *app) fallbackModelItems() []ui.SelectItem {
 // goes to the endpoint that owns the model. Messages, tasks and the session
 // id stay as they are.
 func (a *app) applyModel(raw string) {
+	a.applyModelWithPersistence(raw, false)
+}
+
+func (a *app) applyModelWithPersistence(raw string, persistProfile bool) {
 	profile, newModel := a.resolveModelTarget(raw)
 	if newModel == "" {
 		return
@@ -1098,21 +1291,28 @@ func (a *app) applyModel(raw string) {
 		a.engine.SetClient(a.client)
 	}
 	a.profile.Model = newModel
-	a.persistActiveModel(a.profile, newModel)
+	if persistProfile {
+		a.persistActiveModel(a.profile, newModel)
+	}
 	// Live switch: the engine picks the new model up before its next request.
 	a.engine.SetModel(newModel)
-	if a.store != nil && strings.TrimSpace(a.engine.SessionID) != "" {
+	if a.store != nil && strings.TrimSpace(a.engine.SessionID) != "" && !a.isAttachedClient() && !a.engine.ReadOnlyHistory {
 		if err := a.store.UpdateModel(a.engine.SessionID, newModel); err != nil && !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(a.stderr, "warning: update session model: %v\n", err)
 		}
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_switched", newModel))
-	if profileSwitched {
-		baseDisplay := redactURL(profile.BaseURL)
-		if baseDisplay == "" {
-			baseDisplay = strings.TrimSpace(profile.BaseURL)
+	baseDisplay := redactURL(profile.BaseURL)
+	if baseDisplay == "" {
+		baseDisplay = strings.TrimSpace(profile.BaseURL)
+	}
+	if persistProfile {
+		if profileSwitched {
+			fmt.Fprintln(a.stdout, i18n.T(a.lang, "connect_saved", a.profile.Name, baseDisplay, newModel))
 		}
-		fmt.Fprintln(a.stdout, i18n.T(a.lang, "connect_saved", profile.Name, baseDisplay, newModel))
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_saved_default", newModel))
+	} else if profileSwitched {
+		fmt.Fprintf(a.stdout, "Active profile for this window: %q (%s)\n", profile.Name, baseDisplay)
 	}
 }
 
@@ -1228,6 +1428,8 @@ func (a *app) cmdNew() {
 	}
 	a.leaveSessionSharing()
 	a.engine.SessionID = meta.ID
+	a.engine.StoreRevision = meta.Revision
+	a.engine.ReadOnlyHistory = false
 	a.engine.Messages = nil
 	a.engine.TotalUsage = model.Usage{}
 	a.undoStack, a.redoStack = nil, nil
@@ -1262,7 +1464,7 @@ func (a *app) cmdSessions() {
 		if m.ID == a.engine.SessionID {
 			marker = "*"
 		}
-		fmt.Fprintf(a.stdout, "%s %s  %s  [%s]  %d msgs\n", marker, m.ID, title, m.Model, m.MessageCount)
+		fmt.Fprintf(a.stdout, "  %s %s — %s  [%s]  %d msgs\n", marker, m.ID, title, m.Model, m.MessageCount)
 	}
 }
 
@@ -1310,7 +1512,19 @@ func (a *app) cmdResume(arg string) {
 		meta = m
 	}
 
-	msgs, recovered, err := a.store.RecoverWAL(meta.ID)
+	a.leaveSessionSharing()
+	var (
+		link      *sharing.Link
+		msgs      []model.Message
+		recovered []store.WALEntry
+		rev       int64
+		err       error
+	)
+	if a.bgCtx != nil {
+		link, msgs, recovered, rev, err = a.electSessionHost(meta.ID)
+	} else {
+		msgs, recovered, rev, err = a.store.RecoverWALWithRevision(meta.ID)
+	}
 	if err != nil {
 		fmt.Fprintf(a.stdout, "Failed to load session %q: %v\n", meta.ID, err)
 		return
@@ -1318,9 +1532,10 @@ func (a *app) cmdResume(arg string) {
 	if len(recovered) > 0 {
 		fmt.Fprintf(a.stdout, "Recovered %d interrupted tool WAL record(s) for session %s.\n", len(recovered), meta.ID)
 	}
-	a.leaveSessionSharing()
 	a.engine.SessionID = meta.ID
 	a.engine.Messages = msgs
+	a.engine.StoreRevision = rev
+	a.engine.ReadOnlyHistory = link != nil && link.Mode == sharing.ModeClient
 	a.engine.TotalUsage = model.Usage{}
 	a.undoStack, a.redoStack = nil, nil
 	if a.perms != nil {
@@ -1334,13 +1549,40 @@ func (a *app) cmdResume(arg string) {
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_resumed", meta.ID, len(msgs)))
 	renderSessionReplay(a.stdout, a.lang, msgs, a.term.Color())
-	a.joinSessionSharing()
+	if link != nil {
+		a.applyShareLink(link, false)
+	}
 }
 
 func (a *app) cmdCompact() bool {
 	turnCtx, cancel := context.WithCancel(context.Background())
 	a.signals.setCancel(cancel)
-	before, after, err := a.engine.Compact(turnCtx)
+	var before, after int
+	var err error
+	if a.isAttachedClient() {
+		before, after, err = a.shareClient.Compact(turnCtx)
+		if errors.Is(err, sharing.ErrHostClosed) {
+			a.handleClientHostLost()
+			switch {
+			case a.shareClient != nil:
+				before, after, err = a.shareClient.Compact(turnCtx)
+			case a.shareHost != nil:
+				before, after, err = a.executeCompact(turnCtx, "host")
+			}
+		}
+		if err == nil && a.store != nil && a.engine != nil && strings.TrimSpace(a.engine.SessionID) != "" {
+			if msgs, rev, loadErr := a.store.LoadMessagesWithRevision(a.engine.SessionID); loadErr == nil && rev > a.engine.StoreRevision {
+				a.engine.Messages = msgs
+				a.engine.StoreRevision = rev
+			}
+		}
+	} else if a.engine != nil && a.engine.ReadOnlyHistory {
+		err = agent.ErrReadOnlySession
+	} else {
+		a.engineOpMu.Lock()
+		before, after, err = a.engine.Compact(turnCtx)
+		a.engineOpMu.Unlock()
+	}
 	cancelled := turnCtx.Err() != nil || errors.Is(err, context.Canceled)
 	a.signals.clearCancel()
 	cancel()
@@ -1460,6 +1702,9 @@ func (a *app) cmdCD(arg string) {
 	}
 	if err := a.syncMCP(false); err != nil {
 		fmt.Fprintf(a.stderr, "warning: %v\n", err)
+	}
+	if notice := a.untrustedProjectNotice(); notice != "" {
+		fmt.Fprintln(a.stdout, "Notice: "+notice)
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "cd_switched", newWS))
 }
@@ -1596,6 +1841,11 @@ func (a *app) cmdStatus() {
 		fmt.Fprintln(a.stdout, "  Trust: untrusted")
 	}
 	fmt.Fprintf(a.stdout, "  Mode: %s\n", a.perms.EffectiveMode())
+	thinking := "off"
+	if a.showThinkingEnabled() {
+		thinking = "on"
+	}
+	fmt.Fprintf(a.stdout, "  Effort: %s\n  Thinking: %s\n", effortDisplay(a.engine.CurrentReasoningEffort()), thinking)
 	pre, post := a.hooks.Rules()
 	fmt.Fprintf(a.stdout, "  Sandbox: %s\n  Hooks: %d pre_tool, %d post_tool\n  Agents: %d\n", a.perms.EffectiveSandbox(), len(pre), len(post), len(a.agents))
 	summary := a.perms.EffectiveSummary()

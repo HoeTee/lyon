@@ -68,7 +68,7 @@ var _ RichTool = (*ReadFileTool)(nil)
 func (t *ReadFileTool) Name() string                       { return "read_file" }
 func (t *ReadFileTool) Capability() permissions.Capability { return permissions.CapRead }
 func (t *ReadFileTool) Description() string {
-	return "Read a workspace file, or a file inside the global skill directories. Text files come back with 1-indexed line numbers, optionally limited to start_line and end_line. Local images (.png, .jpg, .jpeg, .webp, .gif, up to 4 MiB) are returned directly as multimodal visual input."
+	return "Read a workspace file, or a file inside the global skill directories. Text files always include 1-indexed line numbers, even when start_line and end_line are omitted. Local images (.png, .jpg, .jpeg, .webp, .gif, up to 4 MiB) are returned directly as multimodal visual input."
 }
 func (t *ReadFileTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -535,15 +535,15 @@ type GrepSearchTool struct{}
 func (t *GrepSearchTool) Name() string                       { return "grep_search" }
 func (t *GrepSearchTool) Capability() permissions.Capability { return permissions.CapRead }
 func (t *GrepSearchTool) Description() string {
-	return "Search for text or regex matches across files inside the workspace."
+	return "Search workspace files using Go regex syntax (e.g. Foo|Bar) by default. Invalid patterns automatically match literal text. Set regex: false to force literal matching."
 }
 func (t *GrepSearchTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"query": {"type": "string", "description": "Substring or regex to search for."},
+			"query": {"type": "string", "description": "Go regex by default (e.g. Foo|Bar). Invalid patterns automatically fall back to literal matching."},
 			"path": {"type": "string", "description": "Directory or file relative to workspace (default '.')."},
-			"regex": {"type": "boolean", "description": "Treat query as a Go regular expression."},
+			"regex": {"type": "boolean", "default": true, "description": "Set regex: false to force literal substring matching."},
 			"case_insensitive": {"type": "boolean", "description": "Case-insensitive search."}
 		},
 		"required": ["query"]
@@ -554,7 +554,7 @@ func (t *GrepSearchTool) Execute(ctx context.Context, raw json.RawMessage, env *
 	var args struct {
 		Query           string `json:"query"`
 		Path            string `json:"path"`
-		Regex           bool   `json:"regex"`
+		Regex           *bool  `json:"regex"`
 		CaseInsensitive bool   `json:"case_insensitive"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
@@ -569,18 +569,15 @@ func (t *GrepSearchTool) Execute(ctx context.Context, raw json.RawMessage, env *
 	}
 
 	var re *regexp.Regexp
-	if args.Regex {
+	if args.Regex == nil || *args.Regex {
 		expr := args.Query
 		if args.CaseInsensitive {
 			expr = "(?i)" + expr
 		}
-		re, err = regexp.Compile(expr)
-		if err != nil {
-			return "", fmt.Errorf("invalid regex: %w", err)
-		}
+		re, _ = regexp.Compile(expr) // A nil regexp selects literal matching below.
 	}
 	needle := args.Query
-	if args.CaseInsensitive {
+	if re == nil && args.CaseInsensitive {
 		needle = strings.ToLower(needle)
 	}
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -311,9 +312,9 @@ func releaseGetBytes(ctx context.Context, url, accept string) ([]byte, error) {
 }
 
 func releaseGet(ctx context.Context, url, accept string, timeout time.Duration, limit int64, dst io.Writer) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -323,7 +324,7 @@ func releaseGet(ctx context.Context, url, accept string, timeout time.Duration, 
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, classifyUpdateTimeoutError(ctx, reqCtx, timeout, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -337,7 +338,42 @@ func releaseGet(ctx context.Context, url, accept string, timeout time.Duration, 
 	if limit > 0 {
 		body = http.MaxBytesReader(nil, resp.Body, limit)
 	}
-	return io.Copy(dst, body)
+	n, err := io.Copy(dst, body)
+	if err != nil {
+		return n, classifyUpdateTimeoutError(ctx, reqCtx, timeout, err)
+	}
+	return n, nil
+}
+
+// classifyUpdateTimeoutError inspects reqCtx before net.Error because
+// net.Dialer wraps os.ErrDeadlineExceeded when the connect timeout fires,
+// which otherwise matches context.DeadlineExceeded.
+func classifyUpdateTimeoutError(parentCtx, reqCtx context.Context, overallTimeout time.Duration, err error) error {
+	if err == nil {
+		return nil
+	}
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return err
+	}
+	if reqCtx != nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("download/request timed out after %s: %w", overallTimeout, err)
+	}
+	lower := strings.ToLower(err.Error())
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Timeout() && opErr.Op == "dial" {
+		return fmt.Errorf("connection timed out after %s: %w", updateDialTimeout, err)
+	}
+	if strings.Contains(lower, "tls handshake timeout") {
+		return fmt.Errorf("TLS handshake timed out after %s: %w", updateTLSHandshakeTimeout, err)
+	}
+	if strings.Contains(lower, "timeout awaiting response headers") {
+		return fmt.Errorf("response headers timed out after %s: %w", updateResponseHeaderTimeout, err)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return fmt.Errorf("network timeout (%s): %w", updateDialTimeout, err)
+	}
+	return err
 }
 
 func checksumFor(sums []byte, name string) (string, bool) {

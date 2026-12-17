@@ -2,10 +2,12 @@ package skills
 
 import (
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/king-ly01/lyonex/internal/config"
@@ -18,6 +20,8 @@ type Skill struct {
 	Path        string
 	Body        string
 	Scope       string
+	rootDir     string
+	dirName     string
 }
 
 // DirSpec pairs a skills container directory with its scope ("project" or "global").
@@ -31,6 +35,10 @@ const (
 	ScopeGlobal  = "global"
 
 	maxPromptBodyBytes = 2000
+	maxSkillFileBytes  = 1 << 20
+	// maxGlobalIndexDescBytes bounds a global skill description in the compact
+	// prompt index while preserving the skill name and path.
+	maxGlobalIndexDescBytes = 160
 
 	// defaultGlobalDir is reported when neither the config directory nor a home
 	// directory can be resolved. It is informational and not expected to exist.
@@ -127,29 +135,20 @@ func LoadFromDirs(dirs []DirSpec) ([]Skill, error) {
 		if root == "" {
 			continue
 		}
-		entries, err := os.ReadDir(root)
+		dirRoot, err := openSkillsRoot(root)
 		if err != nil {
 			continue
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].Name() < entries[j].Name()
-		})
+		entries, err := fs.ReadDir(dirRoot.FS(), ".")
+		if err != nil {
+			dirRoot.Close()
+			continue
+		}
 		for _, entry := range entries {
-			// Hidden entries such as .system, .git or .DS_Store are never skills.
-			if strings.HasPrefix(entry.Name(), ".") {
+			if entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
-			skillDir := filepath.Join(root, entry.Name())
-			info, err := os.Stat(skillDir)
-			if err != nil || !info.IsDir() {
-				continue
-			}
-			skillPath := filepath.Join(skillDir, "SKILL.md")
-			fileInfo, err := os.Stat(skillPath)
-			if err != nil || fileInfo.IsDir() {
-				continue
-			}
-			data, err := os.ReadFile(skillPath)
+			data, err := readSkillFile(dirRoot, entry.Name())
 			if err != nil {
 				continue
 			}
@@ -164,13 +163,84 @@ func LoadFromDirs(dirs []DirSpec) ([]Skill, error) {
 			skills = append(skills, Skill{
 				Name:        name,
 				Description: description,
-				Path:        skillPath,
+				Path:        filepath.Join(root, entry.Name(), "SKILL.md"),
 				Body:        body,
 				Scope:       spec.Scope,
+				rootDir:     dirRoot.Name(),
+				dirName:     entry.Name(),
 			})
 		}
+		dirRoot.Close()
 	}
 	return skills, nil
+}
+
+func openSkillsRoot(path string) (*os.Root, error) {
+	absRoot, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(realRoot)
+}
+
+func readSkillFile(dirRoot *os.Root, name string) ([]byte, error) {
+	if name == "" || strings.HasPrefix(name, ".") || strings.ContainsAny(name, `/\`) {
+		return nil, fs.ErrInvalid
+	}
+	entryInfo, err := dirRoot.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if entryInfo.Mode()&os.ModeSymlink != 0 || !entryInfo.IsDir() {
+		return nil, fs.ErrInvalid
+	}
+	skillRoot, err := dirRoot.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	defer skillRoot.Close()
+	dotInfo, err := skillRoot.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !dotInfo.IsDir() || !os.SameFile(entryInfo, dotInfo) {
+		return nil, fs.ErrInvalid
+	}
+	fi, err := skillRoot.Lstat("SKILL.md")
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fs.ErrInvalid
+	}
+	f, err := skillRoot.Open("SKILL.md")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBoundedSkill(f, fi)
+}
+
+func readBoundedSkill(f *os.File, expected os.FileInfo) ([]byte, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || (expected != nil && !os.SameFile(expected, info)) {
+		return nil, fs.ErrInvalid
+	}
+	if info.Size() > maxSkillFileBytes {
+		return nil, syscall.EFBIG
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSkillFileBytes+1))
+	if len(data) > maxSkillFileBytes {
+		return nil, syscall.EFBIG
+	}
+	return data, err
 }
 
 // parseSkillFile parses optional YAML frontmatter and returns name, description,
@@ -253,13 +323,55 @@ func unquoteYAML(value string) string {
 	return value
 }
 
+func (s Skill) readFallback() ([]byte, error) {
+	if s.rootDir != "" {
+		cleanPath := filepath.Clean(s.Path)
+		dir, file := filepath.Split(cleanPath)
+		dirName := filepath.Base(dir)
+		if file != "SKILL.md" || (s.dirName != "" && dirName != s.dirName) {
+			return nil, fs.ErrInvalid
+		}
+		root, err := openSkillsRoot(s.rootDir)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		if filepath.IsAbs(cleanPath) {
+			parentRoot, err := openSkillsRoot(filepath.Dir(filepath.Dir(cleanPath)))
+			if err != nil {
+				return nil, err
+			}
+			defer parentRoot.Close()
+			rootInfo, err := root.Stat(".")
+			if err != nil {
+				return nil, err
+			}
+			parentInfo, err := parentRoot.Stat(".")
+			if err != nil {
+				return nil, err
+			}
+			if !os.SameFile(rootInfo, parentInfo) {
+				return nil, fs.ErrInvalid
+			}
+		}
+		return readSkillFile(root, dirName)
+	}
+	fd, err := syscall.Open(s.Path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), s.Path)
+	defer f.Close()
+	return readBoundedSkill(f, nil)
+}
+
 // Format renders a skill the way load_skill returns it: a header naming the
 // skill, its scope, path and description, followed by the full body. An empty
 // body falls back to the raw SKILL.md at Path.
 func (s Skill) Format() (string, error) {
 	body := s.Body
 	if strings.TrimSpace(body) == "" && strings.TrimSpace(s.Path) != "" {
-		data, err := os.ReadFile(s.Path)
+		data, err := s.readFallback()
 		if err != nil {
 			return "", fmt.Errorf("read skill %q: %w", s.Name, err)
 		}
@@ -285,16 +397,27 @@ func (s Skill) Format() (string, error) {
 }
 
 // FormatPromptCatalog renders skills for inclusion in a ReAct system prompt.
-// Large bodies are truncated to a bounded preview that points back to Path.
+// Non-global skills are rendered in full, with large bodies truncated to a
+// bounded preview that points back to Path. Global skills are only indexed,
+// one compact line each in input order and never with their bodies, because
+// load_skill and /skills return the full skill on demand.
 func FormatPromptCatalog(skills []Skill) string {
 	if len(skills) == 0 {
 		return ""
 	}
+	var globals []Skill
 	var b strings.Builder
-	b.WriteString("## Available Skills\n\n")
-	b.WriteString("Skills are reusable instructions. Follow the relevant skill when its description matches the task.\n")
-
+	wroteHeader := false
 	for _, skill := range skills {
+		if skill.Scope == ScopeGlobal {
+			globals = append(globals, skill)
+			continue
+		}
+		if !wroteHeader {
+			b.WriteString("## Available Skills\n\n")
+			b.WriteString("Skills are reusable instructions. Follow the relevant skill when its description matches the task.\n")
+			wroteHeader = true
+		}
 		b.WriteString("\n### ")
 		b.WriteString(skill.Name)
 		if skill.Scope != "" {
@@ -327,7 +450,41 @@ func FormatPromptCatalog(skills []Skill) string {
 			b.WriteString("\n")
 		}
 	}
+	if len(globals) == 0 {
+		return b.String()
+	}
+	if wroteHeader {
+		b.WriteString("\n")
+	}
+	b.WriteString("## Global Skills Index (use `load_skill` or `/skills` to view details)\n\n")
+	for _, skill := range globals {
+		b.WriteString(globalIndexLine(skill))
+		b.WriteString("\n")
+	}
 	return b.String()
+}
+
+// globalIndexLine renders one global skill as a single compact index line,
+// "- **name** (global): description — path". Whitespace is collapsed so the
+// entry never spans lines, an empty description drops its colon, and an overly
+// long description is cut to a UTF-8 safe byte bound marked with an ellipsis
+// while preserving the skill name and path.
+func globalIndexLine(skill Skill) string {
+	line := "- **" + collapseWhitespace(skill.Name) + "** (" + ScopeGlobal + ")"
+	if description := collapseWhitespace(skill.Description); description != "" {
+		if len(description) > maxGlobalIndexDescBytes {
+			description = truncateUTF8(description, maxGlobalIndexDescBytes-3) + "..."
+		}
+		line += ": " + description
+	}
+	if path := collapseWhitespace(skill.Path); path != "" {
+		line += " — " + path
+	}
+	return line
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func truncateUTF8(s string, maxBytes int) string {

@@ -21,6 +21,9 @@ type Link struct {
 	Descriptor Descriptor
 }
 
+// AcquireOrAttach hosts sessionID in this process, or attaches to the live
+// process already hosting it. A crashed predecessor's descriptor is replaced;
+// a live host lock holder is never replaced.
 func AcquireOrAttach(ctx context.Context, sessionID string, probeTimeout time.Duration, makeHost func() (*Host, error)) (*Link, error) {
 	var link Link
 	if probeTimeout <= 0 {
@@ -30,33 +33,50 @@ func AcquireOrAttach(ctx context.Context, sessionID string, probeTimeout time.Du
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		d, err := LoadDescriptorLocked(dir, sessionID)
-		switch {
-		case err == nil:
+		lock, err := tryAcquireHostLockLocked(dir, sessionID)
+		if errors.Is(err, ErrHostLockHeld) {
+			// Another live process owns the session: attach, or fail without touching its files.
+			d, err := LoadDescriptorLocked(dir, sessionID)
+			if err != nil {
+				return ErrHostLockHeld
+			}
 			probe, cancel := context.WithTimeout(ctx, probeTimeout)
 			_, alive := ProbeDescriptor(probe, d)
 			cancel()
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if alive && d.SessionID == sessionID {
-				link = Link{Mode: ModeClient, Client: NewAttachClient(d), Descriptor: d}
-				return nil
+			if !alive || d.SessionID != sessionID {
+				return ErrHostLockHeld
 			}
-			if err := RemoveDescriptorIfMatchLocked(dir, sessionID, d.Token); err != nil {
-				return err
-			}
-		case !errors.Is(err, os.ErrNotExist):
+			link = Link{Mode: ModeClient, Client: NewAttachClient(d), Descriptor: d}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// This process owns the host lock from here on; every failure releases it
+		// until the new host takes ownership.
+		if err := os.Remove(descriptorPath(dir, sessionID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			releaseLockFile(lock)
 			return err
 		}
 		h, err := makeHost()
 		if err != nil {
+			releaseLockFile(lock)
 			return err
 		}
-		link = Link{Mode: ModeHost, Host: h, Descriptor: h.Descriptor()}
+		if h == nil {
+			releaseLockFile(lock)
+			return errors.New("host factory returned no host")
+		}
 		if h.SessionID() != sessionID {
+			releaseLockFile(lock)
+			link = Link{Mode: ModeHost, Host: h}
 			return errors.New("host session ID mismatch")
 		}
+		h.setHostLock(lock)
+		link = Link{Mode: ModeHost, Host: h, Descriptor: h.Descriptor()}
 		return SaveDescriptorLocked(dir, link.Descriptor)
 	})
 	if err != nil {

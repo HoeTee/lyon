@@ -33,6 +33,9 @@ const (
 	// sandboxStartupExit is the exit code the self-exec wrapper uses when Landlock
 	// could not be applied; see sandbox/exec_linux.go.
 	sandboxStartupExit = 126
+
+	// A detached child can hold output pipes open after the shell group dies.
+	shellWaitDelay = 2 * time.Second
 )
 
 // boundedBuffer is an io.Writer that keeps only the newest max bytes. Every
@@ -101,6 +104,8 @@ func (b *boundedBuffer) Output() string {
 
 type ShellTool struct{}
 
+var _ RichTool = (*ShellTool)(nil)
+
 func (t *ShellTool) Name() string                       { return "shell" }
 func (t *ShellTool) Capability() permissions.Capability { return permissions.CapShell }
 func (t *ShellTool) Description() string {
@@ -118,15 +123,20 @@ func (t *ShellTool) Parameters() json.RawMessage {
 }
 
 func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) (string, error) {
+	out, err := t.ExecuteRich(ctx, raw, env)
+	return out.Text, err
+}
+
+func (t *ShellTool) ExecuteRich(ctx context.Context, raw json.RawMessage, env *Env) (RichOutput, error) {
 	var args struct {
 		Command        string `json:"command"`
 		TimeoutSeconds int    `json:"timeout_seconds"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
-		return "", err
+		return RichOutput{}, err
 	}
 	if strings.TrimSpace(args.Command) == "" {
-		return "", errors.New("command cannot be empty")
+		return RichOutput{}, errors.New("command cannot be empty")
 	}
 	timeoutSec := args.TimeoutSeconds
 	if timeoutSec <= 0 {
@@ -147,19 +157,20 @@ func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) 
 	}
 	mode, err := sandbox.ParseMode(string(sbMode))
 	if err != nil {
-		return "", fmt.Errorf("invalid sandbox mode: %w", err)
+		return RichOutput{}, fmt.Errorf("invalid sandbox mode: %w", err)
 	}
 	cmd, err := sandbox.BuildShellCommand(mode, ws, args.Command)
 	if err != nil {
-		return "", fmt.Errorf("build sandbox shell: %w", err)
+		return RichOutput{}, fmt.Errorf("build sandbox shell: %w", err)
 	}
+	cmd.WaitDelay = shellWaitDelay
 
 	outBuf := newBoundedBuffer(maxShellOutputBytes)
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
 
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("start shell: %w", err)
+		return RichOutput{}, fmt.Errorf("start shell: %w", err)
 	}
 
 	done := make(chan error, 1)
@@ -181,10 +192,11 @@ func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) 
 
 	output := strings.TrimSpace(outBuf.Output())
 	if timedOut {
+		out := RichOutput{Text: output, IsError: true}
 		if ctx.Err() != nil {
-			return output, fmt.Errorf("command cancelled (process group killed)")
+			return out, fmt.Errorf("command cancelled (process group killed)")
 		}
-		return output, fmt.Errorf("command timed out after %ds (process group killed)\n%s", timeoutSec, output)
+		return out, fmt.Errorf("command timed out after %ds (process group killed)\n%s", timeoutSec, output)
 	}
 	if waitErr != nil {
 		exitCode := 1
@@ -195,17 +207,18 @@ func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) 
 		// The wrapper could not apply Landlock in the child even though the parent
 		// probe passed (for example a workspace the child cannot open as a rule).
 		if mode != sandbox.ModeOff && exitCode == sandboxStartupExit && strings.Contains(output, "sandbox:") {
-			return "", fmt.Errorf("sandboxed shell did not start (exit code %d): %s; re-run with --sandbox off or set sandbox=off to run without a sandbox", exitCode, output)
+			return RichOutput{}, fmt.Errorf("sandboxed shell did not start (exit code %d): %s; re-run with --sandbox off or set sandbox=off to run without a sandbox", exitCode, output)
 		}
-		if output == "" {
-			return fmt.Sprintf("exit code %d", exitCode), nil
+		text := fmt.Sprintf("exit code %d", exitCode)
+		if output != "" {
+			text += "\n" + output
 		}
-		return fmt.Sprintf("exit code %d\n%s", exitCode, output), nil
+		return RichOutput{Text: text, IsError: true}, nil
 	}
 	if output == "" {
-		return "(no output, exit code 0)", nil
+		output = "(no output, exit code 0)"
 	}
-	return output, nil
+	return RichOutput{Text: output}, nil
 }
 
 // --- Background TaskManager ---
@@ -317,6 +330,7 @@ func (tm *TaskManager) StartWithSession(workDir, sessionID, command string, mode
 	if err != nil {
 		return nil, err
 	}
+	cmd.WaitDelay = shellWaitDelay
 	if err := tm.reserve(); err != nil {
 		return nil, err
 	}

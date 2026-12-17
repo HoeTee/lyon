@@ -97,6 +97,45 @@ func assertWALRemoved(t *testing.T, st *Store, id string) {
 	}
 }
 
+func transcriptFile(st *Store, id string) string {
+	return filepath.Join(st.dir, id+".jsonl")
+}
+
+// readSnapshot returns the bytes of a transcript and of index.json, so a
+// test can prove a rejected write changed neither.
+func readSnapshot(t *testing.T, st *Store, id string) (transcript, index []byte) {
+	t.Helper()
+	transcript, err := os.ReadFile(transcriptFile(st, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err = os.ReadFile(st.indexPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return transcript, index
+}
+
+func assertUnchanged(t *testing.T, st *Store, id string, transcript, index []byte) {
+	t.Helper()
+	gotTranscript, gotIndex := readSnapshot(t, st, id)
+	if !bytes.Equal(gotTranscript, transcript) || !bytes.Equal(gotIndex, index) {
+		t.Fatalf("rejected write changed files:\n transcript same=%v\n index same=%v", bytes.Equal(gotTranscript, transcript), bytes.Equal(gotIndex, index))
+	}
+	assertNoTempFiles(t, st)
+}
+
+func assertRevision(t *testing.T, st *Store, id string, want int64) {
+	t.Helper()
+	meta, err := st.Get(id)
+	if err != nil {
+		t.Fatalf("Get %s: %v", id, err)
+	}
+	if meta.Revision != want {
+		t.Fatalf("%s: revision = %d, want %d", id, meta.Revision, want)
+	}
+}
+
 func toolCall(id, name, args string) model.ToolCall {
 	return model.ToolCall{ID: id, Type: "function", Function: model.FunctionCall{Name: name, Arguments: args}}
 }
@@ -154,9 +193,13 @@ func TestSessionPersistence(t *testing.T) {
 		t.Errorf("unexpected meta: %+v", list[0])
 	}
 
-	// ReplaceMessages for /compact
-	if err := st.ReplaceMessages(meta.ID, []model.Message{{Role: "user", Content: "[Compacted Summary] Fixed main.go"}}); err != nil {
-		t.Fatalf("ReplaceMessages: %v", err)
+	// ReplaceMessages for /compact, checked against the revision just loaded.
+	_, rev, err := st.LoadMessagesWithRevision(meta.ID)
+	if err != nil || rev != 3 {
+		t.Fatalf("LoadMessagesWithRevision: %v, revision %d, want 3 (create + 2 appends)", err, rev)
+	}
+	if newRev, err := st.ReplaceMessages(meta.ID, []model.Message{{Role: "user", Content: "[Compacted Summary] Fixed main.go"}}, rev); err != nil || newRev != rev+1 {
+		t.Fatalf("ReplaceMessages: revision %d, %v", newRev, err)
 	}
 	msgs2, err := st.LoadMessages(meta.ID)
 	if err != nil || len(msgs2) != 1 {
@@ -165,6 +208,322 @@ func TestSessionPersistence(t *testing.T) {
 	if list, _ := st.List(); len(list) != 1 || list[0].MessageCount != 1 {
 		t.Fatalf("index not updated by ReplaceMessages: %+v", list)
 	}
+}
+
+func TestSessionRevisionJSONShape(t *testing.T) {
+	newTestStore(t)
+	// omitempty keeps an index.json written before the field existed readable,
+	// and such an entry reads as revision 0.
+	data, err := json.Marshal(SessionMeta{ID: "s", Title: "t", CreatedAt: time.Unix(1, 0), UpdatedAt: time.Unix(1, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "revision") {
+		t.Fatalf("zero revision serialized: %s", data)
+	}
+	data, err = json.Marshal(SessionMeta{ID: "s", Revision: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"revision":3`) {
+		t.Fatalf("revision missing from %s", data)
+	}
+	var legacy SessionMeta
+	if err := json.Unmarshal([]byte(`{"id":"s","message_count":4}`), &legacy); err != nil || legacy.Revision != 0 {
+		t.Fatalf("entry without a revision: %+v, %v", legacy, err)
+	}
+	if ErrRevisionConflict.Error() != "session store revision conflict" {
+		t.Fatalf("sentinel text: %q", ErrRevisionConflict)
+	}
+}
+
+func TestRevisionMethods(t *testing.T) {
+	st := newTestStore(t)
+	meta, err := st.Create(t.TempDir(), "test-model", "revisions")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if meta.Revision != 1 {
+		t.Fatalf("Create: revision = %d, want 1", meta.Revision)
+	}
+	msgs, rev, err := st.LoadMessagesWithRevision(meta.ID)
+	if err != nil || msgs != nil || rev != 1 {
+		t.Fatalf("fresh session: %+v, revision %d, %v", msgs, rev, err)
+	}
+	if data, err := os.ReadFile(st.indexPath()); err != nil || !strings.Contains(string(data), `"revision": 1`) {
+		t.Fatalf("index.json lacks the revision: %s, %v", data, err)
+	}
+
+	// Every append returns one more and stores it.
+	for want := int64(2); want <= 3; want++ {
+		content := fmt.Sprintf("message %d", want)
+		if rev, err := st.AppendMessageWithRevision(meta.ID, model.Message{Role: "user", Content: content}); err != nil || rev != want {
+			t.Fatalf("AppendMessageWithRevision: revision %d, %v, want %d", rev, err, want)
+		}
+		msgs, rev, err = st.LoadMessagesWithRevision(meta.ID)
+		if err != nil || rev != want || len(msgs) != int(want)-1 || msgs[len(msgs)-1].Content != content {
+			t.Fatalf("after append %d: %d messages, revision %d, %v", want, len(msgs), rev, err)
+		}
+		assertRevision(t, st, meta.ID, want)
+	}
+
+	// The wrappers behave as before and move the revision too.
+	if err := st.AppendMessage(meta.ID, model.Message{Role: "assistant", Content: "done"}); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	if loaded, err := st.LoadMessages(meta.ID); err != nil || len(loaded) != 3 {
+		t.Fatalf("LoadMessages: %d messages, %v, want 3", len(loaded), err)
+	}
+	assertRevision(t, st, meta.ID, 4)
+
+	// A session the index does not list reads as revision 0 and its first append returns 1.
+	const ghost = "ghost"
+	ghostLine, err := json.Marshal(model.Message{Role: "user", Content: "orphan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcriptFile(st, ghost), append(ghostLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, rev, err = st.LoadMessagesWithRevision(ghost); err != nil || len(msgs) != 1 || rev != 0 {
+		t.Fatalf("unlisted session: %d messages, revision %d, %v", len(msgs), rev, err)
+	}
+	if rev, err = st.AppendMessageWithRevision(ghost, model.Message{Role: "assistant", Content: "hi"}); err != nil || rev != 1 {
+		t.Fatalf("first append to unlisted session: revision %d, %v", rev, err)
+	}
+	// Append has never added an index entry and still does not: only the transcript grows.
+	if _, err := st.Get(ghost); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("append created an index entry for an unlisted session: %v", err)
+	}
+	if loaded, err := st.LoadMessages(ghost); err != nil || len(loaded) != 2 {
+		t.Fatalf("unlisted transcript: %d messages, %v", len(loaded), err)
+	}
+
+	// A missing session is still an error, at revision 0, and so is an invalid id.
+	if msgs, rev, err = st.LoadMessagesWithRevision("no-such-session"); !errors.Is(err, os.ErrNotExist) || msgs != nil || rev != 0 {
+		t.Fatalf("missing session: %+v, revision %d, %v", msgs, rev, err)
+	}
+	for _, bad := range []string{"", "a/b", "..", `a\b`} {
+		if _, rev, err := st.LoadMessagesWithRevision(bad); err == nil || rev != 0 {
+			t.Errorf("LoadMessagesWithRevision(%q): revision %d, %v", bad, rev, err)
+		}
+		if rev, err := st.AppendMessageWithRevision(bad, model.Message{Role: "user"}); err == nil || rev != 0 {
+			t.Errorf("AppendMessageWithRevision(%q): revision %d, %v", bad, rev, err)
+		}
+		if rev, err := st.ReplaceMessages(bad, nil, 0); err == nil || rev != 0 {
+			t.Errorf("ReplaceMessages(%q): revision %d, %v", bad, rev, err)
+		}
+		if _, _, rev, err := st.RecoverWALWithRevision(bad); err == nil || rev != 0 {
+			t.Errorf("RecoverWALWithRevision(%q): revision %d, %v", bad, rev, err)
+		}
+	}
+
+	// A broken index leaves the revision unknown: the snapshot fails, plain LoadMessages does not.
+	if err := os.WriteFile(st.indexPath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, rev, err = st.LoadMessagesWithRevision(meta.ID); err == nil || msgs != nil || rev != 0 {
+		t.Fatalf("broken index: %+v, revision %d, %v", msgs, rev, err)
+	}
+	if _, rev, err = st.LoadMessagesWithRevision("no-such-session"); err == nil || rev != 0 {
+		t.Fatalf("broken index hid by a missing session: revision %d, %v", rev, err)
+	}
+	if loaded, err := st.LoadMessages(meta.ID); err != nil || len(loaded) != 3 {
+		t.Fatalf("LoadMessages with a broken index: %d messages, %v", len(loaded), err)
+	}
+	assertNoTempFiles(t, st)
+}
+
+func TestReplaceMessagesCompareAndSwap(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+	compacted := []model.Message{{Role: "user", Content: "[Compacted] went"}}
+
+	// A matching revision rewrites the transcript and moves the revision by one.
+	rev, err := st.ReplaceMessages(id, compacted, 2)
+	if err != nil || rev != 3 {
+		t.Fatalf("ReplaceMessages: revision %d, %v, want 3", rev, err)
+	}
+	if msgs, err := st.LoadMessages(id); err != nil || !sameMessages(msgs, compacted) {
+		t.Fatalf("transcript after replace: %+v, %v", msgs, err)
+	}
+	if meta, err := st.Get(id); err != nil || meta.Revision != 3 || meta.MessageCount != 1 || meta.Title != "wal test" {
+		t.Fatalf("index after replace: %+v, %v", meta, err)
+	}
+	if data, err := os.ReadFile(st.indexPath()); err != nil || !strings.Contains(string(data), `"revision": 3`) {
+		t.Fatalf("index.json lacks the new revision: %s, %v", data, err)
+	}
+	assertFileMode(t, transcriptFile(st, id), 0o600)
+	assertFileMode(t, st.indexPath(), 0o600)
+
+	// A stale or ahead-of-time revision is rejected before any file is touched.
+	transcript, index := readSnapshot(t, st, id)
+	for _, expected := range []int64{2, 9, -1} {
+		got, err := st.ReplaceMessages(id, []model.Message{{Role: "user", Content: "stale"}}, expected)
+		if !errors.Is(err, ErrRevisionConflict) {
+			t.Fatalf("ReplaceMessages(…, %d): %v, want ErrRevisionConflict", expected, err)
+		}
+		if want := fmt.Sprintf("session store revision conflict: got 3, want %d", expected); err.Error() != want {
+			t.Errorf("conflict text = %q, want %q", err, want)
+		}
+		if got != 0 {
+			t.Errorf("conflict returned revision %d", got)
+		}
+	}
+	assertUnchanged(t, st, id, transcript, index)
+	assertRevision(t, st, id, 3)
+
+	// An entry saved before revisions existed reads as 0, and that is the only thing it accepts.
+	var list []SessionMeta
+	if err := json.Unmarshal(index, &list); err != nil || len(list) != 1 {
+		t.Fatalf("parse index: %v, %+v", err, list)
+	}
+	list[0].Revision = 0
+	legacy, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.indexPath(), append(legacy, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, rev, err := st.LoadMessagesWithRevision(id); err != nil || rev != 0 {
+		t.Fatalf("legacy entry: revision %d, %v, want 0", rev, err)
+	}
+	if _, err := st.ReplaceMessages(id, compacted, 3); !errors.Is(err, ErrRevisionConflict) || err.Error() != "session store revision conflict: got 0, want 3" {
+		t.Fatalf("legacy entry with a stale token: %v", err)
+	}
+	if rev, err := st.ReplaceMessages(id, compacted, 0); err != nil || rev != 1 {
+		t.Fatalf("legacy entry with token 0: revision %d, %v, want 1", rev, err)
+	}
+	assertRevision(t, st, id, 1)
+	assertNoTempFiles(t, st)
+}
+
+func TestReplaceMessagesMissingSessionCompareAndSwap(t *testing.T) {
+	st := newTestStore(t)
+	other := newTestSession(t, st)
+	msgs := []model.Message{{Role: "user", Content: "orphan"}}
+	_, index := readSnapshot(t, st, other)
+
+	// A session the index does not list has revision 0; any other token is a conflict.
+	rev, err := st.ReplaceMessages("orphan", msgs, 1)
+	if !errors.Is(err, ErrRevisionConflict) || rev != 0 {
+		t.Fatalf("unlisted session with token 1: revision %d, %v", rev, err)
+	}
+	if err.Error() != "session store revision conflict: session missing (got 0, want 1)" {
+		t.Errorf("conflict text = %q", err)
+	}
+	if _, err := os.Stat(transcriptFile(st, "orphan")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected replace created a transcript: %v", err)
+	}
+	if got, _ := os.ReadFile(st.indexPath()); !bytes.Equal(got, index) {
+		t.Fatalf("rejected replace changed index.json: %s", got)
+	}
+	assertNoTempFiles(t, st)
+
+	// Token 0 creates the session at revision 1, as ReplaceMessages always did.
+	if rev, err = st.ReplaceMessages("orphan", msgs, 0); err != nil || rev != 1 {
+		t.Fatalf("unlisted session with token 0: revision %d, %v, want 1", rev, err)
+	}
+	if meta, err := st.Get("orphan"); err != nil || meta.Revision != 1 || meta.MessageCount != 1 || meta.Title != "New Session" {
+		t.Fatalf("created entry: %+v, %v", meta, err)
+	}
+	if _, err := st.ReplaceMessages("orphan", msgs, 0); !errors.Is(err, ErrRevisionConflict) || err.Error() != "session store revision conflict: got 1, want 0" {
+		t.Fatalf("second replace with token 0: %v", err)
+	}
+	if _, err := st.ReplaceMessages("orphan", msgs, 1); err != nil {
+		t.Fatalf("second replace with token 1: %v", err)
+	}
+
+	// A listed session whose transcript is gone keeps its index revision as the token.
+	id := newTestSession(t, st)
+	if err := os.Remove(transcriptFile(st, id)); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, rev, err := st.LoadMessagesWithRevision(id); !errors.Is(err, os.ErrNotExist) || loaded != nil || rev != 0 {
+		t.Fatalf("gone transcript: %+v, revision %d, %v", loaded, rev, err)
+	}
+	if _, err := st.ReplaceMessages(id, msgs, 2); !errors.Is(err, ErrRevisionConflict) || err.Error() != "session store revision conflict: got 1, want 2" {
+		t.Fatalf("gone transcript with a stale token: %v", err)
+	}
+	if _, err := os.Stat(transcriptFile(st, id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected replace recreated the transcript: %v", err)
+	}
+	if rev, err := st.ReplaceMessages(id, msgs, 1); err != nil || rev != 2 {
+		t.Fatalf("gone transcript with token 1: revision %d, %v, want 2", rev, err)
+	}
+	if n := countTranscriptLines(t, transcriptFile(st, id)); n != 1 {
+		t.Fatalf("recreated transcript has %d lines, want 1", n)
+	}
+
+	// A broken index is read first: the error surfaces and the transcript is untouched.
+	transcript, _ := readSnapshot(t, st, id)
+	if err := os.WriteFile(st.indexPath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReplaceMessages(id, msgs, 2); err == nil || errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("ReplaceMessages with a broken index: %v", err)
+	}
+	if got, _ := os.ReadFile(transcriptFile(st, id)); !bytes.Equal(got, transcript) {
+		t.Fatalf("broken index let the transcript be rewritten: %q", got)
+	}
+	if broken, _ := os.ReadFile(st.indexPath()); string(broken) != "{" {
+		t.Fatalf("broken index was overwritten: %q", broken)
+	}
+	assertNoTempFiles(t, st)
+}
+
+func TestReplaceMessagesConcurrentCompareAndSwap(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+	_, rev, err := st.LoadMessagesWithRevision(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Every writer read the same revision; the lock lets exactly one of them win.
+	const writers = 8
+	results := make([]error, writers)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, results[i] = st.ReplaceMessages(id, []model.Message{{Role: "user", Content: fmt.Sprintf("writer %d", i)}}, rev)
+		}(i)
+	}
+	wg.Wait()
+
+	conflict := fmt.Sprintf("session store revision conflict: got %d, want %d", rev+1, rev)
+	winners := 0
+	for i, err := range results {
+		switch {
+		case err == nil:
+			winners++
+		case errors.Is(err, ErrRevisionConflict) && err.Error() == conflict:
+		default:
+			t.Fatalf("writer %d: %v", i, err)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("%d writers succeeded, want 1: %v", winners, results)
+	}
+	msgs, err := st.LoadMessages(id)
+	if err != nil || len(msgs) != 1 || !strings.HasPrefix(msgs[0].Content, "writer ") {
+		t.Fatalf("transcript after the race: %+v, %v", msgs, err)
+	}
+	assertRevision(t, st, id, rev+1)
+
+	// The winner's revision is the token the next writer needs.
+	if _, err := st.ReplaceMessages(id, msgs, rev); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale token after the race: %v", err)
+	}
+	if got, err := st.ReplaceMessages(id, msgs, rev+1); err != nil || got != rev+2 {
+		t.Fatalf("fresh token after the race: revision %d, %v", got, err)
+	}
+	assertNoTempFiles(t, st)
 }
 
 func TestListOrdersByUpdatedAtRegardlessOfPins(t *testing.T) {
@@ -486,7 +845,7 @@ func TestWALValidation(t *testing.T) {
 		if _, err := st.LoadMessages(id); err == nil {
 			t.Errorf("LoadMessages accepted id %q", id)
 		}
-		if err := st.ReplaceMessages(id, nil); err == nil {
+		if _, err := st.ReplaceMessages(id, nil, 0); err == nil {
 			t.Errorf("ReplaceMessages accepted id %q", id)
 		}
 	}
@@ -535,7 +894,11 @@ func TestWALFilesArePrivateAndAtomic(t *testing.T) {
 	mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
 	assertFileMode(t, session, 0o600)
 	assertFileMode(t, st.indexPath(), 0o600)
-	if err := st.ReplaceMessages(id, []model.Message{{Role: "user", Content: "replaced"}}); err != nil {
+	_, rev, err := st.LoadMessagesWithRevision(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReplaceMessages(id, []model.Message{{Role: "user", Content: "replaced"}}, rev); err != nil {
 		t.Fatal(err)
 	}
 	assertFileMode(t, session, 0o600)
@@ -820,7 +1183,7 @@ func TestRecoverWALWithoutWAL(t *testing.T) {
 		if persisted, err := st.LoadMessages(id); err != nil || !sameMessages(persisted, msgs) {
 			t.Fatalf("repaired transcript not persisted: %+v, %v", persisted, err)
 		}
-		if meta, err := st.Get(id); err != nil || meta.MessageCount != 5 || meta.Title != "wal test" {
+		if meta, err := st.Get(id); err != nil || meta.MessageCount != 5 || meta.Revision != 4 || meta.Title != "wal test" {
 			t.Fatalf("index not updated: %+v, %v", meta, err)
 		}
 		if _, err := os.Stat(walFile(st, id)); !errors.Is(err, os.ErrNotExist) {
@@ -1193,4 +1556,173 @@ func TestRecoverySummaryPreviews(t *testing.T) {
 	if got := recoverySummary(nil); got != "Recovered from an interrupted session. 0 tool call(s) were recorded before it ended:" {
 		t.Fatalf("empty summary: %q", got)
 	}
+}
+
+func TestRecoverWALWithRevision(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+	mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("a", "shell", `{}`)}})
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Status: WALStatusRunning})
+
+	// A rewrite moves the revision by exactly one, and the compact that follows can match it.
+	msgs, entries, rev, err := st.RecoverWALWithRevision(id)
+	if err != nil || len(entries) != 1 || len(msgs) != 4 || rev != 4 {
+		t.Fatalf("RecoverWALWithRevision: %d entries, %d messages, revision %d, %v", len(entries), len(msgs), rev, err)
+	}
+	assertRevision(t, st, id, 4)
+	compacted := msgs[:3]
+	if rev, err := st.ReplaceMessages(id, compacted, rev); err != nil || rev != 5 {
+		t.Fatalf("compact after recovery: revision %d, %v", rev, err)
+	}
+
+	// A second recovery has nothing to do and reports the current revision.
+	if _, entries, rev, err = st.RecoverWALWithRevision(id); err != nil || entries != nil || rev != 5 {
+		t.Fatalf("second recovery: %+v, revision %d, %v", entries, rev, err)
+	}
+	if msgs, entries, err = st.RecoverWAL(id); err != nil || entries != nil || !sameMessages(msgs, compacted) {
+		t.Fatalf("wrapper after recovery: %+v, %+v, %v", msgs, entries, err)
+	}
+
+	// An empty WAL on a clean session is removed and changes nothing.
+	writeRawWAL(t, st, id, "")
+	if _, entries, rev, err = st.RecoverWALWithRevision(id); err != nil || entries != nil || rev != 5 {
+		t.Fatalf("empty WAL: %+v, revision %d, %v", entries, rev, err)
+	}
+	assertWALRemoved(t, st, id)
+	assertRevision(t, st, id, 5)
+
+	// A missing session is still missing, at revision 0.
+	if msgs, entries, rev, err = st.RecoverWALWithRevision("no-such-session"); !errors.Is(err, os.ErrNotExist) || msgs != nil || entries != nil || rev != 0 {
+		t.Fatalf("missing session: %+v, %+v, revision %d, %v", msgs, entries, rev, err)
+	}
+
+	// A WAL for a session that was never created starts that session at revision 1.
+	mustRecord(t, st, "ghost", WALEntry{ToolCallID: "a", ToolName: "shell", Status: WALStatusRunning})
+	if _, _, rev, err = st.RecoverWALWithRevision("ghost"); err != nil || rev != 1 {
+		t.Fatalf("recovery without a session: revision %d, %v, want 1", rev, err)
+	}
+	assertRevision(t, st, "ghost", 1)
+	if _, _, rev, err = st.RecoverWALWithRevision("ghost"); err != nil || rev != 1 {
+		t.Fatalf("second recovery without a session: revision %d, %v, want 1", rev, err)
+	}
+
+	// A broken index does not hide a clean session: with nothing to rewrite the
+	// messages come back and the revision reads as 0. A session that does need
+	// a rewrite fails on it, keeps its WAL and reports no revision; the retry
+	// after the repair catches up.
+	clean := newTestSession(t, st)
+	mustAppend(t, st, clean, model.Message{Role: "user", Content: "hi"})
+	mustAppend(t, st, clean, model.Message{Role: "assistant", Content: "hello"})
+	pending := newTestSession(t, st)
+	mustAppend(t, st, pending, model.Message{Role: "user", Content: "go"})
+	mustAppend(t, st, pending, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("b", "read_file", `{"path":"x"}`)}})
+	mustRecord(t, st, pending, WALEntry{ToolCallID: "b", ToolName: "read_file", Status: WALStatusRunning})
+	indexData, err := os.ReadFile(st.indexPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.indexPath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, entries, rev, err = st.RecoverWALWithRevision(clean); err != nil || entries != nil || len(msgs) != 2 || rev != 0 {
+		t.Fatalf("clean session with a broken index: %+v, %+v, revision %d, %v", msgs, entries, rev, err)
+	}
+	if _, _, rev, err = st.RecoverWALWithRevision(pending); err == nil || errors.Is(err, ErrRevisionConflict) || rev != 0 {
+		t.Fatalf("rewrite with a broken index: revision %d, %v", rev, err)
+	}
+	if _, err := os.Stat(walFile(st, pending)); err != nil {
+		t.Fatalf("WAL not kept after the failed rewrite: %v", err)
+	}
+	if err := os.WriteFile(st.indexPath(), indexData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, rev, err = st.RecoverWALWithRevision(pending); err != nil || rev != 4 {
+		t.Fatalf("retry after the index repair: revision %d, %v, want 4", rev, err)
+	}
+	assertWALRemoved(t, st, pending)
+	assertNoTempFiles(t, st)
+}
+
+// oversizedReasoning is a reasoning string over 5 MiB, past the 4 MiB line
+// cap LoadMessages used to impose. JSON escapes none of it, so the line is
+// larger still.
+var oversizedReasoning = strings.Repeat("reason ", 1<<20)
+
+func TestLoadMessagesUnlimitedLines(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	big := model.Message{Role: "assistant", Content: "done", ReasoningContent: oversizedReasoning, LyonThinking: strings.Repeat("think ", 1<<20)}
+	line, err := json.Marshal(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(line) <= 5<<20 {
+		t.Fatalf("fixture line is %d bytes, want over 5 MiB", len(line))
+	}
+
+	// A blank and a corrupt line around the oversized one are skipped.
+	raw := append([]byte("\n{corrupt}\n"), line...)
+	raw = append(raw, '\n')
+	if err := os.WriteFile(transcriptFile(st, id), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.LoadMessages(id)
+	if err != nil || len(msgs) != 1 || msgs[0].Content != "done" || msgs[0].ReasoningContent != oversizedReasoning || msgs[0].LyonThinking != big.LyonThinking {
+		t.Fatalf("oversized message not read back intact: %d messages, %v", len(msgs), err)
+	}
+
+	// A rewrite through the store lands the same line and it reads back the same way.
+	if rev, err := st.ReplaceMessages(id, []model.Message{big}, 1); err != nil || rev != 2 {
+		t.Fatalf("rewrite of an oversized transcript: revision %d, %v", rev, err)
+	}
+	if msgs, rev, err := st.LoadMessagesWithRevision(id); err != nil || rev != 2 || len(msgs) != 1 || msgs[0].ReasoningContent != oversizedReasoning {
+		t.Fatalf("after rewrite: %d messages, revision %d, %v", len(msgs), rev, err)
+	}
+	assertNoTempFiles(t, st)
+}
+
+func TestLoadMessagesFinalLineWithoutNewline(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	if msgs, err := st.LoadMessages(id); err != nil || msgs != nil {
+		t.Fatalf("empty transcript: %+v, %v", msgs, err)
+	}
+	// Blank and corrupt lines are skipped, and the last line needs no newline.
+	raw := "\n{corrupt}\n" + `{"role":"user","content":"first"}` + "\n  \n" + `{"role":"assistant","content":"last"}`
+	if err := os.WriteFile(transcriptFile(st, id), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.LoadMessages(id)
+	if err != nil || len(msgs) != 2 || msgs[0].Content != "first" || msgs[1].Content != "last" {
+		t.Fatalf("LoadMessages: %+v, %v", msgs, err)
+	}
+}
+
+func TestRecoverWALUnlimitedLines(t *testing.T) {
+	st := newTestStore(t)
+	id := newTestSession(t, st)
+	mustAppend(t, st, id, model.Message{Role: "user", Content: "go"})
+	mustAppend(t, st, id, model.Message{Role: "assistant", ReasoningContent: oversizedReasoning, ToolCalls: []model.ToolCall{toolCall("a", "shell", `{}`)}})
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", ToolName: "shell", Status: WALStatusRunning})
+	mustRecord(t, st, id, WALEntry{ToolCallID: "a", Status: WALStatusOK, Output: "done"})
+
+	// Plain recovery reads the oversized transcript, repairs the call and moves the revision once.
+	msgs, entries, err := st.RecoverWAL(id)
+	if err != nil || len(entries) != 1 || len(msgs) != 4 {
+		t.Fatalf("RecoverWAL: %d entries, %d messages, %v", len(entries), len(msgs), err)
+	}
+	if msgs[1].ReasoningContent != oversizedReasoning {
+		t.Fatalf("oversized reasoning lost in memory: %d bytes", len(msgs[1].ReasoningContent))
+	}
+	if tool := msgs[2]; tool.Role != "tool" || tool.ToolCallID != "a" || tool.Content != "Recovered from interrupted session: tool shell completed before session ended.\n\ndone" {
+		t.Fatalf("repaired result: %+v", tool)
+	}
+	assertWALRemoved(t, st, id)
+	persisted, err := st.LoadMessages(id)
+	if err != nil || !sameMessages(persisted, msgs) || persisted[1].ReasoningContent != oversizedReasoning {
+		t.Fatalf("oversized repair not persisted: %d messages, %v", len(persisted), err)
+	}
+	assertRevision(t, st, id, 4)
+	assertNoTempFiles(t, st)
 }

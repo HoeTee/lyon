@@ -9,10 +9,18 @@ import (
 	"testing"
 
 	"github.com/king-ly01/lyonex/internal/model"
+	"github.com/king-ly01/lyonex/internal/permissions"
 )
 
 func TestWorkspaceSwitchReloadsTurnHooks(t *testing.T) {
 	ws, _, _ := setupEnv(t, "en")
+	nextDir := filepath.Join(ws, "next")
+	if err := os.MkdirAll(nextDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := permissions.TrustWorkspace(nextDir); err != nil {
+		t.Fatal(err)
+	}
 	dir := filepath.Join(ws, "next", ".lyonex")
 	if err := os.MkdirAll(filepath.Join(dir, "agents"), 0700); err != nil {
 		t.Fatal(err)

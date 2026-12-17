@@ -7,12 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/king-ly01/lyonex/internal/config"
 )
+
+// ErrHostLockHeld means another live process owns the session's host lock.
+var ErrHostLockHeld = errors.New("session host lock held by another live process")
 
 type Descriptor struct {
 	SessionID string    `json:"session_id"`
@@ -38,6 +42,30 @@ func validateSessionID(id string) error {
 	return nil
 }
 
+func descriptorPath(dir, sessionID string) string { return filepath.Join(dir, sessionID+".json") }
+func hostLockPath(dir, sessionID string) string   { return filepath.Join(dir, sessionID+".host.lock") }
+
+// flock applies how to fd, retrying only when a signal interrupts the call.
+func flock(fd, how int) error {
+	for {
+		err := syscall.Flock(fd, how)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+// releaseLockFile unlocks f before closing it, so the kernel drops the lock
+// exactly once. A nil f owns nothing.
+func releaseLockFile(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	unlockErr := flock(int(f.Fd()), syscall.LOCK_UN)
+	closeErr := f.Close()
+	return errors.Join(unlockErr, closeErr)
+}
+
 func WithSessionLock(sessionID string, fn func(dir string) error) error {
 	if err := validateSessionID(sessionID); err != nil {
 		return err
@@ -50,13 +78,80 @@ func WithSessionLock(sessionID string, fn func(dir string) error) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	fd := int(f.Fd())
-	if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
+	defer releaseLockFile(f)
+	if err := flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return err
 	}
-	defer syscall.Flock(fd, syscall.LOCK_UN)
 	return fn(dir)
+}
+
+// tryAcquireHostLockLocked takes the session's host lock without blocking and
+// returns the file that holds it until releaseLockFile. Callers that also read
+// or write the descriptor hold the session lock, which orders the two.
+func tryAcquireHostLockLocked(dir, sessionID string) (*os.File, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(hostLockPath(dir, sessionID), os.O_CREATE|os.O_RDWR, config.FileMode)
+	if err != nil {
+		return nil, err
+	}
+	if err := flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrHostLockHeld
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// AcquireHostLock claims the session's host lock without hosting, so other
+// processes treat the session as live. The returned release is idempotent.
+func AcquireHostLock(sessionID string) (release func() error, err error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return nil, err
+	}
+	dir, err := RuntimeDir()
+	if err != nil {
+		return nil, err
+	}
+	f, err := tryAcquireHostLockLocked(dir, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	var releaseErr error
+	return func() error {
+		once.Do(func() { releaseErr = releaseLockFile(f) })
+		return releaseErr
+	}, nil
+}
+
+// IsHostLockHeld reports whether a live process holds the session's host lock.
+// A session that never hosted is not held.
+func IsHostLockHeld(sessionID string) (bool, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return false, err
+	}
+	dir, err := RuntimeDir()
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(hostLockPath(dir, sessionID)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	f, err := tryAcquireHostLockLocked(dir, sessionID)
+	if errors.Is(err, ErrHostLockHeld) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, releaseLockFile(f)
 }
 
 func SaveDescriptorLocked(dir string, desc Descriptor) error {
@@ -67,7 +162,7 @@ func SaveDescriptorLocked(dir string, desc Descriptor) error {
 	if err != nil {
 		return err
 	}
-	return config.WriteFileSecure(filepath.Join(dir, desc.SessionID+".json"), data)
+	return config.WriteFileSecure(descriptorPath(dir, desc.SessionID), data)
 }
 
 func LoadDescriptorLocked(dir, sessionID string) (Descriptor, error) {
@@ -75,7 +170,7 @@ func LoadDescriptorLocked(dir, sessionID string) (Descriptor, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return d, err
 	}
-	data, err := os.ReadFile(filepath.Join(dir, sessionID+".json"))
+	data, err := os.ReadFile(descriptorPath(dir, sessionID))
 	if err != nil {
 		return d, err
 	}
@@ -101,7 +196,7 @@ func RemoveDescriptorIfMatchLocked(dir, sessionID, token string) error {
 	if err != nil || d.Token != token {
 		return err
 	}
-	err = os.Remove(filepath.Join(dir, sessionID+".json"))
+	err = os.Remove(descriptorPath(dir, sessionID))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

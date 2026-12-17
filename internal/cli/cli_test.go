@@ -358,7 +358,7 @@ func TestInteractiveHelpAndExit(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr)
 	}
 	for _, want := range []string{
-		"Lyonex 0.4.1 · Go",
+		"Lyonex 0.4.2 · Go",
 		"Lyonex Commands",
 		"/help",
 		"/language",
@@ -480,8 +480,8 @@ func TestInteractiveModelsDiscoveryFallback(t *testing.T) {
 			t.Fatalf("LoadProfiles: %v", err)
 		}
 		active, ok := pf.ActiveProfile()
-		if !ok || active.Model != "alpha" {
-			t.Errorf("active profile model = %+v, want alpha", active)
+		if !ok || active.Model != "mock-model" {
+			t.Errorf("active profile model = %+v, want mock-model unchanged after window-only switch", active)
 		}
 	})
 
@@ -513,7 +513,7 @@ func TestInteractiveModelsDiscoveryFallback(t *testing.T) {
 		}))
 		defer srv.Close()
 		// No profiles.json yet; configured via CLI flags (--base-url + --model).
-		// Filter "Custom input" -> Enter -> type "manual-model-v2\r" -> /exit.
+		// Filter "Custom input" -> Enter -> type "manual-model-v2\r" -> verify profiles.json stays untouched until /models default -> /exit.
 		script := "/models\rCustom input\rmanual-model-v2\r/exit\r"
 		code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--base-url", srv.URL, "--model", "custom-init"}, script)
 		if code != 0 {
@@ -526,9 +526,22 @@ func TestInteractiveModelsDiscoveryFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadProfiles: %v", err)
 		}
+		if active, ok := pf.ActiveProfile(); ok {
+			t.Errorf("window-only custom switch must not write profiles.json, got %+v", active)
+		}
+
+		scriptDefault := "/models\rCustom input\rmanual-model-v2\r/models default\r/exit\r"
+		code, out, stderr = runInteractiveCLI(t, []string{"-C", ws, "--base-url", srv.URL, "--model", "custom-init"}, scriptDefault)
+		if code != 0 {
+			t.Fatalf("default exit code = %d, want 0 (stderr=%q)", code, stderr)
+		}
+		pf, err = config.LoadProfiles()
+		if err != nil {
+			t.Fatalf("LoadProfiles: %v", err)
+		}
 		active, ok := pf.ActiveProfile()
 		if !ok || active.Model != "manual-model-v2" {
-			t.Errorf("active profile after upsert = %+v, want manual-model-v2", active)
+			t.Errorf("active profile after /models default = %+v, want manual-model-v2", active)
 		}
 	})
 }
@@ -631,7 +644,7 @@ func TestInteractiveSessionsNewResumeCompact(t *testing.T) {
 			}
 			msgs = append(msgs, model.Message{Role: role, Content: fmt.Sprintf("message %d", i)})
 		}
-		if err := st.ReplaceMessages(old.ID, msgs); err != nil {
+		if _, err := st.ReplaceMessages(old.ID, msgs, old.Revision); err != nil {
 			t.Fatalf("ReplaceMessages: %v", err)
 		}
 		srv := newCLIChatServer(t, sseHandler("summary from model", "", nil))
@@ -809,7 +822,7 @@ func TestInteractiveDiffTasksSkillsStatusClear(t *testing.T) {
 		if !strings.Contains(out, "\x1b[H\x1b[2J") {
 			t.Errorf("clear did not emit clear sequence: %q", out)
 		}
-		if count := strings.Count(out, "Lyonex 0.4.1 · Go"); count < 2 {
+		if count := strings.Count(out, "Lyonex 0.4.2 · Go"); count < 2 {
 			t.Errorf("banner count = %d, want at least 2 after clear", count)
 		}
 		assertNoForbiddenCLI(t, out)
@@ -974,7 +987,7 @@ func TestUpdateRejectsInvalidOrOlderTags(t *testing.T) {
 	oldURL, oldPath := releaseAPIURL, executablePath
 	t.Cleanup(func() { releaseAPIURL, executablePath = oldURL, oldPath })
 	executablePath = func() (string, error) { return filepath.Join(ws, "missing"), nil }
-	for tag, want := range map[string]string{"v0.3.9": "newer than release", "v0.4.1": "up to date", "v0.4.invalid": "invalid release version", "v0.10.0": "has no lyonex-"} {
+	for tag, want := range map[string]string{"v0.3.9": "newer than release", "v0.4.1": "newer than release", "v0.4.2": "up to date", "v0.4.invalid": "invalid release version", "v0.10.0": "has no lyonex-"} {
 		t.Run(tag, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				fmt.Fprintf(w, `{"tag_name":%q}`, tag)
@@ -1274,6 +1287,9 @@ func writeConfigFile(t *testing.T, path, content string) {
 
 func TestStartupHooksFallbackKeepsGlobalHooks(t *testing.T) {
 	ws, cfgDir, _ := setupEnv(t, "en")
+	if err := permissions.TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
 	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "hooks.json"),
 		`{"pre_tool":[{"matcher":"write_file","command":"echo blocked-by-global; exit 1"}]}`)
 	writeConfigFile(t, filepath.Join(ws, ".lyonex", "hooks.json"), `{"pre_tool": [`)
@@ -1305,6 +1321,9 @@ func TestStartupHooksFallbackKeepsGlobalHooks(t *testing.T) {
 
 func TestStartupHooksFallbackWithBrokenGlobalHooks(t *testing.T) {
 	ws, cfgDir, _ := setupEnv(t, "en")
+	if err := permissions.TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
 	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "hooks.json"), `{`)
 	writeConfigFile(t, filepath.Join(ws, ".lyonex", "hooks.json"), `{"pre_tool":[{"matcher":"write_file","command":"echo blocked-by-project; exit 1"}]}`)
 	srv := newCLIChatServer(t, sseHandler("done", "", nil))
@@ -1327,6 +1346,12 @@ func TestStartupHooksFallbackWithBrokenGlobalHooks(t *testing.T) {
 func TestWorkspaceSwitchKeepsGlobalHooksWhenProjectHooksInvalid(t *testing.T) {
 	ws, cfgDir, _ := setupEnv(t, "en")
 	next := filepath.Join(ws, "next")
+	if err := permissions.TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := permissions.TrustWorkspace(next); err != nil {
+		t.Fatal(err)
+	}
 	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "hooks.json"),
 		`{"pre_tool":[{"matcher":"list_dir","command":"echo blocked-by-global; exit 1"}]}`)
 	writeConfigFile(t, filepath.Join(ws, ".lyonex", "hooks.json"),
@@ -1392,7 +1417,7 @@ func seedInterruptedSession(t *testing.T, ws, title string) *store.SessionMeta {
 		{Role: "user", Content: "read it"},
 		{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("c1", "read_file", `{"path":"a.txt"}`)}},
 	}
-	if err := st.ReplaceMessages(meta.ID, msgs); err != nil {
+	if _, err := st.ReplaceMessages(meta.ID, msgs, meta.Revision); err != nil {
 		t.Fatalf("ReplaceMessages: %v", err)
 	}
 	entry := store.WALEntry{ToolCallID: "c1", ToolName: "read_file", Args: `{"path":"a.txt"}`, Status: store.WALStatusRunning}
@@ -1587,7 +1612,7 @@ func TestInteractiveModelsLiveSwitchKeepsSession(t *testing.T) {
 	if strings.Count(out, "Model: beta") != 1 || strings.Count(out, "Model: mock-model") != 1 {
 		t.Errorf("unexpected model lines:\n%s", out)
 	}
-	if want := "* " + sessions[1][1] + "  start task  [beta]  6 msgs"; !strings.Contains(out, want) {
+	if want := "  * " + sessions[1][1] + " — start task  [beta]  6 msgs"; !strings.Contains(out, want) {
 		t.Errorf("sessions list missing %q:\n%s", want, out)
 	}
 
@@ -1603,8 +1628,8 @@ func TestInteractiveModelsLiveSwitchKeepsSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadProfiles: %v", err)
 	}
-	if active, ok := pf.ActiveProfile(); !ok || active.Model != "beta" || active.Name != "test" {
-		t.Errorf("active profile after the switch = %+v", active)
+	if active, ok := pf.ActiveProfile(); !ok || active.Model != "mock-model" || active.Name != "test" {
+		t.Errorf("active profile after window-only switch = %+v, want mock-model", active)
 	}
 
 	st, err := store.Open()

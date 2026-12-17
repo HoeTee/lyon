@@ -352,38 +352,72 @@ func SaveLanguage(lang string) error {
 	return WriteFileSecure(filepath.Join(dir, "language"), []byte(norm+"\n"))
 }
 
+// LoadGlobalMCPConfigs loads MCP server definitions from $XDG_CONFIG_HOME/lyonex/mcp.json only.
+func LoadGlobalMCPConfigs() (map[string]MCPServerConfig, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dst := make(map[string]MCPServerConfig)
+	if err := loadMCPFileInto(filepath.Join(dir, "mcp.json"), dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// LoadProjectMCPConfigs loads MCP server definitions from <workspace>/.lyonex/mcp.json only.
+func LoadProjectMCPConfigs(workspace string) (map[string]MCPServerConfig, error) {
+	dst := make(map[string]MCPServerConfig)
+	if strings.TrimSpace(workspace) == "" {
+		return dst, nil
+	}
+	if err := loadMCPFileInto(filepath.Join(workspace, ".lyonex", "mcp.json"), dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// HasProjectMCPConfig reports whether <workspace>/.lyonex/mcp.json exists as a non-directory file.
+func HasProjectMCPConfig(workspace string) bool {
+	if strings.TrimSpace(workspace) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(workspace, ".lyonex", "mcp.json"))
+	return err == nil && !info.IsDir()
+}
+
+func loadMCPFileInto(path string, dst map[string]MCPServerConfig) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var cfg MCPConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	for name, srv := range cfg.MCPServers {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		dst[name] = srv
+	}
+	return nil
+}
+
 // LoadMCPConfigs loads and merges global ($XDG_CONFIG_HOME/lyonex/mcp.json)
 // and project (<workspace>/.lyonex/mcp.json) MCP server definitions.
 func LoadMCPConfigs(workspace string) (map[string]MCPServerConfig, error) {
 	merged := make(map[string]MCPServerConfig)
-	loadFile := func(path string) error {
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		var cfg MCPConfig
-		if err := json.Unmarshal(data, &cfg); err != nil {
-			return fmt.Errorf("parse %s: %w", path, err)
-		}
-		for name, srv := range cfg.MCPServers {
-			if strings.TrimSpace(name) == "" {
-				continue
-			}
-			merged[name] = srv
-		}
-		return nil
-	}
-
 	if dir, err := ConfigDir(); err == nil {
-		if err := loadFile(filepath.Join(dir, "mcp.json")); err != nil {
+		if err := loadMCPFileInto(filepath.Join(dir, "mcp.json"), merged); err != nil {
 			return nil, err
 		}
 	}
 	if workspace != "" {
-		if err := loadFile(filepath.Join(workspace, ".lyonex", "mcp.json")); err != nil {
+		if err := loadMCPFileInto(filepath.Join(workspace, ".lyonex", "mcp.json"), merged); err != nil {
 			return nil, err
 		}
 	}

@@ -2,12 +2,14 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/king-ly01/lyonex/internal/model"
+	"github.com/king-ly01/lyonex/internal/store"
 )
 
 const (
@@ -167,18 +169,22 @@ func withinAutoCompactBudget(chars, tokens, charLimit, tokenLimit int) bool {
 	return true
 }
 
+func overBudget(msgs []model.Message, charLimit, tokenLimit int) bool {
+	return charLimit > 0 && estimateMessageChars(msgs) > charLimit ||
+		tokenLimit > 0 && EstimateTokens(msgs) > tokenLimit
+}
+
 // maybeAutoCompact compacts the history in place once it exceeds the character
 // or token budget. The model summary is tried first; when the summarizer fails
 // or returns nothing, the oldest bulky tool bodies are pruned until the history
 // fits again, and only a deterministic summary is used when pruning cannot get
 // there. Persistence is best effort and everything stops on cancellation.
 func (e *Engine) maybeAutoCompact(ctx context.Context) {
-	if ctx.Err() != nil || len(e.Messages) <= 6 {
+	if e.ReadOnlyHistory || ctx.Err() != nil || len(e.Messages) <= 6 {
 		return
 	}
 	charLimit, tokenLimit := e.autoCompactLimits()
-	if (charLimit == 0 || estimateMessageChars(e.Messages) <= charLimit) &&
-		(tokenLimit == 0 || EstimateTokens(e.Messages) <= tokenLimit) {
+	if !overBudget(e.Messages, charLimit, tokenLimit) {
 		return
 	}
 	_, _, _ = e.compact(ctx, compactOptions{auto: true, charLimit: charLimit, tokenLimit: tokenLimit})
@@ -202,6 +208,9 @@ func (e *Engine) Compact(ctx context.Context) (beforeCount int, afterCount int, 
 
 func (e *Engine) compact(ctx context.Context, opts compactOptions) (beforeCount int, afterCount int, err error) {
 	beforeCount = len(e.Messages)
+	if e.ReadOnlyHistory {
+		return beforeCount, beforeCount, ErrReadOnlySession
+	}
 	if beforeCount <= 6 {
 		return beforeCount, beforeCount, nil
 	}
@@ -227,7 +236,9 @@ func (e *Engine) compact(ctx context.Context, opts compactOptions) (beforeCount 
 	// The summarizer is unavailable, failed or returned nothing.
 	if opts.auto {
 		if pruned, ok := pruneEarlierToolOutputs(e.Messages, split, opts.charLimit, opts.tokenLimit); ok {
-			_ = e.commitCompacted(pruned, true)
+			if err := e.commitCompacted(pruned, true); err != nil {
+				return beforeCount, beforeCount, err
+			}
 			return beforeCount, len(pruned), nil
 		}
 	}
@@ -255,12 +266,10 @@ func withSummary(summary string, recent []model.Message) []model.Message {
 	return append(compacted, recent...)
 }
 
-// commitCompacted persists the history and then swaps it into memory. With
-// bestEffort set the in-memory history is updated even when the store rejects
-// the write; otherwise the error is returned and memory keeps the old history.
+// Best-effort compaction tolerates disk failures, never a history ownership conflict.
 func (e *Engine) commitCompacted(msgs []model.Message, bestEffort bool) error {
 	err := e.persistMessages(msgs)
-	if err != nil && !bestEffort {
+	if err != nil && (!bestEffort || errors.Is(err, ErrReadOnlySession) || errors.Is(err, store.ErrRevisionConflict)) {
 		return err
 	}
 	e.Messages = msgs
@@ -268,6 +277,9 @@ func (e *Engine) commitCompacted(msgs []model.Message, bestEffort bool) error {
 }
 
 func (e *Engine) persistMessages(msgs []model.Message) error {
+	if e.ReadOnlyHistory {
+		return ErrReadOnlySession
+	}
 	if e.Store == nil || e.SessionID == "" {
 		return nil
 	}
@@ -275,7 +287,12 @@ func (e *Engine) persistMessages(msgs []model.Message) error {
 	for i, m := range msgs {
 		persisted[i] = persistableMessage(m)
 	}
-	return e.Store.ReplaceMessages(e.SessionID, persisted)
+	rev, err := e.Store.ReplaceMessages(e.SessionID, persisted, e.StoreRevision)
+	if err != nil {
+		return err
+	}
+	e.StoreRevision = rev
+	return nil
 }
 
 // pruneEarlierToolOutputs replaces the bodies of the oldest bulky tool messages

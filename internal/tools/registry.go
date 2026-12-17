@@ -54,8 +54,9 @@ type ImageAttachment struct {
 }
 
 type RichOutput struct {
-	Text   string            `json:"text"`
-	Images []ImageAttachment `json:"images,omitempty"`
+	Text    string            `json:"text"`
+	Images  []ImageAttachment `json:"images,omitempty"`
+	IsError bool              `json:"is_error,omitempty"`
 }
 
 type Tool interface {

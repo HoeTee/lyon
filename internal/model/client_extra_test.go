@@ -7,15 +7,90 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestReasoningReplayScope(t *testing.T) {
+	isolateXDGDirs(t)
+	if (*Client)(nil).ReasoningSource("model-a") != "" {
+		t.Fatal("nil client attributed reasoning")
+	}
+	c := &Client{BaseURL: " HTTPS://Example.org/V1/chat/completions/ "}
+	if got := c.ReasoningSource(" Model-A "); got != "https://example.org/v1|chat|model-a" {
+		t.Fatalf("unexpected canonical source %q", got)
+	}
+	c = &Client{BaseURL: "https://example.org/Other?query=ignored#fragment", API: " Responses "}
+	if got := c.ReasoningSource("Model-B"); got != "https://example.org/other|responses|model-b" {
+		t.Fatalf("unexpected canonical source %q", got)
+	}
+	var requestBody atomic.Value
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		requestBody.Store(string(body))
+		if r.URL.Path == "/responses" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"ok"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"answer","reasoning_content":"private step"}}]}`)
+	})
+	a := httptest.NewServer(handler)
+	defer a.Close()
+	b := httptest.NewServer(handler)
+	defer b.Close()
+	client := NewClient(a.URL, "", "chat", "en")
+	resp, err := client.StreamChat(t.Context(), ChatRequest{Model: "model-a"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ReasoningSource != a.URL+"|chat|model-a" || resp.ReasoningContent != "private step" {
+		t.Fatalf("unexpected reasoning response %+v", resp)
+	}
+	for _, tc := range []struct {
+		name          string
+		client        *Client
+		model, source string
+		keep          bool
+	}{
+		{"same", client, "model-a", resp.ReasoningSource, true},
+		{"provider", NewClient(b.URL, "", "chat", "en"), "model-a", resp.ReasoningSource, false},
+		{"model", client, "model-b", resp.ReasoningSource, false},
+		{"api", NewClient(a.URL, "", "responses", "en"), "model-a", resp.ReasoningSource, false},
+		{"other API source", client, "model-a", a.URL + "|responses|model-a", false},
+		{"legacy", client, "model-a", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := Message{Role: "assistant", Content: resp.Content, ReasoningContent: resp.ReasoningContent, ReasoningSource: tc.source, LyonThinking: "local only"}
+			got, err := tc.client.StreamChat(t.Context(), ChatRequest{Model: tc.model, Messages: []Message{msg}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := requestBody.Load().(string)
+			if got.ReasoningSource != tc.client.ReasoningSource(tc.model) {
+				t.Errorf("wrong response source %q", got.ReasoningSource)
+			}
+			if !strings.Contains(body, "answer") || strings.Contains(body, "reasoning_source") || strings.Contains(body, "lyon_thinking") || strings.Contains(body, "local only") {
+				t.Errorf("unexpected replay payload %s", body)
+			}
+			if strings.Contains(body, `"reasoning_content"`) != tc.keep || strings.Contains(body, "private step") != tc.keep {
+				t.Errorf("reasoning replay want %t, got %s", tc.keep, body)
+			}
+		})
+	}
+}
 
 func TestScanSSELinesSplitCRLF(t *testing.T) {
 	r := io.MultiReader(strings.NewReader("a\r"), strings.NewReader("\nb\rc\nd\r"))
@@ -56,6 +131,7 @@ func TestSSELineEndingsAndBOM(t *testing.T) {
 }
 
 func TestStreamChatHTTP200Errors(t *testing.T) {
+	isolateXDGDirs(t)
 	for _, tc := range []struct {
 		name, api, contentType, body, code string
 	}{
@@ -80,6 +156,9 @@ func TestStreamChatHTTP200Errors(t *testing.T) {
 			case "":
 				if err != nil || resp.Content != "ok" {
 					t.Fatalf("got %+v, %v; want ok", resp, err)
+				}
+				if resp.ReasoningSource != srv.URL+"|"+tc.api+"|" {
+					t.Errorf("response attributed to %q", resp.ReasoningSource)
 				}
 			case "quota_exhausted":
 				var quota *QuotaError
@@ -1092,5 +1171,365 @@ func TestLyonThinkingStrippedFromRequests(t *testing.T) {
 		if strings.Contains(body, "lyon_thinking") || strings.Contains(body, "private replay scratchpad") {
 			t.Errorf("request %d leaked lyon_thinking onto the wire: %s", i, body)
 		}
+	}
+}
+
+// responsesServer routes /v1/responses to onResponses, answers every other
+// path with the JSON content "chat-ok" and records each request path.
+func responsesServer(t *testing.T, onResponses http.HandlerFunc) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/v1/responses" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"chat-ok"}}]}`))
+			return
+		}
+		onResponses(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), paths...)
+	}
+}
+
+func TestResponsesUnsupportedFallsBackToChatCompletions(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			isolateXDGDirs(t)
+			srv, paths := responsesServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"code":"unsupported","message":"no responses here"}}`))
+			})
+			c := NewClient(srv.URL+"/v1", "", "responses", "en")
+			c.RetryBaseDelay = 5 * time.Second // any retry or backoff before the fallback would exceed the bound below
+			req := ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "ping"}}}
+
+			start := time.Now()
+			resp, err := c.StreamChat(t.Context(), req, nil)
+			if err != nil || resp.Content != "chat-ok" {
+				t.Fatalf("fallback: got %+v, %v", resp, err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Errorf("fallback took %v; it must follow the %d at once", elapsed, status)
+			}
+			if resp.ReasoningSource != c.ReasoningSource("m") {
+				t.Errorf("fallback response attributed to %q, want %q", resp.ReasoningSource, c.ReasoningSource("m"))
+			}
+			if got, want := paths(), []string{"/v1/responses", "/v1/chat/completions"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("first call hit %v, want %v", got, want)
+			}
+			if !c.responsesUnsupported.Load() {
+				t.Fatalf("responses %d was not cached", status)
+			}
+			for range 2 {
+				if _, err := c.StreamChat(t.Context(), req, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := c.CloneWithMaxRetries(0).StreamChat(t.Context(), req, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := paths(), slices.Repeat([]string{"/v1/chat/completions"}, 3); !reflect.DeepEqual(got[2:], want) {
+				t.Fatalf("after caching hit %v, want %v (client and clone skip the probe)", got[2:], want)
+			}
+		})
+	}
+}
+
+func TestResponsesOtherErrorsDoNotTriggerFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		probes int // /responses requests before the error surfaces
+		quota  bool
+	}{
+		{"400", http.StatusBadRequest, `{"error":{"code":"invalid_request","message":"bad"}}`, 1, false},
+		{"403", http.StatusForbidden, `{"error":{"code":"forbidden","message":"no"}}`, 1, false},
+		{"429 quota", http.StatusTooManyRequests, `{"error":{"code":"insufficient_quota","message":"no"}}`, 1, true},
+		{"500", http.StatusInternalServerError, `{"error":{"message":"broke"}}`, 1, false},
+		{"503 retries", http.StatusServiceUnavailable, `{"error":{"message":"busy"}}`, 3, false},
+		{"200 stream error", http.StatusOK, `data: {"error":{"code":"invalid","message":"failed"}}`, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateXDGDirs(t)
+			var fail atomic.Bool
+			fail.Store(true)
+			srv, paths := responsesServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if !fail.Load() {
+					_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"responses-ok\"}\n\n")
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.body)
+			})
+			c := NewClient(srv.URL+"/v1", "", "responses", "en")
+			c.MaxRetries, c.RetryBaseDelay = 2, time.Millisecond
+			req := ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "ping"}}}
+
+			_, err := c.StreamChat(t.Context(), req, nil)
+			var apiErr *APIError
+			var quotaErr *QuotaError
+			if tc.quota {
+				if !errors.As(err, &quotaErr) {
+					t.Fatalf("want QuotaError, got %T: %v", err, err)
+				}
+			} else if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status {
+				t.Fatalf("want APIError %d, got %T: %v", tc.status, err, err)
+			}
+			if c.responsesUnsupported.Load() {
+				t.Fatal("a non-404/405 error must not cache the fallback")
+			}
+			if got, want := paths(), slices.Repeat([]string{"/v1/responses"}, tc.probes); !reflect.DeepEqual(got, want) {
+				t.Fatalf("hit %v, want %d probes of /v1/responses and no chat fallback", got, tc.probes)
+			}
+			fail.Store(false)
+			if resp, err := c.StreamChat(t.Context(), req, nil); err != nil || resp.Content != "responses-ok" {
+				t.Fatalf("responses must still be used after %d: %+v, %v", tc.status, resp, err)
+			}
+		})
+	}
+}
+
+func TestIsResponsesUnsupported(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{&APIError{StatusCode: http.StatusNotFound}, true},
+		{fmt.Errorf("wrapped: %w", &APIError{StatusCode: http.StatusMethodNotAllowed}), true},
+		{&APIError{StatusCode: http.StatusInternalServerError}, false},
+		{&QuotaError{Code: "quota_exhausted"}, false},
+		{errors.New("connection refused"), false},
+	} {
+		if got := isResponsesUnsupported(tc.err); got != tc.want {
+			t.Errorf("isResponsesUnsupported(%v) = %t, want %t", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestResponsesPromptCacheKey(t *testing.T) {
+	isolateXDGDirs(t)
+	var mu sync.Mutex
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		_ = json.Unmarshal(raw, &body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.URL.Path == "/v1/responses" {
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct{ name, api, sessionID, want string }{
+		{"responses sends key", "responses", "sess-1", "lyonex:sess-1"},
+		{"responses trims", "responses", "  sess-1\t\n", "lyonex:sess-1"},
+		{"responses omits blank", "responses", "", ""},
+		{"responses omits whitespace", "responses", " \t ", ""},
+		{"chat never sends key", "chat", "sess-1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			body = nil
+			mu.Unlock()
+			c := NewClient(srv.URL+"/v1", "", tc.api, "en")
+			req := ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "ping"}}, SessionID: tc.sessionID}
+			if _, err := c.StreamChat(t.Context(), req, nil); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			got, ok := body["prompt_cache_key"]
+			mu.Unlock()
+			switch {
+			case tc.want == "" && ok:
+				t.Errorf("%s sent prompt_cache_key %q", tc.api, got)
+			case tc.want != "" && got != tc.want:
+				t.Errorf("prompt_cache_key = %#v, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLocalOnlyMessageFieldsStayOffTheWire(t *testing.T) {
+	isolateXDGDirs(t)
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.URL.Path == "/v1/responses" {
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	for _, api := range []string{"chat", "responses"} {
+		c := NewClient(srv.URL+"/v1", "", api, "en")
+		prior := Message{
+			Role: "assistant", Content: "earlier answer",
+			ReasoningContent: "earlier reasoning", ReasoningSource: c.ReasoningSource("m"),
+			LyonThinking: "scratchpad marker", LyonElapsedMS: 987654321,
+		}
+		req := ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}, prior, {Role: "user", Content: "next"}}}
+		if _, err := c.StreamChat(t.Context(), req, nil); err != nil {
+			t.Fatalf("%s StreamChat: %v", api, err)
+		}
+		mu.Lock()
+		body := bodies[len(bodies)-1]
+		mu.Unlock()
+		for _, leak := range []string{"lyon_elapsed_ms", "lyon_thinking", "reasoning_source", "scratchpad marker", "987654321"} {
+			if strings.Contains(body, leak) {
+				t.Errorf("%s wire leaked %q: %s", api, leak, body)
+			}
+		}
+		if !strings.Contains(body, "earlier answer") {
+			t.Errorf("%s wire lost the assistant content: %s", api, body)
+		}
+		if got := strings.Contains(body, "earlier reasoning"); got != (api == "chat") {
+			t.Errorf("%s reasoning replay = %t, want it only on chat: %s", api, got, body)
+		}
+	}
+}
+
+func TestMessageLyonElapsedMSJSON(t *testing.T) {
+	stored, err := json.Marshal(Message{Role: "assistant", Content: "done", LyonElapsedMS: 1234})
+	if err != nil || !strings.Contains(string(stored), `"lyon_elapsed_ms":1234`) {
+		t.Fatalf("stored message = %s, %v; want lyon_elapsed_ms", stored, err)
+	}
+	if stored, err = json.Marshal(Message{Role: "assistant"}); err != nil || strings.Contains(string(stored), "lyon_elapsed_ms") {
+		t.Errorf("a zero duration must be omitted, got %s, %v", stored, err)
+	}
+	var back Message
+	if err := json.Unmarshal([]byte(`{"role":"assistant","lyon_elapsed_ms":42}`), &back); err != nil || back.LyonElapsedMS != 42 {
+		t.Errorf("round trip = %+v, %v; want 42ms", back, err)
+	}
+}
+
+func TestNewClientTransport(t *testing.T) {
+	isolateXDGDirs(t)
+	c := NewClient("", "", "", "en")
+	if c.HTTPClient.Timeout != 5*time.Minute {
+		t.Errorf("client timeout = %v, want 5m", c.HTTPClient.Timeout)
+	}
+	tr, ok := c.HTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport = %T, want *http.Transport", c.HTTPClient.Transport)
+	}
+	if tr.Proxy == nil || reflect.ValueOf(tr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Error("Proxy is not http.ProxyFromEnvironment")
+	}
+	if !tr.ForceAttemptHTTP2 || tr.MaxIdleConns != 100 || tr.MaxIdleConnsPerHost != 16 ||
+		tr.IdleConnTimeout != 90*time.Second || tr.TLSHandshakeTimeout != 10*time.Second || tr.ExpectContinueTimeout != 1*time.Second {
+		t.Errorf("unexpected transport tuning: %+v", tr)
+	}
+	if tr.DialContext == nil {
+		t.Fatal("DialContext is not set")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	conn, err := tr.DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(*net.TCPConn); !ok {
+		t.Fatalf("DialContext returned %T, want *net.TCPConn", conn)
+	}
+}
+
+func TestCloneWithMaxRetries(t *testing.T) {
+	isolateXDGDirs(t)
+	if (*Client)(nil).CloneWithMaxRetries(1) != nil {
+		t.Fatal("nil client CloneWithMaxRetries must return nil")
+	}
+	var hits atomic.Int32
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"busy"}}`))
+	}))
+	t.Cleanup(busy.Close)
+	c := NewClient(busy.URL+"/v1/", "placeholder", "chat", "en")
+	c.MaxRetries, c.RetryBaseDelay = 4, time.Millisecond
+
+	clone := c.CloneWithMaxRetries(1)
+	if clone == c {
+		t.Fatal("CloneWithMaxRetries returned the receiver")
+	}
+	if clone.BaseURL != c.BaseURL || clone.APIKey != c.APIKey || clone.API != c.API || clone.Lang != c.Lang ||
+		clone.HTTPClient != c.HTTPClient || clone.RetryBaseDelay != c.RetryBaseDelay {
+		t.Errorf("clone lost a field: %+v", clone)
+	}
+	if clone.MaxRetries != 1 || c.MaxRetries != 4 {
+		t.Errorf("MaxRetries: clone %d, original %d; want 1 and 4", clone.MaxRetries, c.MaxRetries)
+	}
+	if clone.responsesUnsupported.Load() {
+		t.Error("a fresh clone inherited a fallback that never happened")
+	}
+
+	req := ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "ping"}}}
+	if _, err := c.StreamChat(t.Context(), req, nil); err == nil {
+		t.Fatal("expected the 503 to surface")
+	}
+	if got := hits.Swap(0); got != 5 {
+		t.Errorf("original made %d requests, want 5 (1 + 4 retries)", got)
+	}
+	if _, err := clone.StreamChat(t.Context(), req, nil); err == nil {
+		t.Fatal("expected the 503 to surface")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("clone made %d requests, want 2 (1 + 1 retry)", got)
+	}
+
+	// A fallback learned through the clone stays on the clone.
+	srv, paths := responsesServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+	})
+	for _, x := range []*Client{c, clone} {
+		x.BaseURL, x.API = srv.URL+"/v1", "responses"
+	}
+	if _, err := clone.StreamChat(t.Context(), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !clone.responsesUnsupported.Load() || c.responsesUnsupported.Load() {
+		t.Fatal("the fallback cached on the clone must stay on the clone")
+	}
+	if _, err := c.StreamChat(t.Context(), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := paths(), []string{"/v1/responses", "/v1/chat/completions", "/v1/responses", "/v1/chat/completions"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("hit %v, want %v (each client probes once)", got, want)
 	}
 }

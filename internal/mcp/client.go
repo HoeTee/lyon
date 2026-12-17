@@ -137,7 +137,33 @@ func transportKind(cfg config.MCPServerConfig) string {
 	}
 }
 
+// ErrUntrustedProjectMCP is returned when refusing to start a project-scoped MCP server
+// in an untrusted workspace.
+var ErrUntrustedProjectMCP = errors.New("refusing to start project MCP server in untrusted workspace")
+
+// StartOptions configures scope and trust enforcement when starting an MCP client.
+type StartOptions struct {
+	Scope          string
+	ProjectTrusted bool
+}
+
+func (opts StartOptions) checkTrust() error {
+	if strings.EqualFold(strings.TrimSpace(opts.Scope), "project") && !opts.ProjectTrusted {
+		return ErrUntrustedProjectMCP
+	}
+	return nil
+}
+
+// StartClient starts an MCP client for direct/non-project callers.
 func StartClient(ctx context.Context, name string, cfg config.MCPServerConfig) (*Client, error) {
+	return StartClientWithOptions(ctx, name, cfg, StartOptions{})
+}
+
+// StartClientWithOptions starts an MCP client while enforcing project trust options.
+func StartClientWithOptions(ctx context.Context, name string, cfg config.MCPServerConfig, opts StartOptions) (*Client, error) {
+	if err := opts.checkTrust(); err != nil {
+		return nil, fmt.Errorf("mcp server %q: %w", name, err)
+	}
 	var transport mcpTransport
 	var err error
 	hasCmd := strings.TrimSpace(cfg.Command) != ""
@@ -148,9 +174,9 @@ func StartClient(ctx context.Context, name string, cfg config.MCPServerConfig) (
 	case !hasCmd && !hasURL:
 		return nil, fmt.Errorf("mcp server %q: command or url is required", name)
 	case hasURL:
-		transport, err = newHTTPTransport(cfg)
+		transport, err = newHTTPTransportWithOptions(cfg, opts)
 	default:
-		transport, err = newStdioTransport(cfg)
+		transport, err = newStdioTransportWithOptions(cfg, opts)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("mcp server %q: %w", name, err)
@@ -163,7 +189,7 @@ func StartClient(ctx context.Context, name string, cfg config.MCPServerConfig) (
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "lyonex",
-			"version": "0.4.1",
+			"version": "0.4.2",
 		},
 	})
 	if err != nil {
@@ -210,6 +236,13 @@ type stdioTransport struct {
 }
 
 func newStdioTransport(cfg config.MCPServerConfig) (*stdioTransport, error) {
+	return newStdioTransportWithOptions(cfg, StartOptions{})
+}
+
+func newStdioTransportWithOptions(cfg config.MCPServerConfig, opts StartOptions) (*stdioTransport, error) {
+	if err := opts.checkTrust(); err != nil {
+		return nil, fmt.Errorf("stdio: %w", err)
+	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	cmd.Env = mergeEnv(os.Environ(), cfg.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

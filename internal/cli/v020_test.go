@@ -98,6 +98,9 @@ func TestV020SandboxCLIFlagPermissionsAndGlobalStrictness(t *testing.T) {
 
 func TestV020HooksAgentsPluginsAndMCPs(t *testing.T) {
 	ws, _, _ := e2eSetupEnv(t, "en")
+	if err := permissions.TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
 
 	lyonexDir := filepath.Join(ws, ".lyonex")
 	if err := os.MkdirAll(filepath.Join(lyonexDir, "agents"), 0o700); err != nil {
@@ -480,9 +483,9 @@ func TestV020UpdateCheckAndApply(t *testing.T) {
 		t.Fatalf("apply exit=%d stderr=%q\n%s", code, stderr, out)
 	}
 	for _, want := range []string{
-		"Update available: 0.4.1 -> 0.5.0",
+		"Update available: 0.4.2 -> 0.5.0",
 		"Verified SHA256 " + goodHex,
-		"Updated Lyonex 0.4.1 -> 0.5.0",
+		"Updated Lyonex 0.4.2 -> 0.5.0",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -98,6 +100,222 @@ func worktreeTempEntries(t *testing.T) map[string]bool {
 		}
 	}
 	return out
+}
+
+type waveProbe struct {
+	echoTool
+	name       string
+	capability permissions.Capability
+	run        func(json.RawMessage) tools.RichOutput
+}
+
+func (p waveProbe) Name() string                       { return p.name }
+func (p waveProbe) Capability() permissions.Capability { return p.capability }
+func (p waveProbe) ExecuteRich(_ context.Context, args json.RawMessage, _ *tools.Env) (tools.RichOutput, error) {
+	return p.run(args), nil
+}
+
+func TestToolWaves(t *testing.T) {
+	write := makeToolCall("a", "write_file", `{"path":"a"}`)
+	edit := makeToolCall("b", "edit_file", `{"path":"b"}`)
+	for _, test := range []struct {
+		name   string
+		calls  []model.ToolCall
+		askCap permissions.Capability
+		serial bool
+	}{
+		{"read and web", []model.ToolCall{makeToolCall("r", "read_file", `{}`), makeToolCall("w", "web_fetch", `{}`)}, "", false},
+		{"read and web_search", []model.ToolCall{makeToolCall("r", "read_file", `{}`), makeToolCall("s", "web_search", `{}`)}, "", false},
+		{"disjoint writes", []model.ToolCall{write, edit}, "", false},
+		{"same target", []model.ToolCall{write, makeToolCall("b", "edit_file", `{"path":"./a"}`)}, "", true},
+		{"outside workspace", []model.ToolCall{write, makeToolCall("b", "edit_file", `{"path":"../b"}`)}, "", true},
+		{"missing target", []model.ToolCall{write, makeToolCall("b", "edit_file", `{}`)}, "", true},
+		{"write session approval", []model.ToolCall{makeToolCall("first", "write_file", `{"path":"first"}`), write, edit}, permissions.CapWrite, false},
+		{"web session approval", []model.ToolCall{makeToolCall("first", "web_fetch", `{"path":"first"}`), makeToolCall("r", "read_file", `{}`), makeToolCall("w", "web_fetch", `{}`)}, permissions.CapWeb, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			isolateAgentTest(t)
+			ws := t.TempDir()
+			perms, err := permissions.NewManager(ws, permissions.CLIOverrides{
+				AllowWrite: test.askCap != permissions.CapWrite,
+				AllowWeb:   test.askCap != permissions.CapWeb,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs := newFakeServer(t, respondChat("", "", test.calls, model.Usage{}), respondChat("done", "", nil, model.Usage{}))
+			e := &Engine{Client: fs.client(), Model: "mock-model", Workspace: ws, Perms: perms, Registry: tools.NewRegistry()}
+			prompts := 0
+			e.Approve = func(_ context.Context, _ string, cap permissions.Capability, _ json.RawMessage) (ApprovalChoice, error) {
+				prompts++
+				if test.askCap == "" || cap != test.askCap || prompts != 1 {
+					t.Error("unexpected permission prompt")
+				}
+				return ApproveSession, nil
+			}
+			// Neither member of a parallel pair can finish until both have entered ExecuteRich.
+			var ready atomic.Int32
+			var wroteA atomic.Bool
+			both := make(chan struct{})
+			run := func(args json.RawMessage) tools.RichOutput {
+				if test.serial {
+					if string(args) == write.Function.Arguments {
+						defer wroteA.Store(true)
+					} else if !wroteA.Load() {
+						t.Error("edit started before write finished")
+					}
+				} else if string(args) != `{"path":"first"}` {
+					if ready.Add(1) == 2 {
+						close(both)
+					}
+					select {
+					case <-both:
+					case <-time.After(2 * time.Second):
+						t.Error("tools did not overlap")
+					}
+				}
+				return tools.RichOutput{Text: string(args)}
+			}
+			for name, cap := range map[string]permissions.Capability{"read_file": permissions.CapRead, "web_fetch": permissions.CapWeb, "web_search": permissions.CapWeb, "write_file": permissions.CapWrite, "edit_file": permissions.CapWrite} {
+				e.Registry.Register(waveProbe{name: name, capability: cap, run: run})
+			}
+			var events []string
+			_, err = e.RunTurn(context.Background(), "run tools", Hooks{
+				OnToolStart: func(name string, _ json.RawMessage) { events = append(events, "+"+name) },
+				OnToolEnd:   func(name, _ string, _ error) { events = append(events, "-"+name) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := test.calls[len(test.calls)-2:]
+			a, b := pair[0].Function.Name, pair[1].Function.Name
+			want := []string{"+" + a, "+" + b, "-" + a, "-" + b}
+			if test.serial {
+				want = []string{"+" + a, "-" + a, "+" + b, "-" + b}
+			}
+			if test.askCap != "" {
+				first := test.calls[0].Function.Name
+				want = append([]string{"+" + first, "-" + first}, want...)
+			}
+			if !reflect.DeepEqual(events, want) || (prompts == 1) != (test.askCap != "") {
+				t.Fatalf("events %v, prompts %d; want %v, ask=%v", events, prompts, want, test.askCap)
+			}
+			msgs := toolMessages(e)
+			if len(msgs) != len(test.calls) {
+				t.Fatalf("got %d tool messages", len(msgs))
+			}
+			for i, call := range test.calls {
+				if msgs[i].ToolCallID != call.ID || msgs[i].Content != call.Function.Arguments {
+					t.Fatalf("unexpected result %d: %+v", i, msgs[i])
+				}
+			}
+		})
+	}
+
+	t.Run("real fs tools serialize same path and parallelize disjoint paths", func(t *testing.T) {
+		isolateAgentTest(t)
+		ws := t.TempDir()
+		perms, err := permissions.NewManager(ws, permissions.CLIOverrides{AllowWrite: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("w1", "write_file", `{"path":"sub/one.txt","content":"alpha"}`),
+				makeToolCall("w2", "write_file", `{"path":"sub/two.txt","content":"beta"}`),
+				makeToolCall("e1", "edit_file", `{"path":"./sub/one.txt","target":"alpha","replacement":"omega"}`),
+			}, model.Usage{}),
+			respondChat("done", "", nil, model.Usage{}),
+		)
+		var events []string
+		e := &Engine{
+			Client:    fs.client(),
+			Registry:  tools.NewDefaultRegistry(),
+			Perms:     perms,
+			Model:     "mock-model",
+			Workspace: ws,
+			Lang:      "en",
+		}
+		if _, err := e.RunTurn(context.Background(), "write and edit", Hooks{
+			OnToolStart: func(name string, _ json.RawMessage) { events = append(events, "+"+name) },
+			OnToolEnd:   func(name, _ string, _ error) { events = append(events, "-"+name) },
+		}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		wantEvents := []string{"+write_file", "+write_file", "-write_file", "-write_file", "+edit_file", "-edit_file"}
+		if !reflect.DeepEqual(events, wantEvents) {
+			t.Fatalf("events = %v, want %v", events, wantEvents)
+		}
+		oneData, err := os.ReadFile(filepath.Join(ws, "sub", "one.txt"))
+		if err != nil || string(oneData) != "omega" {
+			t.Fatalf("sub/one.txt = %q, err=%v; want omega", string(oneData), err)
+		}
+		twoData, err := os.ReadFile(filepath.Join(ws, "sub", "two.txt"))
+		if err != nil || string(twoData) != "beta" {
+			t.Fatalf("sub/two.txt = %q, err=%v; want beta", string(twoData), err)
+		}
+	})
+}
+
+func TestLiveReasoningEffortAndElapsed(t *testing.T) {
+	isolateAgentTest(t)
+	fs := newFakeServer(t, respondChat("", "", []model.ToolCall{makeToolCall("one", "echo", `{}`)}, model.Usage{}), respondChat("done", "thinking", nil, model.Usage{}))
+	e := &Engine{Client: fs.client(), Workspace: t.TempDir(), Model: "mock-model", Registry: tools.NewRegistry()}
+	e.Registry.Register(echoTool{})
+	var elapsed time.Duration
+	_, err := e.RunTurn(context.Background(), "think", Hooks{
+		OnToolEnd:       func(string, string, error) { e.SetReasoningEffort("high") },
+		OnThinkingDelta: func(string) { time.Sleep(3 * time.Millisecond) },
+		OnThinkingDone:  func(_ int, d time.Duration) { elapsed = d },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"", "high"} {
+		var body map[string]any
+		if err := json.Unmarshal(fs.requestBody(i), &body); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := body["reasoning_effort"]; ok != (want != "") || ok && got != want {
+			t.Fatalf("request %d effort = %v, want %q", i, got, want)
+		}
+	}
+	last := e.Messages[len(e.Messages)-1]
+	if last.Role != "assistant" || elapsed.Milliseconds() <= 0 || last.LyonElapsedMS != elapsed.Milliseconds() {
+		t.Fatalf("assistant elapsed = %d ms, hook reported %v", last.LyonElapsedMS, elapsed)
+	}
+}
+
+func TestTurnSessionCacheKey(t *testing.T) {
+	isolateAgentTest(t)
+	fs := newFakeServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		writeSSE(w, map[string]any{"type": "response.output_text.delta", "delta": "done"}, map[string]any{"type": "response.completed"})
+	})
+	client := fs.client()
+	client.API = "responses"
+	e := &Engine{Client: client, Workspace: t.TempDir(), Model: "mock-model", SessionID: "turn-session"}
+	if _, err := e.RunTurn(context.Background(), "hello", Hooks{}); err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(fs.requestBody(0), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got := body["prompt_cache_key"]; got != "lyonex:turn-session" {
+		t.Fatalf("prompt_cache_key = %v", got)
+	}
+}
+
+func TestStructuredToolFailure(t *testing.T) {
+	isolateAgentTest(t)
+	e := &Engine{Workspace: t.TempDir()}
+	for _, out := range []tools.RichOutput{{Text: "exit code 2"}, {IsError: true}} {
+		tool := waveProbe{name: "shell", capability: permissions.CapShell, run: func(json.RawMessage) tools.RichOutput { return out }}
+		result := e.runApprovedTool(context.Background(), makeToolCall("one", "shell", `{}`), tool, json.RawMessage(`{}`))
+		if isToolFailure(result, false) != out.IsError || !isToolFailure(result, true) {
+			t.Fatalf("incorrect failure classification for %+v", out)
+		}
+	}
 }
 
 func TestEngineConcurrentReadOnlyTools(t *testing.T) {
@@ -363,7 +581,7 @@ func TestEngineDelegateReadonlyModes(t *testing.T) {
 }
 
 func TestEngineDelegateWorktreeMode(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAgentTest(t)
 
 	t.Run("writes in isolated worktree and returns diff", func(t *testing.T) {
 		ws := t.TempDir()
@@ -396,7 +614,7 @@ func TestEngineDelegateWorktreeMode(t *testing.T) {
 			Lang:      "en",
 			Approve: func(context.Context, string, permissions.Capability, json.RawMessage) (ApprovalChoice, error) {
 				approveCalls++
-				time.Sleep(250 * time.Millisecond)
+				time.Sleep(500 * time.Millisecond)
 				approvedAt = time.Now()
 				return ApproveOnce, nil
 			},
@@ -429,7 +647,7 @@ func TestEngineDelegateWorktreeMode(t *testing.T) {
 		if startedAt.Before(approvedAt) {
 			t.Errorf("OnToolStart (%v) fired before approval completed (%v)", startedAt, approvedAt)
 		}
-		if elapsed := endedAt.Sub(startedAt); elapsed >= 180*time.Millisecond {
+		if elapsed := endedAt.Sub(startedAt); elapsed >= 400*time.Millisecond {
 			t.Errorf("delegate elapsed = %v, approval wait should be excluded", elapsed)
 		}
 
@@ -788,6 +1006,388 @@ func TestEngineEdgeCases(t *testing.T) {
 		}
 		if !utf8.ValidString(msg.Content) {
 			t.Errorf("truncated worktree output is not valid UTF-8")
+		}
+	})
+}
+
+// mcpProbeTool stands in for an MCP tool so tests can observe the mcp capability.
+type mcpProbeTool struct{}
+
+func (mcpProbeTool) Name() string                       { return "mcp_probe" }
+func (mcpProbeTool) Description() string                { return "Stand-in for an MCP tool." }
+func (mcpProbeTool) Capability() permissions.Capability { return permissions.CapMCP }
+func (mcpProbeTool) Parameters() json.RawMessage        { return json.RawMessage(`{"type":"object"}`) }
+func (mcpProbeTool) Execute(context.Context, json.RawMessage, *tools.Env) (string, error) {
+	return "mcp-probe-ran", nil
+}
+
+const policyDenial = "Tool execution denied by permission policy."
+
+func writeGlobalPolicy(t *testing.T, body string) {
+	t.Helper()
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "lyonex", "permissions.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// toolResultsByID maps every tool call ID in a model request body to the result the
+// engine reported for it, which is the only view a test gets of a child engine.
+func toolResultsByID(t *testing.T, body []byte) map[string]string {
+	t.Helper()
+	rawMsgs, ok := decodeRequest(t, body)["messages"].([]any)
+	if !ok {
+		t.Fatalf("request has no messages array: %s", string(body))
+	}
+	out := make(map[string]string)
+	for _, raw := range rawMsgs {
+		msg, _ := raw.(map[string]any)
+		id, _ := msg["tool_call_id"].(string)
+		if id != "" {
+			content, _ := msg["content"].(string)
+			out[id] = content
+		}
+	}
+	return out
+}
+
+type delegateApproval struct {
+	tool string
+	cap  permissions.Capability
+}
+
+func TestEngineDelegatePermissionCeiling(t *testing.T) {
+	t.Run("plan mode still applies after worktree approval", func(t *testing.T) {
+		isolateAgentTest(t)
+		ws := t.TempDir()
+		initGitTestRepo(t, ws)
+		perms, err := permissions.NewManager(ws, permissions.CLIOverrides{Plan: true, AllowWrite: true, AllowShell: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("w", "write_file", `{"path":"child.txt","content":"blocked"}`),
+				makeToolCall("s", "shell", `{"command":"true"}`),
+			}, model.Usage{}),
+			respondChat("done", "", nil, model.Usage{}),
+		)
+		e := &Engine{Client: fs.client(), Model: "model-a", Workspace: ws, Lang: "en", Perms: perms, Registry: tools.NewDefaultRegistry()}
+		ctx := context.WithValue(t.Context(), worktreeApprovedKey{}, true)
+		if _, err := e.delegate(ctx, tools.DelegateRequest{Mode: "worktree", Prompt: "try both"}); err != nil {
+			t.Fatal(err)
+		}
+		results := toolResultsByID(t, fs.requestBody(1))
+		for id, tool := range map[string]string{"w": "write_file", "s": "shell"} {
+			if results[id] != i18n.T("en", "plan_mode_blocked", tool) {
+				t.Errorf("worktree %s escaped plan mode: %q", tool, results[id])
+			}
+		}
+	})
+
+	t.Run("worktree child keeps a global shell deny despite write allow", func(t *testing.T) {
+		isolateAgentTest(t)
+		ws := t.TempDir()
+		initGitTestRepo(t, ws)
+		writeGlobalPolicy(t, `{"rules":{"shell":"deny"}}`)
+		perms, err := permissions.NewManager(ws, permissions.CLIOverrides{AllowWrite: true})
+		if err != nil {
+			t.Fatalf("permissions.NewManager: %v", err)
+		}
+		fs := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("d1", "delegate", `{"prompt":"write and run","worktree":true}`),
+			}, model.Usage{}),
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("w1", "write_file", `{"path":"feature.txt","content":"feature-body-marker"}`),
+				makeToolCall("s1", "shell", `{"command":"touch shell-ran.txt"}`),
+			}, model.Usage{}),
+			respondChat("child done", "", nil, model.Usage{}),
+			respondChat("parent done", "", nil, model.Usage{}),
+		)
+		approveCalls := 0
+		e := &Engine{
+			Client:    fs.client(),
+			Registry:  tools.NewDefaultRegistry(),
+			Perms:     perms,
+			Model:     "mock-model",
+			Workspace: ws,
+			Lang:      "en",
+			Approve: func(context.Context, string, permissions.Capability, json.RawMessage) (ApprovalChoice, error) {
+				approveCalls++
+				return ApproveOnce, nil
+			},
+		}
+
+		res, err := e.RunTurn(context.Background(), "delegate worktree", Hooks{})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Response != "parent done" {
+			t.Fatalf("Response = %q, want parent done", res.Response)
+		}
+		if approveCalls != 0 {
+			t.Errorf("approveCalls = %d, want 0: a denied shell is never asked", approveCalls)
+		}
+		results := toolResultsByID(t, fs.requestBody(2))
+		if got := results["s1"]; got != policyDenial {
+			t.Errorf("child shell result = %q, want %q", got, policyDenial)
+		}
+		if got := results["w1"]; !strings.Contains(got, "feature.txt") {
+			t.Errorf("child write result = %q, want the worktree write to succeed", got)
+		}
+		toolMsg := findToolMessage(t, e, "d1")
+		if !strings.Contains(toolMsg.Content, "+feature-body-marker") {
+			t.Errorf("delegate result missing the worktree write:\n%s", toolMsg.Content)
+		}
+		if strings.Contains(toolMsg.Content, "shell-ran.txt") {
+			t.Errorf("delegate result shows the denied shell command ran:\n%s", toolMsg.Content)
+		}
+	})
+
+	t.Run("worktree child asks for shell and inherits web, read and session mcp denies", func(t *testing.T) {
+		isolateAgentTest(t)
+		ws := t.TempDir()
+		initGitTestRepo(t, ws)
+		writeGlobalPolicy(t, `{"rules":{"web":"deny","read":"deny"}}`)
+		perms, err := permissions.NewManager(ws, permissions.CLIOverrides{AllowWrite: true})
+		if err != nil {
+			t.Fatalf("permissions.NewManager: %v", err)
+		}
+		if err := perms.SetRule(permissions.ScopeSession, permissions.CapMCP, permissions.Deny); err != nil {
+			t.Fatalf("SetRule: %v", err)
+		}
+		reg := tools.NewDefaultRegistry()
+		reg.Register(mcpProbeTool{})
+		fs := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("d1", "delegate", `{"prompt":"try everything","worktree":true}`),
+			}, model.Usage{}),
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("s1", "shell", `{"command":"touch shell-ran.txt"}`),
+				makeToolCall("f1", "web_fetch", `{"url":"https://example.invalid/"}`),
+				makeToolCall("r1", "read_file", `{"path":"README.md"}`),
+				makeToolCall("m1", "mcp_probe", `{}`),
+				makeToolCall("w1", "write_file", `{"path":"feature.txt","content":"feature-body-marker"}`),
+			}, model.Usage{}),
+			respondChat("child done", "", nil, model.Usage{}),
+			respondChat("parent done", "", nil, model.Usage{}),
+		)
+		var approvals []delegateApproval
+		e := &Engine{
+			Client:    fs.client(),
+			Registry:  reg,
+			Perms:     perms,
+			Model:     "mock-model",
+			Workspace: ws,
+			Lang:      "en",
+			Approve: func(_ context.Context, tool string, cap permissions.Capability, _ json.RawMessage) (ApprovalChoice, error) {
+				approvals = append(approvals, delegateApproval{tool, cap})
+				return ApproveDeny, nil
+			},
+		}
+
+		res, err := e.RunTurn(context.Background(), "delegate worktree", Hooks{})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Response != "parent done" {
+			t.Fatalf("Response = %q, want parent done", res.Response)
+		}
+		wantApprovals := []delegateApproval{{"shell", permissions.CapShell}}
+		if !reflect.DeepEqual(approvals, wantApprovals) {
+			t.Errorf("approvals = %+v, want only %+v: shell asks, denies never do", approvals, wantApprovals)
+		}
+		results := toolResultsByID(t, fs.requestBody(2))
+		if got, want := results["s1"], i18n.T("en", "approval_denied_msg", "shell"); got != want {
+			t.Errorf("child shell result = %q, want %q", got, want)
+		}
+		for _, id := range []string{"f1", "r1", "m1"} {
+			if got := results[id]; got != policyDenial {
+				t.Errorf("child %s result = %q, want %q", id, got, policyDenial)
+			}
+		}
+		if got := results["w1"]; !strings.Contains(got, "feature.txt") {
+			t.Errorf("child write result = %q, want the worktree write to succeed", got)
+		}
+		toolMsg := findToolMessage(t, e, "d1")
+		if !strings.Contains(toolMsg.Content, "+feature-body-marker") || strings.Contains(toolMsg.Content, "shell-ran.txt") {
+			t.Errorf("delegate result should carry only the worktree write:\n%s", toolMsg.Content)
+		}
+		if got := perms.EffectiveRule(permissions.CapShell); got != permissions.Ask {
+			t.Errorf("parent shell after the child asked = %s, want ask", got)
+		}
+		if got := perms.EffectiveRule(permissions.CapMCP); got != permissions.Deny {
+			t.Errorf("parent mcp after the child ran = %s, want deny", got)
+		}
+	})
+
+	t.Run("plan child is capped below a parent that allows write and shell", func(t *testing.T) {
+		isolateAgentTest(t)
+		ws := t.TempDir()
+		writeGlobalPolicy(t, `{"rules":{"web":"deny"}}`)
+		perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
+		if err != nil {
+			t.Fatalf("permissions.NewManager: %v", err)
+		}
+		for _, cap := range []permissions.Capability{permissions.CapWrite, permissions.CapShell} {
+			if err := perms.SetRule(permissions.ScopeSession, cap, permissions.Allow); err != nil {
+				t.Fatalf("SetRule(%s): %v", cap, err)
+			}
+		}
+		if err := perms.SetRule(permissions.ScopeSession, permissions.CapMCP, permissions.Deny); err != nil {
+			t.Fatalf("SetRule(mcp): %v", err)
+		}
+		reg := tools.NewDefaultRegistry()
+		reg.Register(mcpProbeTool{})
+		fs := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("d1", "delegate", `{"prompt":"write and run"}`),
+			}, model.Usage{}),
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("w1", "write_file", `{"path":"child.txt","content":"nope"}`),
+				makeToolCall("s1", "shell", `{"command":"touch shell-ran.txt"}`),
+				makeToolCall("m1", "mcp_probe", `{}`),
+				makeToolCall("f1", "web_fetch", `{"url":"https://example.invalid/"}`),
+			}, model.Usage{}),
+			respondChat("child done", "", nil, model.Usage{}),
+			respondChat("parent done", "", nil, model.Usage{}),
+		)
+		approveCalls := 0
+		e := &Engine{
+			Client:    fs.client(),
+			Registry:  reg,
+			Perms:     perms,
+			Model:     "mock-model",
+			Workspace: ws,
+			Lang:      "en",
+			Approve: func(context.Context, string, permissions.Capability, json.RawMessage) (ApprovalChoice, error) {
+				approveCalls++
+				return ApproveOnce, nil
+			},
+		}
+
+		res, err := e.RunTurn(context.Background(), "delegate plan", Hooks{})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Response != "parent done" {
+			t.Fatalf("Response = %q, want parent done", res.Response)
+		}
+		if approveCalls != 0 {
+			t.Errorf("approveCalls = %d, want 0: plan mode and denies never ask", approveCalls)
+		}
+		results := toolResultsByID(t, fs.requestBody(2))
+		wantResults := map[string]string{
+			"w1": i18n.T("en", "plan_mode_blocked", "write_file"),
+			"s1": i18n.T("en", "plan_mode_blocked", "shell"),
+			"m1": policyDenial,
+			"f1": policyDenial,
+		}
+		for id, want := range wantResults {
+			if got := results[id]; got != want {
+				t.Errorf("child %s result = %q, want %q", id, got, want)
+			}
+		}
+		for _, name := range []string{"child.txt", "shell-ran.txt"} {
+			if _, err := os.Stat(filepath.Join(ws, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("plan child created %s (stat err = %v)", name, err)
+			}
+		}
+		// The parent keeps the rights the child was denied.
+		for _, cap := range []permissions.Capability{permissions.CapWrite, permissions.CapShell} {
+			if d, blocked := perms.Evaluate(cap); d != permissions.Allow || blocked {
+				t.Errorf("parent Evaluate(%s) = (%s, %v), want (allow, false)", cap, d, blocked)
+			}
+		}
+	})
+
+	t.Run("nil parent permissions fall back to a fresh manager", func(t *testing.T) {
+		isolateAgentTest(t)
+		ws := t.TempDir()
+		initGitTestRepo(t, ws)
+		var approvals []delegateApproval
+		approve := func(_ context.Context, tool string, cap permissions.Capability, _ json.RawMessage) (ApprovalChoice, error) {
+			approvals = append(approvals, delegateApproval{tool, cap})
+			return ApproveOnce, nil
+		}
+
+		// Worktree: the fallback manager asks for the write, and approving it lands
+		// the file in the worktree only.
+		fs := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("d1", "delegate", `{"prompt":"write","worktree":true}`),
+			}, model.Usage{}),
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("w1", "write_file", `{"path":"feature.txt","content":"feature-body-marker"}`),
+			}, model.Usage{}),
+			respondChat("child done", "", nil, model.Usage{}),
+			respondChat("parent done", "", nil, model.Usage{}),
+		)
+		e := &Engine{
+			Client:    fs.client(),
+			Registry:  tools.NewDefaultRegistry(),
+			Model:     "mock-model",
+			Workspace: ws,
+			Lang:      "en",
+			Approve:   approve,
+		}
+		res, err := e.RunTurn(context.Background(), "delegate worktree", Hooks{})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Response != "parent done" {
+			t.Fatalf("Response = %q, want parent done", res.Response)
+		}
+		if want := []delegateApproval{{"write_file", permissions.CapWrite}}; !reflect.DeepEqual(approvals, want) {
+			t.Errorf("approvals = %+v, want %+v", approvals, want)
+		}
+		if toolMsg := findToolMessage(t, e, "d1"); !strings.Contains(toolMsg.Content, "+feature-body-marker") {
+			t.Errorf("delegate result missing the worktree write:\n%s", toolMsg.Content)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "feature.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("main workspace contains feature.txt (stat err = %v)", err)
+		}
+
+		// Plan: the fallback manager is in plan mode, so the write is blocked and
+		// nothing is asked.
+		fsPlan := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("d2", "delegate", `{"prompt":"write"}`),
+			}, model.Usage{}),
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("w2", "write_file", `{"path":"child.txt","content":"nope"}`),
+			}, model.Usage{}),
+			respondChat("child done", "", nil, model.Usage{}),
+			respondChat("parent done", "", nil, model.Usage{}),
+		)
+		ePlan := &Engine{
+			Client:    fsPlan.client(),
+			Registry:  tools.NewDefaultRegistry(),
+			Model:     "mock-model",
+			Workspace: ws,
+			Lang:      "en",
+			Approve:   approve,
+		}
+		res, err = ePlan.RunTurn(context.Background(), "delegate plan", Hooks{})
+		if err != nil {
+			t.Fatalf("RunTurn(plan): %v", err)
+		}
+		if res.Response != "parent done" {
+			t.Fatalf("Response = %q, want parent done", res.Response)
+		}
+		results := toolResultsByID(t, fsPlan.requestBody(2))
+		if got, want := results["w2"], i18n.T("en", "plan_mode_blocked", "write_file"); got != want {
+			t.Errorf("plan child write result = %q, want %q", got, want)
+		}
+		if got, want := len(approvals), 1; got != want {
+			t.Errorf("approvals after plan child = %d, want still %d", got, want)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "child.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("plan child created child.txt (stat err = %v)", err)
 		}
 	})
 }

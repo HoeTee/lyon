@@ -7,6 +7,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/permissions"
@@ -81,8 +82,21 @@ func filterIndices(items []SelectItem, query string) []int {
 }
 
 func (t *Terminal) SelectOne(title string, items []SelectItem, allowFilter bool) (idx int, item SelectItem, canceled bool, err error) {
+	idx, item, _, canceled, err = t.SelectOneWithAction(title, items, allowFilter)
+	return idx, item, canceled, err
+}
+
+// SelectOneWithAction returns a lowercase shortcut or zero for an ordinary selection.
+// Start a filter with / to search for a name beginning with a shortcut.
+func (t *Terminal) SelectOneWithAction(title string, items []SelectItem, allowFilter bool, actionKeys ...rune) (idx int, item SelectItem, action rune, canceled bool, err error) {
 	if len(items) == 0 {
-		return -1, SelectItem{}, true, nil
+		return -1, SelectItem{}, 0, true, nil
+	}
+	bound := make(map[rune]bool, len(actionKeys))
+	for _, k := range actionKeys {
+		if lower := unicode.ToLower(k); lower != 0 {
+			bound[lower] = true
+		}
 	}
 	if !t.isInteractive() {
 		initial := 0
@@ -105,29 +119,34 @@ func (t *Terminal) SelectOne(title string, items []SelectItem, allowFilter bool)
 		line, _, rerr := t.readPlainLine()
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
-				return -1, SelectItem{}, true, nil
+				return -1, SelectItem{}, 0, true, nil
 			}
-			return -1, SelectItem{}, false, rerr
+			return -1, SelectItem{}, 0, false, rerr
 		}
 		line = strings.TrimSpace(line)
 		if line == "" {
-			if len(items) == 0 {
-				return -1, SelectItem{}, true, nil
-			}
-			return initial, items[initial], false, nil
+			return initial, items[initial], 0, false, nil
 		}
-		if n, perr := strconv.Atoi(line); perr == nil && n >= 1 && n <= len(items) {
-			return n - 1, items[n-1], false, nil
+		num := line
+		if bound['d'] {
+			lower := strings.ToLower(line)
+			fields := strings.Fields(lower)
+			switch {
+			case len(fields) == 2 && (fields[0] == "d" || fields[0] == "default"):
+				num, action = fields[1], 'd'
+			case strings.HasSuffix(lower, "d"):
+				num, action = strings.TrimSpace(strings.TrimSuffix(lower, "d")), 'd'
+			}
+		}
+		if n, perr := strconv.Atoi(num); perr == nil && n >= 1 && n <= len(items) {
+			return n - 1, items[n-1], action, false, nil
 		}
 		for i, it := range items {
 			if strings.EqualFold(it.Label, line) || strings.EqualFold(it.Value, line) {
-				return i, it, false, nil
+				return i, it, 0, false, nil
 			}
 		}
-		if len(items) == 0 {
-			return -1, SelectItem{}, true, nil
-		}
-		return initial, items[initial], false, nil
+		return initial, items[initial], 0, false, nil
 	}
 
 	restore := t.beginInteractive()
@@ -151,7 +170,7 @@ func (t *Terminal) SelectOne(title string, items []SelectItem, allowFilter bool)
 			}
 			return out
 		}
-		return filterIndices(items, string(filter))
+		return filterIndices(items, strings.TrimPrefix(string(filter), "/"))
 	}
 	cols, rows := t.Size()
 	maxCols := cols - 1
@@ -212,17 +231,37 @@ func (t *Terminal) SelectOne(title string, items []SelectItem, allowFilter bool)
 			}
 		}
 		if rerr := rs.RenderWithCursor(lines, len(lines)-1, 0); rerr != nil {
-			return -1, SelectItem{}, false, rerr
+			return -1, SelectItem{}, 0, false, rerr
 		}
 
 		ke, kerr := t.ReadKey()
-		if kerr != nil || ke.Kind == KeyEsc || ke.Kind == KeyCtrlC || (ke.Kind == KeyCtrlD && len(filter) == 0) {
-			filter, sel = nil, 0
+		if kerr != nil || ke.Kind == KeyEsc || ke.Kind == KeyCtrlC {
 			_ = rs.Clear()
 			if kerr != nil && !errors.Is(kerr, io.EOF) {
-				return -1, SelectItem{}, false, kerr
+				return -1, SelectItem{}, 0, false, kerr
 			}
-			return -1, SelectItem{}, true, nil
+			return -1, SelectItem{}, 0, true, nil
+		}
+		var shortcut rune
+		if ke.Kind == KeyCtrlD {
+			if bound['d'] {
+				shortcut = 'd'
+			} else if bound['\x04'] {
+				shortcut = '\x04'
+			} else if len(filter) == 0 {
+				_ = rs.Clear()
+				return -1, SelectItem{}, 0, true, nil
+			}
+		} else if len(filter) == 0 && (ke.Kind == KeyRune || ke.Kind == KeySpace) {
+			shortcut = unicode.ToLower(ke.Rune)
+			if ke.Kind == KeySpace {
+				shortcut = ' '
+			}
+		}
+		if bound[shortcut] && sel >= 0 && sel < len(vi) {
+			_ = rs.Clear()
+			orig := vi[sel]
+			return orig, items[orig], shortcut, false, nil
 		}
 		switch ke.Kind {
 		case KeyPaste:
@@ -270,7 +309,7 @@ func (t *Terminal) SelectOne(title string, items []SelectItem, allowFilter bool)
 			if len(vi) > 0 && sel >= 0 && sel < len(vi) {
 				orig := vi[sel]
 				_ = rs.Clear()
-				return orig, items[orig], false, nil
+				return orig, items[orig], 0, false, nil
 			}
 		case KeyBackspace:
 			if allowFilter && len(filter) > 0 {

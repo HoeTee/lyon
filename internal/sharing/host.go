@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -34,6 +35,8 @@ type HostConfig struct {
 	SessionID string
 	OnTurn    func(ctx context.Context, req TurnRequest)
 	OnCancel  func()
+	OnCompact func(ctx context.Context, actor string) (before, after int, err error)
+	OnEffort  func(effort string) error
 }
 
 type Host struct {
@@ -48,6 +51,7 @@ type Host struct {
 
 	mu       sync.Mutex
 	workDone chan struct{}
+	hostLock *os.File
 	state    StateSnapshot
 	turns    int
 	subs     map[chan []byte]struct{}
@@ -78,12 +82,9 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	mux.HandleFunc("POST /v1/messages", h.message)
 	mux.HandleFunc("POST /v1/approvals", h.respond)
 	mux.HandleFunc("POST /v1/questions", h.respond)
-	mux.HandleFunc("POST /v1/cancel", func(w http.ResponseWriter, r *http.Request) {
-		if cfg.OnCancel != nil {
-			cfg.OnCancel()
-		}
-		w.WriteHeader(http.StatusOK)
-	})
+	mux.HandleFunc("POST /v1/compact", h.compact)
+	mux.HandleFunc("POST /v1/effort", h.effort)
+	mux.HandleFunc("POST /v1/cancel", h.cancelTurn)
 	h.server = &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+h.desc.Token)) != 1 {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -98,6 +99,14 @@ func NewHost(cfg HostConfig) (*Host, error) {
 
 func (h *Host) Descriptor() Descriptor { return h.desc }
 func (h *Host) SessionID() string      { return h.desc.SessionID }
+
+// setHostLock hands the host the file holding the session's host lock, which
+// Close releases after everything else has shut down.
+func (h *Host) setHostLock(f *os.File) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hostLock = f
+}
 
 func (h *Host) SetBusy(b bool) {
 	h.mu.Lock()
@@ -194,11 +203,30 @@ func (h *Host) getState(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(state)
 }
 
+// Broadcast sends ev to every subscriber. A turn end or cancel first fails any
+// approval or question still waiting, since no answer can arrive in time.
 func (h *Host) Broadcast(ev Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.ctx.Err() == nil {
-		h.broadcastLocked(ev)
+	if h.ctx.Err() != nil {
+		return
+	}
+	if ev.Type == EventTurnDone || ev.Type == EventCancel {
+		h.cancelPendingLocked(ev.Actor, context.Canceled)
+	}
+	h.broadcastLocked(ev)
+}
+
+// BroadcastCancel tells peers that actor cancelled the turn and fails every
+// pending approval and question.
+func (h *Host) BroadcastCancel(actor string) {
+	h.Broadcast(Event{Type: EventCancel, Actor: actor})
+}
+
+// cancelPendingLocked resolves every pending approval and question with err.
+func (h *Host) cancelPendingLocked(actor string, err error) {
+	for id := range h.pending {
+		h.resolveLocked(response{ID: id, Actor: actor, err: err})
 	}
 }
 
@@ -324,6 +352,111 @@ func (h *Host) resolveLocked(v response) {
 	p.result <- v
 }
 
+type actorRequest struct {
+	Actor string `json:"actor"`
+}
+
+type effortRequest struct {
+	Effort string `json:"effort"`
+}
+
+// accepting reports whether the host still serves requests, writing 503 if not.
+func (h *Host) accepting(w http.ResponseWriter) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ctx.Err() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+// decodeBody reads v from the request body, writing 400 for malformed JSON
+// and, unless allowEOF is set, for an empty body.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any, allowEOF bool) bool {
+	dec := json.NewDecoder(r.Body)
+	err := dec.Decode(v)
+	if allowEOF && errors.Is(err, io.EOF) {
+		return true
+	}
+	if err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		w.WriteHeader(http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (h *Host) compact(w http.ResponseWriter, r *http.Request) {
+	if !h.accepting(w) {
+		return
+	}
+	var req actorRequest
+	if !decodeBody(w, r, &req, true) {
+		return
+	}
+	if h.cfg.OnCompact == nil {
+		w.WriteHeader(http.StatusNotImplemented)
+		return
+	}
+	// Compaction stops when the client disconnects or the host closes.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(h.ctx, cancel)()
+	before, after, err := h.cfg.OnCompact(ctx, req.Actor)
+	res := CompactResult{Before: before, After: after}
+	if err != nil {
+		res.Error = err.Error()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(res)
+}
+
+func (h *Host) effort(w http.ResponseWriter, r *http.Request) {
+	if !h.accepting(w) {
+		return
+	}
+	var req effortRequest
+	if !decodeBody(w, r, &req, false) {
+		return
+	}
+	if h.cfg.OnEffort == nil {
+		w.WriteHeader(http.StatusNotImplemented)
+		return
+	}
+	if err := h.cfg.OnEffort(req.Effort); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// cancelTurn fails every pending approval or question and asks the host to stop
+// the turn. Peers learn of the stop from the host's own cancel broadcast.
+func (h *Host) cancelTurn(w http.ResponseWriter, r *http.Request) {
+	if !h.accepting(w) {
+		return
+	}
+	var req actorRequest
+	if !decodeBody(w, r, &req, true) {
+		return
+	}
+	h.mu.Lock()
+	live := h.ctx.Err() == nil
+	if live {
+		h.cancelPendingLocked(req.Actor, context.Canceled)
+	}
+	h.mu.Unlock()
+	if !live {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if h.cfg.OnCancel != nil {
+		h.cfg.OnCancel()
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 func (h *Host) request(ctx context.Context, id string, ev Event, local func(context.Context) response) response {
 	h.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -415,9 +548,7 @@ func (h *Host) Close() error {
 	h.closeOnce.Do(func() {
 		h.mu.Lock()
 		h.cancel()
-		for id := range h.pending {
-			h.resolveLocked(response{ID: id, err: ErrHostClosed})
-		}
+		h.cancelPendingLocked("", ErrHostClosed)
 		h.broadcastLocked(Event{Type: EventHostClosing})
 		for ch := range h.subs {
 			close(ch)
@@ -434,7 +565,12 @@ func (h *Host) Close() error {
 		if shutdownErr != nil {
 			h.server.Close()
 		}
-		h.closeErr = errors.Join(err, shutdownErr)
+		// Release the host lock last so a successor never overlaps this listener.
+		h.mu.Lock()
+		lock := h.hostLock
+		h.hostLock = nil
+		h.mu.Unlock()
+		h.closeErr = errors.Join(err, shutdownErr, releaseLockFile(lock))
 	})
 	return h.closeErr
 }

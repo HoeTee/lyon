@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/king-ly01/lyonex/internal/config"
+	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/tools"
 	"github.com/king-ly01/lyonex/internal/ui"
 )
@@ -92,15 +93,32 @@ func (a *app) cmdMemory(cmd, arg string) error {
 }
 
 func (a *app) cmdFork(title string) error {
+	wasReadOnly := a.isAttachedClient() || (a.engine != nil && a.engine.ReadOnlyHistory)
+	msgs := a.engine.Messages
+	if wasReadOnly && a.store != nil && strings.TrimSpace(a.engine.SessionID) != "" {
+		loaded, err := a.store.LoadMessages(a.engine.SessionID)
+		if err != nil {
+			return err
+		}
+		msgs = loaded
+	}
 	meta, err := a.store.Create(a.workspace, a.engine.CurrentModel(), title)
 	if err != nil {
 		return err
 	}
-	if err := a.store.ReplaceMessages(meta.ID, persistableMessages(a.engine.Messages)); err != nil {
+	rev, err := a.store.ReplaceMessages(meta.ID, persistableMessages(msgs), meta.Revision)
+	if err != nil {
 		return err
 	}
 	a.leaveSessionSharing()
 	a.engine.SessionID = meta.ID
+	a.engine.Messages = cloneMessages(msgs)
+	a.engine.StoreRevision = rev
+	a.engine.ReadOnlyHistory = false
+	if wasReadOnly {
+		a.undoStack, a.redoStack = nil, nil
+		a.engine.TotalUsage = model.Usage{}
+	}
 	if a.perms != nil {
 		a.perms.SetSessionID(meta.ID)
 	}

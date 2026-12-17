@@ -69,7 +69,10 @@ type Engine struct {
 	Perms                *permissions.Manager
 	Store                *store.Store
 	SessionID            string
+	StoreRevision        int64
+	ReadOnlyHistory      bool
 	Model                string
+	ReasoningEffort      string
 	Workspace            string
 	Lang                 string
 	Skills               []skills.Skill
@@ -88,11 +91,12 @@ type Engine struct {
 	AutoCompactChars     int
 	AutoCompactTokens    int
 
-	// modelMu guards Client and Model once the engine is running, so a live
-	// model switch from another goroutine never races an in-flight turn.
+	// modelMu guards live changes to Client, Model and ReasoningEffort.
 	modelMu sync.RWMutex
 	usageMu sync.Mutex
 }
+
+var ErrReadOnlySession = errors.New("attached terminal cannot modify shared session history")
 
 // errModelClientNotConfigured is returned by RunTurn when no client is set.
 var errModelClientNotConfigured = errors.New("model client is not configured")
@@ -109,6 +113,18 @@ func (e *Engine) CurrentModel() string {
 	e.modelMu.RLock()
 	defer e.modelMu.RUnlock()
 	return e.Model
+}
+
+func (e *Engine) SetReasoningEffort(effort string) {
+	e.modelMu.Lock()
+	e.ReasoningEffort = effort
+	e.modelMu.Unlock()
+}
+
+func (e *Engine) CurrentReasoningEffort() string {
+	e.modelMu.RLock()
+	defer e.modelMu.RUnlock()
+	return e.ReasoningEffort
 }
 
 // SetClient replaces the model client used for every later request.
@@ -138,6 +154,13 @@ func BuildSystemPrompt(workspace, lang string, loadedSkills []skills.Skill) stri
 		fmt.Fprintf(&b, "\nWorkspace: %s\n", workspace)
 	}
 	fmt.Fprintf(&b, "Platform: Linux (%s/%s). Use Linux/POSIX paths and shell commands.\n", runtime.GOOS, runtime.GOARCH)
+	b.WriteString(`
+## Workspace Execution Guide
+OS: linux. Prefer python3 for scripts.
+Run independent reads and web requests in parallel. In a separate batch, run independent writes and edits to distinct files in parallel.
+Skip list_dir and find_files when paths are known. Prefer edit_file over overwriting existing files.
+Wrap up once verification and tests pass.
+`)
 
 	if hint := i18n.SystemPromptHint(lang); hint != "" {
 		b.WriteString("\n")
@@ -241,9 +264,16 @@ func persistableMessage(msg model.Message) model.Message {
 }
 
 func (e *Engine) appendMessage(msg model.Message) error {
+	if e.ReadOnlyHistory {
+		return ErrReadOnlySession
+	}
 	e.Messages = append(e.Messages, msg)
 	if e.Store != nil && e.SessionID != "" {
-		return e.Store.AppendMessage(e.SessionID, persistableMessage(msg))
+		rev, err := e.Store.AppendMessageWithRevision(e.SessionID, persistableMessage(msg))
+		if err != nil {
+			return err
+		}
+		e.StoreRevision = rev
 	}
 	return nil
 }
@@ -399,6 +429,7 @@ func imageMessage(toolName string, images []tools.ImageAttachment) model.Message
 }
 
 type toolExecResult struct {
+	ok     bool
 	text   string
 	rich   tools.RichOutput
 	err    error
@@ -419,16 +450,60 @@ func normalizeToolArgs(arguments string) json.RawMessage {
 	return rawArgs
 }
 
-func isParallelReadOnly(tool tools.Tool) bool {
-	if tool == nil || tool.Capability() != permissions.CapRead {
-		return false
+func (e *Engine) toolWave(calls []model.ToolCall) []parallelToolCall {
+	if len(calls) < 2 {
+		return nil
 	}
-	switch tool.Name() {
-	case "ask_question", "delegate", "task":
-		return false
-	default:
-		return true
+	var wave []parallelToolCall
+	var waveKind permissions.Capability
+	targets := make(map[string]bool)
+	for _, tc := range calls {
+		tool, ok := e.lookupTool(tc.Function.Name)
+		if !ok {
+			break
+		}
+		kind := tool.Capability()
+		if e.Perms != nil {
+			if decision, _ := e.Perms.Evaluate(kind); decision != permissions.Allow {
+				break
+			}
+		}
+		name := tool.Name()
+		if kind == permissions.CapWeb && (name == "web_fetch" || name == "web_search") {
+			kind = permissions.CapRead
+		}
+		if len(wave) > 0 && kind != waveKind {
+			break
+		}
+		waveKind = kind
+		args := normalizeToolArgs(tc.Function.Arguments)
+		switch kind {
+		case permissions.CapRead:
+			switch name {
+			case "ask_question", "delegate", "task", "update_tasks":
+				return wave
+			}
+		case permissions.CapWrite:
+			if name != "write_file" && name != "edit_file" {
+				return wave
+			}
+			var input struct {
+				Path string `json:"path"`
+			}
+			if json.Unmarshal(args, &input) != nil || strings.TrimSpace(input.Path) == "" {
+				return wave
+			}
+			path, err := tools.ResolveSafePath(e.Workspace, input.Path)
+			if err != nil || path == "" || targets[path] {
+				return wave
+			}
+			targets[path] = true
+		default:
+			return wave
+		}
+		wave = append(wave, parallelToolCall{tc: tc, tool: tool, rawArgs: args})
 	}
+	return wave
 }
 
 func (e *Engine) toolEnv() *tools.Env {
@@ -460,6 +535,9 @@ func (e *Engine) executeToolCall(ctx context.Context, tool tools.Tool, rawArgs j
 
 // RunTurn runs a single user turn through the model and tool loop.
 func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*TurnResult, error) {
+	if e.ReadOnlyHistory {
+		return nil, ErrReadOnlySession
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -498,7 +576,9 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 		}
 
 		req := model.ChatRequest{
-			Messages: e.buildRequestMessages(),
+			Messages:        e.buildRequestMessages(),
+			SessionID:       e.SessionID,
+			ReasoningEffort: e.CurrentReasoningEffort(),
 		}
 		if e.Registry != nil {
 			req.Tools = e.Registry.ToolDefs()
@@ -509,6 +589,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 			thinkingDone    bool
 			thinkingChars   int
 			thinkingStart   time.Time
+			thinkingElapsed time.Duration
 			thinkingBuf     strings.Builder
 		)
 		finishThinking := func() {
@@ -516,8 +597,9 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 				return
 			}
 			thinkingDone = true
+			thinkingElapsed = time.Since(thinkingStart)
 			if hooks.OnThinkingDone != nil {
-				hooks.OnThinkingDone(thinkingChars, time.Since(thinkingStart))
+				hooks.OnThinkingDone(thinkingChars, thinkingElapsed)
 			}
 		}
 
@@ -573,6 +655,13 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 			Role:             "assistant",
 			Content:          resp.Content,
 			ReasoningContent: resp.ReasoningContent,
+			ReasoningSource:  resp.ReasoningSource,
+		}
+		if assistantMsg.ReasoningSource == "" && assistantMsg.ReasoningContent != "" {
+			assistantMsg.ReasoningSource = client.ReasoningSource(req.Model)
+		}
+		if thinkingStarted {
+			assistantMsg.LyonElapsedMS = thinkingElapsed.Milliseconds()
 		}
 		if strings.TrimSpace(thinkingText) != "" {
 			assistantMsg.LyonThinking = thinkingText
@@ -597,13 +686,6 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 
 		var pendingImages []model.Message
 		var stepOutcomes []toolCallOutcome
-		readAllowed := true
-		if e.Perms != nil {
-			if decision, _ := e.Perms.Evaluate(permissions.CapRead); decision != permissions.Allow {
-				readAllowed = false
-			}
-		}
-
 		calls := resp.ToolCalls
 		for i := 0; i < len(calls); {
 			if err := ctx.Err(); err != nil {
@@ -624,6 +706,17 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 				}, nil
 			}
 
+			remaining := calls[i:min(len(calls), i+maxToolCalls-toolCallsUsed)]
+			if wave := e.toolWave(remaining); len(wave) > 1 {
+				outcomes, err := e.runParallelToolBatch(ctx, wave, hooks, &pendingImages)
+				if err != nil {
+					return nil, e.interruptTools(assistantIdx, calls, err)
+				}
+				stepOutcomes = append(stepOutcomes, outcomes...)
+				toolCallsUsed += len(wave)
+				i += len(wave)
+				continue
+			}
 			tc := calls[i]
 			rawArgs := normalizeToolArgs(tc.Function.Arguments)
 			tool, ok := e.lookupTool(tc.Function.Name)
@@ -644,34 +737,6 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 				toolCallsUsed++
 				i++
 				continue
-			}
-
-			if len(calls) > 1 && readAllowed && isParallelReadOnly(tool) {
-				batch := []parallelToolCall{{tc: tc, tool: tool, rawArgs: rawArgs}}
-				j := i + 1
-				for j < len(calls) && len(batch) < maxToolCalls-toolCallsUsed {
-					nextTC := calls[j]
-					nextTool, nextOK := e.lookupTool(nextTC.Function.Name)
-					if !nextOK || !isParallelReadOnly(nextTool) {
-						break
-					}
-					batch = append(batch, parallelToolCall{
-						tc:      nextTC,
-						tool:    nextTool,
-						rawArgs: normalizeToolArgs(nextTC.Function.Arguments),
-					})
-					j++
-				}
-				if len(batch) >= 2 {
-					toolCallsUsed += len(batch)
-					outcomes, err := e.runParallelToolBatch(ctx, batch, hooks, &pendingImages)
-					if err != nil {
-						return nil, e.interruptTools(assistantIdx, calls, err)
-					}
-					stepOutcomes = append(stepOutcomes, outcomes...)
-					i = j
-					continue
-				}
 			}
 
 			toolCallsUsed++
@@ -785,7 +850,7 @@ func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, t
 	return toolCallOutcome{
 		name:   tc.Function.Name,
 		sig:    sig,
-		failed: isToolFailure(tc.Function.Name, result, false),
+		failed: isToolFailure(result, blocked),
 	}, ctx.Err()
 }
 
@@ -822,6 +887,7 @@ func (e *Engine) runApprovedTool(ctx context.Context, tc model.ToolCall, tool to
 	} else {
 		result.text, result.rich, result.err = e.executeToolCall(ctx, tool, args)
 	}
+	result.ok = result.err == nil && !result.rich.IsError
 	result.walErr = e.recordToolEnd(tc.ID, result.text, result.err)
 	result.text = formatToolResult(result.text, result.err)
 	if preErr == nil {
@@ -888,7 +954,7 @@ func (e *Engine) runParallelToolBatch(ctx context.Context, batch []parallelToolC
 		outcomes = append(outcomes, toolCallOutcome{
 			name:   call.tc.Function.Name,
 			sig:    toolFailureSignature(call.tc.Function.Name, call.rawArgs),
-			failed: isToolFailure(call.tc.Function.Name, results[k], false),
+			failed: isToolFailure(results[k], false),
 		})
 	}
 	return outcomes, ctx.Err()

@@ -46,6 +46,13 @@ func validateMCPURL(u *url.URL) error {
 }
 
 func newHTTPTransport(cfg config.MCPServerConfig) (*httpTransport, error) {
+	return newHTTPTransportWithOptions(cfg, StartOptions{})
+}
+
+func newHTTPTransportWithOptions(cfg config.MCPServerConfig, opts StartOptions) (*httpTransport, error) {
+	if err := opts.checkTrust(); err != nil {
+		return nil, fmt.Errorf("http: %w", err)
+	}
 	u, err := url.Parse(strings.TrimSpace(cfg.URL))
 	if err != nil {
 		return nil, errors.New("invalid MCP URL")

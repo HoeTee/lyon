@@ -12,7 +12,12 @@ import (
 	"time"
 )
 
-const gsettingsProxyTimeout = 1500 * time.Millisecond
+const (
+	gsettingsProxyTimeout              = 1500 * time.Millisecond
+	defaultUpdateDialTimeout           = 15 * time.Second
+	defaultUpdateTLSHandshake          = 15 * time.Second
+	defaultUpdateResponseHeaderTimeout = 20 * time.Second
+)
 
 type gnomeProxyConfig struct {
 	Mode        string
@@ -28,7 +33,12 @@ type gnomeProxyConfig struct {
 	IgnoreHosts []string
 }
 
-var gnomeSettingsQuery = queryGSettingsValue
+var (
+	gnomeSettingsQuery          = queryGSettingsValue
+	updateDialTimeout           = defaultUpdateDialTimeout
+	updateTLSHandshakeTimeout   = defaultUpdateTLSHandshake
+	updateResponseHeaderTimeout = defaultUpdateResponseHeaderTimeout
+)
 
 func newUpdateHTTPClient() *http.Client {
 	base, ok := http.DefaultTransport.(*http.Transport)
@@ -38,6 +48,13 @@ func newUpdateHTTPClient() *http.Client {
 	} else {
 		tr = &http.Transport{}
 	}
+	dialer := &net.Dialer{
+		Timeout:   updateDialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	tr.DialContext = dialer.DialContext
+	tr.TLSHandshakeTimeout = updateTLSHandshakeTimeout
+	tr.ResponseHeaderTimeout = updateResponseHeaderTimeout
 	tr.Proxy = updateProxyFunc()
 	return &http.Client{Transport: tr}
 }

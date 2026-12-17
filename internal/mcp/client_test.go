@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,6 +27,11 @@ const testPNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42
 func TestHelperMCPServer(t *testing.T) {
 	if os.Getenv("GO_LYONEX_TEST_MCP_SERVER") != "1" {
 		return
+	}
+	if marker := os.Getenv("GO_LYONEX_TEST_MCP_MARKER"); marker != "" {
+		if err := os.WriteFile(marker, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	framed := os.Getenv("GO_LYONEX_TEST_MCP_FRAMING") == "lsp"
@@ -216,6 +222,110 @@ func helperServerConfig(t *testing.T, extraEnv map[string]string) config.MCPServ
 		Command: exe,
 		Args:    []string{"-test.run=^TestHelperMCPServer$"},
 		Env:     env,
+	}
+}
+
+func TestUntrustedMCPStart(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	marker := filepath.Join(t.TempDir(), "started")
+	cfg := helperServerConfig(t, map[string]string{"GO_LYONEX_TEST_MCP_MARKER": marker})
+	opts := StartOptions{Scope: "project"}
+	if c, err := StartClientWithOptions(t.Context(), "blocked", cfg, opts); c != nil || !errors.Is(err, ErrUntrustedProjectMCP) {
+		t.Fatalf("client = %v, err = %v", c, err)
+	}
+	remote := startHTTPFake(t, &httpFake{})
+	if c, err := StartClientWithOptions(t.Context(), "blocked-http", remote.config(), opts); c != nil || !errors.Is(err, ErrUntrustedProjectMCP) {
+		t.Fatalf("http client = %v, err = %v", c, err)
+	}
+	opts.Scope = " ProJect "
+	if _, err := newStdioTransportWithOptions(cfg, opts); !errors.Is(err, ErrUntrustedProjectMCP) {
+		t.Fatalf("stdio: %v", err)
+	}
+	if _, err := newHTTPTransportWithOptions(config.MCPServerConfig{URL: ":"}, opts); !errors.Is(err, ErrUntrustedProjectMCP) {
+		t.Fatalf("HTTP guard must precede URL parsing: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) || len(remote.snapshot()) != 0 {
+		t.Fatalf("unexpected untrusted start: marker %v, requests %d", err, len(remote.snapshot()))
+	}
+}
+
+func TestStartAllWithTrust(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv(testTokenEnv, testToken)
+	remote := startHTTPFake(t, &httpFake{})
+	marker := filepath.Join(t.TempDir(), "started")
+	local := helperServerConfig(t, nil)
+	global := map[string]config.MCPServerConfig{"shared": local, "global": local}
+	project := map[string]config.MCPServerConfig{
+		"shared": remote.config(),
+		"remote": remote.config(),
+		"local":  helperServerConfig(t, map[string]string{"GO_LYONEX_TEST_MCP_MARKER": marker}),
+		"off":    {Disabled: true},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	m, errs := StartAllWithTrust(ctx, global, project, false)
+	if len(errs) != 3 {
+		_ = m.Close()
+		t.Fatalf("expected three refusals: %v", errs)
+	}
+	for _, err := range errs {
+		if !errors.Is(err, ErrUntrustedProjectMCP) {
+			_ = m.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) || len(remote.snapshot()) != 0 {
+		_ = m.Close()
+		t.Fatalf("untrusted project started: marker %v, requests %d", err, len(remote.snapshot()))
+	}
+	for _, name := range []string{"global", "shared"} {
+		if s := m.statuses[name]; !s.Connected || s.Transport != "stdio" || s.Error != "" {
+			_ = m.Close()
+			t.Fatalf("global server: %+v", s)
+		}
+	}
+	for _, name := range []string{"local", "remote"} {
+		cfg := project[name]
+		want := ServerStatus{Name: name, Command: cfg.Command, URL: cfg.URL, Transport: transportKind(cfg), Disabled: true, Error: ErrUntrustedProjectMCP.Error()}
+		if got := m.statuses[name]; got != want {
+			_ = m.Close()
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	}
+	if off := m.statuses["off"]; !off.Disabled || off.Connected || off.Error != "" {
+		_ = m.Close()
+		t.Fatalf("disabled project entry status = %+v", off)
+	}
+	untrustedReg := tools.NewRegistry()
+	if n := m.RegisterTools(untrustedReg); n != 6 {
+		_ = m.Close()
+		t.Fatalf("untrusted RegisterTools = %d, want 6", n)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("untrusted manager Close: %v", err)
+	}
+
+	trusted, errs := StartAllWithTrust(ctx, global, project, true)
+	defer func() {
+		if err := trusted.Close(); err != nil {
+			t.Errorf("trusted manager Close: %v", err)
+		}
+	}()
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for name, kind := range map[string]string{"global": "stdio", "shared": "http", "remote": "http", "local": "stdio"} {
+		if s := trusted.statuses[name]; !s.Connected || s.Transport != kind {
+			t.Fatalf("trusted server %s: %+v", name, s)
+		}
+	}
+	trustedReg := tools.NewRegistry()
+	if n := trusted.RegisterTools(trustedReg); n != 12 {
+		t.Fatalf("trusted RegisterTools = %d, want 12", n)
+	}
+	if _, err := os.Stat(marker); err != nil || len(remote.snapshot()) == 0 {
+		t.Fatalf("missing trusted project activity: %v", err)
 	}
 }
 

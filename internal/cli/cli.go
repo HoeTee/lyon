@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -33,7 +34,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/ui"
 )
 
-const Version = "0.4.1"
+const Version = "0.4.2"
 
 type cliOptions struct {
 	Sandbox      string
@@ -88,6 +89,9 @@ type app struct {
 	noticeMu           sync.Mutex
 	pendingNotices     []string
 	foregroundWake     chan struct{}
+	showThinking       atomic.Bool
+	fgLoopActive       atomic.Bool
+	engineOpMu         sync.Mutex
 	mcpFingerprint     string
 	mcpLoaded          bool
 	shareHost          *sharing.Host
@@ -98,6 +102,7 @@ type app struct {
 	shareErrs          chan error
 	shareRender        clientRenderState
 	hostTurnJobs       chan sharedTurnJob
+	hostCompactJobs    chan sharedCompactJob
 	clientPromptMu     sync.Mutex
 	clientPromptID     string
 	clientPromptCancel context.CancelFunc
@@ -222,7 +227,7 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "warning: discover skills: %v\n", err)
 	}
 
-	hooksMgr, herr := hooks.Load(workspace)
+	hooksMgr, herr := hooks.LoadWithTrust(workspace, perms.IsTrusted())
 	if herr != nil {
 		fmt.Fprintf(stderr, "warning: load hooks: %v\n", herr)
 		var gerr error
@@ -235,6 +240,7 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 		hooksMgr = &hooks.Manager{}
 		hooksMgr.SetWorkspace(workspace)
 	}
+	hooksMgr.SetTrustCheck(perms.IsTrusted)
 	loadedAgents, aerr := agents.Discover(workspace)
 	if aerr != nil {
 		fmt.Fprintf(stderr, "warning: discover agents: %v\n", aerr)
@@ -242,13 +248,10 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 	tasks := tools.NewTaskManager()
 	defer tasks.KillAll()
 
-	meta, initialMessages, recovered, err := loadInitialSession(st, workspace, profile.Model, opts.Resume, opts.Continue)
+	meta, _, err := resolveInitialSession(st, workspace, profile.Model, opts.Resume, opts.Continue)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
-	}
-	if len(recovered) > 0 {
-		fmt.Fprintf(stderr, "Recovered %d interrupted tool WAL record(s) into session %s.\n", len(recovered), meta.ID)
 	}
 	perms.SetSessionID(meta.ID)
 	tasks.SetSession(meta.ID)
@@ -259,39 +262,41 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 	}
 
 	engine := &agent.Engine{
-		Client:       client,
-		HooksManager: hooksMgr,
-		Agents:       loadedAgents,
-		Perms:        perms,
-		Store:        st,
-		SessionID:    meta.ID,
-		Model:        modelName,
-		Workspace:    workspace,
-		Lang:         lang,
-		Skills:       loadedSkills,
-		Tasks:        tasks,
-		Messages:     initialMessages,
+		Client:        client,
+		HooksManager:  hooksMgr,
+		Agents:        loadedAgents,
+		Perms:         perms,
+		Store:         st,
+		SessionID:     meta.ID,
+		StoreRevision: meta.Revision,
+		Model:         modelName,
+		Workspace:     workspace,
+		Lang:          lang,
+		Skills:        loadedSkills,
+		Tasks:         tasks,
 	}
 
 	a := &app{
-		opts:           opts,
-		term:           term,
-		stdout:         stdout,
-		stderr:         stderr,
-		lang:           lang,
-		workspace:      workspace,
-		store:          st,
-		perms:          perms,
-		engine:         engine,
-		hooks:          hooksMgr,
-		agents:         loadedAgents,
-		tasks:          tasks,
-		profile:        profile,
-		client:         client,
-		skills:         loadedSkills,
-		foregroundWake: make(chan struct{}, 1),
-		hostTurnJobs:   make(chan sharedTurnJob, 8),
+		opts:            opts,
+		term:            term,
+		stdout:          stdout,
+		stderr:          stderr,
+		lang:            lang,
+		workspace:       workspace,
+		store:           st,
+		perms:           perms,
+		engine:          engine,
+		hooks:           hooksMgr,
+		agents:          loadedAgents,
+		tasks:           tasks,
+		profile:         profile,
+		client:          client,
+		skills:          loadedSkills,
+		foregroundWake:  make(chan struct{}, 1),
+		hostTurnJobs:    make(chan sharedTurnJob, 8),
+		hostCompactJobs: make(chan sharedCompactJob, 8),
 	}
+	a.showThinking.Store(opts.ShowThinking)
 
 	if err := a.syncMCP(true); err != nil {
 		fmt.Fprintf(stderr, "warning: %v\n", err)
@@ -398,13 +403,13 @@ Options:
   -C, --workdir <dir>   Set the workspace directory
 
 Interactive commands:
-  /help /connect /models /permissions /trust /language /mode /new /sessions
-  /resume /compact /diff /cd /tasks /skills /clear /status /exit
+  /help /connect /models /effort /thinking /permissions /trust /language /mode
+  /new /sessions /resume /compact /diff /cd /tasks /skills /clear /status /exit
   /hooks /agents /mcps (/mcp) /swarm /plugins /memory /remember /forget
   /undo /redo /fork /pin /unpin /export /worktrees /update
-  /models [refresh | <profile>/<model> | <model>]
+  /models [refresh | default [<profile>/<model> | <model>] | <profile>/<model> | <model>]
       Pick cached models across profiles, refresh the model cache
-      (model-cache.json), or switch profile and model directly
+      (model-cache.json), save global defaults, or switch profile and model for this window
 `, Version)
 }
 
@@ -431,43 +436,63 @@ func resolveWorkspace(workdir string) (string, error) {
 	return abs, nil
 }
 
-func loadInitialSession(st *store.Store, workspace, modelName, resumeID string, continueLast bool) (*store.SessionMeta, []model.Message, []store.WALEntry, error) {
-	if strings.TrimSpace(resumeID) != "" {
-		meta, err := st.Get(resumeID)
+func resolveInitialSession(st *store.Store, workspace, modelName, resumeID string, continueLast bool) (*store.SessionMeta, bool, error) {
+	if trimmed := strings.TrimSpace(resumeID); trimmed != "" {
+		meta, err := st.Get(trimmed)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("resume session %q: %w", resumeID, err)
+			return nil, false, fmt.Errorf("resume session %q: %w", resumeID, err)
 		}
-		msgs, recovered, err := st.RecoverWAL(meta.ID)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
-		}
-		return meta, msgs, recovered, nil
+		return meta, true, nil
 	}
 	if continueLast {
 		list, err := st.List()
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("list sessions: %w", err)
+			return nil, false, fmt.Errorf("list sessions: %w", err)
 		}
 		if len(list) > 0 {
 			meta := list[0]
-			msgs, recovered, err := st.RecoverWAL(meta.ID)
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("load session %q: %w", meta.ID, err)
-			}
-			return &meta, msgs, recovered, nil
+			return &meta, true, nil
 		}
 	}
 	meta, err := st.Create(workspace, modelName, "")
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("create session: %w", err)
+		return nil, false, fmt.Errorf("create session: %w", err)
 	}
-	return meta, nil, nil, nil
+	return meta, false, nil
 }
 
 func (a *app) runHeadless(prompt string) int {
-	if a.engine.CurrentClient() == nil {
+	if sessionID := strings.TrimSpace(a.engine.SessionID); sessionID != "" {
+		releaseLock, err := sharing.AcquireHostLock(sessionID)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "error: session %s: %v\n", sessionID, err)
+			return 1
+		}
+		defer func() { _ = releaseLock() }()
+
+		if a.engine.CurrentClient() == nil {
+			fmt.Fprintln(a.stderr, i18n.T(a.lang, "no_model_hint"))
+			return 1
+		}
+
+		msgs, recovered, rev, err := a.store.RecoverWALWithRevision(sessionID)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "error: load session %q: %v\n", sessionID, err)
+			return 1
+		}
+		if len(recovered) > 0 {
+			fmt.Fprintf(a.stderr, "Recovered %d interrupted tool WAL record(s) into session %s.\n", len(recovered), sessionID)
+		}
+		a.engine.Messages = msgs
+		a.engine.StoreRevision = rev
+		a.engine.ReadOnlyHistory = false
+	} else if a.engine.CurrentClient() == nil {
 		fmt.Fprintln(a.stderr, i18n.T(a.lang, "no_model_hint"))
 		return 1
+	}
+
+	if notice := a.untrustedProjectNotice(); notice != "" {
+		fmt.Fprintln(a.stderr, "warning: "+notice)
 	}
 
 	a.engine.Approve = func(context.Context, string, permissions.Capability, json.RawMessage) (agent.ApprovalChoice, error) {
@@ -478,7 +503,7 @@ func (a *app) runHeadless(prompt string) int {
 	}
 
 	stderrTerm := ui.NewTerminal(nil, a.stderr, ^uintptr(0), ^uintptr(0))
-	sp := ui.NewStreamPrinter(stderrTerm, a.lang, a.opts.ShowThinking)
+	sp := ui.NewStreamPrinter(stderrTerm, a.lang, a.showThinkingEnabled())
 
 	wroteText := false
 	endsWithNewline := true
@@ -532,11 +557,6 @@ func (a *app) runInteractive() int {
 	a.engine.Approve = a.approveTool
 	a.engine.AskQuestion = a.defaultAskQuestion
 
-	fmt.Fprint(a.stdout, ui.RenderBanner(a.bannerInfo(), a.term.Color()))
-	if len(a.engine.Messages) > 0 {
-		renderSessionReplay(a.stdout, a.lang, a.engine.Messages, a.term.Color())
-	}
-
 	signals := &turnSignalState{}
 	a.signals = signals
 
@@ -583,8 +603,31 @@ func (a *app) runInteractive() int {
 		sessionCancel()
 		a.bgWG.Wait()
 	}()
-	a.joinSessionSharing()
+
+	link, msgs, recovered, rev, err := a.electSessionHost(a.engine.SessionID)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: session %s: %v\n", a.engine.SessionID, err)
+		return 1
+	}
+	a.engine.Messages = msgs
+	a.engine.StoreRevision = rev
+	a.engine.ReadOnlyHistory = link.Mode == sharing.ModeClient
+	if len(recovered) > 0 {
+		fmt.Fprintf(a.stderr, "Recovered %d interrupted tool WAL record(s) into session %s.\n", len(recovered), a.engine.SessionID)
+	}
+
+	fmt.Fprint(a.stdout, ui.RenderBanner(a.bannerInfo(), a.term.Color()))
+	if notice := a.untrustedProjectNotice(); notice != "" {
+		fmt.Fprintln(a.stdout, "Notice: "+notice)
+	}
+	if len(a.engine.Messages) > 0 {
+		renderSessionReplay(a.stdout, a.lang, a.engine.Messages, a.term.Color())
+	}
+	a.applyShareLink(link, false)
 	a.refreshStaleModelsAtStartup()
+
+	a.fgLoopActive.Store(true)
+	defer a.fgLoopActive.Store(false)
 
 	draft := ""
 	for {

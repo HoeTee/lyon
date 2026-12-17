@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"unicode/utf8"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -487,13 +489,32 @@ func TestLoadFromDirsToleranceAndSymlinks(t *testing.T) {
 	root := t.TempDir()
 	skillsRoot := filepath.Join(root, "skills")
 	realSkillDir := filepath.Join(root, "real-sources", "linked-skill")
-	writeFile(t, filepath.Join(realSkillDir, "SKILL.md"),
-		"---\nname: linked-skill\ndescription: via symlink\n---\nlinked body\n")
-	if err := os.MkdirAll(skillsRoot, 0o755); err != nil {
-		t.Fatalf("mkdir skills root: %v", err)
+	writeFile(t, filepath.Join(realSkillDir, "SKILL.md"), "linked body")
+	skillsLink := filepath.Join(root, "skills-link")
+	const raw = "---\nname: legitimate\n---\n"
+	writeFile(t, filepath.Join(skillsRoot, "local", "SKILL.md"), raw)
+	writeFile(t, filepath.Join(skillsRoot, `invalid\name`, "SKILL.md"), "invalid")
+	writeFile(t, filepath.Join(skillsRoot, "nested", "child", "SKILL.md"), "nested")
+	if err := os.Symlink(skillsRoot, skillsLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("nested/child", filepath.Join(skillsRoot, "alias")); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Symlink(realSkillDir, filepath.Join(skillsRoot, "linked-skill")); err != nil {
 		t.Fatalf("symlink skill dir: %v", err)
+	}
+	for name, target := range map[string]string{
+		"external": filepath.Join(realSkillDir, "SKILL.md"),
+		"internal": "../nested/child/SKILL.md",
+	} {
+		dir := filepath.Join(skillsRoot, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Invalid entries: a directory without SKILL.md, a regular file in place of a
@@ -509,7 +530,7 @@ func TestLoadFromDirsToleranceAndSymlinks(t *testing.T) {
 	specs := []DirSpec{
 		{Dir: filepath.Join(root, "missing-dir"), Scope: ScopeProject},
 		{Dir: "", Scope: ScopeGlobal},
-		{Dir: skillsRoot, Scope: ScopeProject},
+		{Dir: skillsLink, Scope: ScopeProject},
 	}
 
 	skills, err := LoadFromDirs(specs)
@@ -520,15 +541,102 @@ func TestLoadFromDirsToleranceAndSymlinks(t *testing.T) {
 		t.Fatalf("len(skills) = %d, want 1: %+v", len(skills), skills)
 	}
 	got := skills[0]
-	if got.Name != "linked-skill" || got.Description != "via symlink" || got.Body != "linked body" {
+	if got.Name != "legitimate" || got.Path != filepath.Join(skillsLink, "local", "SKILL.md") || got.Body != "" {
 		t.Errorf("skill = %+v", got)
+	}
+	if text, err := got.Format(); err != nil || !strings.HasSuffix(text, raw) {
+		t.Errorf("Format() = %q, %v", text, err)
 	}
 	if got.Scope != ScopeProject {
 		t.Errorf("scope = %q, want project", got.Scope)
 	}
 }
 
+func TestSkillFileAtSizeLimit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "demo", "SKILL.md")
+	body := strings.Repeat("x", 1<<20)
+	writeFile(t, path, body)
+	got, err := LoadFromDirs([]DirSpec{{Dir: root}})
+	if err != nil || len(got) != 1 || got[0].Body != body {
+		t.Fatalf("expected one complete 1 MiB skill, got %d skills, err = %v", len(got), err)
+	}
+	if text, err := (Skill{Path: path}).Format(); err != nil || !strings.HasSuffix(text, body) {
+		t.Fatalf("expected complete 1 MiB fallback, err = %v", err)
+	}
+}
+
+func TestSkillFormatRejectsUnsafeFallback(t *testing.T) {
+	for _, kind := range []string{"file link", "directory link", "directory", "fifo", "oversized", "changed filename", "changed directory", "changed root same dir"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "demo", "SKILL.md")
+			writeFile(t, path, "---\nname: demo\n---\n")
+			specs := []DirSpec{{Dir: root}}
+			skills, err := LoadFromDirs(specs)
+			if err != nil || len(skills) != 1 {
+				t.Fatalf("discovery = %v, %v", skills, err)
+			}
+			s := skills[0]
+			outside := filepath.Join(t.TempDir(), "SKILL.md")
+			writeFile(t, outside, "outside")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "file link":
+				err = os.Symlink(outside, path)
+			case "directory link":
+				if err := os.Remove(filepath.Dir(path)); err != nil {
+					t.Fatal(err)
+				}
+				err = os.Symlink(filepath.Dir(outside), filepath.Dir(path))
+			case "directory":
+				err = os.Mkdir(path, 0o755)
+			case "fifo":
+				err = syscall.Mkfifo(path, 0o600)
+			case "oversized":
+				writeFile(t, path, strings.Repeat("x", (1<<20)+1))
+			case "changed filename":
+				s.Path = path + ".other"
+				writeFile(t, s.Path, "other")
+				writeFile(t, path, "original")
+			case "changed directory":
+				s.Path = outside
+				writeFile(t, path, "original")
+			case "changed root same dir":
+				otherSkill := filepath.Join(t.TempDir(), "demo", "SKILL.md")
+				writeFile(t, otherSkill, "other")
+				s.Path = otherSkill
+				writeFile(t, path, "original")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Format(); err == nil {
+				t.Error("Format accepted unsafe fallback")
+			}
+			if s.Path != path {
+				return
+			}
+			if got, err := LoadFromDirs(specs); err != nil || len(got) != 0 {
+				t.Errorf("rediscovered %d skills, err = %v", len(got), err)
+			}
+			// Synthetic skills have no trusted root. O_NOFOLLOW covers the final component.
+			if kind != "directory link" {
+				if _, err := (Skill{Path: path}).Format(); err == nil {
+					t.Error("synthetic skill accepted unsafe fallback")
+				}
+			}
+		})
+	}
+}
+
 func TestFormatPromptCatalog(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
 	if got := FormatPromptCatalog(nil); got != "" {
 		t.Fatalf("FormatPromptCatalog(nil) = %q, want empty", got)
 	}
@@ -549,32 +657,102 @@ func TestFormatPromptCatalog(t *testing.T) {
 		Description: "Large instructions",
 		Path:        "/fake/path/large/SKILL.md",
 		Body:        largeBody,
+		Scope:       ScopeProject,
+	}
+	// Global skills are shared across workspaces and can be huge, so only an
+	// index line may reach the prompt. Every "技能" is two 3-byte runes and the
+	// 160-byte bound falls inside one, so a byte-naive cut would split it.
+	brief := Skill{
+		Name:        "brief-skill",
+		Description: "  Works   everywhere\n\tfor every task  ",
+		Path:        "/fake/path/brief/SKILL.md",
+		Body:        strings.Repeat("BRIEF-BODY ", 500),
 		Scope:       ScopeGlobal,
 	}
+	wide := Skill{
+		Name:        "wide",
+		Description: strings.Repeat("技能", 1000),
+		Path:        "/fake/path/wide/SKILL.md",
+		Body:        strings.Repeat("WIDE-BODY ", 500),
+		Scope:       ScopeGlobal,
+	}
+	const (
+		available = "## Available Skills\n\nSkills are reusable instructions. Follow the relevant skill when its description matches the task.\n"
+		index     = "## Global Skills Index (use `load_skill` or `/skills` to view details)"
+		briefLine = "- **brief-skill** (global): Works everywhere for every task — /fake/path/brief/SKILL.md\n"
+	)
 
-	out := FormatPromptCatalog([]Skill{small, large})
+	// Project skills keep the full format; globals are indexed after them.
+	out := FormatPromptCatalog([]Skill{small, brief, large, wide})
+	if !strings.HasPrefix(out, available) {
+		t.Errorf("catalog does not start with the full-skill header:\n%s", out)
+	}
 	for _, want := range []string{
-		"small-skill",
-		"project",
-		small.Path,
-		small.Description,
-		small.Body,
-		"large-skill",
-		"global",
-		large.Path,
-		large.Description,
+		"### small-skill (project)\nPath: " + small.Path + "\nDescription: " + small.Description + "\n\n" + small.Body + "\n",
+		"### large-skill (project)\nPath: " + large.Path + "\nDescription: " + large.Description + "\n",
+		"\n...\n[truncated; read the full skill at " + large.Path + "]\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("catalog missing %q:\n%s", want, out)
 		}
 	}
 	if strings.Contains(out, largeBody) {
-		t.Error("catalog contains full large body, want bounded preview")
+		t.Error("catalog contains the full oversized project body, want a bounded preview")
 	}
-	if !strings.Contains(out, "truncated") || !strings.Contains(out, large.Path) {
-		t.Errorf("catalog missing truncation note with path:\n%s", out)
+
+	// Globals follow in input order, one line each, and never with their bodies.
+	if heading, last := strings.Index(out, index), strings.Index(out, "### large-skill"); heading < last {
+		t.Errorf("global index missing or before the full skills (index %d, full skills %d):\n%s", heading, last, out)
 	}
-	if len(out) >= len(largeBody) {
-		t.Errorf("catalog length %d not smaller than large body %d", len(out), len(largeBody))
+	for _, want := range []string{index + "\n\n" + briefLine, "- **wide** (global): 技能技能", wide.Path} {
+		if !strings.Contains(out, want) {
+			t.Errorf("catalog missing %q:\n%s", want, out)
+		}
+	}
+	for _, text := range []struct{ what, value string }{
+		{"brief body", brief.Body},
+		{"wide body", wide.Body},
+		{"full wide description", wide.Description},
+	} {
+		if strings.Contains(out, text.value) {
+			t.Errorf("catalog contains the %s, want an index line only", text.what)
+		}
+	}
+
+	// The wide description is cut to about 160 bytes, moving back to a rune start,
+	// while keeping the full path intact.
+	var wideLine string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "- **wide** (global): ") {
+			wideLine = line
+		}
+	}
+	wideBodyPart, widePathPart, hasPath := strings.Cut(strings.TrimPrefix(wideLine, "- **wide** (global): "), " — ")
+	if !hasPath || widePathPart != wide.Path {
+		t.Errorf("wide entry = %q, want trailing path %q", wideLine, wide.Path)
+	}
+	wideKept := strings.TrimSuffix(wideBodyPart, "...")
+	if !strings.HasSuffix(wideBodyPart, "...") || !strings.HasPrefix(wide.Description, wideKept) {
+		t.Errorf("wide description = %q, want a truncated prefix of wide.Description", wideBodyPart)
+	}
+	if len(wideBodyPart) > maxGlobalIndexDescBytes || len(wideKept) < maxGlobalIndexDescBytes-6 {
+		t.Errorf("wide description keeps %d bytes (%d with ellipsis), want within %d-byte bound", len(wideKept), len(wideBodyPart), maxGlobalIndexDescBytes)
+	}
+	if !utf8.ValidString(out) {
+		t.Error("catalog is not valid UTF-8")
+	}
+
+	// Global-only input has no full-skill section, an empty description drops
+	// the colon, and every entry stays a single line in input order.
+	bare := Skill{Name: "bare", Description: " \n\t", Path: "/fake/path/bare/SKILL.md", Body: "BARE-BODY", Scope: ScopeGlobal}
+	out = FormatPromptCatalog([]Skill{brief, bare, wide})
+	if want := index + "\n\n" + briefLine + "- **bare** (global) — /fake/path/bare/SKILL.md\n- **wide** (global): "; !strings.HasPrefix(out, want) {
+		t.Errorf("global-only catalog = %q, want prefix %q", out, want)
+	}
+	if strings.Contains(out, "## Available Skills") || strings.Contains(out, "BODY") {
+		t.Errorf("global-only catalog leaks a full-skill section or a body:\n%s", out)
+	}
+	if got := strings.Count(out, "\n- **"); got != 3 {
+		t.Errorf("global-only catalog lists %d entries, want 3:\n%s", got, out)
 	}
 }

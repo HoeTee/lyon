@@ -137,42 +137,57 @@ func (s *Store) ClearWAL(id string) error {
 // tool_call is repaired even when no WAL exists: the approval prompt or the
 // process can end before the first WAL entry is written.
 func (s *Store) RecoverWAL(id string) ([]model.Message, []WALEntry, error) {
-	wp, err := s.walPath(id)
-	if err != nil {
-		return nil, nil, err
-	}
-	var msgs []model.Message
-	var entries []WALEntry
-	err = s.withFileLock(func() error {
-		var err error
-		msgs, entries, err = s.recoverWALLocked(id, wp)
-		return err
-	})
+	msgs, entries, _, err := s.RecoverWALWithRevision(id)
 	return msgs, entries, err
 }
 
-// recoverWALLocked is RecoverWAL's body; the caller holds the file lock.
-func (s *Store) recoverWALLocked(id, wp string) ([]model.Message, []WALEntry, error) {
+// RecoverWALWithRevision is RecoverWAL returning the session's index revision
+// afterwards: one higher than before when the transcript was rewritten, the
+// unchanged current revision otherwise.
+func (s *Store) RecoverWALWithRevision(id string) ([]model.Message, []WALEntry, int64, error) {
+	wp, err := s.walPath(id)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	var msgs []model.Message
+	var entries []WALEntry
+	var rev int64
+	err = s.withFileLock(func() error {
+		var err error
+		msgs, entries, rev, err = s.recoverWALLocked(id, wp)
+		return err
+	})
+	return msgs, entries, rev, err
+}
+
+// recoverWALLocked is RecoverWALWithRevision's body; the caller holds the file lock.
+func (s *Store) recoverWALLocked(id, wp string) ([]model.Message, []WALEntry, int64, error) {
 	entries, present, err := readWALFile(wp)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	msgs, loadErr := s.loadMessagesLocked(id)
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
 		if present {
-			return nil, nil, loadErr
+			return nil, nil, 0, loadErr
 		}
-		return msgs, nil, loadErr
+		return msgs, nil, 0, loadErr
 	}
+	// curRev is what the rewrite must match. A broken index only matters when
+	// something has to be rewritten; a session that needs nothing still loads.
+	curRev, indexErr := s.revisionLocked(id)
 	unanswered := findUnansweredCalls(msgs)
 	if len(entries) == 0 && len(unanswered) == 0 {
 		if !present {
-			return msgs, nil, loadErr
+			return msgs, nil, curRev, loadErr
 		}
 		if err := removeWAL(wp); err != nil {
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
-		return msgs, nil, nil
+		return msgs, nil, curRev, nil
+	}
+	if indexErr != nil {
+		return nil, nil, 0, indexErr
 	}
 
 	if len(entries) == 0 {
@@ -181,25 +196,27 @@ func (s *Store) recoverWALLocked(id, wp string) ([]model.Message, []WALEntry, er
 			entries[i] = WALEntry{ToolCallID: tc.ID, ToolName: tc.Function.Name, Status: WALStatusInterrupted}
 		}
 		msgs = repairMessages(msgs, entries, unansweredSummary(entries))
-		if err := s.replaceMessagesLocked(id, msgs); err != nil {
-			return nil, nil, err
+		rev, err := s.replaceMessagesLocked(id, msgs, curRev)
+		if err != nil {
+			return nil, nil, 0, err
 		}
 		if present {
 			if err := removeWAL(wp); err != nil {
-				return nil, nil, err
+				return nil, nil, 0, err
 			}
 		}
-		return msgs, entries, nil
+		return msgs, entries, rev, nil
 	}
 
 	msgs = repairMessages(msgs, entries, recoverySummary(entries))
-	if err := s.replaceMessagesLocked(id, msgs); err != nil {
-		return nil, nil, err
+	rev, err := s.replaceMessagesLocked(id, msgs, curRev)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	if err := removeWAL(wp); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	return msgs, entries, nil
+	return msgs, entries, rev, nil
 }
 
 // readWALFile reads a WAL file, skipping blank, corrupt, truncated or

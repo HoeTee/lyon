@@ -361,6 +361,27 @@ func TestRunTurnMultiStepHooksAndStore(t *testing.T) {
 	if !reflect.DeepEqual(roles, wantRoles) {
 		t.Errorf("second request roles = %v, want %v", roles, wantRoles)
 	}
+	if e.StoreRevision != meta.Revision+4 || loaded[1].LyonThinking != "think1" || loaded[1].ReasoningSource != fs.srv.URL+"|chat|mock-model" {
+		t.Fatalf("unexpected persisted tool turn at revision %d: %+v", e.StoreRevision, loaded[1])
+	}
+	body := string(fs.requestBody(1))
+	if !strings.Contains(body, `"reasoning_content":"think1"`) || strings.Contains(body, "lyon_thinking") || strings.Contains(body, "reasoning_source") {
+		t.Fatalf("unexpected tool-loop replay: %s", body)
+	}
+	other := newFakeServer(t, respondChat("next", "", nil, model.Usage{}))
+	e.Messages = loaded
+	e.SetClient(other.client())
+	e.SetModel("model-b")
+	if _, err := e.RunTurn(t.Context(), "continue", Hooks{}); err != nil {
+		t.Fatal(err)
+	}
+	body = string(other.requestBody(0))
+	if !strings.Contains(body, "final answer") || !strings.Contains(body, `"model":"model-b"`) || strings.Contains(body, "reasoning_content") || strings.Contains(body, "think1") || strings.Contains(body, "think2") {
+		t.Fatalf("unexpected cross-provider history: %s", body)
+	}
+	if e.Messages[1].LyonThinking != "think1" || e.Messages[3].LyonThinking != "think2" {
+		t.Fatal("switching clients erased local thinking")
+	}
 }
 
 func TestRunTurnMaxSteps(t *testing.T) {
@@ -1238,22 +1259,27 @@ func TestCompact(t *testing.T) {
 			t.Fatalf("store.Create: %v", err)
 		}
 		msgs := makeMessages(8)
-		if err := st.ReplaceMessages(meta.ID, msgs); err != nil {
+		rev, err := st.ReplaceMessages(meta.ID, msgs, meta.Revision)
+		if err != nil {
 			t.Fatalf("ReplaceMessages: %v", err)
 		}
 		fs := newFakeServer(t, respondChat("summary from model", "", nil, model.Usage{
 			PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10,
 		}))
 		e := &Engine{
-			Client:    fs.client(),
-			Model:     "mock-model",
-			Store:     st,
-			SessionID: meta.ID,
-			Messages:  append([]model.Message(nil), msgs...),
+			Client:        fs.client(),
+			Model:         "mock-model",
+			Store:         st,
+			SessionID:     meta.ID,
+			StoreRevision: rev,
+			Messages:      append([]model.Message(nil), msgs...),
 		}
 		before, after, err := e.Compact(context.Background())
 		if err != nil {
 			t.Fatalf("Compact: %v", err)
+		}
+		if e.StoreRevision != rev+1 {
+			t.Fatalf("compact revision = %d, want %d", e.StoreRevision, rev+1)
 		}
 		if before != 8 || after != 5 || len(e.Messages) != 5 {
 			t.Errorf("before=%d after=%d len=%d, want 8/5/5", before, after, len(e.Messages))
@@ -1412,6 +1438,10 @@ func TestBuildSystemPrompt(t *testing.T) {
 		runtime.GOOS,
 		runtime.GOARCH,
 		"Linux",
+		"## Workspace Execution Guide",
+		"OS: linux",
+		"python3",
+		"edit_file",
 		i18n.SystemPromptHint("en"),
 		agentsContent,
 		lyonexContent,

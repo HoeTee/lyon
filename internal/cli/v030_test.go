@@ -29,6 +29,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/config"
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/model"
+	"github.com/king-ly01/lyonex/internal/permissions"
 	"github.com/king-ly01/lyonex/internal/sandbox"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
@@ -323,6 +324,11 @@ func TestV030WALCrashRecoveryE2E(t *testing.T) {
 func TestV030CDHooksWorkspaceSyncE2E(t *testing.T) {
 	ws1, cfgDir, _ := e2eSetupEnv(t, "en")
 	ws2, ws3 := t.TempDir(), t.TempDir()
+	for _, dir := range []string{ws1, ws2} {
+		if err := permissions.TrustWorkspace(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
 	logPath := filepath.Join(t.TempDir(), "hooks.log")
 	globalScript := v030WriteHookScript(t, "global", logPath)
 	projectScript := v030WriteHookScript(t, "project", logPath)
@@ -550,6 +556,9 @@ func TestV030MCPHTTPImagesE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint.User = url.UserPassword("svc", password)
+	if err := permissions.TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
 	writeConfigFile(t, filepath.Join(ws, ".lyonex", "mcp.json"), fmt.Sprintf(
 		`{"mcpServers":{"vision":{"url":%q,"bearer_env":%q,"headers":{%q:%q}}}}`,
 		endpoint.String(), bearerEnv, "X-Test", header))
@@ -765,8 +774,8 @@ func TestV030LiveModelSwitchKeepsSessionE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if active, ok := pf.ActiveProfile(); !ok || active.Model != "beta" {
-		t.Error("profiles.json did not persist beta")
+	if active, ok := pf.ActiveProfile(); !ok || active.Model != "mock-model" {
+		t.Errorf("profiles.json changed after window-only switch: %+v", active)
 	}
 	st, err := store.Open()
 	if err != nil {
@@ -1406,6 +1415,9 @@ func TestV030RemoteHTTPMCPAndImageE2E(t *testing.T) {
 	}))
 	t.Cleanup(mcpSrv.Close)
 	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "permissions.json"), `{"rules":{"mcp":"allow"}}`)
+	if err := permissions.TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
 	writeConfigFile(t, filepath.Join(ws, ".lyonex", "mcp.json"), fmt.Sprintf(
 		`{"mcpServers":{"remote":{"url":%q,"bearer_env":%q,"headers":{"X-Client":"v030"}}}}`, mcpSrv.URL+"/mcp", bearerEnv))
 
@@ -1434,7 +1446,7 @@ func TestV030RemoteHTTPMCPAndImageE2E(t *testing.T) {
 	}
 	init := with("initialize", "1", map[string]any{
 		"protocolVersion": "2024-11-05", "capabilities": map[string]any{},
-		"clientInfo": map[string]any{"name": "lyonex", "version": "0.4.1"},
+		"clientInfo": map[string]any{"name": "lyonex", "version": "0.4.2"},
 	})
 	init.Session = ""
 	want := []v030MCPCall{

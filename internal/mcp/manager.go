@@ -31,21 +31,42 @@ type Manager struct {
 }
 
 func StartAll(ctx context.Context, servers map[string]config.MCPServerConfig) (*Manager, []error) {
+	return StartAllWithTrust(ctx, servers, nil, false)
+}
+
+// StartAllWithTrust starts global MCP servers and conditionally starts project MCP servers
+// according to projectTrusted. Untrusted project entries never override global servers
+// and never spawn subprocesses or connect over HTTP.
+func StartAllWithTrust(ctx context.Context, globalServers, projectServers map[string]config.MCPServerConfig, projectTrusted bool) (*Manager, []error) {
 	m := &Manager{
 		clients:  make(map[string]*Client),
 		toolsBy:  make(map[string][]MCPToolInfo),
 		statuses: make(map[string]ServerStatus),
 	}
 
-	names := make([]string, 0, len(servers))
-	for name := range servers {
+	names := make([]string, 0, len(globalServers)+len(projectServers))
+	for name := range globalServers {
 		names = append(names, name)
+	}
+	for name := range projectServers {
+		if _, exists := globalServers[name]; !exists {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
 
 	var errs []error
 	for _, name := range names {
-		cfg := servers[name]
+		cfg, global := globalServers[name]
+		opts := StartOptions{Scope: "global"}
+		project, exists := projectServers[name]
+		if exists && !projectTrusted && global && !project.Disabled {
+			errs = append(errs, fmt.Errorf("%w: blocked override of %s", ErrUntrustedProjectMCP, name))
+		}
+		if exists && (projectTrusted || !global) {
+			cfg = project
+			opts = StartOptions{Scope: "project", ProjectTrusted: projectTrusted}
+		}
 		status := ServerStatus{
 			Name:      name,
 			Command:   cfg.Command,
@@ -58,7 +79,15 @@ func StartAll(ctx context.Context, servers map[string]config.MCPServerConfig) (*
 			continue
 		}
 
-		client, err := StartClient(ctx, name, cfg)
+		if err := opts.checkTrust(); err != nil {
+			status.Disabled = true
+			status.Error = err.Error()
+			m.statuses[name] = status
+			errs = append(errs, fmt.Errorf("%w: %s", err, name))
+			continue
+		}
+
+		client, err := StartClientWithOptions(ctx, name, cfg, opts)
 		if err != nil {
 			status.Error = err.Error()
 			m.statuses[name] = status
@@ -130,6 +159,9 @@ func (m *Manager) RegisterTools(reg *tools.Registry) int {
 }
 
 func (m *Manager) ServerStatuses() []ServerStatus {
+	if m == nil {
+		return nil
+	}
 	out := make([]ServerStatus, 0, len(m.statuses))
 	names := make([]string, 0, len(m.statuses))
 	for name := range m.statuses {

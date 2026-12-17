@@ -28,6 +28,67 @@ func isolateConfigEnv(t *testing.T) string {
 	return cfgHome
 }
 
+func TestScopedMCPConfigs(t *testing.T) {
+	home, ws := isolateConfigEnv(t), t.TempDir()
+	if got, err := LoadGlobalMCPConfigs(); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("missing global: %v, %v", got, err)
+	}
+	for _, dir := range []string{"", " \t", ws} {
+		if got, err := LoadProjectMCPConfigs(dir); err != nil || got == nil || len(got) != 0 || HasProjectMCPConfig(dir) {
+			t.Fatalf("missing project %q: %v, %v", dir, got, err)
+		}
+	}
+	project := filepath.Join(ws, ".lyonex", "mcp.json")
+	if err := os.MkdirAll(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if HasProjectMCPConfig(ws) {
+		t.Fatal("directory reported as file")
+	}
+	if err := os.Remove(project); err != nil {
+		t.Fatal(err)
+	}
+	globalPath := filepath.Join(home, "lyonex", "mcp.json")
+	for path, name := range map[string]string{globalPath: "global", project: "project"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(`{"mcpServers":{"`+name+`":{"command":"echo"}," ":{}}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := LoadGlobalMCPConfigs(); err != nil || len(got) != 1 || got["global"].Command != "echo" {
+		t.Fatalf("global: %v, %v", got, err)
+	}
+	if got, err := LoadProjectMCPConfigs(ws); err != nil || len(got) != 1 || got["project"].Command != "echo" || !HasProjectMCPConfig(ws) {
+		t.Fatalf("project: %v, %v", got, err)
+	}
+
+	// Scope isolation: malformed project config does not affect LoadGlobalMCPConfigs, and vice versa.
+	if err := os.WriteFile(project, []byte(`{broken`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadProjectMCPConfigs(ws); err == nil || !strings.Contains(err.Error(), "parse") {
+		t.Fatalf("expected parse error from LoadProjectMCPConfigs, got: %v", err)
+	}
+	if got, err := LoadGlobalMCPConfigs(); err != nil || len(got) != 1 || got["global"].Command != "echo" {
+		t.Fatalf("LoadGlobalMCPConfigs affected by project file: %v, %v", got, err)
+	}
+
+	if err := os.WriteFile(project, []byte(`{"mcpServers":{"project":{"command":"proj"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(globalPath, []byte(`{broken`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadGlobalMCPConfigs(); err == nil || !strings.Contains(err.Error(), "parse") {
+		t.Fatalf("expected parse error from LoadGlobalMCPConfigs, got: %v", err)
+	}
+	if got, err := LoadProjectMCPConfigs(ws); err != nil || len(got) != 1 || got["project"].Command != "proj" {
+		t.Fatalf("LoadProjectMCPConfigs affected by global file: %v, %v", got, err)
+	}
+}
+
 func TestLoadMCPConfigs(t *testing.T) {
 	t.Run("HTTPOverrideKeepsOnlyEnvironmentName", func(t *testing.T) {
 		home, ws := isolateConfigEnv(t), t.TempDir()

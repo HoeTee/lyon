@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/king-ly01/lyonex/internal/agent"
@@ -13,6 +14,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
 	"github.com/king-ly01/lyonex/internal/sharing"
+	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
 	"github.com/king-ly01/lyonex/internal/ui"
 )
@@ -23,12 +25,126 @@ type sharedTurnJob struct {
 	done chan struct{}
 }
 
+type sharedCompactResult struct {
+	before int
+	after  int
+	err    error
+}
+
+type sharedCompactJob struct {
+	ctx    context.Context
+	actor  string
+	result chan sharedCompactResult
+}
+
 type clientRenderState struct {
-	sp              *ui.StreamPrinter
+	sp              *liveStreamPrinter
 	turnActive      bool
 	anyText         bool
 	needsNewline    bool
+	cancelPrinted   bool
 	lastRenderedSeq uint64
+}
+
+type liveStreamPrinter struct {
+	term           *ui.Terminal
+	lang           string
+	showFn         func() bool
+	sp             *ui.StreamPrinter
+	lastShow       bool
+	activeThinking bool
+}
+
+func newLiveStreamPrinter(term *ui.Terminal, lang string, showFn func() bool) *liveStreamPrinter {
+	show := showFn != nil && showFn()
+	return &liveStreamPrinter{
+		term:     term,
+		lang:     lang,
+		showFn:   showFn,
+		sp:       ui.NewStreamPrinter(term, lang, show),
+		lastShow: show,
+	}
+}
+
+func (p *liveStreamPrinter) currentShow() bool {
+	return p.showFn != nil && p.showFn()
+}
+
+func (p *liveStreamPrinter) syncShow() {
+	show := p.currentShow()
+	if show == p.lastShow {
+		return
+	}
+	if p.activeThinking {
+		p.sp.OnThinkingDone(0, 0)
+		p.activeThinking = false
+	}
+	p.sp = ui.NewStreamPrinter(p.term, p.lang, show)
+	p.lastShow = show
+}
+
+func (p *liveStreamPrinter) OnThinkingDelta(delta string) {
+	p.syncShow()
+	if delta != "" {
+		p.activeThinking = true
+	}
+	p.sp.OnThinkingDelta(delta)
+}
+
+func (p *liveStreamPrinter) OnThinkingDone(totalChars int, elapsed time.Duration) {
+	show := p.currentShow()
+	if show != p.lastShow {
+		if p.activeThinking && p.lastShow && !show {
+			p.sp.OnThinkingDone(totalChars, elapsed)
+			p.activeThinking = false
+			p.sp = ui.NewStreamPrinter(p.term, p.lang, show)
+			p.lastShow = show
+			return
+		}
+		p.sp = ui.NewStreamPrinter(p.term, p.lang, show)
+		p.lastShow = show
+	}
+	p.activeThinking = false
+	p.sp.OnThinkingDone(totalChars, elapsed)
+}
+
+func (p *liveStreamPrinter) OnTextDelta(delta string) {
+	p.activeThinking = false
+	p.syncShow()
+	p.sp.OnTextDelta(delta)
+}
+
+func (p *liveStreamPrinter) OnToolStart(name, args string) {
+	p.activeThinking = false
+	p.syncShow()
+	p.sp.OnToolStart(name, args)
+}
+
+func (p *liveStreamPrinter) OnToolEnd(name, output string, err error) {
+	p.activeThinking = false
+	p.sp.OnToolEnd(name, output, err)
+}
+
+func (p *liveStreamPrinter) OnUsage(u model.Usage) {
+	p.sp.OnUsage(u)
+}
+
+func (a *app) isAttachedClient() bool {
+	return a != nil && a.shareClient != nil
+}
+
+func (a *app) showThinkingEnabled() bool {
+	if a == nil {
+		return false
+	}
+	return a.showThinking.Load()
+}
+
+func (a *app) setShowThinking(show bool) {
+	if a == nil {
+		return
+	}
+	a.showThinking.Store(show)
 }
 
 func (a *app) wakeForeground() {
@@ -66,27 +182,77 @@ func (a *app) flushNotices() {
 	}
 }
 
+func (a *app) hostConfig(sessionID string) sharing.HostConfig {
+	return sharing.HostConfig{
+		SessionID: sessionID,
+		OnTurn:    a.runSharedHostTurn,
+		OnCancel:  a.signals.cancelActive,
+		OnCompact: a.runSharedHostCompact,
+		OnEffort:  a.runSharedHostEffort,
+	}
+}
+
+func (a *app) electSessionHost(sessionID string) (*sharing.Link, []model.Message, []store.WALEntry, int64, error) {
+	a.leaveSessionSharing()
+	if a.bgCtx == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, nil, nil, 0, errors.New("session sharing unavailable")
+	}
+	if a.hostTurnJobs == nil {
+		a.hostTurnJobs = make(chan sharedTurnJob, 8)
+	}
+	if a.hostCompactJobs == nil {
+		a.hostCompactJobs = make(chan sharedCompactJob, 8)
+	}
+
+	var msgs []model.Message
+	var recovered []store.WALEntry
+	var rev int64
+	// Acquire the session host lock via AcquireOrAttach before replaying WAL
+	// so attaching clients never race or mutate JSONL logs.
+	link, err := sharing.AcquireOrAttach(a.bgCtx, sessionID, 1200*time.Millisecond, func() (*sharing.Host, error) {
+		if a.store != nil {
+			var rerr error
+			msgs, recovered, rev, rerr = a.store.RecoverWALWithRevision(sessionID)
+			if rerr != nil {
+				return nil, rerr
+			}
+		}
+		return sharing.NewHost(a.hostConfig(sessionID))
+	})
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	if link.Mode == sharing.ModeHost {
+		return link, msgs, recovered, rev, nil
+	}
+	if a.store != nil {
+		msgs, rev, err = a.store.LoadMessagesWithRevision(sessionID)
+		if err != nil {
+			return nil, nil, nil, 0, err
+		}
+	}
+	return link, msgs, nil, rev, nil
+}
+
 func (a *app) joinSessionSharing() {
 	a.leaveSessionSharing()
 	if a.bgCtx == nil || a.engine == nil || strings.TrimSpace(a.engine.SessionID) == "" {
 		return
 	}
-	if a.hostTurnJobs == nil {
-		a.hostTurnJobs = make(chan sharedTurnJob, 8)
-	}
-	sessionID := a.engine.SessionID
-	link, err := sharing.AcquireOrAttach(a.bgCtx, sessionID, 1200*time.Millisecond, func() (*sharing.Host, error) {
-		return sharing.NewHost(sharing.HostConfig{
-			SessionID: sessionID,
-			OnTurn:    a.runSharedHostTurn,
-			OnCancel:  a.signals.cancelActive,
-		})
-	})
+	link, msgs, recovered, rev, err := a.electSessionHost(a.engine.SessionID)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "warning: session sharing: %v\n", err)
 		a.engine.Approve = a.approveTool
 		a.engine.AskQuestion = a.defaultAskQuestion
 		return
+	}
+	if a.store != nil {
+		a.engine.Messages = msgs
+		a.engine.StoreRevision = rev
+	}
+	a.engine.ReadOnlyHistory = link.Mode == sharing.ModeClient
+	if len(recovered) > 0 {
+		fmt.Fprintf(a.stderr, "Recovered %d interrupted tool WAL record(s) into session %s.\n", len(recovered), a.engine.SessionID)
 	}
 	a.applyShareLink(link, false)
 }
@@ -98,6 +264,7 @@ func (a *app) applyShareLink(link *sharing.Link, isTakeover bool) {
 	if link.Mode == sharing.ModeHost {
 		a.shareHost = link.Host
 		a.shareClient = nil
+		a.engine.ReadOnlyHistory = false
 		a.engine.Approve = a.sharedApproveTool
 		a.engine.AskQuestion = a.sharedAskQuestion
 		if isTakeover {
@@ -107,6 +274,7 @@ func (a *app) applyShareLink(link *sharing.Link, isTakeover bool) {
 	}
 	a.shareHost = nil
 	a.shareClient = link.Client
+	a.engine.ReadOnlyHistory = true
 	a.startShareSubscription()
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_sharing_attached", a.engine.SessionID, link.Descriptor.PID, link.Descriptor.Addr))
 }
@@ -127,15 +295,24 @@ func (a *app) leaveSessionSharing() {
 		a.shareHost = nil
 	}
 	a.shareClient = nil
-	for {
+	for a.hostTurnJobs != nil {
 		select {
 		case job := <-a.hostTurnJobs:
 			close(job.done)
 		default:
-			goto drained
+			goto drainedTurns
 		}
 	}
-drained:
+drainedTurns:
+	for a.hostCompactJobs != nil {
+		select {
+		case job := <-a.hostCompactJobs:
+			job.result <- sharedCompactResult{err: sharing.ErrHostClosed}
+		default:
+			goto drainedCompacts
+		}
+	}
+drainedCompacts:
 	if a.engine != nil {
 		a.engine.Approve = a.approveTool
 		a.engine.AskQuestion = a.defaultAskQuestion
@@ -174,7 +351,7 @@ func (a *app) startShareSubscription() {
 					if ev.Question != nil {
 						a.cancelPendingClientPrompt(ev.Question.ID)
 					}
-				case sharing.EventHostClosing:
+				case sharing.EventHostClosing, sharing.EventCancel:
 					a.cancelAllClientPrompts()
 				}
 				select {
@@ -256,6 +433,57 @@ func (a *app) runSharedHostTurn(ctx context.Context, req sharing.TurnRequest) {
 	}
 }
 
+func (a *app) runSharedHostCompact(ctx context.Context, actor string) (int, int, error) {
+	if !a.fgLoopActive.Load() || a.hostCompactJobs == nil {
+		return a.executeCompact(ctx, actor)
+	}
+	job := sharedCompactJob{ctx: ctx, actor: actor, result: make(chan sharedCompactResult, 1)}
+	select {
+	case a.hostCompactJobs <- job:
+		a.wakeForeground()
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	}
+	select {
+	case res := <-job.result:
+		return res.before, res.after, res.err
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	}
+}
+
+func (a *app) runSharedHostEffort(effort string) error {
+	if a == nil || a.engine == nil {
+		return errors.New("engine unavailable")
+	}
+	if a.engine.ReadOnlyHistory {
+		return agent.ErrReadOnlySession
+	}
+	norm, ok := normalizeEffort(effort)
+	if !ok {
+		return fmt.Errorf("invalid reasoning effort %q (want none, low, medium, high)", effort)
+	}
+	a.engine.SetReasoningEffort(norm)
+	a.enqueueNotice(i18n.T(a.lang, "effort_switched", norm))
+	return nil
+}
+
+func (a *app) executeCompact(ctx context.Context, actor string) (int, int, error) {
+	if a == nil || a.engine == nil {
+		return 0, 0, errors.New("engine unavailable")
+	}
+	if a.engine.ReadOnlyHistory {
+		return 0, 0, agent.ErrReadOnlySession
+	}
+	a.engineOpMu.Lock()
+	before, after, err := a.engine.Compact(ctx)
+	a.engineOpMu.Unlock()
+	if err == nil && strings.TrimSpace(actor) != "" && actor != "host" {
+		fmt.Fprintf(a.stdout, "[%s] %s\n", actor, i18n.T(a.lang, "compact_done", before, after))
+	}
+	return before, after, err
+}
+
 func (a *app) drainForegroundEvents() {
 	a.flushNotices()
 	for a.hostTurnJobs != nil {
@@ -268,6 +496,16 @@ func (a *app) drainForegroundEvents() {
 		}
 	}
 afterHostJobs:
+	for a.hostCompactJobs != nil {
+		select {
+		case job := <-a.hostCompactJobs:
+			before, after, err := a.executeCompact(job.ctx, job.actor)
+			job.result <- sharedCompactResult{before: before, after: after, err: err}
+		default:
+			goto afterCompactJobs
+		}
+	}
+afterCompactJobs:
 	for a.shareClient != nil && a.shareEvents != nil {
 		select {
 		case ev, ok := <-a.shareEvents:
@@ -296,6 +534,10 @@ func (a *app) runAgentTurn(userPrompt string) {
 		a.runRemoteClientTurn(userPrompt)
 		return
 	}
+	if a.engine.ReadOnlyHistory {
+		fmt.Fprintln(a.stdout, agent.ErrReadOnlySession.Error())
+		return
+	}
 	if a.engine.CurrentClient() == nil {
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
 		return
@@ -320,6 +562,9 @@ func (a *app) runAgentTurn(userPrompt string) {
 			if job.req.Local && job.req.Prompt == userPrompt {
 				return
 			}
+		case job := <-a.hostCompactJobs:
+			before, after, err := a.executeCompact(job.ctx, job.actor)
+			job.result <- sharedCompactResult{before: before, after: after, err: err}
 		case <-a.bgCtx.Done():
 			return
 		}
@@ -327,6 +572,17 @@ func (a *app) runAgentTurn(userPrompt string) {
 }
 
 func (a *app) executeTurnOnForeground(parentCtx context.Context, req sharing.TurnRequest) {
+	if a.engine.ReadOnlyHistory {
+		fmt.Fprintln(a.stdout, agent.ErrReadOnlySession.Error())
+		if a.shareHost != nil {
+			a.shareHost.Broadcast(sharing.Event{
+				Type:  sharing.EventTurnDone,
+				Actor: req.Actor,
+				Error: agent.ErrReadOnlySession.Error(),
+			})
+		}
+		return
+	}
 	if a.engine.CurrentClient() == nil {
 		if !req.Local {
 			fmt.Fprintf(a.stdout, "[peer %s] %s\n", req.Actor, req.Prompt)
@@ -365,7 +621,7 @@ func (a *app) executeTurnOnForeground(parentCtx context.Context, req sharing.Tur
 	beforeMsgs := cloneMessages(a.engine.Messages)
 	msgCount := len(a.engine.Messages)
 	tracker := turnFiles{workspace: a.workspace, before: make(map[string]fileState)}
-	sp := ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+	sp := newLiveStreamPrinter(a.term, a.lang, a.showThinkingEnabled)
 	anyText := false
 	needsTrailingNewline := false
 
@@ -439,8 +695,19 @@ func (a *app) executeTurnOnForeground(parentCtx context.Context, req sharing.Tur
 	}
 
 	turnCtx, cancel := context.WithCancel(parentCtx)
-	signals.setCancel(cancel)
+	var cancelBroadcastOnce sync.Once
+	cancelTurn := func() {
+		cancel()
+		if a.shareHost != nil {
+			cancelBroadcastOnce.Do(func() {
+				a.shareHost.BroadcastCancel("host")
+			})
+		}
+	}
+	signals.setCancel(cancelTurn)
+	a.engineOpMu.Lock()
 	res, turnErr := a.engine.RunTurn(turnCtx, req.Prompt, hooks)
+	a.engineOpMu.Unlock()
 	turnCancelled := turnCtx.Err() == context.Canceled
 	signals.clearCancel()
 	cancel()
@@ -452,7 +719,7 @@ func (a *app) executeTurnOnForeground(parentCtx context.Context, req sharing.Tur
 	}
 	if signals.isTerminated() {
 		if a.shareHost != nil {
-			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone, Error: i18n.T(a.lang, "cancelled")})
+			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone, Actor: req.Actor, Error: i18n.T(a.lang, "cancelled")})
 		}
 		return
 	}
@@ -472,7 +739,7 @@ func (a *app) executeTurnOnForeground(parentCtx context.Context, req sharing.Tur
 		}
 		fmt.Fprintln(a.stdout, errText)
 		if a.shareHost != nil {
-			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone, Error: errText})
+			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone, Actor: req.Actor, Error: errText})
 		}
 		return
 	}
@@ -488,7 +755,7 @@ func (a *app) executeTurnOnForeground(parentCtx context.Context, req sharing.Tur
 		}
 	}
 	if a.shareHost != nil {
-		a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone})
+		a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone, Actor: req.Actor})
 	}
 }
 
@@ -551,7 +818,11 @@ func (a *app) runRemoteClientTurn(prompt string) {
 	if err != nil {
 		if errors.Is(err, sharing.ErrHostClosed) {
 			a.handleClientHostLost()
-			a.runAgentTurn(prompt)
+			if a.shareHost != nil || a.shareClient != nil {
+				a.runAgentTurn(prompt)
+			} else {
+				fmt.Fprintln(a.stdout, agent.ErrReadOnlySession.Error())
+			}
 			return
 		}
 		fmt.Fprintln(a.stdout, err.Error())
@@ -581,7 +852,7 @@ func (a *app) runRemoteClientTurn(prompt string) {
 				a.handleClientHostLost()
 				return
 			}
-			if ev.Type == sharing.EventTurnDone && (ev.Actor == "" || ev.Actor == a.shareClient.ActorID) {
+			if ev.Type == sharing.EventCancel || (ev.Type == sharing.EventTurnDone && (ev.Actor == "" || ev.Actor == a.shareClient.ActorID)) {
 				return
 			}
 		case err, ok := <-a.shareErrs:
@@ -602,9 +873,9 @@ func (a *app) renderSharedEvent(ev sharing.Event) (hostLost bool) {
 	if ev.Seq > 0 {
 		a.shareRender.lastRenderedSeq = ev.Seq
 	}
-	ensurePrinter := func() *ui.StreamPrinter {
+	ensurePrinter := func() *liveStreamPrinter {
 		if a.shareRender.sp == nil {
-			a.shareRender.sp = ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+			a.shareRender.sp = newLiveStreamPrinter(a.term, a.lang, a.showThinkingEnabled)
 		}
 		return a.shareRender.sp
 	}
@@ -627,10 +898,11 @@ func (a *app) renderSharedEvent(ev sharing.Event) (hostLost bool) {
 			fmt.Fprintf(a.stdout, "[%s] %s\n", actor, ev.Prompt)
 		}
 	case sharing.EventTurnStart:
-		a.shareRender.sp = ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+		a.shareRender.sp = newLiveStreamPrinter(a.term, a.lang, a.showThinkingEnabled)
 		a.shareRender.turnActive = true
 		a.shareRender.anyText = false
 		a.shareRender.needsNewline = false
+		a.shareRender.cancelPrinted = false
 	case sharing.EventThinkingDelta:
 		ensurePrinter().OnThinkingDelta(ev.Delta)
 	case sharing.EventThinkingDone:
@@ -680,15 +952,27 @@ func (a *app) renderSharedEvent(ev sharing.Event) (hostLost bool) {
 		if ev.Question != nil {
 			a.handleClientQuestionRequest(ev.Question)
 		}
+	case sharing.EventCancel:
+		if a.shareRender.needsNewline && a.shareRender.sp != nil {
+			a.shareRender.sp.OnTextDelta("\n")
+		}
+		if a.shareRender.turnActive && !a.shareRender.cancelPrinted {
+			fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
+			a.shareRender.cancelPrinted = true
+		}
+		a.shareRender.turnActive = false
+		a.shareRender.needsNewline = false
+		a.shareRender.sp = nil
 	case sharing.EventTurnDone:
 		if a.shareRender.needsNewline && a.shareRender.sp != nil {
 			a.shareRender.sp.OnTextDelta("\n")
 		}
-		if ev.Error != "" {
+		if ev.Error != "" && !a.shareRender.cancelPrinted {
 			fmt.Fprintln(a.stdout, ev.Error)
 		}
 		a.shareRender.turnActive = false
 		a.shareRender.needsNewline = false
+		a.shareRender.cancelPrinted = false
 		a.shareRender.sp = nil
 	case sharing.EventHostClosing:
 		return true
@@ -741,23 +1025,45 @@ func (a *app) handleClientHostLost() {
 	if a.bgCtx == nil || a.bgCtx.Err() != nil {
 		return
 	}
-	if a.store != nil && strings.TrimSpace(a.engine.SessionID) != "" {
-		if msgs, _, err := a.store.RecoverWAL(a.engine.SessionID); err == nil {
-			a.engine.Messages = msgs
-		}
-	}
-	sessionID := a.engine.SessionID
-	link, err := sharing.AcquireOrAttach(a.bgCtx, sessionID, 1200*time.Millisecond, func() (*sharing.Host, error) {
-		return sharing.NewHost(sharing.HostConfig{
-			SessionID: sessionID,
-			OnTurn:    a.runSharedHostTurn,
-			OnCancel:  a.signals.cancelActive,
-		})
-	})
-	if err != nil {
+	sessionID := strings.TrimSpace(a.engine.SessionID)
+	if sessionID == "" {
 		return
 	}
-	a.applyShareLink(link, true)
+	var (
+		link      *sharing.Link
+		msgs      []model.Message
+		recovered []store.WALEntry
+		rev       int64
+		err       error
+	)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		link, msgs, recovered, rev, err = a.electSessionHost(sessionID)
+		if !errors.Is(err, sharing.ErrHostLockHeld) || time.Now().After(deadline) {
+			break
+		}
+		if (a.signals != nil && a.signals.isTerminated()) || a.bgCtx.Err() != nil {
+			return
+		}
+		select {
+		case <-time.After(25 * time.Millisecond):
+		case <-a.bgCtx.Done():
+			return
+		}
+	}
+	if err != nil {
+		a.engine.ReadOnlyHistory = true
+		fmt.Fprintf(a.stderr, "warning: session sharing failover: %v\n", err)
+		return
+	}
+	if a.store != nil {
+		a.engine.Messages = msgs
+		a.engine.StoreRevision = rev
+	}
+	if len(recovered) > 0 {
+		fmt.Fprintf(a.stderr, "Recovered %d interrupted tool WAL record(s) into session %s.\n", len(recovered), sessionID)
+	}
+	a.applyShareLink(link, link.Mode == sharing.ModeHost)
 }
 
 func (a *app) sharingStatusLine() string {
