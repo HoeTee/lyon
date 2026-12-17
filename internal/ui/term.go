@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -119,11 +120,15 @@ const (
 	KeyEnd
 	KeyPageUp
 	KeyPageDown
+	KeyPaste
 )
+
+const maxBracketedPasteBytes = 1 << 20
 
 type KeyEvent struct {
 	Kind KeyKind
 	Rune rune
+	Text string
 }
 
 type readChunk struct {
@@ -228,8 +233,18 @@ func (d *keyDecoder) start() {
 }
 
 func (d *keyDecoder) readByte(timeout time.Duration, useTimeout bool) (byte, bool, error) {
+	return d.readByteContext(context.Background(), timeout, useTimeout)
+}
+
+func (d *keyDecoder) readByteContext(ctx context.Context, timeout time.Duration, useTimeout bool) (byte, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	if d.usePoll {
-		return d.readBytePoll(timeout, useTimeout)
+		return d.readBytePollContext(ctx, timeout, useTimeout)
 	}
 	d.start()
 	for {
@@ -249,11 +264,22 @@ func (d *keyDecoder) readByte(timeout time.Duration, useTimeout bool) (byte, boo
 		if d.closed {
 			return 0, false, io.EOF
 		}
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
 		var chunk readChunk
 		var ok bool
 		if useTimeout {
 			timer := time.NewTimer(timeout)
 			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return 0, false, ctx.Err()
 			case chunk, ok = <-d.chunks:
 				if !timer.Stop() {
 					select {
@@ -265,7 +291,11 @@ func (d *keyDecoder) readByte(timeout time.Duration, useTimeout bool) (byte, boo
 				return 0, false, nil
 			}
 		} else {
-			chunk, ok = <-d.chunks
+			select {
+			case <-ctx.Done():
+				return 0, false, ctx.Err()
+			case chunk, ok = <-d.chunks:
+			}
 		}
 		if !ok {
 			d.closed = true
@@ -280,7 +310,8 @@ func (d *keyDecoder) readByte(timeout time.Duration, useTimeout bool) (byte, boo
 	}
 }
 
-func (d *keyDecoder) readBytePoll(timeout time.Duration, useTimeout bool) (byte, bool, error) {
+func (d *keyDecoder) readBytePollContext(ctx context.Context, timeout time.Duration, useTimeout bool) (byte, bool, error) {
+	deadline := time.Now().Add(timeout)
 	for {
 		if len(d.pending) > 0 {
 			b := d.pending[0]
@@ -298,13 +329,32 @@ func (d *keyDecoder) readBytePoll(timeout time.Duration, useTimeout bool) (byte,
 		if d.closed {
 			return 0, false, io.EOF
 		}
-		if useTimeout {
-			ready, err := waitReadableFD(d.pollFD, timeout)
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		if useTimeout || ctx.Done() != nil {
+			waitFor := 40 * time.Millisecond
+			if useTimeout {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					return 0, false, nil
+				}
+				if rem < waitFor || ctx.Done() == nil {
+					waitFor = rem
+				}
+			}
+			ready, err := waitReadableFD(d.pollFD, waitFor)
 			if err != nil {
 				return 0, false, err
 			}
 			if !ready {
-				return 0, false, nil
+				if err := ctx.Err(); err != nil {
+					return 0, false, err
+				}
+				if useTimeout && time.Until(deadline) <= 0 {
+					return 0, false, nil
+				}
+				continue
 			}
 		}
 		var buf [64]byte
@@ -331,9 +381,13 @@ func (d *keyDecoder) unreadByte(b byte) {
 }
 
 func (d *keyDecoder) readKey() (KeyEvent, error) {
+	return d.readKeyContext(context.Background())
+}
+
+func (d *keyDecoder) readKeyContext(ctx context.Context) (KeyEvent, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	b, ok, err := d.readByte(0, false)
+	b, ok, err := d.readByteContext(ctx, 0, false)
 	if err != nil {
 		return KeyEvent{}, err
 	}
@@ -418,7 +472,11 @@ func (d *keyDecoder) readEscape() KeyEvent {
 				return KeyEvent{Kind: KeyUnknown}
 			}
 			if fb >= 0x40 && fb <= 0x7E {
-				return csiKeyEvent(string(params), fb)
+				event := csiKeyEvent(string(params), fb)
+				if event.Kind == KeyPaste {
+					event.Text = d.readBracketedPaste()
+				}
+				return event
 			}
 			params = append(params, fb)
 			if len(params) > 32 {
@@ -461,6 +519,32 @@ func (d *keyDecoder) readEscape() KeyEvent {
 	}
 }
 
+func (d *keyDecoder) readBracketedPaste() string {
+	const end = "\x1b[201~"
+	var text strings.Builder
+	matched := 0
+	for {
+		b, ok, err := d.readByte(100*time.Millisecond, true)
+		if err != nil || !ok {
+			text.WriteString(end[:min(matched, maxBracketedPasteBytes-text.Len())])
+			break
+		}
+		if matched > 0 && b != end[matched] {
+			text.WriteString(end[:min(matched, maxBracketedPasteBytes-text.Len())])
+			matched = 0
+		}
+		if b == end[matched] {
+			matched++
+			if matched == len(end) {
+				break
+			}
+		} else if text.Len() < maxBracketedPasteBytes {
+			text.WriteByte(b)
+		}
+	}
+	return text.String()
+}
+
 func csiKeyEvent(params string, final byte) KeyEvent {
 	switch final {
 	case 'A':
@@ -476,6 +560,9 @@ func csiKeyEvent(params string, final byte) KeyEvent {
 	case 'F':
 		return KeyEvent{Kind: KeyEnd}
 	case '~':
+		if params == "200" {
+			return KeyEvent{Kind: KeyPaste}
+		}
 		base := params
 		if idx := strings.IndexByte(params, ';'); idx >= 0 {
 			base = params[:idx]
@@ -605,6 +692,20 @@ func StripANSI(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// NormalizePastedText removes terminal controls and normalizes line endings.
+func NormalizePastedText(s string) string {
+	s = strings.ReplaceAll(StripANSI(s), "\r\n", "\n")
+	return strings.Map(func(r rune) rune {
+		if r == '\r' {
+			return '\n'
+		}
+		if r != '\t' && r != '\n' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // DisplayWidth returns the visible terminal column width of s, ignoring ANSI escapes.
@@ -811,10 +912,15 @@ func (t *Terminal) writeString(s string) error {
 }
 
 func (t *Terminal) ReadKey() (KeyEvent, error) {
+	return t.ReadKeyContext(context.Background())
+}
+
+// ReadKeyContext waits for the next key event or returns ctx.Err() if canceled.
+func (t *Terminal) ReadKeyContext(ctx context.Context) (KeyEvent, error) {
 	if t.dec == nil {
 		t.dec = newKeyDecoder(t.in)
 	}
-	return t.dec.readKey()
+	return t.dec.readKeyContext(ctx)
 }
 
 func (t *Terminal) bufferedReader() *bufio.Reader {
@@ -859,6 +965,7 @@ func (rs *RenderState) eraseLocked() error {
 	if rs.t == nil || rs.lines == 0 {
 		rs.lines = 0
 		rs.curRow = 0
+		rs.started = false
 		return nil
 	}
 	var b strings.Builder
@@ -871,6 +978,9 @@ func (rs *RenderState) eraseLocked() error {
 	b.WriteString("\r\x1b[2K")
 	for i := 1; i < rs.lines; i++ {
 		b.WriteString("\x1b[1A\r\x1b[2K")
+	}
+	if rs.t.Color() {
+		b.WriteString("\x1b[0m")
 	}
 	rs.lines = 0
 	rs.curRow = 0

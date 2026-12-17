@@ -182,8 +182,8 @@ func TestTrimHeadTail(t *testing.T) {
 	})
 
 	t.Run("default tool output bound", func(t *testing.T) {
-		if DefaultAutoCompactTokens != 50_000 || DefaultMaxToolOutputChars != 24_000 || DefaultAutoCompactChars != 200_000 {
-			t.Fatalf("defaults = %d / %d / %d, want 50000 / 24000 / 200000", DefaultAutoCompactTokens, DefaultMaxToolOutputChars, DefaultAutoCompactChars)
+		if DefaultAutoCompactTokens != 196_608 || DefaultMaxToolOutputChars != 24_000 || DefaultAutoCompactChars != 786_432 {
+			t.Fatalf("defaults = %d / %d / %d, want 196608 / 24000 / 786432", DefaultAutoCompactTokens, DefaultMaxToolOutputChars, DefaultAutoCompactChars)
 		}
 		got := TrimHeadTail(strings.Repeat("y", 100_000), DefaultMaxToolOutputChars)
 		if n := utf8.RuneCountInString(got); n != DefaultMaxToolOutputChars {
@@ -256,7 +256,7 @@ func TestMaybeAutoCompactTriggerBudgets(t *testing.T) {
 		{"both fit", 1000, 1000, false},
 		{"negative char budget is disabled", -1, 1000, false},
 		{"negative token budget is disabled", 1000, -1, false},
-		{"both negative fall back to the token default", -5, -5, false},
+		{"both negative fall back to both defaults", -5, -5, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,36 +308,243 @@ func TestMaybeAutoCompactTriggerBudgets(t *testing.T) {
 func TestMaybeAutoCompactDefaultBudgetCountsDenseScripts(t *testing.T) {
 	isolateAgentTest(t)
 
-	// Seven CJK messages weigh 178500 bytes, below the character default, but
-	// 28 + 59500 estimated tokens, above the token default.
-	dense := make([]model.Message, 7)
-	for i := range dense {
-		dense[i] = model.Message{Role: "user", Content: strings.Repeat("漢", 8500)}
+	history := func(content string) []model.Message {
+		msgs := make([]model.Message, 8)
+		for i := range msgs {
+			msgs[i] = model.Message{Role: "user", Content: content}
+		}
+		return msgs
 	}
-	if estimateMessageChars(dense) >= DefaultAutoCompactChars {
-		t.Fatalf("fixture is too large for the character default: %d chars", estimateMessageChars(dense))
-	}
-	fs := newFakeServer(t, respondChat("dense summary", "", nil, model.Usage{}))
-	e := &Engine{Client: fs.client(), Model: "mock-model", Messages: dense}
-	e.maybeAutoCompact(context.Background())
-	if fs.callCount() != 1 || len(e.Messages) != 5 || e.Messages[0].Content != "dense summary" {
-		t.Fatalf("dense script history was not compacted (model calls = %d):\n%+v", fs.callCount(), e.Messages)
-	}
-	if !strings.Contains(string(fs.requestBody(0)), "漢") {
-		t.Errorf("summarizer request does not carry the dense transcript:\n%s", fs.requestBody(0))
+	// expectCompacted asserts that an engine without configured budgets turned
+	// history into the model summary plus the four most recent messages.
+	expectCompacted := func(t *testing.T, fs *fakeServer, e *Engine, history []model.Message, summary string) {
+		t.Helper()
+		if fs.callCount() != 1 {
+			t.Fatalf("model calls = %d, want 1", fs.callCount())
+		}
+		if len(e.Messages) != 5 || e.Messages[0].Role != "system" || e.Messages[0].Content != summary {
+			t.Fatalf("unexpected compacted history:\n%+v", e.Messages)
+		}
+		if !reflect.DeepEqual(e.Messages[1:], history[4:]) {
+			t.Errorf("recent messages = %+v, want %+v", e.Messages[1:], history[4:])
+		}
 	}
 
-	// The same byte weight in ASCII is only 28 + 6375 estimated tokens.
-	light := make([]model.Message, 7)
-	for i := range light {
-		light[i] = model.Message{Role: "user", Content: strings.Repeat("a", 25_500)}
+	t.Run("dense cjk crosses the token default only", func(t *testing.T) {
+		// 624000 bytes, below the character default, and 8 x 26004 = 208032
+		// estimated tokens, above the token default.
+		dense := history(strings.Repeat("漢", 26_000))
+		if chars, tokens := estimateMessageChars(dense), EstimateTokens(dense); chars >= DefaultAutoCompactChars || tokens <= DefaultAutoCompactTokens {
+			t.Fatalf("fixture = %d chars / %d tokens, want under %d chars and over %d tokens", chars, tokens, DefaultAutoCompactChars, DefaultAutoCompactTokens)
+		}
+		fs := newFakeServer(t, respondChat("dense summary", "", nil, model.Usage{}))
+		e := &Engine{Client: fs.client(), Model: "mock-model", Messages: cloneMessages(dense)}
+		e.maybeAutoCompact(context.Background())
+		expectCompacted(t, fs, e, dense, "dense summary")
+		if !strings.Contains(string(fs.requestBody(0)), "漢") {
+			t.Errorf("summarizer request does not carry the dense transcript:\n%s", fs.requestBody(0))
+		}
+	})
+
+	t.Run("wide cyrillic crosses the character default only", func(t *testing.T) {
+		// 960000 bytes, above the character default, and 8 x 15004 = 120032
+		// estimated tokens, below the token default.
+		wide := history(strings.Repeat("д", 60_000))
+		if chars, tokens := estimateMessageChars(wide), EstimateTokens(wide); chars < DefaultAutoCompactChars || tokens > DefaultAutoCompactTokens {
+			t.Fatalf("fixture = %d chars / %d tokens, want over %d chars and under %d tokens", chars, tokens, DefaultAutoCompactChars, DefaultAutoCompactTokens)
+		}
+		fs := newFakeServer(t, respondChat("wide summary", "", nil, model.Usage{}))
+		e := &Engine{Client: fs.client(), Model: "mock-model", Messages: cloneMessages(wide)}
+		e.maybeAutoCompact(context.Background())
+		expectCompacted(t, fs, e, wide, "wide summary")
+	})
+
+	t.Run("moderate ascii stays", func(t *testing.T) {
+		// 100000 chars and 8 x 3129 = 25032 estimated tokens, under both defaults.
+		moderate := history(strings.Repeat("a", 12_500))
+		if chars, tokens := estimateMessageChars(moderate), EstimateTokens(moderate); chars >= DefaultAutoCompactChars || tokens >= DefaultAutoCompactTokens {
+			t.Fatalf("fixture = %d chars / %d tokens, want under %d chars and under %d tokens", chars, tokens, DefaultAutoCompactChars, DefaultAutoCompactTokens)
+		}
+		fs := newFakeServer(t, respondChat("unexpected summary", "", nil, model.Usage{}))
+		e := &Engine{Client: fs.client(), Model: "mock-model", Messages: cloneMessages(moderate)}
+		e.maybeAutoCompact(context.Background())
+		if fs.callCount() != 0 {
+			t.Fatalf("model calls = %d, want 0", fs.callCount())
+		}
+		if !reflect.DeepEqual(e.Messages, moderate) {
+			t.Errorf("history changed without a trigger:\n%+v", e.Messages)
+		}
+	})
+
+	t.Run("ascii over the character default", func(t *testing.T) {
+		// 800000 chars, above the character default.
+		bulky := history(strings.Repeat("a", 100_000))
+		if chars := estimateMessageChars(bulky); chars < DefaultAutoCompactChars {
+			t.Fatalf("fixture = %d chars, want over %d", chars, DefaultAutoCompactChars)
+		}
+		fs := newFakeServer(t, respondChat("bulky summary", "", nil, model.Usage{}))
+		e := &Engine{Client: fs.client(), Model: "mock-model", Messages: cloneMessages(bulky)}
+		e.maybeAutoCompact(context.Background())
+		expectCompacted(t, fs, e, bulky, "bulky summary")
+	})
+}
+
+func TestAutoCompactLimits(t *testing.T) {
+	isolateAgentTest(t)
+
+	cases := []struct {
+		name       string
+		chars      int
+		tokens     int
+		wantChars  int
+		wantTokens int
+	}{
+		{"unset applies both defaults", 0, 0, DefaultAutoCompactChars, DefaultAutoCompactTokens},
+		{"negative applies both defaults", -1, -1, DefaultAutoCompactChars, DefaultAutoCompactTokens},
+		{"char budget alone", 5000, 0, 5000, 0},
+		{"token budget alone", 0, 5000, 0, 5000},
+		{"negative char budget is disabled", -1, 5000, 0, 5000},
+		{"negative token budget is disabled", 5000, -1, 5000, 0},
 	}
-	fs = newFakeServer(t, respondChat("light summary", "", nil, model.Usage{}))
-	e = &Engine{Client: fs.client(), Model: "mock-model", Messages: light}
-	e.maybeAutoCompact(context.Background())
-	if fs.callCount() != 0 || !reflect.DeepEqual(e.Messages, light) {
-		t.Errorf("ascii history within the token default was compacted (model calls = %d)", fs.callCount())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			charLimit, tokenLimit := (&Engine{AutoCompactChars: tc.chars, AutoCompactTokens: tc.tokens}).autoCompactLimits()
+			if charLimit != tc.wantChars || tokenLimit != tc.wantTokens {
+				t.Errorf("autoCompactLimits() = (%d, %d), want (%d, %d)", charLimit, tokenLimit, tc.wantChars, tc.wantTokens)
+			}
+		})
 	}
+}
+
+func TestCompactionReasoningEffort(t *testing.T) {
+	isolateAgentTest(t)
+
+	t.Run("effort per model", func(t *testing.T) {
+		cases := []struct {
+			model string
+			want  string
+		}{
+			{"o3-mini", "low"},
+			{"deepseek-reasoner", "low"},
+			{"gpt-5.2", "low"},
+			{"gpt-4o", "none"},
+			{"deepseek-chat", "none"},
+			{"mock-model", "none"},
+			{"O1", "low"},
+			{"o4-mini", "low"},
+			{"openai/o3", "low"},
+			{"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", "low"},
+			{"Qwen/QwQ-32B", "low"},
+			{"kimi-k2-thinking", "low"},
+			{"glm-4.5-air", "low"},
+			{"GLM-5", "low"},
+			{"moonshotai/Kimi-K2-0905-preview", "low"},
+			{"proto1", "none"},
+			{"gpt-4o1", "none"},
+			{"llama3.1-8b", "none"},
+			{"claude-sonnet-4-5", "none"},
+			{"", "none"},
+		}
+		for _, tc := range cases {
+			name := tc.model
+			if name == "" {
+				name = "empty id"
+			}
+			t.Run(name, func(t *testing.T) {
+				if got := CompactionReasoningEffort(tc.model); got != tc.want {
+					t.Errorf("CompactionReasoningEffort(%q) = %q, want %q", tc.model, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("summarizer wire payload", func(t *testing.T) {
+		respondResponses := func(text string) fakeResponseFunc {
+			return func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", text)
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n")
+			}
+		}
+		cases := []struct {
+			model string
+			want  string // effort on the wire; "" sends no reasoning field at all
+		}{
+			{"o3-mini", "low"},
+			{"deepseek-reasoner", "low"},
+			{"gpt-5.2", "low"},
+			{"gpt-4o", ""},
+			{"deepseek-chat", ""},
+			{"mock-model", ""},
+			{"", ""},
+		}
+		for _, api := range []string{"chat", "responses"} {
+			for _, tc := range cases {
+				name := tc.model
+				if name == "" {
+					name = "empty id"
+				}
+				t.Run(api+"/"+name, func(t *testing.T) {
+					respFn := respondChat("summary", "", nil, model.Usage{})
+					if api == "responses" {
+						respFn = respondResponses("summary")
+					}
+					fs := newFakeServer(t, respFn)
+					client := fs.client()
+					client.API = api
+					e := &Engine{Client: client, Model: tc.model}
+					if got := e.summarizeWithModel(context.Background(), makeMessages(8)); got != "summary" {
+						t.Fatalf("summarizeWithModel() = %q, want %q", got, "summary")
+					}
+					if fs.callCount() != 1 {
+						t.Fatalf("model calls = %d, want 1", fs.callCount())
+					}
+					body := decodeRequest(t, fs.requestBody(0))
+					key, other := "reasoning_effort", "reasoning"
+					if api == "responses" {
+						key, other = "reasoning", "reasoning_effort"
+					}
+					got, ok := body[key]
+					switch {
+					case tc.want == "":
+						if ok {
+							t.Errorf("%s body must omit %s, got %#v", api, key, got)
+						}
+					case !ok:
+						t.Errorf("%s body lacks %s, want %q", api, key, tc.want)
+					case api == "responses":
+						if want := map[string]any{"effort": tc.want}; !reflect.DeepEqual(got, want) {
+							t.Errorf("reasoning = %#v, want %#v", got, want)
+						}
+					case got != tc.want:
+						t.Errorf("reasoning_effort = %#v, want %q", got, tc.want)
+					}
+					if got, ok := body[other]; ok {
+						t.Errorf("%s body must not carry %s, got %#v", api, other, got)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("normal turn leaves reasoning effort unset", func(t *testing.T) {
+		fs := newFakeServer(t, respondChat("answer", "", nil, model.Usage{}))
+		e := &Engine{Client: fs.client(), Model: "o3-mini"}
+		res, err := e.RunTurn(context.Background(), "hello", Hooks{})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Response != "answer" || fs.callCount() != 1 {
+			t.Fatalf("unexpected RunTurn result: %+v calls=%d", res, fs.callCount())
+		}
+		body := decodeRequest(t, fs.requestBody(0))
+		if _, ok := body["reasoning_effort"]; ok {
+			t.Errorf("normal turn must omit reasoning_effort, got %#v", body["reasoning_effort"])
+		}
+		if _, ok := body["reasoning"]; ok {
+			t.Errorf("normal turn must omit reasoning, got %#v", body["reasoning"])
+		}
+	})
 }
 
 func TestInTurnAutoCompactByTokenBudget(t *testing.T) {

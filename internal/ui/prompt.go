@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -11,6 +13,7 @@ type SlashCommand struct {
 	Name        string
 	Aliases     []string
 	Description string
+	TakesArg    bool
 }
 
 func canonicalCommandName(name string) string {
@@ -114,8 +117,19 @@ func cloneRunes(r []rune) []rune {
 	return out
 }
 
+func pasteToSingleLineRunes(text string) []rune {
+	return []rune(strings.ReplaceAll(NormalizePastedText(text), "\n", " "))
+}
+
 func applyLineEdit(buf []rune, cursor int, ke KeyEvent) (newBuf []rune, newCursor int, handled bool, edited bool) {
 	switch ke.Kind {
+	case KeyPaste:
+		ins := pasteToSingleLineRunes(ke.Text)
+		if len(ins) == 0 {
+			return buf, cursor, true, false
+		}
+		next := slices.Insert(buf, cursor, ins...)
+		return next, cursor + len(ins), true, true
 	case KeyLeft:
 		if cursor > 0 {
 			cursor--
@@ -202,6 +216,8 @@ func (t *Terminal) buildInputLine(label string, buf []rune, cursor int, secret b
 		avail = 0
 	}
 
+	cursor = max(0, min(cursor, len(buf)))
+	dispCursor := cursor
 	var disp []rune
 	if secret {
 		disp = make([]rune, len(buf))
@@ -209,20 +225,24 @@ func (t *Terminal) buildInputLine(label string, buf []rune, cursor int, secret b
 			disp[i] = '*'
 		}
 	} else {
-		disp = buf
-	}
-	if cursor < 0 {
-		cursor = 0
-	}
-	if cursor > len(disp) {
-		cursor = len(disp)
+		disp = make([]rune, 0, len(buf))
+		bufToDisp := make([]int, len(buf)+1)
+		for i, r := range buf {
+			if r == '\t' {
+				disp = append(disp, ' ', ' ', ' ', ' ')
+			} else {
+				disp = append(disp, r)
+			}
+			bufToDisp[i+1] = len(disp)
+		}
+		dispCursor = bufToDisp[cursor]
 	}
 	pref := make([]int, len(disp)+1)
 	for i, r := range disp {
 		pref[i+1] = pref[i] + RuneWidth(r)
 	}
 	totalW := pref[len(disp)]
-	cursorW := pref[cursor]
+	cursorW := pref[dispCursor]
 	start := 0
 	if totalW > avail && cursorW >= avail {
 		target := cursorW - avail + 1
@@ -290,6 +310,24 @@ func (t *Terminal) renderPromptMenu(matches []SlashCommand, sel int) []string {
 // ReadPrompt reads one line of input with interactive editing and an inline
 // fuzzy slash-command menu.
 func (t *Terminal) ReadPrompt(promptLabel string, cmds []SlashCommand, history []string, lang string) (line string, canceled bool, eof bool, err error) {
+	return t.readPromptContext(context.Background(), promptLabel, "", cmds, history, lang)
+}
+
+// ReadPromptContext reads one line with interactive editing and an inline slash menu,
+// aborting cleanly with (draft, true, false, ctx.Err()) when ctx cancels.
+func (t *Terminal) ReadPromptContext(ctx context.Context, promptLabel string, cmds []SlashCommand, history []string, lang string) (line string, canceled bool, eof bool, err error) {
+	return t.readPromptContext(ctx, promptLabel, "", cmds, history, lang)
+}
+
+// ReadPromptDraft works like ReadPromptContext but pre-populates the buffer with initial text.
+func (t *Terminal) ReadPromptDraft(ctx context.Context, promptLabel, initial string, cmds []SlashCommand, history []string, lang string) (line string, canceled bool, eof bool, err error) {
+	return t.readPromptContext(ctx, promptLabel, initial, cmds, history, lang)
+}
+
+func (t *Terminal) readPromptContext(ctx context.Context, promptLabel, initial string, cmds []SlashCommand, history []string, lang string) (line string, canceled bool, eof bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	_ = lang
 	if !t.isInteractive() {
 		l, _, rerr := t.readPlainLine()
@@ -311,15 +349,15 @@ func (t *Terminal) ReadPrompt(promptLabel string, cmds []SlashCommand, history [
 	rs := NewRenderState(t)
 	defer rs.Clear()
 
-	buf := []rune{}
-	cursor := 0
+	buf := []rune(initial)
+	cursor := len(buf)
 	histIdx := len(history)
 	histSaved := []rune{}
 	menuSel := 0
 
 	for {
 		lineText, cursorCol := t.buildInputLine(promptLabel, buf, cursor, false)
-		menuOpen := strings.HasPrefix(string(buf), "/")
+		menuOpen := strings.HasPrefix(string(buf), "/") && !strings.ContainsAny(string(buf), " \t\r\n")
 		var matches []SlashCommand
 		if menuOpen {
 			matches = FuzzyMatchCommands(string(buf), cmds)
@@ -337,26 +375,25 @@ func (t *Terminal) ReadPrompt(promptLabel string, cmds []SlashCommand, history [
 			return "", false, false, rerr
 		}
 
-		ke, kerr := t.ReadKey()
-		if kerr != nil {
+		ke, kerr := t.ReadKeyContext(ctx)
+		if kerr != nil || ke.Kind == KeyCtrlC || ke.Kind == KeyEsc || (ke.Kind == KeyCtrlD && len(buf) == 0) {
+			draft := string(buf)
+			buf, cursor, histSaved, menuSel = nil, 0, nil, 0
 			_ = rs.Clear()
-			if errors.Is(kerr, io.EOF) {
-				return "", false, true, nil
+			if ctx.Err() != nil && errors.Is(kerr, ctx.Err()) {
+				return draft, true, false, kerr
 			}
-			return "", false, false, kerr
+			if kerr != nil && !errors.Is(kerr, io.EOF) {
+				return "", false, false, kerr
+			}
+			eof = kerr != nil || ke.Kind == KeyCtrlD
+			return "", !eof, eof, nil
 		}
 
 		edited := false
 		navigatedMenu := false
 		switch ke.Kind {
-		case KeyCtrlC, KeyEsc:
-			_ = rs.Clear()
-			return "", true, false, nil
 		case KeyCtrlD:
-			if len(buf) == 0 {
-				_ = rs.Clear()
-				return "", false, true, nil
-			}
 			if cursor < len(buf) {
 				buf = append(buf[:cursor], buf[cursor+1:]...)
 				edited = true
@@ -377,7 +414,11 @@ func (t *Terminal) ReadPrompt(promptLabel string, cmds []SlashCommand, history [
 			return submit, false, false, nil
 		case KeyTab:
 			if menuOpen && len(matches) > 0 && menuSel >= 0 && menuSel < len(matches) {
-				buf = []rune(canonicalCommandName(matches[menuSel].Name))
+				completed := canonicalCommandName(matches[menuSel].Name)
+				if matches[menuSel].TakesArg {
+					completed += " "
+				}
+				buf = []rune(completed)
 				cursor = len(buf)
 				menuSel = 0
 				edited = true

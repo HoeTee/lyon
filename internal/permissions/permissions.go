@@ -3,9 +3,12 @@ package permissions
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/king-ly01/lyonex/internal/config"
 	"github.com/king-ly01/lyonex/internal/sandbox"
@@ -60,11 +63,16 @@ type CLIOverrides struct {
 	Sandbox    sandbox.Mode
 }
 
+const defaultSessionID = "__default__"
+
 type Manager struct {
+	mu        sync.RWMutex
 	workspace string
 	global    PolicyFile
 	project   PolicyFile
 	cli       PolicyFile
+	sessionID string
+	sessions  map[string]PolicyFile
 	session   PolicyFile
 }
 
@@ -81,9 +89,12 @@ func DefaultPolicy() PolicyFile {
 	}
 }
 
+// loadPolicyFile reads a policy file. Only a missing file (including a parent path that is
+// not a directory) counts as absent and yields an empty policy; every other read or parse
+// error is returned so callers can fail closed instead of falling back to the defaults.
 func loadPolicyFile(path string) (PolicyFile, error) {
 	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return PolicyFile{}, nil
 	}
 	if err != nil {
@@ -105,23 +116,43 @@ func savePolicyFile(path string, pf PolicyFile) error {
 	return config.WriteFileSecure(path, data)
 }
 
-// NewManager loads global and project permissions and applies CLI overrides.
+// failClosedPolicy is the most restrictive policy: plan mode, read-only sandbox, every
+// capability denied. A Manager falls back to it when a project policy cannot be loaded.
+func failClosedPolicy() PolicyFile {
+	rules := make(map[Capability]Decision, len(AllCapabilities))
+	for _, cap := range AllCapabilities {
+		rules[cap] = Deny
+	}
+	return PolicyFile{Mode: ModePlan, Sandbox: sandbox.ModeReadOnly, Rules: rules}
+}
+
+// NewManager loads global and project permissions and applies CLI overrides. An unreadable
+// or malformed policy file, or an unresolvable config dir, is an error: silently dropping a
+// policy would fall back to the permissive defaults.
 func NewManager(workspace string, cli CLIOverrides) (*Manager, error) {
 	m := &Manager{
 		workspace: workspace,
-		session:   PolicyFile{Rules: make(map[Capability]Decision)},
 		cli:       PolicyFile{Rules: make(map[Capability]Decision)},
 	}
+	m.SetSessionID(defaultSessionID)
 
-	if cfgDir, err := config.ConfigDir(); err == nil {
-		if g, err := loadPolicyFile(filepath.Join(cfgDir, "permissions.json")); err == nil {
-			m.global = g
-		}
+	cfgDir, err := config.ConfigDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve config dir for permissions: %w", err)
 	}
+	globalPath := filepath.Join(cfgDir, "permissions.json")
+	global, err := loadPolicyFile(globalPath)
+	if err != nil {
+		return nil, fmt.Errorf("load global permissions %s: %w", globalPath, err)
+	}
+	m.global = global
 	if workspace != "" {
-		if p, err := loadPolicyFile(filepath.Join(workspace, ".lyonex", "permissions.json")); err == nil {
-			m.project = p
+		projectPath := filepath.Join(workspace, ".lyonex", "permissions.json")
+		project, err := loadPolicyFile(projectPath)
+		if err != nil {
+			return nil, fmt.Errorf("load project permissions %s: %w", projectPath, err)
 		}
+		m.project = project
 	}
 
 	if cli.Plan {
@@ -143,6 +174,42 @@ func NewManager(workspace string, cli CLIOverrides) (*Manager, error) {
 	}
 
 	return m, nil
+}
+
+// SetSessionID selects a session, restoring its previous overrides if any.
+func (m *Manager) SetSessionID(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if strings.TrimSpace(id) == "" {
+		id = defaultSessionID
+	}
+	m.sessionID = id
+	m.session = m.sessions[id]
+	m.syncSessionLocked()
+}
+
+// SessionID returns the active session ID.
+func (m *Manager) SessionID() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.sessionID == "" {
+		return defaultSessionID
+	}
+	return m.sessionID
+}
+
+func (m *Manager) syncSessionLocked() {
+	if m.sessionID == "" {
+		m.sessionID = defaultSessionID
+	}
+	if m.sessions == nil {
+		m.sessions = make(map[string]PolicyFile)
+	}
+	if m.session.Rules == nil {
+		m.session.Rules = make(map[Capability]Decision)
+	}
+	m.sessions[m.sessionID] = m.session
 }
 
 func validDecision(d Decision) bool {
@@ -192,6 +259,12 @@ func (m *Manager) isUntrustedWorkspace() bool {
 // A trusted project overrides the global mode; an untrusted non-empty workspace may only
 // tighten it (plan > auto).
 func (m *Manager) EffectiveMode() Mode {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.effectiveModeRLocked()
+}
+
+func (m *Manager) effectiveModeRLocked() Mode {
 	if validMode(m.session.Mode) {
 		return m.session.Mode
 	}
@@ -213,7 +286,10 @@ func (m *Manager) EffectiveMode() Mode {
 
 // SetSessionMode sets the mode for the current session.
 func (m *Manager) SetSessionMode(mode Mode) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.session.Mode = mode
+	m.syncSessionLocked()
 }
 
 // EffectiveRule returns the resolved decision for a capability (ignoring plan-mode override).
@@ -222,6 +298,12 @@ func (m *Manager) SetSessionMode(mode Mode) {
 // non-empty workspace may only tighten it (Deny > Ask > Allow). An explicit global Deny
 // is never overridden.
 func (m *Manager) EffectiveRule(cap Capability) Decision {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.effectiveRuleRLocked(cap)
+}
+
+func (m *Manager) effectiveRuleRLocked(cap Capability) Decision {
 	if d, ok := m.session.Rules[cap]; ok && validDecision(d) {
 		return d
 	}
@@ -249,39 +331,57 @@ func (m *Manager) EffectiveRule(cap Capability) Decision {
 }
 
 // ReloadWorkspace switches the active workspace and reloads project-level permissions
-// while preserving session, CLI, and global rules.
+// while preserving session, CLI, and global rules. If the new project policy cannot be
+// loaded, the project policy becomes fail-closed, so the manager stays safe even when the
+// caller ignores the returned error.
 func (m *Manager) ReloadWorkspace(workspace string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.workspace = workspace
 	m.project = PolicyFile{}
-	if workspace != "" {
-		p, err := loadPolicyFile(filepath.Join(workspace, ".lyonex", "permissions.json"))
-		if err != nil {
-			return err
-		}
-		m.project = p
+	if workspace == "" {
+		return nil
 	}
+	projectPath := filepath.Join(workspace, ".lyonex", "permissions.json")
+	project, err := loadPolicyFile(projectPath)
+	if err != nil {
+		m.project = failClosedPolicy()
+		return fmt.Errorf("load project permissions %s: %w", projectPath, err)
+	}
+	m.project = project
 	return nil
 }
 
 // Evaluate checks whether cap is allowed, requires asking, or is denied, taking plan mode into account.
 // Returns (decision, blockedByPlanMode).
 func (m *Manager) Evaluate(cap Capability) (Decision, bool) {
-	if m.EffectiveMode() == ModePlan {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.evaluateRLocked(cap)
+}
+
+func (m *Manager) evaluateRLocked(cap Capability) (Decision, bool) {
+	if m.effectiveModeRLocked() == ModePlan {
 		if cap == CapWrite || cap == CapShell {
 			return Deny, true
 		}
 	}
-	return m.EffectiveRule(cap), false
+	return m.effectiveRuleRLocked(cap), false
 }
 
 // SetRule sets a capability rule in the specified scope and persists if project or global.
 func (m *Manager) SetRule(scope Scope, cap Capability, dec Decision) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	switch scope {
 	case ScopeSession:
 		if m.session.Rules == nil {
 			m.session.Rules = make(map[Capability]Decision)
 		}
 		m.session.Rules[cap] = dec
+		m.syncSessionLocked()
 		return nil
 	case ScopeProject:
 		if strings.TrimSpace(m.workspace) == "" {
@@ -325,9 +425,12 @@ func (m *Manager) saveProjectPolicy(next PolicyFile) error {
 
 // EffectiveSummary returns a map of all capabilities to their effective decisions.
 func (m *Manager) EffectiveSummary() map[Capability]Decision {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
 	out := make(map[Capability]Decision, len(AllCapabilities))
 	for _, c := range AllCapabilities {
-		d, _ := m.Evaluate(c)
+		d, _ := m.evaluateRLocked(c)
 		out[c] = d
 	}
 	return out
@@ -348,6 +451,9 @@ func normalizedSandboxOrEmpty(raw sandbox.Mode) sandbox.Mode {
 // Precedence: Session > CLI > Stricter(GlobalBaseline, Project), where GlobalBaseline
 // defaults to workspace-write if unset so untrusted project configs cannot disable isolation.
 func (m *Manager) EffectiveSandbox() sandbox.Mode {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
 	if s := normalizedSandboxOrEmpty(m.session.Sandbox); s != "" {
 		return s
 	}
@@ -366,6 +472,9 @@ func (m *Manager) EffectiveSandbox() sandbox.Mode {
 
 // SetSandbox sets the sandbox mode in the specified scope and persists if project or global.
 func (m *Manager) SetSandbox(scope Scope, mode sandbox.Mode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	parsed, err := sandbox.ParseMode(string(mode))
 	if err != nil {
 		return err
@@ -373,6 +482,7 @@ func (m *Manager) SetSandbox(scope Scope, mode sandbox.Mode) error {
 	switch scope {
 	case ScopeSession:
 		m.session.Sandbox = parsed
+		m.syncSessionLocked()
 		return nil
 	case ScopeProject:
 		if strings.TrimSpace(m.workspace) == "" {

@@ -2,10 +2,12 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +39,7 @@ func assertNoForbiddenSeqs(t *testing.T, out string) {
 
 func TestRenderBanner(t *testing.T) {
 	info := BannerInfo{
-		Version:    "0.3.0",
+		Version:    "0.4.0",
 		Provider:   "demo-provider",
 		Model:      "demo-model",
 		API:        "chat",
@@ -54,7 +56,7 @@ func TestRenderBanner(t *testing.T) {
 		t.Fatalf("plain banner must not contain ANSI escapes: %q", plain)
 	}
 	for _, want := range []string{
-		"Lyonex 0.3.0 · Go",
+		"Lyonex 0.4.0 · Go",
 		"██",
 		"demo-provider",
 		"demo-model",
@@ -76,7 +78,7 @@ func TestRenderBanner(t *testing.T) {
 	if !strings.Contains(colored, "\x1b[") {
 		t.Fatalf("colored banner should contain ANSI color codes")
 	}
-	for _, want := range []string{"Lyonex 0.3.0 · Go", "██", "▀", "/workspace/sample"} {
+	for _, want := range []string{"Lyonex 0.4.0 · Go", "██", "▀", "/workspace/sample"} {
 		if !strings.Contains(colored, want) {
 			t.Errorf("colored banner missing %q:\n%s", want, colored)
 		}
@@ -85,7 +87,7 @@ func TestRenderBanner(t *testing.T) {
 
 	configured := BannerInfo{Lang: "en", Configured: true}
 	out := RenderBanner(configured, false)
-	if !strings.Contains(out, "Lyonex 0.3.0 · Go") {
+	if !strings.Contains(out, "Lyonex 0.4.0 · Go") {
 		t.Errorf("default version missing: %s", out)
 	}
 	if strings.Contains(out, "No model configured yet") {
@@ -100,6 +102,8 @@ func TestFuzzyMatchCommands(t *testing.T) {
 		{Name: "language", Aliases: []string{"lang"}, Description: "language"},
 		{Name: "tasks", Aliases: []string{"task"}, Description: "tasks"},
 		{Name: "/help", Description: "help"},
+		{Name: "/models", Aliases: []string{"/model"}, TakesArg: true},
+		{Name: "/mode"},
 	}
 	cases := map[string]string{
 		"/co":   "connect",
@@ -109,6 +113,7 @@ func TestFuzzyMatchCommands(t *testing.T) {
 		"/lang": "language",
 		"/tsk":  "tasks",
 		"/help": "/help",
+		"/mdl":  "/models",
 	}
 	for query, wantFirst := range cases {
 		got := FuzzyMatchCommands(query, cmds)
@@ -118,6 +123,9 @@ func TestFuzzyMatchCommands(t *testing.T) {
 		if canonicalCommandName(got[0].Name) != canonicalCommandName(wantFirst) {
 			t.Errorf("query %q first match = %q, want %q", query, got[0].Name, wantFirst)
 		}
+	}
+	if got := FuzzyMatchCommands("/m", cmds); len(got) != 3 || got[0].Name != "/mode" || got[1].Name != "/models" || got[2].Name != "permissions" {
+		t.Errorf("/m should rank shorter prefixes before subsequences, got %v", got)
 	}
 	if got := FuzzyMatchCommands("/", cmds); len(got) != len(cmds) {
 		t.Errorf("/ should return all %d commands, got %d", len(cmds), len(got))
@@ -129,11 +137,26 @@ func TestFuzzyMatchCommands(t *testing.T) {
 
 func TestReadPromptSlashMenuAndEditing(t *testing.T) {
 	cmds := []SlashCommand{
-		{Name: "connect", Aliases: []string{"conn"}},
+		{Name: "connect", Aliases: []string{"conn"}, TakesArg: false},
 		{Name: "permissions", Aliases: []string{"perm"}},
 		{Name: "language", Aliases: []string{"lang"}},
 		{Name: "tasks", Aliases: []string{"task"}},
 		{Name: "help"},
+		{Name: "models", TakesArg: true},
+		{Name: "mode"},
+	}
+	for input, want := range map[string]string{
+		"/mdl\r":        "/models",
+		"/m\r":          "/mode",
+		"/m\x1b[B\t\r":  "/models ",
+		"/mdl\t\r":      "/models ",
+		"/mdl\tgpt-4\r": "/models gpt-4",
+	} {
+		term := NewTestTerminal(strings.NewReader(input), io.Discard, 80, 24, false)
+		line, canceled, eof, err := term.ReadPrompt("> ", cmds, nil, "en")
+		if err != nil || canceled || eof || line != want {
+			t.Errorf("input %q: got %q canceled=%v eof=%v err=%v, want %q", input, line, canceled, eof, err, want)
+		}
 	}
 	t.Run("partial prefix down enter", func(t *testing.T) {
 		var out bytes.Buffer
@@ -278,11 +301,20 @@ func TestSelectApproval(t *testing.T) {
 	}{
 		{"down enter allow session", "\x1b[B\r", 1},
 		{"enter allow once", "\r", 0},
-		{"y once", "y", 0},
-		{"a session", "a", 1},
-		{"n deny", "n", 2},
+		{"unconfirmed once", "y", 2},
+		{"unconfirmed session", "a", 2},
+		{"unconfirmed text", "hello", 2},
+		{"ignored letters", "hello\r", 0},
+		{"y once", "y\r", 0},
+		{"a session", "a\r", 1},
+		{"n deny", "n\r", 2},
+		{"change selection", "NAY\r", 0},
+		{"uppercase session", "A\r", 1},
+		{"uppercase deny", "N\r", 2},
 		{"esc deny", "\x1b", 2},
 		{"ctrl-c deny", "\x03", 2},
+		{"ctrl-d deny", "\x04", 2},
+		{"digit 1", "1", 0},
 		{"digit 2", "2", 1},
 		{"digit 3", "3", 2},
 	}
@@ -323,7 +355,7 @@ func TestSelectApproval(t *testing.T) {
 
 	t.Run("long detail wraps within column budget", func(t *testing.T) {
 		var out bytes.Buffer
-		term := NewTestTerminal(bytes.NewBufferString("y"), &out, 20, 24, false)
+		term := NewTestTerminal(bytes.NewBufferString("y\r"), &out, 20, 24, false)
 		longDetail := strings.Repeat("x", 100)
 		got, err := term.SelectApproval("shell", permissions.CapShell, longDetail, "en")
 		if err != nil || got != 0 {
@@ -596,7 +628,183 @@ func TestReadLine(t *testing.T) {
 	})
 }
 
+// Replay the inline renderer's row moves and erases, retaining reverse video on visible rows.
+func assertColoredCleanup(t *testing.T, output, summary string) {
+	t.Helper()
+	const erase = "\r\x1b[2K\x1b[0m"
+	end := strings.LastIndex(output, erase)
+	if end < 0 || StripANSI(output[end+len(erase):]) != summary {
+		t.Fatalf("expected colored erase followed by %q, got %q", summary, output)
+	}
+	rows := map[int]string{}
+	row := 0
+	inverse := false
+	tokens := regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]|\n|[^\r\n\x1b]+`)
+	for _, token := range tokens.FindAllString(output, -1) {
+		switch {
+		case token == "\n":
+			row++
+		case token == "\x1b[2K" || token == "\x1b[K":
+			delete(rows, row)
+		case strings.HasPrefix(token, "\x1b["):
+			n, _ := strconv.Atoi(token[2 : len(token)-1])
+			switch token[len(token)-1] {
+			case 'A':
+				row -= n
+			case 'B':
+				row += n
+			case 'm':
+				if n == 7 {
+					inverse = true
+					rows[row] += token
+				} else if n == 0 || n == 27 {
+					inverse = false
+				}
+			}
+		default:
+			rows[row] += token
+		}
+	}
+	if inverse {
+		t.Fatalf("inverse attribute remained active after cleanup in %q", output)
+	}
+	if rows[0] != strings.TrimSuffix(summary, "\n") || len(rows) > 1 {
+		t.Fatalf("unexpected visible rows after cleanup: %q", rows)
+	}
+}
+
+type failAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestColoredCancelCleanup(t *testing.T) {
+	for name, key := range map[string]string{"Esc": "\x1b", "CtrlC": "\x03", "CtrlD": "\x04\r", "EOF": ""} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			terminal := func(prefix string) *Terminal {
+				out.Reset()
+				return NewTestTerminal(strings.NewReader(prefix+key), &out, 80, 24, true)
+			}
+			clearInput := ""
+			if name == "CtrlD" {
+				clearInput = "\x15"
+			}
+			items := []SelectItem{{Label: "alpha"}, {Label: "beta"}}
+			idx, item, cancel, err := terminal("b"+clearInput).SelectOne("Pick", items, true)
+			if err != nil || !cancel || idx != -1 || item != (SelectItem{}) || !strings.Contains(out.String(), "Filter: b") {
+				t.Fatalf("SelectOne: %d %+v %v %v", idx, item, cancel, err)
+			}
+			assertColoredCleanup(t, out.String(), "")
+
+			choice, err := terminal("a").SelectApproval("shell", permissions.CapShell, "detail", "en")
+			if err != nil || choice != 2 {
+				t.Fatalf("SelectApproval: %d %v", choice, err)
+			}
+			assertColoredCleanup(t, out.String(), "✗ deny: shell\n")
+
+			req := tools.QuestionRequest{Question: "Pick", Options: []string{"one", "two"}, MultiSelect: true}
+			resp, err := terminal(" \x1b[B").AskQuestion(req, "en")
+			if err != nil || !resp.Canceled || len(resp.Selected) != 0 {
+				t.Fatalf("AskQuestion: %+v %v", resp, err)
+			}
+			assertColoredCleanup(t, out.String(), "")
+
+			line, cancel, err := terminal("draft"+clearInput).ReadLine("Value: ", "", false)
+			if err != nil || !cancel || line != "" {
+				t.Fatalf("ReadLine: %q %v %v", line, cancel, err)
+			}
+			assertColoredCleanup(t, out.String(), "")
+
+			cmds := []SlashCommand{{Name: "mode"}, {Name: "models"}}
+			line, cancel, eof, err := terminal("/m\x1b[B"+clearInput).ReadPrompt("> ", cmds, nil, "en")
+			wantEOF := name == "CtrlD" || name == "EOF"
+			if err != nil || line != "" || eof != wantEOF || cancel == wantEOF || !strings.Contains(out.String(), "\x1b[7m› /models") {
+				t.Fatalf("ReadPrompt: %q %v %v %v", line, cancel, eof, err)
+			}
+			assertColoredCleanup(t, out.String(), "")
+		})
+	}
+
+	t.Run("read error cleans up all interactive widgets", func(t *testing.T) {
+		readBoom := errors.New("read failed")
+		items := []SelectItem{{Label: "alpha"}, {Label: "beta"}}
+		var out bytes.Buffer
+		term := NewTestTerminal(&failAfterReader{data: []byte("a"), err: readBoom}, &out, 80, 24, true)
+		if _, _, _, err := term.SelectOne("Pick", items, true); !errors.Is(err, readBoom) {
+			t.Fatalf("SelectOne err = %v", err)
+		}
+		assertColoredCleanup(t, out.String(), "")
+
+		out.Reset()
+		term = NewTestTerminal(&failAfterReader{data: []byte("a"), err: readBoom}, &out, 80, 24, true)
+		if choice, err := term.SelectApproval("shell", permissions.CapShell, "detail", "en"); choice != 2 || !errors.Is(err, readBoom) {
+			t.Fatalf("SelectApproval choice=%d err=%v", choice, err)
+		}
+		assertColoredCleanup(t, out.String(), "")
+
+		out.Reset()
+		term = NewTestTerminal(&failAfterReader{data: []byte("\x1b[B"), err: readBoom}, &out, 80, 24, true)
+		if resp, err := term.AskQuestion(tools.QuestionRequest{Question: "Pick", Options: []string{"one", "two"}}, "en"); !resp.Canceled || !errors.Is(err, readBoom) {
+			t.Fatalf("AskQuestion resp=%+v err=%v", resp, err)
+		}
+		assertColoredCleanup(t, out.String(), "")
+
+		out.Reset()
+		term = NewTestTerminal(&failAfterReader{data: []byte("draft"), err: readBoom}, &out, 80, 24, true)
+		if _, _, err := term.ReadLine("Value: ", "", false); !errors.Is(err, readBoom) {
+			t.Fatalf("ReadLine err = %v", err)
+		}
+		assertColoredCleanup(t, out.String(), "")
+
+		out.Reset()
+		cmds := []SlashCommand{{Name: "mode"}, {Name: "models"}}
+		term = NewTestTerminal(&failAfterReader{data: []byte("/m"), err: readBoom}, &out, 80, 24, true)
+		if _, _, _, err := term.ReadPrompt("> ", cmds, nil, "en"); !errors.Is(err, readBoom) {
+			t.Fatalf("ReadPrompt err = %v", err)
+		}
+		assertColoredCleanup(t, out.String(), "")
+	})
+
+	t.Run("next prompt stays clean after cancel", func(t *testing.T) {
+		var out bytes.Buffer
+		cmds := []SlashCommand{{Name: "mode"}, {Name: "models"}}
+		term := NewTestTerminal(strings.NewReader("/m\x1b[B\x03ok\r"), &out, 80, 24, true)
+		line, canceled, eof, err := term.ReadPrompt("> ", cmds, nil, "en")
+		if err != nil || !canceled || eof || line != "" {
+			t.Fatalf("first prompt = %q %v %v %v", line, canceled, eof, err)
+		}
+		assertColoredCleanup(t, out.String(), "")
+		out.Reset()
+		line, canceled, eof, err = term.ReadPrompt("> ", cmds, nil, "en")
+		if err != nil || canceled || eof || line != "ok" {
+			t.Fatalf("second prompt = %q %v %v %v", line, canceled, eof, err)
+		}
+		assertColoredCleanup(t, out.String(), "> ok\n")
+	})
+}
+
 func TestStreamPrinter(t *testing.T) {
+	t.Run("colored indicator cleanup", func(t *testing.T) {
+		var out bytes.Buffer
+		sp := NewStreamPrinter(NewTestTerminal(nil, &out, 80, 24, true), "en", false)
+		sp.OnThinkingDelta("draft")
+		sp.Clear()
+		assertColoredCleanup(t, out.String(), "")
+		out.Reset()
+		sp.OnThinkingDelta("abc")
+		sp.OnThinkingDone(0, time.Second)
+		assertColoredCleanup(t, out.String(), "▸ Thought (3 chars, 1.0s)\n")
+	})
 	t.Run("thinking folded", func(t *testing.T) {
 		var out bytes.Buffer
 		term := NewTestTerminal(bytes.NewReader(nil), &out, 80, 24, false)
@@ -617,14 +825,19 @@ func TestStreamPrinter(t *testing.T) {
 		var out bytes.Buffer
 		term := NewTestTerminal(bytes.NewReader(nil), &out, 80, 24, false)
 		sp := NewStreamPrinter(term, "en", false)
-		sp.OnThinkingDelta("abc")
+		sp.OnThinkingDelta("a")
+		sp.OnThinkingDelta("b")
+		sp.OnThinkingDelta("c")
+		if strings.Count(out.String(), "\r\x1b[K") != 1 {
+			t.Fatalf("rapid deltas should draw once: %q", out.String())
+		}
 		time.Sleep(90 * time.Millisecond)
 		sp.OnThinkingDelta("defg")
 		beforeDone := out.String()
 		if strings.Contains(beforeDone, "\n") {
 			t.Fatalf("spinner updates must not emit newlines: %q", beforeDone)
 		}
-		if strings.Count(beforeDone, "\r\x1b[K") < 2 {
+		if strings.Count(beforeDone, "\r\x1b[K") != 2 || !strings.Contains(beforeDone, "(7 chars)") {
 			t.Fatalf("expected two single-line spinner updates, got: %q", beforeDone)
 		}
 		sp.OnThinkingDone(0, 0)
@@ -737,6 +950,94 @@ func TestDisplayWidthAndRuneWidth(t *testing.T) {
 	}
 	if got := RuneWidth('\u200d'); got != 0 {
 		t.Errorf("RuneWidth(ZWJ) = %d, want 0", got)
+	}
+}
+
+func TestNormalizePastedText(t *testing.T) {
+	input := "a\tb\r\nc\rd\n\x1b[31m红\x1b[0m\x00\x03\x08\x1f\x7f!"
+	if got := NormalizePastedText(input); got != "a\tb\nc\nd\n红!" {
+		t.Fatalf("normalized paste = %q", got)
+	}
+}
+
+func bracketedPaste(text string) string {
+	return "\x1b[200~" + text + "\x1b[201~"
+}
+
+func TestBracketedPaste(t *testing.T) {
+	const raw = "你好\t\r\n\x1b[31m!\x1b[0m\x03"
+	const partialEnd = "pre\x1b[20post"
+	full := strings.Repeat("x", 1<<20)
+	input := bracketedPaste(raw) + bracketedPaste(partialEnd) + bracketedPaste(full+"overflow\r\x03") + "z\x1b[201~\r"
+	term := NewTestTerminal(strings.NewReader(input), nil, 80, 24, false)
+	for i, want := range []KeyEvent{
+		{Kind: KeyPaste, Text: raw},
+		{Kind: KeyPaste, Text: partialEnd},
+		{Kind: KeyPaste, Text: full},
+		{Kind: KeyRune, Rune: 'z'},
+		{Kind: KeyUnknown},
+		{Kind: KeyEnter},
+	} {
+		got, err := term.ReadKey()
+		if err != nil || got != want {
+			t.Fatalf("event %d: kind=%v rune=%q text=%.40q (%d bytes) err=%v", i, got.Kind, got.Rune, got.Text, len(got.Text), err)
+		}
+	}
+}
+
+func TestInteractivePaste(t *testing.T) {
+	t.Run("prompt treats pasted tabs and newlines as text", func(t *testing.T) {
+		cmds := []SlashCommand{{Name: "models", TakesArg: true}}
+		for input, want := range map[string]string{
+			"/mdl" + bracketedPaste("\t") + "\r":                     "/mdl\t",
+			"/mdl" + bracketedPaste("\t中\r\nnext\rlast\x03") + "!\r": "/mdl\t中 next last!",
+			"/mdl" + bracketedPaste("\n") + "\r":                     "/mdl ",
+		} {
+			term := NewTestTerminal(strings.NewReader(input), nil, 80, 24, true)
+			line, canceled, eof, err := term.ReadPrompt("> ", cmds, nil, "en")
+			if err != nil || canceled || eof || line != want {
+				t.Errorf("got %q canceled=%v eof=%v err=%v, want %q", line, canceled, eof, err, want)
+			}
+		}
+	})
+	t.Run("line inserts at rune cursor", func(t *testing.T) {
+		input := "ab\x1b[D" + bracketedPaste("\x1b[31m你\t\nx\x1b[0m") + bracketedPaste("\x00") + "!\r"
+		term := NewTestTerminal(strings.NewReader(input), nil, 80, 24, false)
+		line, canceled, err := term.ReadLine("Value: ", "", false)
+		if err != nil || canceled || line != "a你\t x!b" {
+			t.Fatalf("ReadLine: %q %v %v", line, canceled, err)
+		}
+	})
+	t.Run("filter appends and resets selection", func(t *testing.T) {
+		var out bytes.Buffer
+		items := []SelectItem{{Label: "foo"}, {Label: "first", Value: "foo\tbar baz"}, {Label: "second", Value: "foo\tbar baz"}}
+		input := "f\x1b[B" + bracketedPaste("oo\tbar\r\nbaz") + "\x04\r"
+		term := NewTestTerminal(strings.NewReader(input), &out, 80, 24, true)
+		idx, _, canceled, err := term.SelectOne("Pick", items, true)
+		if err != nil || canceled || idx != 1 || !strings.Contains(out.String(), "Filter: foo    bar baz") {
+			t.Fatalf("SelectOne: %d %v %v output=%q", idx, canceled, err, out.String())
+		}
+	})
+}
+
+func TestBuildInputLineTabs(t *testing.T) {
+	for _, tc := range []struct {
+		cols, cursor int
+		secret       bool
+		line         string
+		col          int
+	}{
+		{20, 1, false, "> 你    abc", 4},
+		{20, 2, false, "> 你    abc", 8},
+		{20, 2, true, "> *****", 4},
+		{9, 2, false, ">     ab", 6},
+		{9, 5, false, ">   abc", 7},
+	} {
+		term := NewTestTerminal(nil, nil, tc.cols, 24, false)
+		line, col := term.buildInputLine("> ", []rune("你\tabc"), tc.cursor, tc.secret)
+		if line != tc.line || col != tc.col {
+			t.Errorf("%+v: got %q column %d", tc, line, col)
+		}
 	}
 }
 
@@ -897,4 +1198,73 @@ func TestFDKeyDecoderAndUTF8Recovery(t *testing.T) {
 	if err != nil || keA.Kind != KeyRune || keA.Rune != 'a' {
 		t.Fatalf("recovered rune = %+v err %v", keA, err)
 	}
+}
+
+func TestContextCancelWidgets(t *testing.T) {
+	t.Run("SelectApprovalContext cancels cleanly without losing next byte", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		defer pw.Close()
+
+		var out bytes.Buffer
+		term := NewTestTerminal(pr, &out, 80, 24, true)
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(25*time.Millisecond, cancel)
+
+		choice, err := term.SelectApprovalContext(ctx, "shell", permissions.CapShell, "ls", "en")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if choice != 2 {
+			t.Fatalf("choice = %d, want 2", choice)
+		}
+		if strings.Contains(out.String(), "deny: shell") {
+			t.Fatalf("canceled approval should not print local deny summary: %q", out.String())
+		}
+		assertNoForbiddenSeqs(t, out.String())
+
+		go func() {
+			_, _ = pw.Write([]byte("x"))
+		}()
+		ke, err := term.ReadKey()
+		if err != nil || ke.Kind != KeyRune || ke.Rune != 'x' {
+			t.Fatalf("following ReadKey = (%+v, %v), want 'x'", ke, err)
+		}
+	})
+
+	t.Run("ReadPromptDraft preserves draft on FD cancel", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		var out bytes.Buffer
+		term := NewTestTerminal(pr, &out, 80, 24, false)
+		term.inFD = pr.Fd()
+		term.dec = newFDKeyDecoder(pr, pr.Fd())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			_, _ = pw.Write([]byte("hel"))
+			time.Sleep(25 * time.Millisecond)
+			cancel()
+		}()
+		draft, canceled, eof, rerr := term.ReadPromptDraft(ctx, "lyonex> ", "", nil, nil, "en")
+		if !errors.Is(rerr, context.Canceled) || !canceled || eof {
+			t.Fatalf("got (%q, canceled=%v, eof=%v, err=%v)", draft, canceled, eof, rerr)
+		}
+		if draft != "hel" {
+			t.Fatalf("draft = %q, want %q", draft, "hel")
+		}
+
+		go func() {
+			_, _ = pw.Write([]byte("lo\r"))
+		}()
+		finalLine, c2, e2, rerr2 := term.ReadPromptDraft(context.Background(), "lyonex> ", draft, nil, nil, "en")
+		if rerr2 != nil || c2 || e2 || finalLine != "hello" {
+			t.Fatalf("resumed prompt = (%q, %v, %v, %v), want %q", finalLine, c2, e2, rerr2, "hello")
+		}
+	})
 }

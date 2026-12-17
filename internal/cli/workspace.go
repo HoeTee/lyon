@@ -99,8 +99,16 @@ func (a *app) cmdFork(title string) error {
 	if err := a.store.ReplaceMessages(meta.ID, persistableMessages(a.engine.Messages)); err != nil {
 		return err
 	}
+	a.leaveSessionSharing()
 	a.engine.SessionID = meta.ID
+	if a.perms != nil {
+		a.perms.SetSessionID(meta.ID)
+	}
+	if a.tasks != nil {
+		a.tasks.SetSession(meta.ID)
+	}
 	fmt.Fprintf(a.stdout, "Forked session: %s\n", meta.ID)
+	a.joinSessionSharing()
 	return nil
 }
 
@@ -179,8 +187,12 @@ func (a *app) cmdExport(target string) error {
 		if m.Name != "" {
 			fmt.Fprintf(&b, " (%s)", m.Name)
 		}
-		if strings.TrimSpace(m.ReasoningContent) != "" {
-			fmt.Fprintf(&b, "\n### Reasoning\n\n%s\n", m.ReasoningContent)
+		thinking := m.LyonThinking
+		if strings.TrimSpace(thinking) == "" {
+			thinking = m.ReasoningContent
+		}
+		if strings.TrimSpace(thinking) != "" {
+			fmt.Fprintf(&b, "\n### Reasoning\n\n%s\n", thinking)
 		}
 		fmt.Fprintf(&b, "\n\n%s\n", m.Content)
 		for _, part := range m.ContentParts {

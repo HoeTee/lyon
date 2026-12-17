@@ -39,6 +39,7 @@ type SkillLoadFunc func(name string) (string, error)
 
 type Env struct {
 	Workspace   string
+	SessionID   string
 	Sandbox     sandbox.Mode
 	Tasks       *TaskManager
 	Todos       *TodoStore

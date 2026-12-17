@@ -192,6 +192,99 @@ func TestLoadMCPConfigs(t *testing.T) {
 	})
 }
 
+func TestLastSelectionAfterRestart(t *testing.T) {
+	isolateConfigEnv(t)
+	t.Setenv("LYONEX_BASE_URL", "https://env.invalid")
+	t.Setenv("LYONEX_MODEL", "env-model")
+	pf := &ProfilesFile{
+		Active:      "first",
+		LastProfile: "work",
+		LastModel:   "selected",
+		Profiles: []Profile{
+			{Name: "first", Model: "first-model"},
+			{Name: "work", BaseURL: "https://work.invalid", Model: "default", API: "chat"},
+		},
+	}
+	if err := SaveProfiles(pf); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.LastProfile != "work" || loaded.LastModel != "selected" {
+		t.Fatalf("restored selection: %+v", loaded)
+	}
+	p, _, ok := ResolveActiveConnection("", "", "")
+	if !ok || p.Name != "work" || p.BaseURL != "https://work.invalid" || p.Model != "selected" {
+		t.Fatalf("resolved selection: %+v (configured=%v)", p, ok)
+	}
+	p, _, ok = ResolveActiveConnection("https://cli.invalid", "cli-model", "responses")
+	if !ok || p.Name != "work" || p.BaseURL != "https://cli.invalid" || p.Model != "cli-model" || p.API != "responses" {
+		t.Fatalf("CLI overrides: %+v (configured=%v)", p, ok)
+	}
+
+	// Recording a new selection and saving persists across a fresh load/resolve.
+	loaded.RecordLastSelection("first", "first-v2")
+	if err := SaveProfiles(loaded); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.LastProfile != "first" || reloaded.LastModel != "first-v2" || reloaded.Active != "first" {
+		t.Fatalf("reloaded after RecordLastSelection: %+v", reloaded)
+	}
+	p, _, ok = ResolveActiveConnection("", "", "")
+	if !ok || p.Name != "first" || p.Model != "first-v2" {
+		t.Fatalf("resolved after RecordLastSelection restart: %+v (configured=%v)", p, ok)
+	}
+}
+
+func TestRecordLastSelection(t *testing.T) {
+	isolateConfigEnv(t)
+	var pf ProfilesFile
+	pf.UpsertProfile(Profile{Name: "first", Model: "one"})
+	pf.UpsertProfile(Profile{Name: "second", Model: "two"})
+	if pf.LastProfile != "second" || pf.LastModel != "two" {
+		t.Fatalf("upsert selection: %+v", pf)
+	}
+	pf.RecordLastSelection("first", "   ")
+	if pf.Active != "first" || pf.LastModel != "" || pf.Profiles[0].Model != "one" {
+		t.Fatalf("blank model: %+v", pf)
+	}
+	pf.RecordLastSelection(" second ", " new ")
+	if pf.Active != "second" || pf.LastProfile != "second" || pf.LastModel != "new" || pf.Profiles[1].Model != "new" {
+		t.Fatalf("matching selection: %+v", pf)
+	}
+	pf.RecordLastSelection("missing", "other")
+	if pf.LastProfile != "missing" || pf.LastModel != "other" || pf.Active != "second" {
+		t.Fatalf("missing selection: %+v", pf)
+	}
+	if p, ok := pf.ActiveProfile(); !ok || p.Name != "second" || p.Model != "new" {
+		t.Fatalf("active fallback: %+v", p)
+	}
+	pf.Active = "removed"
+	if p, ok := pf.ActiveProfile(); !ok || p.Name != "first" || p.Model != "one" {
+		t.Fatalf("first fallback: %+v", p)
+	}
+}
+
+func TestActiveProfileReturnsCopy(t *testing.T) {
+	isolateConfigEnv(t)
+	original := Profile{Name: "work", Model: "default"}
+	pf := ProfilesFile{Profiles: []Profile{original}, LastModel: " selected "}
+	p, ok := pf.ActiveProfile()
+	if !ok || p.Model != "selected" {
+		t.Fatalf("model-only selection: %+v", p)
+	}
+	p.Name = "changed"
+	if pf.Profiles[0] != original {
+		t.Fatalf("stored profile changed: %+v", pf.Profiles[0])
+	}
+}
+
 func TestResolveActiveConnection(t *testing.T) {
 	t.Run("UnconfiguredWhenNoProfileEnvOrOverrides", func(t *testing.T) {
 		isolateConfigEnv(t)

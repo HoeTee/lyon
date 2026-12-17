@@ -1,16 +1,20 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/king-ly01/lyonex/internal/config"
 	"github.com/king-ly01/lyonex/internal/model"
 )
 
@@ -163,6 +167,40 @@ func TestSessionPersistence(t *testing.T) {
 	}
 }
 
+func TestListOrdersByUpdatedAtRegardlessOfPins(t *testing.T) {
+	st := newTestStore(t)
+	pinned := SessionMeta{ID: newTestSession(t, st), UpdatedAt: time.Unix(1, 0)}
+	middle := SessionMeta{ID: newTestSession(t, st), UpdatedAt: time.Unix(2, 0)}
+	newest := SessionMeta{ID: newTestSession(t, st), UpdatedAt: time.Unix(3, 0)}
+	if err := config.SavePinned([]string{pinned.ID}); err != nil {
+		t.Fatalf("SavePinned: %v", err)
+	}
+
+	// Write directly because saveIndexLocked sorts before writing.
+	data, err := json.Marshal([]SessionMeta{pinned, newest, middle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.indexPath(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkOrder := func(first, second string) {
+		t.Helper()
+		got, err := st.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(got) != 3 || got[0].ID != first || got[1].ID != second || got[2].ID != pinned.ID {
+			t.Fatalf("List = %+v, want IDs [%s %s %s]", got, first, second, pinned.ID)
+		}
+	}
+	checkOrder(newest.ID, middle.ID)
+	if err := st.UpdateModel(middle.ID, "new-model"); err != nil {
+		t.Fatalf("UpdateModel: %v", err)
+	}
+	checkOrder(middle.ID, newest.ID)
+}
+
 func TestUpdateModel(t *testing.T) {
 	st := newTestStore(t)
 	first, err := st.Create("/tmp/ws", "old-model", "switch me")
@@ -248,9 +286,10 @@ func TestUpdateModel(t *testing.T) {
 	if list, err := st.List(); err != nil || len(list) != 2 || list[0].Model != "new-model" || list[1].Model != "other-model" {
 		t.Errorf("rejected updates changed the index: %+v, %v", list, err)
 	}
-	if ents, err := os.ReadDir(st.dir); err != nil || len(ents) != 3 {
-		t.Errorf("store directory has %d entries, want 3 (index + 2 transcripts): %v", len(ents), err)
+	if ents, err := os.ReadDir(st.dir); err != nil || len(ents) != 4 {
+		t.Errorf("store directory has %d entries, want 4 (index + 2 transcripts + lock file): %v", len(ents), err)
 	}
+	assertFileMode(t, filepath.Join(st.dir, ".lock"), 0o600)
 
 	// A broken index surfaces the read error and writes nothing.
 	indexData := data
@@ -457,11 +496,12 @@ func TestWALValidation(t *testing.T) {
 
 	id := newTestSession(t, st)
 	for name, entry := range map[string]WALEntry{
-		"no id":      {ToolName: "t", Status: WALStatusOK},
-		"blank id":   {ToolCallID: "  ", ToolName: "t", Status: WALStatusOK},
-		"no status":  {ToolCallID: "c", ToolName: "t"},
-		"bad status": {ToolCallID: "c", ToolName: "t", Status: "pending"},
-		"no name":    {ToolCallID: "c", Status: WALStatusOK},
+		"no id":              {ToolName: "t", Status: WALStatusOK},
+		"blank id":           {ToolCallID: "  ", ToolName: "t", Status: WALStatusOK},
+		"no status":          {ToolCallID: "c", ToolName: "t"},
+		"bad status":         {ToolCallID: "c", ToolName: "t", Status: "pending"},
+		"interrupted status": {ToolCallID: "c", ToolName: "t", Status: WALStatusInterrupted},
+		"no name":            {ToolCallID: "c", Status: WALStatusOK},
 	} {
 		if err := st.RecordWAL(id, entry); err == nil {
 			t.Errorf("%s: accepted %+v", name, entry)
@@ -558,6 +598,147 @@ func TestRecordWALConcurrent(t *testing.T) {
 	assertNoTempFiles(t, st)
 }
 
+func TestStoreCrossProcessLock(t *testing.T) {
+	const (
+		workers = 6
+		lines   = 5
+	)
+	if os.Getenv("LYONEX_TEST_FLOCK_WORKER") != "" {
+		lockWorker(t, lines)
+		return
+	}
+
+	st := newTestStore(t)
+	shared := []string{newTestSession(t, st), newTestSession(t, st)}
+	type child struct {
+		cmd *exec.Cmd
+		out *bytes.Buffer
+	}
+	children := make([]child, 0, workers)
+	for w := 0; w < workers; w++ {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestStoreCrossProcessLock$")
+		cmd.Env = append(os.Environ(),
+			fmt.Sprintf("LYONEX_TEST_FLOCK_WORKER=%d", w),
+			"LYONEX_TEST_FLOCK_DIR="+st.dir,
+			"LYONEX_TEST_FLOCK_SHARED="+strings.Join(shared, " "),
+		)
+		c := child{cmd: cmd, out: &bytes.Buffer{}}
+		cmd.Stdout, cmd.Stderr = c.out, c.out
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start worker %d: %v", w, err)
+		}
+		children = append(children, c)
+	}
+	for i, c := range children {
+		if err := c.cmd.Wait(); err != nil {
+			t.Errorf("worker %d: %v\n%s", i, err, c.out.String())
+		}
+	}
+
+	list, err := st.List()
+	if err != nil || len(list) != workers+len(shared) {
+		t.Fatalf("List: %d sessions, want %d: %v %+v", len(list), workers+len(shared), err, list)
+	}
+	titles := make(map[string]bool, len(list))
+	for _, m := range list {
+		titles[m.Title] = true
+	}
+	for w := 0; w < workers; w++ {
+		if title := fmt.Sprintf("worker %d", w); !titles[title] {
+			t.Errorf("index lacks session %q: %+v", title, list)
+		}
+	}
+
+	data, err := os.ReadFile(st.indexPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed []SessionMeta
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("parse index: %v", err)
+	}
+	if len(parsed) != len(list) {
+		t.Errorf("index.json holds %d entries, want %d", len(parsed), len(list))
+	}
+	for _, m := range list {
+		want := lines
+		for _, id := range shared {
+			if m.ID == id {
+				want = lines * workers
+			}
+		}
+		if m.MessageCount != want {
+			t.Errorf("%s: MessageCount = %d, want %d", m.Title, m.MessageCount, want)
+		}
+		if n := countTranscriptLines(t, filepath.Join(st.dir, m.ID+".jsonl")); n != want {
+			t.Errorf("%s: transcript has %d lines, want %d", m.Title, n, want)
+		}
+	}
+
+	// Every worker appended each of its lines exactly once to every shared session.
+	for _, id := range shared {
+		msgs, err := st.LoadMessages(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := make(map[string]bool, len(msgs))
+		for _, m := range msgs {
+			seen[m.Content] = true
+		}
+		for w := 0; w < workers; w++ {
+			for i := 0; i < lines; i++ {
+				if line := fmt.Sprintf("worker %d line %d", w, i); !seen[line] {
+					t.Errorf("session %s lost %q", id, line)
+				}
+			}
+		}
+	}
+	assertNoTempFiles(t, st)
+}
+
+// lockWorker is the child half of TestStoreCrossProcessLock: it creates its
+// own session and appends lines user messages to it and to every shared session.
+func lockWorker(t *testing.T, lines int) {
+	t.Helper()
+	w, err := strconv.Atoi(os.Getenv("LYONEX_TEST_FLOCK_WORKER"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := os.Getenv("LYONEX_TEST_FLOCK_DIR")
+	st, err := OpenDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := st.Create(dir, "test", fmt.Sprintf("worker %d", w))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := append(strings.Fields(os.Getenv("LYONEX_TEST_FLOCK_SHARED")), meta.ID)
+	for i := 0; i < lines; i++ {
+		for _, id := range ids {
+			if err := st.AppendMessage(id, model.Message{Role: "user", Content: fmt.Sprintf("worker %d line %d", w, i)}); err != nil {
+				t.Fatalf("append to %s: %v", id, err)
+			}
+		}
+	}
+}
+
+// countTranscriptLines counts the non-blank lines of a session JSONL file.
+func countTranscriptLines(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	return n
+}
+
 func TestClearWAL(t *testing.T) {
 	st := newTestStore(t)
 	id := newTestSession(t, st)
@@ -602,25 +783,108 @@ func TestWALUnreadable(t *testing.T) {
 }
 
 func TestRecoverWALWithoutWAL(t *testing.T) {
-	st := newTestStore(t)
-	id := newTestSession(t, st)
-	mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
-	mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("a", "shell", `{}`)}})
+	// dangling leaves an assistant reply whose two calls never got a result and no WAL.
+	dangling := func(t *testing.T, st *Store) string {
+		t.Helper()
+		id := newTestSession(t, st)
+		mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
+		mustAppend(t, st, id, model.Message{Role: "assistant", ToolCalls: []model.ToolCall{toolCall("a", "shell", `{}`), toolCall("b", "read_file", `{"path":"notes.txt"}`)}})
+		return id
+	}
+	wantTail := []model.Message{
+		{Role: "tool", ToolCallID: "a", Name: "shell", Content: "Recovered from interrupted session: tool shell did not complete before session ended."},
+		{Role: "tool", ToolCallID: "b", Name: "read_file", Content: "Recovered from interrupted session: tool read_file did not complete before session ended."},
+		{Role: "system", Content: "Recovered from an interrupted session. 2 unpaired tool call(s) were awaiting approval or interrupted before execution:\n- shell (a) interrupted\n- read_file (b) interrupted"},
+	}
 
-	want, err := st.LoadMessages(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	msgs, entries, err := st.RecoverWAL(id)
-	if err != nil || entries != nil || !sameMessages(msgs, want) {
-		t.Fatalf("RecoverWAL without WAL: %+v, %+v, %v", msgs, entries, err)
-	}
-	if msgs, _ := st.LoadMessages(id); len(msgs) != 2 {
-		t.Fatalf("unanswered call repaired without a WAL: %+v", msgs)
-	}
-	if _, _, err := st.RecoverWAL("no-such-session"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing WAL and session: %v", err)
-	}
+	t.Run("dangling calls are repaired without a WAL", func(t *testing.T) {
+		st := newTestStore(t)
+		id := dangling(t, st)
+		before, err := st.LoadMessages(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msgs, entries, err := st.RecoverWAL(id)
+		if err != nil || len(entries) != 2 || len(msgs) != 5 {
+			t.Fatalf("RecoverWAL: %d entries, %d messages, %v", len(entries), len(msgs), err)
+		}
+		for i, want := range []WALEntry{{ToolCallID: "a", ToolName: "shell", Status: WALStatusInterrupted}, {ToolCallID: "b", ToolName: "read_file", Status: WALStatusInterrupted}} {
+			if got := entries[i]; got.ToolCallID != want.ToolCallID || got.ToolName != want.ToolName || got.Status != want.Status || got.Args != "" || got.Output != "" || got.Error != "" {
+				t.Errorf("entry %d = %+v, want %+v", i, got, want)
+			}
+		}
+		if !sameMessages(msgs[:2], before) || !sameMessages(msgs[2:], wantTail) {
+			t.Fatalf("repaired transcript:\n got %+v\nwant tail %+v", msgs, wantTail)
+		}
+		if persisted, err := st.LoadMessages(id); err != nil || !sameMessages(persisted, msgs) {
+			t.Fatalf("repaired transcript not persisted: %+v, %v", persisted, err)
+		}
+		if meta, err := st.Get(id); err != nil || meta.MessageCount != 5 || meta.Title != "wal test" {
+			t.Fatalf("index not updated: %+v, %v", meta, err)
+		}
+		if _, err := os.Stat(walFile(st, id)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("recovery without a WAL created one: %v", err)
+		}
+		assertNoTempFiles(t, st)
+	})
+
+	t.Run("a clean session is left alone", func(t *testing.T) {
+		st := newTestStore(t)
+		id := newTestSession(t, st)
+		mustAppend(t, st, id, model.Message{Role: "user", Content: "hi"})
+		mustAppend(t, st, id, model.Message{Role: "assistant", Content: "hello"})
+		before, err := os.ReadFile(filepath.Join(st.dir, id+".jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msgs, entries, err := st.RecoverWAL(id)
+		if err != nil || entries != nil || len(msgs) != 2 || msgs[1].Content != "hello" {
+			t.Fatalf("RecoverWAL on a clean session: %+v, %+v, %v", msgs, entries, err)
+		}
+		if after, err := os.ReadFile(filepath.Join(st.dir, id+".jsonl")); err != nil || string(after) != string(before) {
+			t.Errorf("clean transcript rewritten: %q (err=%v)", after, err)
+		}
+	})
+
+	t.Run("an empty or corrupt WAL does not hide dangling calls", func(t *testing.T) {
+		for _, content := range []string{"", "{corrupt}\n"} {
+			st := newTestStore(t)
+			id := dangling(t, st)
+			writeRawWAL(t, st, id, content)
+
+			msgs, entries, err := st.RecoverWAL(id)
+			if err != nil || len(entries) != 2 || len(msgs) != 5 || !sameMessages(msgs[2:], wantTail) {
+				t.Fatalf("RecoverWAL with WAL %q: %+v, %+v, %v", content, msgs, entries, err)
+			}
+			assertWALRemoved(t, st, id)
+		}
+	})
+
+	t.Run("recovery is idempotent", func(t *testing.T) {
+		st := newTestStore(t)
+		id := dangling(t, st)
+		first, entries, err := st.RecoverWAL(id)
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("first recovery: %+v, %+v, %v", first, entries, err)
+		}
+		again, entries, err := st.RecoverWAL(id)
+		if err != nil || entries != nil || !sameMessages(again, first) {
+			t.Fatalf("second recovery changed the session: %+v, %+v, %v", again, entries, err)
+		}
+		if persisted, err := st.LoadMessages(id); err != nil || !sameMessages(persisted, first) {
+			t.Fatalf("persisted transcript diverged: %+v, %v", persisted, err)
+		}
+	})
+
+	t.Run("a missing session is still missing", func(t *testing.T) {
+		st := newTestStore(t)
+		msgs, entries, err := st.RecoverWAL("no-such-session")
+		if !errors.Is(err, os.ErrNotExist) || msgs != nil || entries != nil {
+			t.Fatalf("RecoverWAL without WAL or session: %+v, %+v, %v", msgs, entries, err)
+		}
+	})
 }
 
 func TestRecoverWALEmptyWAL(t *testing.T) {

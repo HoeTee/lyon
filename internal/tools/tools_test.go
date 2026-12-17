@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,9 @@ import (
 
 func newTestEnv(t *testing.T) (*Env, string) {
 	t.Helper()
+	// Isolate every directory read_file and load_skill may reach outside the workspace.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	ws := t.TempDir()
 	realWS, err := filepath.EvalSymlinks(ws)
 	if err != nil {
@@ -671,6 +675,220 @@ func TestApplyPatchTool(t *testing.T) {
 	})
 }
 
+// skillFixture writes <dir>/<name>/SKILL.md and returns its path.
+func skillFixture(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, name, "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	content := fmt.Sprintf("---\nname: %s\ndescription: %s description\n---\n%s\n", name, name, body)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+// read_file may reach the global skill directories read-only, through symlinked
+// HOME/XDG_CONFIG_HOME too, and nothing else outside the workspace. The write
+// tools stay confined to the workspace.
+func TestReadFileGlobalSkillAllowlist(t *testing.T) {
+	ctx := context.Background()
+	readTool := &ReadFileTool{}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	xdg := filepath.Join(root, "xdg")
+	ws := filepath.Join(root, "workspace")
+	for _, d := range []string{ws, home, xdg, filepath.Join(home, ".ssh")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	// HOME and XDG_CONFIG_HOME are symlinks, as on many real machines.
+	homeLink, xdgLink := filepath.Join(root, "home-link"), filepath.Join(root, "xdg-link")
+	for link, target := range map[string]string{homeLink: home, xdgLink: xdg} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink %s: %v", link, err)
+		}
+	}
+	t.Setenv("HOME", homeLink)
+	t.Setenv("XDG_CONFIG_HOME", xdgLink)
+	env := &Env{Workspace: ws}
+
+	type fixture struct {
+		path string
+		want string
+	}
+	var allowed []fixture
+	linkForm := func(path string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(path, home, homeLink), xdg, xdgLink)
+	}
+	for i, dir := range []string{
+		filepath.Join(xdg, "lyonex", "skills"),
+		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".codex", "skills"),
+		filepath.Join(home, ".claude", "skills"),
+	} {
+		name := fmt.Sprintf("skill-%d", i)
+		path := skillFixture(t, dir, name, "body")
+		want := fmt.Sprintf("1: ---\n2: name: %s\n3: description: %s description\n4: ---\n5: body\n", name, name)
+		allowed = append(allowed, fixture{path, want}, fixture{linkForm(path), want})
+	}
+	for _, tc := range allowed {
+		out, err := readTool.Execute(ctx, mustJSON(t, map[string]any{"path": tc.path}), env)
+		if err != nil || out != tc.want {
+			t.Errorf("read_file %s = (%q, %v), want (%q, nil)", tc.path, out, err, tc.want)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(home, ".ssh", "id_rsa"), []byte("PRIVATE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "skills", ".DS_Store"), []byte("binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		filepath.Join(home, ".claude", "skills", "leak.md"):      filepath.Join(home, ".ssh", "id_rsa"),
+		filepath.Join(home, ".claude", "skills", "evil"):         home,
+		filepath.Join(home, ".codex", "skills", "loop", "inner"): filepath.Join(home, ".codex", "skills", "skill-2"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink %s: %v", link, err)
+		}
+	}
+	var rejected []string
+	for _, path := range []string{
+		filepath.Join(home, ".ssh", "id_rsa"),
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".codex", "config.toml"),
+		filepath.Join(home, ".codex", "skills"),
+		filepath.Join(home, ".codex", "skillsX", "skill-2", "SKILL.md"),
+		filepath.Join(home, ".claude", "skills", ".DS_Store"),
+		skillFixture(t, filepath.Join(home, ".codex", "skills", ".system"), "launcher", "hidden"),
+		skillFixture(t, filepath.Join(home, ".agents", "skills", ".git"), "hooks", "hidden"),
+		filepath.Join(home, ".claude", "skills", "leak.md"),
+		filepath.Join(home, ".claude", "skills", "evil", ".ssh", "id_rsa"),
+		filepath.Join(home, ".codex", "skills", "loop", "inner", "SKILL.md"),
+	} {
+		rejected = append(rejected, path, linkForm(path))
+	}
+	for _, path := range rejected {
+		if out, err := readTool.Execute(ctx, mustJSON(t, map[string]any{"path": path}), env); err == nil {
+			t.Errorf("read_file %s succeeded with %q, want an error", path, out)
+		}
+	}
+
+	// A "~/" target is never workspace-relative, and without a workspace a relative
+	// path never resolves against the process directory either.
+	noWS := &Env{}
+	t.Chdir(filepath.Join(home, ".claude", "skills"))
+	cases := map[string]string{
+		"~/.claude/skills/skill-3/SKILL.md":         allowed[len(allowed)-1].want,
+		"~/.codex/skills/.system/launcher/SKILL.md": "",
+		"~/.ssh/id_rsa":        "",
+		"~/.codex/config.toml": "",
+		"skill-3/SKILL.md":     "",
+		"../.ssh/id_rsa":       "",
+	}
+	for _, e := range []*Env{env, noWS} {
+		for path, want := range cases {
+			out, err := readTool.Execute(ctx, mustJSON(t, map[string]any{"path": path}), e)
+			if want == "" {
+				if err == nil {
+					t.Errorf("read_file %q with workspace %q succeeded with %q, want an error", path, e.Workspace, out)
+				}
+				continue
+			}
+			if err != nil || out != want {
+				t.Errorf("read_file %q with workspace %q = (%q, %v), want (%q, nil)", path, e.Workspace, out, err, want)
+			}
+		}
+	}
+
+	// Write tools and the other read tools stay confined to the workspace.
+	target := allowed[4].path // ~/.codex/skills/skill-2/SKILL.md
+	original, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"path": target}
+	if _, err := (&WriteFileTool{}).Execute(ctx, mustJSON(t, map[string]any{"path": target, "content": "hacked"}), env); err == nil {
+		t.Errorf("write_file wrote %s outside the workspace", target)
+	}
+	if _, err := (&EditFileTool{}).Execute(ctx, mustJSON(t, map[string]any{"path": target, "target": "body", "replacement": "hacked"}), env); err == nil {
+		t.Errorf("edit_file edited %s outside the workspace", target)
+	}
+	patch := "*** Begin Patch\n*** Update File: " + target + "\n@@\n-body\n+hacked\n*** End Patch"
+	if _, err := (&ApplyPatchTool{}).Execute(ctx, mustJSON(t, map[string]any{"patch": patch}), env); err == nil {
+		t.Errorf("apply_patch patched %s outside the workspace", target)
+	}
+	if _, err := (&ListDirTool{}).Execute(ctx, mustJSON(t, args), env); err == nil {
+		t.Errorf("list_dir listed %s outside the workspace", target)
+	}
+	if after, err := os.ReadFile(target); err != nil || string(after) != string(original) {
+		t.Errorf("global skill changed through a write tool: %q (err %v)", after, err)
+	}
+}
+
+// Without an engine loader, load_skill resolves skills from every directory
+// Discover scans, matching names case-insensitively, with project skills
+// winning over global ones.
+func TestLoadSkillToolCompatGlobalSkills(t *testing.T) {
+	ctx := context.Background()
+	tool := &LoadSkillTool{}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	xdg := filepath.Join(root, "xdg")
+	ws := filepath.Join(root, "workspace")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	global := map[string]string{
+		"config-skill": skillFixture(t, filepath.Join(xdg, "lyonex", "skills"), "config-skill", "body"),
+		"agents-skill": skillFixture(t, filepath.Join(home, ".agents", "skills"), "agents-skill", "body"),
+		"codex-skill":  skillFixture(t, filepath.Join(home, ".codex", "skills"), "codex-skill", "body"),
+		"claude-skill": skillFixture(t, filepath.Join(home, ".claude", "skills"), "claude-skill", "body"),
+	}
+
+	// No workspace: every compat directory still resolves.
+	env := &Env{}
+	for name, path := range global {
+		want := fmt.Sprintf("Skill: %s (global)\nPath: %s\nDescription: %s description\n\nbody", name, path, name)
+		out, err := tool.Execute(ctx, mustJSON(t, map[string]any{"name": strings.ToUpper(name)}), env)
+		if err != nil || out != want {
+			t.Errorf("load_skill %s = (%q, %v), want (%q, nil)", name, out, err, want)
+		}
+	}
+	_, err := tool.Execute(ctx, mustJSON(t, map[string]any{"name": "nope"}), env)
+	wantErr := `skill "nope" not found (available: agents-skill, claude-skill, codex-skill, config-skill)`
+	if err == nil || err.Error() != wantErr {
+		t.Errorf("missing skill error = %v, want %q", err, wantErr)
+	}
+
+	// Same names in the workspace win over the global copies, project scope first.
+	env.Workspace = ws
+	project := map[string]string{
+		"codex-skill":  skillFixture(t, filepath.Join(ws, ".lyonex", "skills"), "codex-skill", "project body"),
+		"claude-skill": skillFixture(t, filepath.Join(ws, ".agents", "skills"), "claude-skill", "project body"),
+	}
+	for name, path := range project {
+		want := fmt.Sprintf("Skill: %s (project)\nPath: %s\nDescription: %s description\n\nproject body", name, path, name)
+		out, err := tool.Execute(ctx, mustJSON(t, map[string]any{"name": name}), env)
+		if err != nil || out != want {
+			t.Errorf("load_skill %s with a workspace = (%q, %v), want (%q, nil)", name, out, err, want)
+		}
+	}
+	if out, err := tool.Execute(ctx, mustJSON(t, map[string]any{"name": "agents-skill"}), env); err != nil || !strings.Contains(out, "Path: "+global["agents-skill"]+"\n") {
+		t.Errorf("load_skill agents-skill = (%q, %v), want the global copy", out, err)
+	}
+}
+
 func TestShellTool(t *testing.T) {
 	ctx := context.Background()
 	shell := &ShellTool{}
@@ -804,6 +1022,71 @@ func TestBoundedBuffer(t *testing.T) {
 	}
 }
 
+func TestBoundedBufferOutput(t *testing.T) {
+	b := newBoundedBuffer(10)
+	if _, err := b.Write([]byte("abc")); err != nil {
+		t.Fatalf("Write abc: %v", err)
+	}
+	if got := b.Output(); got != "abc" {
+		t.Errorf("Output() before overflow = %q, want the plain buffer", got)
+	}
+
+	// 3 kept + 12 new = 15 total; the first 5 bytes are dropped.
+	n, err := b.Write([]byte("defghijklmno"))
+	if n != 12 || err != nil {
+		t.Fatalf("Write = (%d, %v), want (12, nil) so the writer never sees a short write", n, err)
+	}
+	want := "[output truncated: omitted 5 bytes, showing last 10 of 15 bytes]\nfghijklmno"
+	if got := b.Output(); got != want {
+		t.Errorf("Output() = %q, want %q", got, want)
+	}
+	if got := b.String(); got != "fghijklmno" {
+		t.Errorf("String() = %q, want the raw tail", got)
+	}
+
+	// A write at least as large as max keeps only its own tail.
+	if _, err := b.Write([]byte("PQRSTUVWXYZ123")); err != nil {
+		t.Fatalf("Write big: %v", err)
+	}
+	want = "[output truncated: omitted 19 bytes, showing last 10 of 29 bytes]\nTUVWXYZ123"
+	if got := b.Output(); got != want {
+		t.Errorf("Output() after big write = %q, want %q", got, want)
+	}
+	if n, err := b.Write(nil); n != 0 || err != nil {
+		t.Errorf("empty Write = (%d, %v), want (0, nil)", n, err)
+	}
+	if got := b.Output(); got != want {
+		t.Errorf("Output() after empty Write = %q, want %q", got, want)
+	}
+}
+
+// A command producing more than the 64KB cap must run to EOF with exit 0 (the
+// pipe is never closed early, so no SIGPIPE) and report exactly what was dropped.
+func TestShellToolDrainsLargeOutput(t *testing.T) {
+	ctx := context.Background()
+	env, _ := newTestEnv(t)
+	shell := &ShellTool{}
+
+	const lines = 6000 // 6000 * 11 bytes + "TAIL_MARKER\n" = 66011 bytes
+	out, err := shell.Execute(ctx, mustJSON(t, map[string]any{
+		"command": fmt.Sprintf(`awk 'BEGIN { for (i = 0; i < %d; i++) printf "0123456789\n"; printf "TAIL_MARKER\n" }'`, lines),
+	}), env)
+	if err != nil {
+		t.Fatalf("ShellTool large output: %v", err)
+	}
+	const total = lines*11 + len("TAIL_MARKER\n")
+	notice := fmt.Sprintf("[output truncated: omitted %d bytes, showing last %d of %d bytes]\n", total-maxShellOutputBytes, maxShellOutputBytes, total)
+	if !strings.HasPrefix(out, notice) {
+		t.Errorf("output does not start with the truncation notice %q:\n%.120s", notice, out)
+	}
+	if !strings.HasSuffix(out, "\nTAIL_MARKER") || strings.Contains(out, "exit code") {
+		t.Errorf("output was not drained to EOF with exit 0: suffix=%q", out[max(0, len(out)-40):])
+	}
+	if len(out) != len(notice)+maxShellOutputBytes-1 { // TrimSpace dropped the final newline
+		t.Errorf("len(output) = %d, want %d (notice plus exactly the %d byte tail)", len(out), len(notice)+maxShellOutputBytes-1, maxShellOutputBytes)
+	}
+}
+
 func TestBackgroundRunAndManageTaskTools(t *testing.T) {
 	ctx := context.Background()
 	bgTool := &BackgroundRunTool{}
@@ -872,8 +1155,15 @@ func TestBackgroundRunAndManageTaskTools(t *testing.T) {
 		if strings.Contains(snap.Output, "HEAD_MARKER") {
 			t.Errorf("expected HEAD_MARKER to be evicted when output > 64KB")
 		}
-		if len(snap.Output) > maxShellOutputBytes {
-			t.Errorf("output exceeded 64KB cap: len=%d", len(snap.Output))
+		// The retained tail is capped at 64KB and preceded by one truncation notice line
+		// whose byte counts add up.
+		notice, tail, _ := strings.Cut(snap.Output, "\n")
+		var omitted, kept, total int
+		if _, err := fmt.Sscanf(notice, "[output truncated: omitted %d bytes, showing last %d of %d bytes]", &omitted, &kept, &total); err != nil {
+			t.Fatalf("truncation notice = %q, want the [output truncated: ...] format", notice)
+		}
+		if omitted <= 0 || kept != maxShellOutputBytes || len(tail) != kept || omitted+kept != total {
+			t.Errorf("truncation notice %q with tail len %d, want omitted > 0, kept = tail len = %d and omitted+kept = total", notice, len(tail), maxShellOutputBytes)
 		}
 		// Verify lines in the retained tail are well-formed.
 		if !strings.HasSuffix(strings.TrimSpace(snap.Output), "TAIL_MARKER") {
@@ -1125,6 +1415,160 @@ func TestTaskManagerMaxBackgroundTasksLimit(t *testing.T) {
 		t.Fatalf("17th after KillAll error = %v, want the limit error", err)
 	}
 	assertSlots(t, tm, MaxBackgroundTasks)
+}
+
+// TestTaskManagerSessionAndCompletedHistoryCap covers session attribution and the
+// finished-task history cap: beyond MaxCompletedBackgroundTasks the oldest
+// finished tasks are pruned while running tasks, however old, are never dropped.
+func TestTaskManagerSessionAndCompletedHistoryCap(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	tm := NewTaskManager()
+	defer tm.KillAll()
+
+	var finished []string // tasks that reached a terminal state, in start order
+	start := func(sessionID, command string) TaskSnapshot {
+		t.Helper()
+		snap, err := tm.StartWithSession(ws, sessionID, command, sandbox.ModeOff)
+		if err != nil {
+			t.Fatalf("StartWithSession(%q, %q): %v", sessionID, command, err)
+		}
+		if snap.WorkDir != ws {
+			t.Errorf("snapshot WorkDir = %q, want %q", snap.WorkDir, ws)
+		}
+		return *snap
+	}
+	finish := func(sessionID, command string) TaskSnapshot {
+		t.Helper()
+		snap := start(sessionID, command)
+		end := waitForTaskEnd(t, tm, snap.ID)
+		finished = append(finished, snap.ID)
+		return end
+	}
+
+	// An explicit session wins, a blank one falls back to the bound session, and
+	// both are optional.
+	if got := finish("", "true").SessionID; got != "" {
+		t.Errorf("blank session with nothing bound = %q, want empty", got)
+	}
+	tm.SetSession("bound-session")
+	if got := tm.Session(); got != "bound-session" {
+		t.Errorf("Session() = %q, want bound-session", got)
+	}
+	if got := finish("", "true").SessionID; got != "bound-session" {
+		t.Errorf("blank session = %q, want the bound session", got)
+	}
+	if got := finish("explicit-session", "true").SessionID; got != "explicit-session" {
+		t.Errorf("explicit session = %q, want explicit-session", got)
+	}
+	if snap := finish("", "true"); snap.SessionID != "bound-session" || snap.Status != TaskDone {
+		t.Errorf("finished snapshot = %+v, want the bound session and TaskDone", snap)
+	}
+	if sandbox.Supported() {
+		snap, err := tm.Start(ws, "true")
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		waitForTaskEnd(t, tm, snap.ID)
+		finished = append(finished, snap.ID)
+		if snap.SessionID != "bound-session" || snap.WorkDir != ws {
+			t.Errorf("Start snapshot = %+v, want the bound session and work dir %s", snap, ws)
+		}
+	}
+
+	bg := &BackgroundRunTool{}
+	for _, tc := range []struct {
+		name        string
+		bound, want string
+	}{
+		{name: "env session wins over the bound one", bound: "tm-session", want: "env-session"},
+		{name: "blank env session falls back to the bound one", bound: "tm-session", want: "tm-session"},
+		{name: "no session anywhere", bound: "", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm.SetSession(tc.bound)
+			env := &Env{Workspace: ws, SessionID: "env-session", Sandbox: sandbox.ModeOff, Tasks: tm}
+			if tc.want != "env-session" {
+				env.SessionID = ""
+			}
+			out, err := bg.Execute(ctx, mustJSON(t, map[string]any{"command": "true"}), env)
+			if err != nil {
+				t.Fatalf("background_run: %v", err)
+			}
+			var id string
+			if _, err := fmt.Sscanf(out, "started %s", &id); err != nil {
+				t.Fatalf("parse %q: %v", out, err)
+			}
+			if snap := waitForTaskEnd(t, tm, id); snap.SessionID != tc.want || snap.WorkDir != ws {
+				t.Errorf("snapshot = %+v, want session %q and work dir %s", snap, tc.want, ws)
+			}
+			finished = append(finished, id)
+		})
+	}
+	tm.SetSession("")
+
+	// Runners older than every surviving finished task must survive every prune.
+	var runners []string
+	for i := 0; i < 2; i++ {
+		runners = append(runners, start("", "sleep 30").ID)
+	}
+	killed := start("", "sleep 30")
+	if err := tm.Kill(killed.ID); err != nil {
+		t.Fatalf("Kill %s: %v", killed.ID, err)
+	}
+	if snap := waitForTaskEnd(t, tm, killed.ID); snap.Status != TaskKilled {
+		t.Errorf("killed task ended %+v", snap)
+	}
+	finished = append(finished, killed.ID)
+	if snap := finish("", "false"); snap.Status != TaskFailed {
+		t.Errorf("failing task ended %+v", snap)
+	}
+	for i := len(finished); i <= MaxCompletedBackgroundTasks+2; i++ {
+		finish("", "true")
+	}
+
+	assertHistory := func(step string) {
+		t.Helper()
+		var running []string
+		var completed []TaskSnapshot
+		for _, s := range tm.List() {
+			if s.Status == TaskRunning {
+				running = append(running, s.ID)
+			} else {
+				completed = append(completed, s)
+			}
+		}
+		// Finished keeps completion order; List keeps start order, so compare by end time.
+		slices.SortStableFunc(completed, func(a, b TaskSnapshot) int { return a.EndedAt.Compare(b.EndedAt) })
+		var kept []string
+		for _, s := range completed {
+			kept = append(kept, s.ID)
+		}
+		if !slices.Equal(kept, finished[len(finished)-MaxCompletedBackgroundTasks:]) {
+			t.Errorf("%s: completed tasks = %v, want the newest %d of %v", step, kept, MaxCompletedBackgroundTasks, finished)
+		}
+		for _, id := range finished[:len(finished)-MaxCompletedBackgroundTasks] {
+			if _, err := tm.Status(id); err == nil || !strings.Contains(err.Error(), "not found") {
+				t.Errorf("%s: Status(%s) = %v, want a pruned-task error", step, id, err)
+			}
+		}
+		if !slices.Equal(running, runners) {
+			t.Errorf("%s: running tasks = %v, want the never-pruned runners %v", step, running, runners)
+		}
+	}
+	assertHistory("after overflow")
+	if pruned := len(finished) - MaxCompletedBackgroundTasks; pruned < 3 {
+		t.Fatalf("only %d tasks pruned, want the killed and failed ones among them", pruned)
+	}
+
+	// Killing a runner finishes it and prunes exactly one more finished task.
+	if err := tm.Kill(runners[0]); err != nil {
+		t.Fatalf("Kill %s: %v", runners[0], err)
+	}
+	waitForTaskEnd(t, tm, runners[0])
+	finished = append(finished, runners[0])
+	runners = runners[1:]
+	assertHistory("after kill")
 }
 
 func TestWebFetchTool(t *testing.T) {

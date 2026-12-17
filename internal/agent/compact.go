@@ -13,17 +13,22 @@ import (
 const (
 	compactRecentMessages = 4
 
-	// DefaultAutoCompactTokens is the estimated prompt-token budget that triggers
-	// automatic compaction when neither AutoCompactChars nor AutoCompactTokens
-	// holds a positive value.
-	DefaultAutoCompactTokens = 50_000
+	// DefaultAutoCompactTokens is the estimated prompt-token budget that
+	// applies together with DefaultAutoCompactChars when neither
+	// AutoCompactChars nor AutoCompactTokens holds a positive value; a history
+	// compacts once it exceeds either budget. It is a quarter of the character
+	// default, matching the ASCII token estimate, so dense CJK scripts reach
+	// the token budget first.
+	DefaultAutoCompactTokens = 196_608
 
 	// DefaultMaxToolOutputChars bounds the runes kept from a single tool output.
 	DefaultMaxToolOutputChars = 24_000
 
-	// DefaultAutoCompactChars is the character budget available to callers that
-	// prefer the character based trigger over the token based default.
-	DefaultAutoCompactChars = 200_000
+	// DefaultAutoCompactChars is the character budget, counted in bytes, that
+	// applies together with DefaultAutoCompactTokens when neither
+	// AutoCompactChars nor AutoCompactTokens holds a positive value; a history
+	// compacts once it exceeds either budget.
+	DefaultAutoCompactChars = 786_432
 
 	// transcriptLineChars bounds each message line of a summarizer transcript
 	// and of the deterministic summary.
@@ -138,12 +143,15 @@ func estimateMessageChars(msgs []model.Message) int {
 }
 
 // autoCompactLimits returns the character and token budgets for automatic
-// compaction; a zero budget is disabled. The token default applies only when
-// neither budget is configured with a positive value.
+// compaction; a zero budget is disabled. When neither budget is configured
+// with a positive value both defaults apply together, so the history compacts
+// once it exceeds either DefaultAutoCompactChars bytes or
+// DefaultAutoCompactTokens estimated tokens.
 func (e *Engine) autoCompactLimits() (charLimit int, tokenLimit int) {
 	charLimit = max(e.AutoCompactChars, 0)
 	tokenLimit = max(e.AutoCompactTokens, 0)
 	if charLimit == 0 && tokenLimit == 0 {
+		charLimit = DefaultAutoCompactChars
 		tokenLimit = DefaultAutoCompactTokens
 	}
 	return charLimit, tokenLimit
@@ -318,14 +326,53 @@ func prunedToolBody(content string) string {
 	return body
 }
 
+// reasoningModelFamilies are lowercased substrings shared by the public
+// reasoning model families.
+var reasoningModelFamilies = []string{
+	"gpt-5", "-r1", "reasoner", "thinking", "qwq", "glm-4.5", "glm-5", "kimi-k2",
+}
+
+// isReasoningModel reports whether modelID belongs to a public reasoning model
+// family, by a family substring or by an o1, o3 or o4 name token.
+func isReasoningModel(modelID string) bool {
+	id := strings.ToLower(modelID)
+	for _, family := range reasoningModelFamilies {
+		if strings.Contains(id, family) {
+			return true
+		}
+	}
+	for _, token := range strings.FieldsFunc(id, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		switch token {
+		case "o1", "o3", "o4":
+			return true
+		}
+	}
+	return false
+}
+
+// CompactionReasoningEffort returns the reasoning effort a compaction request
+// sends for modelID: "low" for a reasoning model, which would otherwise spend
+// its default, higher, effort on a plain summary, and "none" for every other
+// model. "none" is omitted on the wire.
+func CompactionReasoningEffort(modelID string) string {
+	if isReasoningModel(modelID) {
+		return "low"
+	}
+	return "none"
+}
+
 func (e *Engine) summarizeWithModel(ctx context.Context, older []model.Message) string {
 	transcript := formatTranscript(older)
 	client := e.CurrentClient()
 	if client == nil {
 		return ""
 	}
+	modelID := e.CurrentModel()
 	req := model.ChatRequest{
-		Model: e.CurrentModel(),
+		Model:           modelID,
+		ReasoningEffort: CompactionReasoningEffort(modelID),
 		Messages: []model.Message{
 			{
 				Role:    "system",

@@ -210,32 +210,55 @@ func isTransientStatus(code int) bool {
 
 func (c *Client) parseHTTPError(status int, body []byte) error {
 	var payload struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-		} `json:"error"`
-		Message string `json:"message"`
-		Code    string `json:"code"`
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+		Code    json.RawMessage `json:"code"`
 	}
 	_ = json.Unmarshal(body, &payload)
+	if payload.Message == "" {
+		payload.Message = strings.TrimSpace(string(body))
+	}
+	return classifyError(status, payload.Error, errorCode(payload.Code), payload.Message, c.Lang)
+}
 
-	code := payload.Error.Code
-	if code == "" {
-		code = payload.Error.Type
+func errorCode(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	var code string
+	if len(raw) > 0 && json.Unmarshal(raw, &code) != nil {
+		return string(raw)
 	}
-	if code == "" {
-		code = payload.Code
+	return code
+}
+
+func parseStreamError(raw json.RawMessage, lang string) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
 	}
-	msg := payload.Error.Message
-	if msg == "" {
-		msg = payload.Message
+	return classifyError(http.StatusOK, raw, "", string(raw), lang)
+}
+
+func classifyError(status int, raw json.RawMessage, code, msg, lang string) error {
+	var detail struct {
+		Message string          `json:"message"`
+		Type    string          `json:"type"`
+		Code    json.RawMessage `json:"code"`
 	}
-	if msg == "" {
-		msg = strings.TrimSpace(string(body))
+	if len(raw) > 0 && raw[0] == '"' {
+		_ = json.Unmarshal(raw, &msg)
+	} else if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &detail)
+		if value := errorCode(detail.Code); value != "" {
+			code = value
+		} else if detail.Type != "" {
+			code = detail.Type
+		}
+		if detail.Message != "" {
+			msg = detail.Message
+		}
 	}
 
-	lowerAll := strings.ToLower(code + " " + msg)
+	lowerAll := strings.ToLower(code + " " + detail.Type + " " + msg)
 	quotaTokens := []string{
 		"upstream_account_restricted",
 		"quota_exhausted",
@@ -250,11 +273,7 @@ func (c *Client) parseHTTPError(status int, body []byte) error {
 			if reason == "" {
 				reason = tok
 			}
-			return &QuotaError{
-				Code:    reason,
-				Message: msg,
-				Advice:  i18n.T(c.Lang, "quota_error_advice", reason),
-			}
+			return &QuotaError{Code: reason, Message: msg, Advice: i18n.T(lang, "quota_error_advice", reason)}
 		}
 	}
 
@@ -321,6 +340,16 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest, onEvent func(S
 	return c.streamChatCompletions(ctx, req, onEvent)
 }
 
+// reasoningEffort returns the effort to send on the wire, or "" when the
+// request leaves it unset or asks for none.
+func (r ChatRequest) reasoningEffort() string {
+	effort := strings.ToLower(strings.TrimSpace(r.ReasoningEffort))
+	if effort == "none" {
+		return ""
+	}
+	return effort
+}
+
 func (c *Client) streamChatCompletions(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (*ChatResponse, error) {
 	endpoint := NormalizeBaseURL(c.BaseURL) + "/chat/completions"
 
@@ -363,6 +392,9 @@ func (c *Client) streamChatCompletions(ctx context.Context, req ChatRequest, onE
 	if req.Temperature != nil {
 		bodyMap["temperature"] = *req.Temperature
 	}
+	if effort := req.reasoningEffort(); effort != "" {
+		bodyMap["reasoning_effort"] = effort
+	}
 
 	payload, err := json.Marshal(bodyMap)
 	if err != nil {
@@ -385,20 +417,32 @@ func (c *Client) streamChatCompletions(ctx context.Context, req ChatRequest, onE
 	// Handle non-streaming JSON fallback if server returned application/json
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/event-stream") {
-		return parseNonStreamingChat(resp.Body, onEvent)
+		return parseNonStreamingChatWithLang(resp.Body, onEvent, c.Lang)
 	}
 
-	return parseChatSSE(resp.Body, onEvent)
+	return parseChatSSEWithLang(resp.Body, onEvent, c.Lang)
 }
 
 func parseNonStreamingChat(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, error) {
+	return parseNonStreamingChatWithLang(r, onEvent, "")
+}
+
+func parseNonStreamingChatWithLang(r io.Reader, onEvent func(StreamEvent), lang string) (*ChatResponse, error) {
 	var raw struct {
+		Error   json.RawMessage `json:"error"`
 		Choices []struct {
 			Message Message `json:"message"`
 		} `json:"choices"`
 		Usage Usage `json:"usage"`
 	}
-	if err := json.NewDecoder(r).Decode(&raw); err != nil {
+	br := bufio.NewReader(r)
+	if prefix, _ := br.Peek(3); string(prefix) == "\ufeff" {
+		_, _ = br.Discard(3)
+	}
+	if err := json.NewDecoder(br).Decode(&raw); err != nil {
+		return nil, err
+	}
+	if err := parseStreamError(raw.Error, lang); err != nil {
 		return nil, err
 	}
 	res := &ChatResponse{Usage: raw.Usage}
@@ -423,8 +467,42 @@ func parseNonStreamingChat(r io.Reader, onEvent func(StreamEvent)) (*ChatRespons
 	return res, nil
 }
 
+func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	i := bytes.IndexAny(data, "\r\n")
+	if i < 0 {
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	}
+	advance = i + 1
+	if data[i] == '\r' {
+		if advance == len(data) && !atEOF {
+			return 0, nil, nil
+		}
+		if advance < len(data) && data[advance] == '\n' {
+			advance++
+		}
+	}
+	return advance, data[:i], nil
+}
+
+func sseData(line string) string {
+	line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "\ufeff"))
+	data, ok := strings.CutPrefix(line, "data:")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(data), "\ufeff"))
+}
+
 func parseChatSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, error) {
+	return parseChatSSEWithLang(r, onEvent, "")
+}
+
+func parseChatSSEWithLang(r io.Reader, onEvent func(StreamEvent), lang string) (*ChatResponse, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Split(scanSSELines)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 	var contentBuf strings.Builder
@@ -433,19 +511,16 @@ func parseChatSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, error)
 	var usage Usage
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
+		data := sseData(scanner.Text())
+		if data == "" {
 			continue
 		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
 			break
 		}
 
 		var chunk struct {
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				Delta struct {
 					Content          string `json:"content"`
@@ -466,6 +541,9 @@ func parseChatSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, error)
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
+		}
+		if err := parseStreamError(chunk.Error, lang); err != nil {
+			return nil, err
 		}
 		if chunk.Usage != nil {
 			usage = *chunk.Usage
@@ -627,6 +705,9 @@ func (c *Client) streamResponses(ctx context.Context, req ChatRequest, onEvent f
 	if len(respTools) > 0 {
 		bodyMap["tools"] = respTools
 	}
+	if effort := req.reasoningEffort(); effort != "" {
+		bodyMap["reasoning"] = map[string]any{"effort": effort}
+	}
 
 	payload, err := json.Marshal(bodyMap)
 	if err != nil {
@@ -646,11 +727,16 @@ func (c *Client) streamResponses(ctx context.Context, req ChatRequest, onEvent f
 	}
 	defer resp.Body.Close()
 
-	return parseResponsesSSE(resp.Body, onEvent)
+	return parseResponsesSSEWithLang(resp.Body, onEvent, c.Lang)
 }
 
 func parseResponsesSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, error) {
+	return parseResponsesSSEWithLang(r, onEvent, "")
+}
+
+func parseResponsesSSEWithLang(r io.Reader, onEvent func(StreamEvent), lang string) (*ChatResponse, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Split(scanSSELines)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 	var contentBuf strings.Builder
@@ -660,19 +746,16 @@ func parseResponsesSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, e
 	var usage Usage
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		data := sseData(scanner.Text())
 		if data == "" || data == "[DONE]" {
 			continue
 		}
 
 		var ev struct {
-			Type   string `json:"type"`
-			Delta  string `json:"delta"`
-			ItemID string `json:"item_id"`
+			Error  json.RawMessage `json:"error"`
+			Type   string          `json:"type"`
+			Delta  string          `json:"delta"`
+			ItemID string          `json:"item_id"`
 			Item   *struct {
 				ID        string `json:"id"`
 				Type      string `json:"type"`
@@ -681,6 +764,7 @@ func parseResponsesSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, e
 				Arguments string `json:"arguments"`
 			} `json:"item"`
 			Response *struct {
+				Error json.RawMessage `json:"error"`
 				Usage *struct {
 					InputTokens  int `json:"input_tokens"`
 					OutputTokens int `json:"output_tokens"`
@@ -690,6 +774,14 @@ func parseResponsesSSE(r io.Reader, onEvent func(StreamEvent)) (*ChatResponse, e
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			continue
+		}
+		if err := parseStreamError(ev.Error, lang); err != nil {
+			return nil, err
+		}
+		if ev.Response != nil {
+			if err := parseStreamError(ev.Response.Error, lang); err != nil {
+				return nil, err
+			}
 		}
 
 		switch ev.Type {

@@ -86,37 +86,10 @@ func (e *Engine) loadSkill(name string) (string, error) {
 	if requested == "" {
 		return "", errors.New("skill name cannot be empty")
 	}
-	for i := range e.Skills {
-		skill := e.Skills[i]
-		if !strings.EqualFold(strings.TrimSpace(skill.Name), requested) {
-			continue
+	for _, skill := range e.Skills {
+		if strings.EqualFold(strings.TrimSpace(skill.Name), requested) {
+			return skill.Format()
 		}
-
-		body := skill.Body
-		if strings.TrimSpace(body) == "" && strings.TrimSpace(skill.Path) != "" {
-			data, err := os.ReadFile(skill.Path)
-			if err != nil {
-				return "", fmt.Errorf("read skill %q: %w", skill.Name, err)
-			}
-			body = string(data)
-		}
-
-		var b strings.Builder
-		b.WriteString("Skill: ")
-		b.WriteString(skill.Name)
-		if scope := strings.TrimSpace(skill.Scope); scope != "" {
-			b.WriteString(" (")
-			b.WriteString(scope)
-			b.WriteString(")")
-		}
-		b.WriteString("\n")
-		fmt.Fprintf(&b, "Path: %s\n", skill.Path)
-		if description := strings.TrimSpace(skill.Description); description != "" {
-			fmt.Fprintf(&b, "Description: %s\n", skill.Description)
-		}
-		b.WriteString("\n")
-		b.WriteString(body)
-		return b.String(), nil
 	}
 
 	names := make([]string, 0, len(e.Skills))

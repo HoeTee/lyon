@@ -2,10 +2,14 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,13 +56,66 @@ func (a *app) reloadLocal() error {
 	return errors.Join(serr, aerr, herr)
 }
 
-func (a *app) reloadMCP() error {
-	if err := a.mcp.Close(); err != nil {
-		fmt.Fprintf(a.stderr, "warning: close MCP: %v\n", err)
+func mcpConfigFingerprint(cfg map[string]config.MCPServerConfig) string {
+	names := make([]string, 0, len(cfg))
+	for name := range cfg {
+		names = append(names, name)
 	}
+	slices.Sort(names)
+
+	type canonicalServer struct {
+		Name      string   `json:"name"`
+		Command   string   `json:"command,omitempty"`
+		Args      []string `json:"args,omitempty"`
+		Env       []string `json:"env,omitempty"`
+		URL       string   `json:"url,omitempty"`
+		BearerEnv string   `json:"bearer_env,omitempty"`
+		Headers   []string `json:"headers,omitempty"`
+		Disabled  bool     `json:"disabled,omitempty"`
+	}
+	entries := make([]canonicalServer, 0, len(names))
+	for _, name := range names {
+		srv := cfg[name]
+		envPairs := make([]string, 0, len(srv.Env))
+		for k, v := range srv.Env {
+			envPairs = append(envPairs, k+"="+v)
+		}
+		slices.Sort(envPairs)
+		headerPairs := make([]string, 0, len(srv.Headers))
+		for k, v := range srv.Headers {
+			headerPairs = append(headerPairs, k+":"+v)
+		}
+		slices.Sort(headerPairs)
+		entries = append(entries, canonicalServer{
+			Name:      name,
+			Command:   srv.Command,
+			Args:      srv.Args,
+			Env:       envPairs,
+			URL:       srv.URL,
+			BearerEnv: srv.BearerEnv,
+			Headers:   headerPairs,
+			Disabled:  srv.Disabled,
+		})
+	}
+	raw, _ := json.Marshal(entries)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (a *app) syncMCP(force bool) error {
 	cfg, err := config.LoadMCPConfigs(a.workspace)
+	fp := ""
+	if err == nil {
+		fp = mcpConfigFingerprint(cfg)
+		if !force && a.mcpLoaded && a.mcp != nil && fp == a.mcpFingerprint {
+			return nil
+		}
+	}
 	if err != nil {
 		err = fmt.Errorf("load MCP config: %w", err)
+	}
+	if closeErr := a.mcp.Close(); closeErr != nil {
+		fmt.Fprintf(a.stderr, "warning: close MCP: %v\n", closeErr)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -67,10 +124,21 @@ func (a *app) reloadMCP() error {
 		err = errors.Join(err, fmt.Errorf("MCP server: %w", startErr))
 	}
 	a.mcp = mgr
+	if fp != "" {
+		a.mcpFingerprint = fp
+		a.mcpLoaded = true
+	} else {
+		a.mcpFingerprint = ""
+		a.mcpLoaded = false
+	}
 	a.registry = tools.NewDefaultRegistry()
 	mgr.RegisterTools(a.registry)
 	a.engine.Registry = a.registry
 	return err
+}
+
+func (a *app) reloadMCP() error {
+	return a.syncMCP(true)
 }
 
 func (a *app) cmdHooks(arg string) error {

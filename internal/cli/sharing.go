@@ -1,0 +1,774 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/king-ly01/lyonex/internal/agent"
+	"github.com/king-ly01/lyonex/internal/i18n"
+	"github.com/king-ly01/lyonex/internal/model"
+	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sharing"
+	"github.com/king-ly01/lyonex/internal/tools"
+	"github.com/king-ly01/lyonex/internal/ui"
+)
+
+type sharedTurnJob struct {
+	ctx  context.Context
+	req  sharing.TurnRequest
+	done chan struct{}
+}
+
+type clientRenderState struct {
+	sp              *ui.StreamPrinter
+	turnActive      bool
+	anyText         bool
+	needsNewline    bool
+	lastRenderedSeq uint64
+}
+
+func (a *app) wakeForeground() {
+	if a.foregroundWake == nil {
+		return
+	}
+	select {
+	case a.foregroundWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *app) enqueueNotice(lines ...string) {
+	a.noticeMu.Lock()
+	for _, line := range lines {
+		if line != "" {
+			a.pendingNotices = append(a.pendingNotices, line)
+		}
+	}
+	a.noticeMu.Unlock()
+	a.wakeForeground()
+}
+
+func (a *app) flushNotices() {
+	a.noticeMu.Lock()
+	if len(a.pendingNotices) == 0 {
+		a.noticeMu.Unlock()
+		return
+	}
+	lines := append([]string(nil), a.pendingNotices...)
+	a.pendingNotices = nil
+	a.noticeMu.Unlock()
+	for _, line := range lines {
+		fmt.Fprintln(a.stdout, line)
+	}
+}
+
+func (a *app) joinSessionSharing() {
+	a.leaveSessionSharing()
+	if a.bgCtx == nil || a.engine == nil || strings.TrimSpace(a.engine.SessionID) == "" {
+		return
+	}
+	if a.hostTurnJobs == nil {
+		a.hostTurnJobs = make(chan sharedTurnJob, 8)
+	}
+	sessionID := a.engine.SessionID
+	link, err := sharing.AcquireOrAttach(a.bgCtx, sessionID, 1200*time.Millisecond, func() (*sharing.Host, error) {
+		return sharing.NewHost(sharing.HostConfig{
+			SessionID: sessionID,
+			OnTurn:    a.runSharedHostTurn,
+			OnCancel:  a.signals.cancelActive,
+		})
+	})
+	if err != nil {
+		fmt.Fprintf(a.stderr, "warning: session sharing: %v\n", err)
+		a.engine.Approve = a.approveTool
+		a.engine.AskQuestion = a.defaultAskQuestion
+		return
+	}
+	a.applyShareLink(link, false)
+}
+
+func (a *app) applyShareLink(link *sharing.Link, isTakeover bool) {
+	if link == nil {
+		return
+	}
+	if link.Mode == sharing.ModeHost {
+		a.shareHost = link.Host
+		a.shareClient = nil
+		a.engine.Approve = a.sharedApproveTool
+		a.engine.AskQuestion = a.sharedAskQuestion
+		if isTakeover {
+			fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_sharing_takeover", link.Descriptor.Addr))
+		}
+		return
+	}
+	a.shareHost = nil
+	a.shareClient = link.Client
+	a.startShareSubscription()
+	fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_sharing_attached", a.engine.SessionID, link.Descriptor.PID, link.Descriptor.Addr))
+}
+
+func (a *app) leaveSessionSharing() {
+	if a.shareSubCancel != nil {
+		a.shareSubCancel()
+		a.shareSubCancel = nil
+	}
+	a.shareSubWG.Wait()
+	a.cancelAllClientPrompts()
+	a.shareEvents = nil
+	a.shareErrs = nil
+	a.shareRender = clientRenderState{}
+
+	if a.shareHost != nil {
+		_ = a.shareHost.Close()
+		a.shareHost = nil
+	}
+	a.shareClient = nil
+	for {
+		select {
+		case job := <-a.hostTurnJobs:
+			close(job.done)
+		default:
+			goto drained
+		}
+	}
+drained:
+	if a.engine != nil {
+		a.engine.Approve = a.approveTool
+		a.engine.AskQuestion = a.defaultAskQuestion
+	}
+}
+
+func (a *app) startShareSubscription() {
+	if a.shareClient == nil || a.bgCtx == nil {
+		return
+	}
+	subCtx, subCancel := context.WithCancel(a.bgCtx)
+	a.shareSubCancel = subCancel
+	events := make(chan sharing.Event, 128)
+	errs := make(chan error, 1)
+	a.shareEvents = events
+	a.shareErrs = errs
+	rawEvents, rawErrs := a.shareClient.Subscribe(subCtx)
+	a.shareSubWG.Add(1)
+	go func() {
+		defer a.shareSubWG.Done()
+		defer close(errs)
+		defer close(events)
+		for rawEvents != nil || rawErrs != nil {
+			select {
+			case ev, ok := <-rawEvents:
+				if !ok {
+					rawEvents = nil
+					continue
+				}
+				switch ev.Type {
+				case sharing.EventApprovalResolved:
+					if ev.Approval != nil {
+						a.cancelPendingClientPrompt(ev.Approval.ID)
+					}
+				case sharing.EventQuestionResolved:
+					if ev.Question != nil {
+						a.cancelPendingClientPrompt(ev.Question.ID)
+					}
+				case sharing.EventHostClosing:
+					a.cancelAllClientPrompts()
+				}
+				select {
+				case events <- ev:
+					a.wakeForeground()
+				case <-subCtx.Done():
+					return
+				}
+			case err, ok := <-rawErrs:
+				if !ok {
+					rawErrs = nil
+					continue
+				}
+				if err != nil {
+					a.cancelAllClientPrompts()
+					select {
+					case errs <- err:
+						a.wakeForeground()
+					default:
+					}
+				}
+			}
+		}
+	}()
+}
+
+func (a *app) registerPendingClientPrompt(id string, cancel context.CancelFunc) {
+	a.clientPromptMu.Lock()
+	a.clientPromptID = id
+	a.clientPromptCancel = cancel
+	a.clientPromptMu.Unlock()
+}
+
+func (a *app) cancelPendingClientPrompt(id string) {
+	a.clientPromptMu.Lock()
+	var cancel context.CancelFunc
+	if a.clientPromptID == id {
+		cancel = a.clientPromptCancel
+		a.clientPromptID = ""
+		a.clientPromptCancel = nil
+	}
+	a.clientPromptMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *app) clearPendingClientPrompt(id string) {
+	a.clientPromptMu.Lock()
+	if a.clientPromptID == id {
+		a.clientPromptID = ""
+		a.clientPromptCancel = nil
+	}
+	a.clientPromptMu.Unlock()
+}
+
+func (a *app) cancelAllClientPrompts() {
+	a.clientPromptMu.Lock()
+	cancel := a.clientPromptCancel
+	a.clientPromptID = ""
+	a.clientPromptCancel = nil
+	a.clientPromptMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *app) runSharedHostTurn(ctx context.Context, req sharing.TurnRequest) {
+	job := sharedTurnJob{ctx: ctx, req: req, done: make(chan struct{})}
+	select {
+	case a.hostTurnJobs <- job:
+		a.wakeForeground()
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-job.done:
+	case <-ctx.Done():
+	}
+}
+
+func (a *app) drainForegroundEvents() {
+	a.flushNotices()
+	for a.hostTurnJobs != nil {
+		select {
+		case job := <-a.hostTurnJobs:
+			a.executeTurnOnForeground(job.ctx, job.req)
+			close(job.done)
+		default:
+			goto afterHostJobs
+		}
+	}
+afterHostJobs:
+	for a.shareClient != nil && a.shareEvents != nil {
+		select {
+		case ev, ok := <-a.shareEvents:
+			if !ok {
+				a.handleClientHostLost()
+				return
+			}
+			hostLost := a.renderSharedEvent(ev)
+			if hostLost {
+				a.handleClientHostLost()
+				return
+			}
+		case err, ok := <-a.shareErrs:
+			if !ok || err != nil {
+				a.handleClientHostLost()
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (a *app) runAgentTurn(userPrompt string) {
+	if a.shareClient != nil {
+		a.runRemoteClientTurn(userPrompt)
+		return
+	}
+	if a.engine.CurrentClient() == nil {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
+		return
+	}
+	if a.shareHost == nil {
+		a.executeTurnOnForeground(context.Background(), sharing.TurnRequest{Actor: "host", Prompt: userPrompt, Local: true})
+		return
+	}
+	if err := a.shareHost.SubmitLocalPrompt(userPrompt); err != nil {
+		if errors.Is(err, sharing.ErrHostClosed) {
+			a.executeTurnOnForeground(context.Background(), sharing.TurnRequest{Actor: "host", Prompt: userPrompt, Local: true})
+			return
+		}
+		fmt.Fprintln(a.stdout, err.Error())
+		return
+	}
+	for {
+		select {
+		case job := <-a.hostTurnJobs:
+			a.executeTurnOnForeground(job.ctx, job.req)
+			close(job.done)
+			if job.req.Local && job.req.Prompt == userPrompt {
+				return
+			}
+		case <-a.bgCtx.Done():
+			return
+		}
+	}
+}
+
+func (a *app) executeTurnOnForeground(parentCtx context.Context, req sharing.TurnRequest) {
+	if a.engine.CurrentClient() == nil {
+		if !req.Local {
+			fmt.Fprintf(a.stdout, "[peer %s] %s\n", req.Actor, req.Prompt)
+		}
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
+		if a.shareHost != nil {
+			a.shareHost.Broadcast(sharing.Event{
+				Type:  sharing.EventTurnDone,
+				Actor: req.Actor,
+				Error: i18n.T(a.lang, "no_model_hint"),
+			})
+		}
+		return
+	}
+
+	if !req.Local {
+		actor := strings.TrimSpace(req.Actor)
+		if actor == "" {
+			actor = "peer"
+		}
+		fmt.Fprintf(a.stdout, "[%s] %s\n", actor, req.Prompt)
+	}
+	if a.shareHost != nil {
+		a.shareHost.Broadcast(sharing.Event{
+			Type:   sharing.EventUserMessage,
+			Actor:  req.Actor,
+			Prompt: req.Prompt,
+		})
+		a.shareHost.Broadcast(sharing.Event{
+			Type:  sharing.EventTurnStart,
+			Actor: req.Actor,
+		})
+	}
+
+	signals := a.signals
+	beforeMsgs := cloneMessages(a.engine.Messages)
+	msgCount := len(a.engine.Messages)
+	tracker := turnFiles{workspace: a.workspace, before: make(map[string]fileState)}
+	sp := ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+	anyText := false
+	needsTrailingNewline := false
+
+	hooks := agent.Hooks{
+		OnThinkingDelta: func(delta string) {
+			sp.OnThinkingDelta(delta)
+			if a.shareHost != nil && delta != "" {
+				a.shareHost.Broadcast(sharing.Event{Type: sharing.EventThinkingDelta, Delta: delta})
+			}
+		},
+		OnThinkingDone: func(totalChars int, elapsed time.Duration) {
+			sp.OnThinkingDone(totalChars, elapsed)
+			needsTrailingNewline = false
+			if a.shareHost != nil {
+				a.shareHost.Broadcast(sharing.Event{
+					Type:       sharing.EventThinkingDone,
+					TotalChars: totalChars,
+					ElapsedMS:  elapsed.Milliseconds(),
+				})
+			}
+		},
+		OnTextDelta: func(delta string) {
+			if delta == "" {
+				return
+			}
+			sp.OnTextDelta(delta)
+			anyText = true
+			needsTrailingNewline = !strings.HasSuffix(delta, "\n")
+			if a.shareHost != nil {
+				a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTextDelta, Delta: delta})
+			}
+		},
+		OnToolStart: func(name string, args json.RawMessage) {
+			tracker.capture(name, args)
+			sp.OnToolStart(name, string(args))
+			needsTrailingNewline = false
+			if a.shareHost != nil {
+				a.shareHost.Broadcast(sharing.Event{
+					Type:     sharing.EventToolStart,
+					ToolName: name,
+					ToolArgs: string(args),
+				})
+			}
+		},
+		OnToolEnd: func(name, output string, err error) {
+			sp.OnToolEnd(name, output, err)
+			needsTrailingNewline = false
+			if a.shareHost != nil {
+				ev := sharing.Event{
+					Type:       sharing.EventToolEnd,
+					ToolName:   name,
+					ToolOutput: output,
+					ToolErr:    err != nil,
+				}
+				if err != nil {
+					ev.Error = err.Error()
+				}
+				a.shareHost.Broadcast(ev)
+			}
+		},
+		OnUsage: func(u model.Usage) {
+			sp.OnUsage(u)
+			if u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
+				needsTrailingNewline = false
+			}
+			if a.shareHost != nil {
+				uc := u
+				a.shareHost.Broadcast(sharing.Event{Type: sharing.EventUsage, Usage: &uc})
+			}
+		},
+	}
+
+	turnCtx, cancel := context.WithCancel(parentCtx)
+	signals.setCancel(cancel)
+	res, turnErr := a.engine.RunTurn(turnCtx, req.Prompt, hooks)
+	turnCancelled := turnCtx.Err() == context.Canceled
+	signals.clearCancel()
+	cancel()
+
+	changes := tracker.changes(a.stderr)
+	if turnErr == nil || len(a.engine.Messages) > msgCount || len(changes) > 0 {
+		a.undoStack = append(a.undoStack, undoRecord{before: beforeMsgs, after: cloneMessages(a.engine.Messages), files: changes})
+		a.redoStack = nil
+	}
+	if signals.isTerminated() {
+		if a.shareHost != nil {
+			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone, Error: i18n.T(a.lang, "cancelled")})
+		}
+		return
+	}
+	if turnErr != nil {
+		if needsTrailingNewline {
+			sp.OnTextDelta("\n")
+		}
+		var errText string
+		var quotaErr *model.QuotaError
+		switch {
+		case errors.As(turnErr, &quotaErr):
+			errText = quotaErr.Error()
+		case turnCancelled || errors.Is(turnErr, context.Canceled):
+			errText = i18n.T(a.lang, "cancelled")
+		default:
+			errText = turnErr.Error()
+		}
+		fmt.Fprintln(a.stdout, errText)
+		if a.shareHost != nil {
+			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone, Error: errText})
+		}
+		return
+	}
+	if !anyText && res != nil && strings.TrimSpace(res.Response) != "" {
+		fmt.Fprintln(a.stdout, res.Response)
+		if a.shareHost != nil {
+			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTextDelta, Delta: res.Response + "\n"})
+		}
+	} else if needsTrailingNewline {
+		sp.OnTextDelta("\n")
+		if a.shareHost != nil {
+			a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTextDelta, Delta: "\n"})
+		}
+	}
+	if a.shareHost != nil {
+		a.shareHost.Broadcast(sharing.Event{Type: sharing.EventTurnDone})
+	}
+}
+
+func (a *app) sharedApproveTool(ctx context.Context, toolName string, cap permissions.Capability, args json.RawMessage) (agent.ApprovalChoice, error) {
+	if a.shareHost == nil {
+		return a.approveTool(ctx, toolName, cap, args)
+	}
+	detail := argumentPreview(args)
+	var localPrompt func(context.Context) (int, error)
+	if a.term != nil && a.term.TTY() {
+		localPrompt = func(appCtx context.Context) (int, error) {
+			return a.term.SelectApprovalContext(appCtx, toolName, cap, detail, a.lang)
+		}
+	}
+	choice, actor, err := a.shareHost.RequestApproval(ctx, toolName, cap, detail, localPrompt)
+	if err != nil {
+		return agent.ApproveDeny, err
+	}
+	if actor != "" && actor != "host" {
+		label := "deny"
+		switch choice {
+		case 0:
+			label = "allow once"
+		case 1:
+			label = "allow session"
+		}
+		fmt.Fprintf(a.stdout, "  [%s] %s: %s\n", actor, label, toolName)
+	}
+	switch choice {
+	case 0:
+		return agent.ApproveOnce, nil
+	case 1:
+		return agent.ApproveSession, nil
+	default:
+		return agent.ApproveDeny, nil
+	}
+}
+
+func (a *app) sharedAskQuestion(ctx context.Context, req tools.QuestionRequest) (tools.QuestionResponse, error) {
+	if a.shareHost == nil {
+		return a.defaultAskQuestion(ctx, req)
+	}
+	var localPrompt func(context.Context) (tools.QuestionResponse, error)
+	if a.term != nil && a.term.TTY() {
+		localPrompt = func(qCtx context.Context) (tools.QuestionResponse, error) {
+			return a.term.AskQuestionContext(qCtx, req, a.lang)
+		}
+	}
+	resp, _, err := a.shareHost.RequestQuestion(ctx, req, localPrompt)
+	return resp, err
+}
+
+func (a *app) runRemoteClientTurn(prompt string) {
+	if a.shareClient == nil {
+		return
+	}
+	sendCtx, sendCancel := context.WithTimeout(a.bgCtx, 5*time.Second)
+	_, err := a.shareClient.SendPrompt(sendCtx, prompt)
+	sendCancel()
+	if err != nil {
+		if errors.Is(err, sharing.ErrHostClosed) {
+			a.handleClientHostLost()
+			a.runAgentTurn(prompt)
+			return
+		}
+		fmt.Fprintln(a.stdout, err.Error())
+		return
+	}
+
+	cancelActive := func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = a.shareClient.Cancel(cctx)
+		ccancel()
+	}
+	a.signals.setCancel(cancelActive)
+	defer a.signals.clearCancel()
+
+	for a.shareClient != nil {
+		if a.signals.isTerminated() {
+			return
+		}
+		select {
+		case ev, ok := <-a.shareEvents:
+			if !ok {
+				a.handleClientHostLost()
+				return
+			}
+			hostLost := a.renderSharedEvent(ev)
+			if hostLost {
+				a.handleClientHostLost()
+				return
+			}
+			if ev.Type == sharing.EventTurnDone && (ev.Actor == "" || ev.Actor == a.shareClient.ActorID) {
+				return
+			}
+		case err, ok := <-a.shareErrs:
+			if !ok || err != nil {
+				a.handleClientHostLost()
+				return
+			}
+		case <-a.bgCtx.Done():
+			return
+		}
+	}
+}
+
+func (a *app) renderSharedEvent(ev sharing.Event) (hostLost bool) {
+	if ev.Seq > 0 && ev.Seq <= a.shareRender.lastRenderedSeq && ev.Type != sharing.EventSnapshot {
+		return false
+	}
+	if ev.Seq > 0 {
+		a.shareRender.lastRenderedSeq = ev.Seq
+	}
+	ensurePrinter := func() *ui.StreamPrinter {
+		if a.shareRender.sp == nil {
+			a.shareRender.sp = ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+		}
+		return a.shareRender.sp
+	}
+
+	switch ev.Type {
+	case sharing.EventSnapshot:
+		a.shareRender.turnActive = ev.Busy
+		if ev.Approval != nil {
+			a.handleClientApprovalRequest(ev.Approval)
+		}
+		if ev.Question != nil {
+			a.handleClientQuestionRequest(ev.Question)
+		}
+	case sharing.EventUserMessage:
+		if a.shareClient == nil || ev.Actor != a.shareClient.ActorID {
+			actor := strings.TrimSpace(ev.Actor)
+			if actor == "" {
+				actor = "host"
+			}
+			fmt.Fprintf(a.stdout, "[%s] %s\n", actor, ev.Prompt)
+		}
+	case sharing.EventTurnStart:
+		a.shareRender.sp = ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
+		a.shareRender.turnActive = true
+		a.shareRender.anyText = false
+		a.shareRender.needsNewline = false
+	case sharing.EventThinkingDelta:
+		ensurePrinter().OnThinkingDelta(ev.Delta)
+	case sharing.EventThinkingDone:
+		ensurePrinter().OnThinkingDone(ev.TotalChars, time.Duration(ev.ElapsedMS)*time.Millisecond)
+		a.shareRender.needsNewline = false
+	case sharing.EventTextDelta:
+		ensurePrinter().OnTextDelta(ev.Delta)
+		a.shareRender.anyText = true
+		a.shareRender.needsNewline = !strings.HasSuffix(ev.Delta, "\n")
+	case sharing.EventToolStart:
+		ensurePrinter().OnToolStart(ev.ToolName, ev.ToolArgs)
+		a.shareRender.needsNewline = false
+	case sharing.EventToolEnd:
+		var toolErr error
+		if ev.ToolErr {
+			toolErr = errors.New(ev.Error)
+		}
+		ensurePrinter().OnToolEnd(ev.ToolName, ev.ToolOutput, toolErr)
+		a.shareRender.needsNewline = false
+	case sharing.EventUsage:
+		if ev.Usage != nil {
+			ensurePrinter().OnUsage(*ev.Usage)
+			if ev.Usage.PromptTokens > 0 || ev.Usage.CompletionTokens > 0 || ev.Usage.TotalTokens > 0 {
+				a.shareRender.needsNewline = false
+			}
+		}
+	case sharing.EventApprovalRequest:
+		if ev.Approval != nil {
+			a.handleClientApprovalRequest(ev.Approval)
+		}
+	case sharing.EventApprovalResolved:
+		if ev.Approval != nil {
+			label := "deny"
+			switch ev.Decision {
+			case 0:
+				label = "allow once"
+			case 1:
+				label = "allow session"
+			}
+			actor := ev.Actor
+			if actor == "" {
+				actor = "peer"
+			}
+			fmt.Fprintf(a.stdout, "  [%s] %s: %s\n", actor, label, ev.Approval.ToolName)
+		}
+	case sharing.EventQuestionRequest:
+		if ev.Question != nil {
+			a.handleClientQuestionRequest(ev.Question)
+		}
+	case sharing.EventTurnDone:
+		if a.shareRender.needsNewline && a.shareRender.sp != nil {
+			a.shareRender.sp.OnTextDelta("\n")
+		}
+		if ev.Error != "" {
+			fmt.Fprintln(a.stdout, ev.Error)
+		}
+		a.shareRender.turnActive = false
+		a.shareRender.needsNewline = false
+		a.shareRender.sp = nil
+	case sharing.EventHostClosing:
+		return true
+	}
+	return false
+}
+
+func (a *app) handleClientApprovalRequest(req *sharing.PendingApproval) {
+	if req == nil || a.shareClient == nil || a.term == nil || !a.term.TTY() {
+		return
+	}
+	ctx, cancel := context.WithCancel(a.bgCtx)
+	a.registerPendingClientPrompt(req.ID, cancel)
+	choice, err := a.term.SelectApprovalContext(ctx, req.ToolName, req.Capability, req.Detail, a.lang)
+	a.clearPendingClientPrompt(req.ID)
+	cancel()
+	if err != nil {
+		return
+	}
+	sendCtx, sendCancel := context.WithTimeout(a.bgCtx, 5*time.Second)
+	_ = a.shareClient.SendApproval(sendCtx, req.ID, choice)
+	sendCancel()
+}
+
+func (a *app) handleClientQuestionRequest(req *sharing.PendingQuestion) {
+	if req == nil || a.shareClient == nil || a.term == nil || !a.term.TTY() {
+		return
+	}
+	ctx, cancel := context.WithCancel(a.bgCtx)
+	a.registerPendingClientPrompt(req.ID, cancel)
+	resp, err := a.term.AskQuestionContext(ctx, req.Request, a.lang)
+	a.clearPendingClientPrompt(req.ID)
+	cancel()
+	if err != nil {
+		return
+	}
+	sendCtx, sendCancel := context.WithTimeout(a.bgCtx, 5*time.Second)
+	_ = a.shareClient.SendQuestion(sendCtx, req.ID, resp)
+	sendCancel()
+}
+
+func (a *app) handleClientHostLost() {
+	if a.shareClient == nil {
+		return
+	}
+	a.leaveSessionSharing()
+	if a.signals != nil && a.signals.isTerminated() {
+		return
+	}
+	if a.bgCtx == nil || a.bgCtx.Err() != nil {
+		return
+	}
+	if a.store != nil && strings.TrimSpace(a.engine.SessionID) != "" {
+		if msgs, _, err := a.store.RecoverWAL(a.engine.SessionID); err == nil {
+			a.engine.Messages = msgs
+		}
+	}
+	sessionID := a.engine.SessionID
+	link, err := sharing.AcquireOrAttach(a.bgCtx, sessionID, 1200*time.Millisecond, func() (*sharing.Host, error) {
+		return sharing.NewHost(sharing.HostConfig{
+			SessionID: sessionID,
+			OnTurn:    a.runSharedHostTurn,
+			OnCancel:  a.signals.cancelActive,
+		})
+	})
+	if err != nil {
+		return
+	}
+	a.applyShareLink(link, true)
+}
+
+func (a *app) sharingStatusLine() string {
+	switch {
+	case a.shareHost != nil:
+		d := a.shareHost.Descriptor()
+		return fmt.Sprintf("host (%s, pid=%d)", d.Addr, d.PID)
+	case a.shareClient != nil:
+		d := a.shareClient.Descriptor()
+		return fmt.Sprintf("attached (%s, host pid=%d)", d.Addr, d.PID)
+	default:
+		return "local"
+	}
+}

@@ -15,11 +15,14 @@ import (
 	"github.com/king-ly01/lyonex/internal/model"
 )
 
-// Status values recorded in a WALEntry.
+// Status values recorded in a WALEntry. WALStatusInterrupted is synthetic: it
+// marks a call repaired from a dangling tool_call that never reached the WAL,
+// so RecordWAL rejects it.
 const (
-	WALStatusRunning = "running"
-	WALStatusOK      = "ok"
-	WALStatusError   = "error"
+	WALStatusRunning     = "running"
+	WALStatusOK          = "ok"
+	WALStatusError       = "error"
+	WALStatusInterrupted = "interrupted"
 )
 
 // walSuffix turns a session id into its WAL file name: <id>.wal.jsonl.
@@ -57,8 +60,6 @@ func (s *Store) walPath(id string) (string, error) {
 // line, keeping the ToolName and Args already stored when the new entry
 // omits them. A zero UpdatedAt defaults to the current time in UTC.
 func (s *Store) RecordWAL(id string, entry WALEntry) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, err := s.walPath(id)
 	if err != nil {
 		return err
@@ -75,20 +76,22 @@ func (s *Store) RecordWAL(id string, entry WALEntry) error {
 		entry.UpdatedAt = time.Now().UTC()
 	}
 
-	entries, _, err := readWALFile(p)
-	if err != nil {
-		return err
-	}
-	for i, prev := range entries {
-		if prev.ToolCallID == entry.ToolCallID {
-			entries[i] = mergeEntry(prev, entry)
-			return writeWAL(p, entries)
+	return s.withFileLock(func() error {
+		entries, _, err := readWALFile(p)
+		if err != nil {
+			return err
 		}
-	}
-	if strings.TrimSpace(entry.ToolName) == "" {
-		return errors.New("wal entry requires a tool name")
-	}
-	return writeWAL(p, append(entries, entry))
+		for i, prev := range entries {
+			if prev.ToolCallID == entry.ToolCallID {
+				entries[i] = mergeEntry(prev, entry)
+				return writeWAL(p, entries)
+			}
+		}
+		if strings.TrimSpace(entry.ToolName) == "" {
+			return errors.New("wal entry requires a tool name")
+		}
+		return writeWAL(p, append(entries, entry))
+	})
 }
 
 func mergeEntry(prev, next WALEntry) WALEntry {
@@ -105,55 +108,91 @@ func mergeEntry(prev, next WALEntry) WALEntry {
 // first-seen order. Blank, corrupt or truncated lines are ignored. A missing
 // or empty WAL returns nil, nil.
 func (s *Store) ReadWAL(id string) ([]WALEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, err := s.walPath(id)
 	if err != nil {
 		return nil, err
 	}
-	entries, _, err := readWALFile(p)
+	var entries []WALEntry
+	err = s.withFileLock(func() error {
+		var err error
+		entries, _, err = readWALFile(p)
+		return err
+	})
 	return entries, err
 }
 
 // ClearWAL removes the session's WAL. A missing WAL is not an error.
 func (s *Store) ClearWAL(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, err := s.walPath(id)
 	if err != nil {
 		return err
 	}
-	return removeWAL(p)
+	return s.withFileLock(func() error {
+		return removeWAL(p)
+	})
 }
 
 // RecoverWAL repairs unanswered calls without executing them again. It keeps
-// the WAL until both the transcript and index have been persisted.
+// the WAL until both the transcript and index have been persisted. A dangling
+// tool_call is repaired even when no WAL exists: the approval prompt or the
+// process can end before the first WAL entry is written.
 func (s *Store) RecoverWAL(id string) ([]model.Message, []WALEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	wp, err := s.walPath(id)
 	if err != nil {
 		return nil, nil, err
 	}
+	var msgs []model.Message
+	var entries []WALEntry
+	err = s.withFileLock(func() error {
+		var err error
+		msgs, entries, err = s.recoverWALLocked(id, wp)
+		return err
+	})
+	return msgs, entries, err
+}
+
+// recoverWALLocked is RecoverWAL's body; the caller holds the file lock.
+func (s *Store) recoverWALLocked(id, wp string) ([]model.Message, []WALEntry, error) {
 	entries, present, err := readWALFile(wp)
 	if err != nil {
 		return nil, nil, err
 	}
-	msgs, err := s.loadMessagesLocked(id)
-	if !present {
-		return msgs, nil, err
+	msgs, loadErr := s.loadMessagesLocked(id)
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		if present {
+			return nil, nil, loadErr
+		}
+		return msgs, nil, loadErr
 	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, err
-	}
-	if len(entries) == 0 {
+	unanswered := findUnansweredCalls(msgs)
+	if len(entries) == 0 && len(unanswered) == 0 {
+		if !present {
+			return msgs, nil, loadErr
+		}
 		if err := removeWAL(wp); err != nil {
 			return nil, nil, err
 		}
 		return msgs, nil, nil
 	}
 
-	msgs = repairMessages(msgs, entries)
+	if len(entries) == 0 {
+		entries = make([]WALEntry, len(unanswered))
+		for i, tc := range unanswered {
+			entries[i] = WALEntry{ToolCallID: tc.ID, ToolName: tc.Function.Name, Status: WALStatusInterrupted}
+		}
+		msgs = repairMessages(msgs, entries, unansweredSummary(entries))
+		if err := s.replaceMessagesLocked(id, msgs); err != nil {
+			return nil, nil, err
+		}
+		if present {
+			if err := removeWAL(wp); err != nil {
+				return nil, nil, err
+			}
+		}
+		return msgs, entries, nil
+	}
+
+	msgs = repairMessages(msgs, entries, recoverySummary(entries))
 	if err := s.replaceMessagesLocked(id, msgs); err != nil {
 		return nil, nil, err
 	}
@@ -245,13 +284,43 @@ func removeWAL(path string) error {
 
 // repairMessages returns msgs extended with a tool result for each unanswered
 // tool call in the trailing turn (everything after the last user message) and
-// one system summary of all entries. Calls that already have a tool result and
-// an identical summary already present are skipped.
-func repairMessages(msgs []model.Message, entries []WALEntry) []model.Message {
+// the given summary as a system message. Calls that already have a tool result
+// and an identical summary already present are skipped.
+func repairMessages(msgs []model.Message, entries []WALEntry, summary string) []model.Message {
 	byID := make(map[string]WALEntry, len(entries))
 	for _, e := range entries {
 		byID[e.ToolCallID] = e
 	}
+	unanswered := findUnansweredCalls(msgs)
+
+	out := make([]model.Message, 0, len(msgs)+len(unanswered)+1)
+	out = append(out, msgs...)
+	for _, tc := range unanswered {
+		entry, recorded := byID[tc.ID]
+		name := tc.Function.Name
+		if recorded && entry.ToolName != "" {
+			name = entry.ToolName
+		}
+		out = append(out, model.Message{
+			Role:       "tool",
+			ToolCallID: tc.ID,
+			Name:       name,
+			Content:    repairContent(name, entry, recorded),
+		})
+	}
+
+	if len(out) > 0 {
+		if m := out[len(out)-1]; m.Role == "system" && m.Content == summary {
+			return out
+		}
+	}
+	return append(out, model.Message{Role: "system", Content: summary})
+}
+
+// findUnansweredCalls returns the tool calls of the trailing turn (everything
+// after the last user message) that have no tool result yet, each ID once in
+// message order.
+func findUnansweredCalls(msgs []model.Message) []model.ToolCall {
 	start := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == "user" {
@@ -265,9 +334,7 @@ func repairMessages(msgs []model.Message, entries []WALEntry) []model.Message {
 			answered[m.ToolCallID] = true
 		}
 	}
-
-	out := make([]model.Message, 0, len(msgs)+len(entries)+1)
-	out = append(out, msgs...)
+	var calls []model.ToolCall
 	for _, m := range msgs[start:] {
 		if m.Role != "assistant" {
 			continue
@@ -276,35 +343,18 @@ func repairMessages(msgs []model.Message, entries []WALEntry) []model.Message {
 			if tc.ID == "" || answered[tc.ID] {
 				continue
 			}
-			entry, recorded := byID[tc.ID]
 			answered[tc.ID] = true
-			name := tc.Function.Name
-			if recorded && entry.ToolName != "" {
-				name = entry.ToolName
-			}
-			out = append(out, model.Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       name,
-				Content:    repairContent(name, entry, recorded),
-			})
+			calls = append(calls, tc)
 		}
 	}
-
-	summary := recoverySummary(entries)
-	if len(out) > 0 {
-		if m := out[len(out)-1]; m.Role == "system" && m.Content == summary {
-			return out
-		}
-	}
-	return append(out, model.Message{Role: "system", Content: summary})
+	return calls
 }
 
 // repairContent is the tool result written for an unanswered call: name is
 // the tool, entry the WAL record for it when one exists.
 func repairContent(name string, entry WALEntry, recorded bool) string {
 	subject := recoveryPrefix + "tool " + name
-	if !recorded {
+	if !recorded || entry.Status == WALStatusInterrupted {
 		return subject + " did not complete before session ended."
 	}
 	switch entry.Status {
@@ -329,11 +379,21 @@ func repairContent(name string, entry WALEntry, recorded bool) string {
 }
 
 // recoverySummary renders the single system message describing every WAL
-// entry: name, ID and status, plus single-line previews of args, error and
-// output. It is deterministic for a given WAL so retries can detect it.
+// entry. It is deterministic for a given WAL so retries can detect it.
 func recoverySummary(entries []WALEntry) string {
+	return summarizeEntries(fmt.Sprintf("Recovered from an interrupted session. %d tool call(s) were recorded before it ended:", len(entries)), entries)
+}
+
+// unansweredSummary is recoverySummary for calls repaired without a WAL.
+func unansweredSummary(entries []WALEntry) string {
+	return summarizeEntries(fmt.Sprintf("Recovered from an interrupted session. %d unpaired tool call(s) were awaiting approval or interrupted before execution:", len(entries)), entries)
+}
+
+// summarizeEntries renders header followed by one line per entry: name, ID
+// and status, plus single-line previews of args, error and output.
+func summarizeEntries(header string, entries []WALEntry) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Recovered from an interrupted session. %d tool call(s) were recorded before it ended:", len(entries))
+	b.WriteString(header)
 	for _, e := range entries {
 		b.WriteString("\n- ")
 		b.WriteString(e.ToolName)

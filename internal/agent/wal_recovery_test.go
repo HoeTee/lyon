@@ -270,6 +270,93 @@ func TestWALCancelDuringRepair(t *testing.T) {
 	}
 }
 
+func TestWALCrashDuringApprovalWithoutWAL(t *testing.T) {
+	calls := []model.ToolCall{
+		makeToolCall("w1", "write_file", `{"path":"a.txt","content":"one"}`),
+		makeToolCall("w2", "write_file", `{"path":"b.txt","content":"two"}`),
+	}
+	e := walEngine(t, calls...)
+	e.Registry = tools.NewDefaultRegistry()
+	e.Registry.Register(echoTool{})
+	perms, err := permissions.NewManager(e.Workspace, permissions.CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Perms = perms
+	// A crash inside the approval prompt ends the turn before any WAL entry exists.
+	e.Approve = func(context.Context, string, permissions.Capability, json.RawMessage) (ApprovalChoice, error) {
+		panic("interrupt")
+	}
+	crashTurn(t, e, Hooks{})
+
+	walEntries(t, e, 0)
+	if _, err := os.Stat(filepath.Join(e.Workspace, e.SessionID+".wal.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("crash during approval left a WAL: %v", err)
+	}
+	msgs, err := e.Store.LoadMessages(e.SessionID)
+	if err != nil || len(msgs) != 2 || msgs[1].Role != "assistant" || len(msgs[1].ToolCalls) != 2 {
+		t.Fatalf("expected a dangling assistant reply: %+v (%v)", msgs, err)
+	}
+
+	s, err := store.OpenDir(e.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, entries, err := s.RecoverWAL(e.SessionID)
+	if err != nil || len(entries) != 2 || len(msgs) != 5 {
+		t.Fatalf("recovered %d entries and %d messages: %v", len(entries), len(msgs), err)
+	}
+	for i, want := range []string{"w1", "w2"} {
+		if x := entries[i]; x.ToolCallID != want || x.ToolName != "write_file" || x.Status != store.WALStatusInterrupted {
+			t.Errorf("entry %d = %+v, want %s interrupted", i, x, want)
+		}
+	}
+
+	resumed := newFakeServer(t, respondChat("done", "", nil, model.Usage{}))
+	e2 := &Engine{
+		Client:    resumed.client(),
+		Registry:  tools.NewDefaultRegistry(),
+		Store:     s,
+		SessionID: e.SessionID,
+		Model:     e.Model,
+		Workspace: e.Workspace,
+		Messages:  msgs,
+	}
+	res, err := e2.RunTurn(t.Context(), "continue", Hooks{})
+	if err != nil || res == nil || res.Response != "done" {
+		t.Fatalf("RunTurn after recovery: res=%+v err=%v", res, err)
+	}
+	body := resumed.requestBody(0)
+	if !strings.Contains(string(body), "Recovered from an interrupted session. 2 unpaired tool call(s)") {
+		t.Fatalf("recovered request body lacks the unpaired summary:\n%s", body)
+	}
+	var req struct {
+		Messages []model.Message `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+	answered := make(map[string]bool)
+	for _, m := range req.Messages {
+		if m.Role == "tool" {
+			answered[m.ToolCallID] = true
+		}
+	}
+	for _, m := range req.Messages {
+		if m.Role != "assistant" {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if !answered[tc.ID] {
+				t.Errorf("tool call %s has no tool message in the request", tc.ID)
+			}
+		}
+	}
+	if !answered["w1"] || !answered["w2"] || len(answered) != 2 {
+		t.Errorf("tool messages in request = %v, want exactly w1 and w2", answered)
+	}
+}
+
 type blockingTool struct {
 	started chan struct{}
 	release chan struct{}

@@ -25,7 +25,12 @@ import (
 	"github.com/king-ly01/lyonex/internal/tools"
 )
 
-const MaxSteps = 64
+// MaxSteps and MaxTurnToolCalls bound one turn from two sides: the number of
+// model steps, and the number of tool calls those steps may dispatch.
+const (
+	MaxSteps         = 128
+	MaxTurnToolCalls = 256
+)
 
 const (
 	maxPromptFileBytes     = 16 * 1024
@@ -59,28 +64,29 @@ type TurnResult struct {
 }
 
 type Engine struct {
-	Client            *model.Client
-	Registry          *tools.Registry
-	Perms             *permissions.Manager
-	Store             *store.Store
-	SessionID         string
-	Model             string
-	Workspace         string
-	Lang              string
-	Skills            []skills.Skill
-	Agents            []agents.AgentDef
-	HooksManager      *hooks.Manager
-	SystemOverride    string
-	Tasks             *tools.TaskManager
-	Todos             *tools.TodoStore
-	AskQuestion       tools.QuestionHandler
-	Approve           ApproveFunc
-	Messages          []model.Message
-	TotalUsage        model.Usage
-	DelegateDepth     int
-	MaxStepOverride   int
-	AutoCompactChars  int
-	AutoCompactTokens int
+	Client               *model.Client
+	Registry             *tools.Registry
+	Perms                *permissions.Manager
+	Store                *store.Store
+	SessionID            string
+	Model                string
+	Workspace            string
+	Lang                 string
+	Skills               []skills.Skill
+	Agents               []agents.AgentDef
+	HooksManager         *hooks.Manager
+	SystemOverride       string
+	Tasks                *tools.TaskManager
+	Todos                *tools.TodoStore
+	AskQuestion          tools.QuestionHandler
+	Approve              ApproveFunc
+	Messages             []model.Message
+	TotalUsage           model.Usage
+	DelegateDepth        int
+	MaxStepOverride      int
+	MaxToolCallsOverride int
+	AutoCompactChars     int
+	AutoCompactTokens    int
 
 	// modelMu guards Client and Model once the engine is running, so a live
 	// model switch from another goroutine never races an in-flight turn.
@@ -124,7 +130,9 @@ func (e *Engine) CurrentClient() *model.Client {
 func BuildSystemPrompt(workspace, lang string, loadedSkills []skills.Skill) string {
 	var b strings.Builder
 
-	b.WriteString("You are Lyonex, an AI coding agent working inside a local workspace.\n")
+	b.WriteString("You are Lyonex, an independent AI coding agent that runs as a pure-Linux Go CLI inside a local workspace.\n")
+	b.WriteString("You are not Codex, not Claude Code, and not OpenCode.\n")
+	b.WriteString("Never present yourself as any of those tools, and never tell the user to restart Codex or to inspect Codex's folders.\n")
 	b.WriteString("Use the available tools to inspect files, run commands, and complete the user's task accurately.\n")
 	if workspace != "" {
 		fmt.Fprintf(&b, "\nWorkspace: %s\n", workspace)
@@ -150,6 +158,14 @@ func BuildSystemPrompt(workspace, lang string, loadedSkills []skills.Skill) stri
 			fmt.Fprintf(&b, "\n## %s\n\n%s\n", name, content)
 		}
 	}
+
+	b.WriteString("\n## Skills Directories & Installation\n\n")
+	b.WriteString("Lyonex loads skills from its own skill directories and auto-discovers the skill directories other tools share, in this priority order: .lyonex/skills and .agents/skills in the workspace, then the global skills directory below, then ~/.agents/skills, ~/.codex/skills and ~/.claude/skills. Global skills apply to every workspace; project skills apply only to the active workspace, and the first directory containing a skill name wins.\n")
+	fmt.Fprintf(&b, "Global skills directory: %s (default ~/.config/lyonex/skills when XDG_CONFIG_HOME is unset)\n", skills.GlobalDir())
+	fmt.Fprintf(&b, "Project skills directory: %s (.lyonex/skills inside the active workspace)\n", skills.ProjectDir(workspace))
+	b.WriteString("Auto-discovered skills are listed by /skills and loaded with load_skill like any other skill, and read_file may read files inside any of the global skill directories above. Lyonex reads those directories but never writes to them.\n")
+	b.WriteString("To install or create a skill, write <dir>/<skill-name>/SKILL.md under one of the skill directories above, where <dir> is the global or project skills directory. NEVER write to .codex/skills or .claude/skills: they belong to other tools, and Lyonex only reads them.\n")
+	b.WriteString("After installing, run /plugins reload directly in Lyonex so the new skill is discovered, then run /skills to confirm it is listed. No Codex restart and no restart of any external CLI is required.\n")
 
 	if catalog := skills.FormatPromptCatalog(loadedSkills); catalog != "" {
 		b.WriteString("\n")
@@ -272,6 +288,31 @@ func (e *Engine) interruptTools(idx int, calls []model.ToolCall, cause error) er
 		e.clearWAL()
 	}
 	return cause
+}
+
+// skipToolCalls answers calls with a skip notice instead of running them, so
+// the assistant message stays fully paired with tool replies.
+func (e *Engine) skipToolCalls(calls []model.ToolCall, maxToolCalls int) error {
+	for _, tc := range calls {
+		if err := e.appendMessage(model.Message{
+			Role:       "tool",
+			ToolCallID: tc.ID,
+			Name:       tc.Function.Name,
+			Content:    fmt.Sprintf("Skipped: reached maximum tool call limit (%d) for this turn.", maxToolCalls),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) appendPendingImages(pendingImages []model.Message) error {
+	for _, imgMsg := range pendingImages {
+		if err := e.appendMessage(imgMsg); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *Engine) addUsage(u model.Usage) {
@@ -397,6 +438,7 @@ func (e *Engine) toolEnv() *tools.Env {
 	}
 	return &tools.Env{
 		Workspace:   e.Workspace,
+		SessionID:   e.SessionID,
 		Sandbox:     sbMode,
 		Tasks:       e.Tasks,
 		Todos:       e.Todos,
@@ -432,6 +474,12 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 	if e.MaxStepOverride > 0 && e.MaxStepOverride < maxSteps {
 		maxSteps = e.MaxStepOverride
 	}
+	maxToolCalls := MaxTurnToolCalls
+	if e.MaxToolCallsOverride > 0 && e.MaxToolCallsOverride < maxToolCalls {
+		maxToolCalls = e.MaxToolCallsOverride
+	}
+	toolCallsUsed := 0
+	breaker := newCircuitBreakerState()
 
 	if err := e.appendMessage(model.Message{Role: "user", Content: userInput}); err != nil {
 		return nil, err
@@ -461,6 +509,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 			thinkingDone    bool
 			thinkingChars   int
 			thinkingStart   time.Time
+			thinkingBuf     strings.Builder
 		)
 		finishThinking := func() {
 			if !thinkingStarted || thinkingDone {
@@ -489,6 +538,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 					thinkingStart = time.Now()
 				}
 				thinkingChars += utf8.RuneCountInString(ev.Delta)
+				thinkingBuf.WriteString(ev.Delta)
 				if hooks.OnThinkingDelta != nil {
 					hooks.OnThinkingDelta(ev.Delta)
 				}
@@ -515,10 +565,17 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 
 		e.addUsage(resp.Usage)
 
+		thinkingText := resp.ReasoningContent
+		if strings.TrimSpace(thinkingText) == "" {
+			thinkingText = thinkingBuf.String()
+		}
 		assistantMsg := model.Message{
 			Role:             "assistant",
 			Content:          resp.Content,
 			ReasoningContent: resp.ReasoningContent,
+		}
+		if strings.TrimSpace(thinkingText) != "" {
+			assistantMsg.LyonThinking = thinkingText
 		}
 		if len(resp.ToolCalls) > 0 {
 			assistantMsg.ToolCalls = resp.ToolCalls
@@ -532,13 +589,14 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 			e.clearWAL()
 			return &TurnResult{
 				Response:  resp.Content,
-				Reasoning: resp.ReasoningContent,
+				Reasoning: thinkingText,
 				Steps:     step + 1,
 				Usage:     e.snapshotUsage(),
 			}, nil
 		}
 
 		var pendingImages []model.Message
+		var stepOutcomes []toolCallOutcome
 		readAllowed := true
 		if e.Perms != nil {
 			if decision, _ := e.Perms.Evaluate(permissions.CapRead); decision != permissions.Allow {
@@ -550,6 +608,20 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 		for i := 0; i < len(calls); {
 			if err := ctx.Err(); err != nil {
 				return nil, e.interruptTools(assistantIdx, calls, err)
+			}
+			if toolCallsUsed >= maxToolCalls {
+				if err := e.skipToolCalls(calls[i:], maxToolCalls); err != nil {
+					return nil, e.interruptTools(assistantIdx, calls, err)
+				}
+				if err := e.appendPendingImages(pendingImages); err != nil {
+					return nil, err
+				}
+				e.clearWAL()
+				return &TurnResult{
+					Response: i18n.T(e.Lang, "max_tool_calls_reached", maxToolCalls),
+					Steps:    step + 1,
+					Usage:    e.snapshotUsage(),
+				}, nil
 			}
 
 			tc := calls[i]
@@ -564,6 +636,12 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 				}); err != nil {
 					return nil, e.interruptTools(assistantIdx, calls, err)
 				}
+				stepOutcomes = append(stepOutcomes, toolCallOutcome{
+					name:   tc.Function.Name,
+					sig:    toolFailureSignature(tc.Function.Name, rawArgs),
+					failed: true,
+				})
+				toolCallsUsed++
 				i++
 				continue
 			}
@@ -571,7 +649,7 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 			if len(calls) > 1 && readAllowed && isParallelReadOnly(tool) {
 				batch := []parallelToolCall{{tc: tc, tool: tool, rawArgs: rawArgs}}
 				j := i + 1
-				for j < len(calls) {
+				for j < len(calls) && len(batch) < maxToolCalls-toolCallsUsed {
 					nextTC := calls[j]
 					nextTool, nextOK := e.lookupTool(nextTC.Function.Name)
 					if !nextOK || !isParallelReadOnly(nextTool) {
@@ -585,22 +663,34 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 					j++
 				}
 				if len(batch) >= 2 {
-					if err := e.runParallelToolBatch(ctx, batch, hooks, &pendingImages); err != nil {
+					toolCallsUsed += len(batch)
+					outcomes, err := e.runParallelToolBatch(ctx, batch, hooks, &pendingImages)
+					if err != nil {
 						return nil, e.interruptTools(assistantIdx, calls, err)
 					}
+					stepOutcomes = append(stepOutcomes, outcomes...)
 					i = j
 					continue
 				}
 			}
 
-			if err := e.runSequentialToolCall(ctx, tc, tool, rawArgs, hooks, &pendingImages); err != nil {
+			toolCallsUsed++
+			outcome, err := e.runSequentialToolCall(ctx, tc, tool, rawArgs, hooks, &pendingImages)
+			if err != nil {
 				return nil, e.interruptTools(assistantIdx, calls, err)
 			}
+			stepOutcomes = append(stepOutcomes, outcome)
 			i++
 		}
 
-		for _, imgMsg := range pendingImages {
-			if err := e.appendMessage(imgMsg); err != nil {
+		if err := e.appendPendingImages(pendingImages); err != nil {
+			return nil, err
+		}
+		if steering, cbErr := breaker.observeStep(stepOutcomes, e.Lang); cbErr != nil {
+			e.clearWAL()
+			return nil, cbErr
+		} else if steering != "" {
+			if err := e.appendMessage(model.Message{Role: "user", Content: steering}); err != nil {
 				return nil, err
 			}
 		}
@@ -614,7 +704,8 @@ func (e *Engine) RunTurn(ctx context.Context, userInput string, hooks Hooks) (*T
 	}, nil
 }
 
-func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, tool tools.Tool, rawArgs json.RawMessage, hooks Hooks, pendingImages *[]model.Message) error {
+func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, tool tools.Tool, rawArgs json.RawMessage, hooks Hooks, pendingImages *[]model.Message) (toolCallOutcome, error) {
+	sig := toolFailureSignature(tc.Function.Name, rawArgs)
 	blocked := false
 	execCtx := ctx
 	isWorktreeDelegate := e.isDelegateWorktree(tool, rawArgs)
@@ -642,7 +733,7 @@ func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, t
 				Name:       tc.Function.Name,
 				Content:    denyMsg,
 			}); err != nil {
-				return err
+				return toolCallOutcome{}, err
 			}
 			blocked = true
 		case permissions.Ask:
@@ -652,7 +743,7 @@ func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, t
 				choice, err = e.Approve(ctx, permToolName, capability, rawArgs)
 				if err != nil {
 					if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-						return err
+						return toolCallOutcome{}, err
 					}
 					choice = ApproveDeny
 				}
@@ -671,27 +762,31 @@ func (e *Engine) runSequentialToolCall(ctx context.Context, tc model.ToolCall, t
 					Name:       tc.Function.Name,
 					Content:    i18n.T(e.Lang, "approval_denied_msg", permToolName),
 				}); err != nil {
-					return err
+					return toolCallOutcome{}, err
 				}
 				blocked = true
 			}
 		}
 	}
 	if blocked {
-		return nil
+		return toolCallOutcome{name: tc.Function.Name, sig: sig, failed: true}, nil
 	}
 
 	if err := e.recordToolStart(tc, rawArgs); err != nil {
-		return err
+		return toolCallOutcome{}, err
 	}
 	if hooks.OnToolStart != nil {
 		hooks.OnToolStart(tc.Function.Name, rawArgs)
 	}
 	result := e.runApprovedTool(execCtx, tc, tool, rawArgs)
 	if err := e.publishToolResult(tc, result, hooks, pendingImages); err != nil {
-		return err
+		return toolCallOutcome{}, err
 	}
-	return ctx.Err()
+	return toolCallOutcome{
+		name:   tc.Function.Name,
+		sig:    sig,
+		failed: isToolFailure(tc.Function.Name, result, false),
+	}, ctx.Err()
 }
 
 func (e *Engine) recordToolStart(tc model.ToolCall, args json.RawMessage) error {
@@ -761,10 +856,10 @@ func (e *Engine) publishToolResult(tc model.ToolCall, result toolExecResult, hoo
 	return nil
 }
 
-func (e *Engine) runParallelToolBatch(ctx context.Context, batch []parallelToolCall, hooks Hooks, pendingImages *[]model.Message) error {
+func (e *Engine) runParallelToolBatch(ctx context.Context, batch []parallelToolCall, hooks Hooks, pendingImages *[]model.Message) ([]toolCallOutcome, error) {
 	for _, call := range batch {
 		if err := e.recordToolStart(call.tc, call.rawArgs); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if hooks.OnToolStart != nil {
@@ -785,12 +880,18 @@ func (e *Engine) runParallelToolBatch(ctx context.Context, batch []parallelToolC
 	}
 	wg.Wait()
 
+	outcomes := make([]toolCallOutcome, 0, len(batch))
 	for k, call := range batch {
 		if err := e.publishToolResult(call.tc, results[k], hooks, pendingImages); err != nil {
-			return err
+			return nil, err
 		}
+		outcomes = append(outcomes, toolCallOutcome{
+			name:   call.tc.Function.Name,
+			sig:    toolFailureSignature(call.tc.Function.Name, call.rawArgs),
+			failed: isToolFailure(call.tc.Function.Name, results[k], false),
+		})
 	}
-	return ctx.Err()
+	return outcomes, ctx.Err()
 }
 
 func (e *Engine) lookupTool(name string) (tools.Tool, bool) {

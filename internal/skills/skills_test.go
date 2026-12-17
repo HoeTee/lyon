@@ -1,8 +1,10 @@
 package skills
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -185,6 +187,299 @@ func TestDiscoverEmptyWorkspace(t *testing.T) {
 	}
 	if len(skills) != 1 || skills[0].Name != "home-only" {
 		t.Fatalf("skills = %+v, want only home-only", skills)
+	}
+}
+
+func TestGlobalDir(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	xdg := filepath.Join(root, "xdg")
+
+	tests := []struct {
+		name string
+		home string
+		xdg  string
+		want string
+	}{
+		{
+			name: "default under HOME when XDG_CONFIG_HOME is empty",
+			home: home,
+			xdg:  "",
+			want: filepath.Join(home, ".config", "lyonex", "skills"),
+		},
+		{
+			name: "default under HOME when XDG_CONFIG_HOME is blank",
+			home: home,
+			xdg:  "  \t",
+			want: filepath.Join(home, ".config", "lyonex", "skills"),
+		},
+		{
+			name: "custom XDG_CONFIG_HOME wins over HOME",
+			home: home,
+			xdg:  xdg,
+			want: filepath.Join(xdg, "lyonex", "skills"),
+		},
+		{
+			name: "literal fallback when neither config nor home resolves",
+			home: "",
+			xdg:  "",
+			want: "~/.config/lyonex/skills",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOME", tt.home)
+			t.Setenv("XDG_CONFIG_HOME", tt.xdg)
+			if got := GlobalDir(); got != tt.want {
+				t.Errorf("GlobalDir() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProjectDir(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "workspace")
+
+	tests := []struct {
+		name      string
+		workspace string
+		want      string
+	}{
+		{name: "workspace", workspace: ws, want: filepath.Join(ws, ".lyonex", "skills")},
+		{name: "blank padded workspace", workspace: "  " + ws + "\n", want: filepath.Join(ws, ".lyonex", "skills")},
+		{name: "empty workspace", workspace: "", want: ".lyonex/skills"},
+		{name: "whitespace only workspace", workspace: " \t ", want: ".lyonex/skills"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ProjectDir(tt.workspace); got != tt.want {
+				t.Errorf("ProjectDir(%q) = %q, want %q", tt.workspace, got, tt.want)
+			}
+		})
+	}
+}
+
+// The system prompt advertises GlobalDir and ProjectDir as the places to install
+// skills, so Discover must scan exactly those directories.
+func TestDiscoverScansGlobalDirAndProjectDir(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ws := filepath.Join(t.TempDir(), "workspace")
+
+	writeFile(t, filepath.Join(ProjectDir(ws), "from-project", "SKILL.md"),
+		"---\nname: from-project\ndescription: project\n---\nbody\n")
+	writeFile(t, filepath.Join(GlobalDir(), "from-global", "SKILL.md"),
+		"---\nname: from-global\ndescription: global\n---\nbody\n")
+
+	got, err := Discover(ws)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(skills) = %d, want 2: %+v", len(got), got)
+	}
+	if s, ok := findSkill(got, "from-project"); !ok || s.Scope != ScopeProject {
+		t.Errorf("from-project = %+v (found %v), want project scope", s, ok)
+	}
+	if s, ok := findSkill(got, "from-global"); !ok || s.Scope != ScopeGlobal {
+		t.Errorf("from-global = %+v (found %v), want global scope", s, ok)
+	}
+}
+
+func TestCompatGlobalDirs(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	xdg := filepath.Join(t.TempDir(), "xdg")
+
+	tests := []struct {
+		name string
+		home string
+		xdg  string
+		want []string
+	}{
+		{
+			name: "default global dir under HOME, then the shared vendor dirs",
+			home: home,
+			want: []string{
+				filepath.Join(home, ".config", "lyonex", "skills"),
+				filepath.Join(home, ".agents", "skills"),
+				filepath.Join(home, ".codex", "skills"),
+				filepath.Join(home, ".claude", "skills"),
+			},
+		},
+		{
+			name: "XDG_CONFIG_HOME wins over HOME for the global dir",
+			home: home,
+			xdg:  xdg,
+			want: []string{
+				filepath.Join(xdg, "lyonex", "skills"),
+				filepath.Join(home, ".agents", "skills"),
+				filepath.Join(home, ".codex", "skills"),
+				filepath.Join(home, ".claude", "skills"),
+			},
+		},
+		{
+			name: "no HOME keeps only the XDG global dir, never the literal ~ fallback",
+			home: "",
+			xdg:  xdg,
+			want: []string{filepath.Join(xdg, "lyonex", "skills")},
+		},
+		{
+			name: "neither HOME nor XDG_CONFIG_HOME yields no directories",
+			home: "",
+			xdg:  "",
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOME", tt.home)
+			t.Setenv("XDG_CONFIG_HOME", tt.xdg)
+			got := CompatGlobalDirs()
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("CompatGlobalDirs() = %q, want %q", got, tt.want)
+			}
+			for _, dir := range got {
+				if !filepath.IsAbs(dir) || strings.HasPrefix(dir, "~") {
+					t.Errorf("CompatGlobalDirs() returned unresolved path %q", dir)
+				}
+			}
+		})
+	}
+}
+
+// skillRoots lists every directory Discover scans, highest priority first.
+func skillRoots(workspace, home, xdg string) []string {
+	return []string{
+		filepath.Join(workspace, ".lyonex", "skills"),
+		filepath.Join(workspace, ".agents", "skills"),
+		filepath.Join(xdg, "lyonex", "skills"),
+		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".codex", "skills"),
+		filepath.Join(home, ".claude", "skills"),
+	}
+}
+
+// The same skill name in every root resolves to the earliest root, and removing
+// that winner promotes the next root in order, which proves the full priority.
+func TestDiscoverPriorityAcrossAllDirs(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	xdg := filepath.Join(root, "xdg")
+	ws := filepath.Join(root, "workspace")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	roots := skillRoots(ws, home, xdg)
+
+	for i, dir := range roots {
+		writeFile(t, filepath.Join(dir, "shared", "SKILL.md"),
+			fmt.Sprintf("---\nname: shared\ndescription: root %d\n---\nroot %d body\n", i, i))
+		writeFile(t, filepath.Join(dir, fmt.Sprintf("only-%d", i), "SKILL.md"),
+			fmt.Sprintf("---\nname: only-%d\ndescription: unique to root %d\n---\nbody\n", i, i))
+	}
+
+	for winner, dir := range roots {
+		skills, err := Discover(ws)
+		if err != nil {
+			t.Fatalf("Discover: %v", err)
+		}
+		if len(skills) != len(roots)+1 {
+			t.Fatalf("len(skills) = %d, want one shared skill plus %d unique ones: %+v", len(skills), len(roots), skills)
+		}
+		shared, ok := findSkill(skills, "shared")
+		if !ok {
+			t.Fatal("shared skill not found")
+		}
+		wantScope := ScopeGlobal
+		if winner < 2 {
+			wantScope = ScopeProject
+		}
+		if shared.Path != filepath.Join(dir, "shared", "SKILL.md") || shared.Description != fmt.Sprintf("root %d", winner) {
+			t.Errorf("shared = %+v, want the copy in root %d (%s)", shared, winner, dir)
+		}
+		if shared.Scope != wantScope {
+			t.Errorf("shared scope = %q, want %q", shared.Scope, wantScope)
+		}
+		for i, unique := range roots {
+			uniqueScope := ScopeGlobal
+			if i < 2 {
+				uniqueScope = ScopeProject
+			}
+			s, ok := findSkill(skills, fmt.Sprintf("only-%d", i))
+			if !ok || s.Path != filepath.Join(unique, fmt.Sprintf("only-%d", i), "SKILL.md") {
+				t.Errorf("only-%d = %+v (found %v), want the copy in %s", i, s, ok, unique)
+			} else if s.Scope != uniqueScope {
+				t.Errorf("only-%d scope = %q, want %q", i, s.Scope, uniqueScope)
+			}
+		}
+		if err := os.RemoveAll(filepath.Join(dir, "shared")); err != nil {
+			t.Fatalf("remove shared from %s: %v", dir, err)
+		}
+	}
+
+	skills, err := Discover(ws)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if _, ok := findSkill(skills, "shared"); ok || len(skills) != len(roots) {
+		t.Errorf("after removing every shared copy, skills = %+v", skills)
+	}
+}
+
+func TestLoadFromDirsSkipsDotPrefixedEntries(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{".system", ".git", ".DS_Store", ".hidden-skill"} {
+		writeFile(t, filepath.Join(root, name, "SKILL.md"), "---\nname: "+strings.TrimPrefix(name, ".")+"\n---\nbody\n")
+	}
+	writeFile(t, filepath.Join(root, "visible", "SKILL.md"), "---\nname: visible\n---\nbody\n")
+
+	skills, err := LoadFromDirs([]DirSpec{{Dir: root, Scope: ScopeProject}})
+	if err != nil {
+		t.Fatalf("LoadFromDirs: %v", err)
+	}
+	if len(skills) != 1 || skills[0].Name != "visible" {
+		t.Fatalf("skills = %+v, want only the visible skill", skills)
+	}
+}
+
+func TestSkillFormat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "frontmatter-only", "SKILL.md")
+	writeFile(t, path, "---\nname: frontmatter-only\n---\n")
+
+	tests := []struct {
+		name  string
+		skill Skill
+		want  string
+	}{
+		{
+			name:  "header and body",
+			skill: Skill{Name: "demo", Description: "Does things", Path: "/skills/demo/SKILL.md", Body: "Step one.", Scope: ScopeProject},
+			want:  "Skill: demo (project)\nPath: /skills/demo/SKILL.md\nDescription: Does things\n\nStep one.",
+		},
+		{
+			name:  "description and scope are optional",
+			skill: Skill{Name: "demo", Path: "/skills/demo/SKILL.md", Body: "Step one."},
+			want:  "Skill: demo\nPath: /skills/demo/SKILL.md\n\nStep one.",
+		},
+		{
+			name:  "empty body falls back to the raw file",
+			skill: Skill{Name: "frontmatter-only", Path: path, Scope: ScopeGlobal},
+			want:  "Skill: frontmatter-only (global)\nPath: " + path + "\n\n---\nname: frontmatter-only\n---\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.skill.Format()
+			if err != nil || got != tt.want {
+				t.Errorf("Format() = (%q, %v), want (%q, nil)", got, err, tt.want)
+			}
+		})
+	}
+
+	if _, err := (Skill{Name: "gone", Path: filepath.Join(t.TempDir(), "missing", "SKILL.md")}).Format(); err == nil {
+		t.Errorf("Format() with an unreadable path and empty body succeeded, want an error")
 	}
 }
 

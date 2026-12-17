@@ -436,6 +436,50 @@ func TestCallToolRichResultAcrossTransports(t *testing.T) {
 	}
 }
 
+func TestHTTPResponseFraming(t *testing.T) {
+	const success = `{"jsonrpc":"2.0","id":1,"result":42,"error":null}`
+	const failure = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected"}}`
+	const crEvent = "event: ping\rdata: ignored\r\revent: message\rdata: " + success
+	for _, tc := range []struct {
+		name, contentType, body string
+		wantErr                 bool
+	}{
+		{"JSON null error", "application/json", success, false},
+		{"JSON error", "application/json", failure, true},
+		{"JSON BOM", "application/json", "\ufeff" + success, false},
+		{"batch BOM", "application/json", "\ufeff[" + success + "]", false},
+		{"SSE null error", "text/event-stream", "data: " + success + "\n\n", false},
+		{"SSE error", "text/event-stream", "data: " + failure + "\n\n", true},
+		{"SSE BOM", "text/event-stream", "\ufeffdata: " + success + "\r\n\r\n", false},
+		{"SSE CR", "text/event-stream", crEvent + "\r\r", false},
+		{"SSE CR at EOF", "text/event-stream", crEvent, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", tc.contentType)
+			w.WriteHeader(http.StatusOK)
+			w.WriteString(tc.body)
+			got, err := readHTTPResponse(w.Result(), 1)
+			if tc.wantErr {
+				var rpcErr *rpcError
+				if !errors.As(err, &rpcErr) || rpcErr.Code != -32000 || rpcErr.Message != "rejected" {
+					t.Fatalf("got %v, want RPC error -32000: rejected", err)
+				}
+			} else if err != nil || string(got) != "42" {
+				t.Fatalf("got %s, %v; want 42, nil", got, err)
+			}
+		})
+	}
+}
+
+func TestSSESplitCRLF(t *testing.T) {
+	r := io.MultiReader(strings.NewReader("data: {\r"), strings.NewReader("\ndata: \"id\":1,\"result\":42}\r\n\r\n"))
+	got, err := readSSE(&io.LimitedReader{R: r, N: maxHTTPResponse + 1}, 1)
+	if err != nil || string(got) != "42" {
+		t.Fatalf("got %s, %v; want 42, nil", got, err)
+	}
+}
+
 func TestClientHTTPSessionAndHeaders(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv(testTokenEnv, "  "+testToken+"  ")
@@ -527,8 +571,8 @@ func TestClientHTTPSessionAndHeaders(t *testing.T) {
 			if err := json.Unmarshal(reqs[0].msg.Params, &init); err != nil {
 				t.Fatalf("parse initialize params: %v", err)
 			}
-			if init.ProtocolVersion == "" || init.ClientInfo.Name != "lyonex" || init.ClientInfo.Version != "0.3.0" {
-				t.Errorf("initialize params = %+v, want protocolVersion, lyonex and version 0.3.0", init)
+			if init.ProtocolVersion == "" || init.ClientInfo.Name != "lyonex" || init.ClientInfo.Version != "0.4.0" {
+				t.Errorf("initialize params = %+v, want protocolVersion, lyonex and version 0.4.0", init)
 			}
 		})
 	}

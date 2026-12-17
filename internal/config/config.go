@@ -97,8 +97,10 @@ type Profile struct {
 }
 
 type ProfilesFile struct {
-	Active   string    `json:"active"`
-	Profiles []Profile `json:"profiles"`
+	Active      string    `json:"active"`
+	LastProfile string    `json:"last_profile,omitempty"`
+	LastModel   string    `json:"last_model,omitempty"`
+	Profiles    []Profile `json:"profiles"`
 }
 
 // ConfigDir returns $XDG_CONFIG_HOME/lyonex or ~/.config/lyonex.
@@ -224,33 +226,71 @@ func SaveProfiles(pf *ProfilesFile) error {
 	return WriteFileSecure(filepath.Join(dir, "profiles.json"), data)
 }
 
-// ActiveProfile returns the active profile if present.
+func (pf *ProfilesFile) profileByName(name string) *Profile {
+	if name == "" {
+		return nil
+	}
+	for i := range pf.Profiles {
+		if pf.Profiles[i].Name == name {
+			return &pf.Profiles[i]
+		}
+	}
+	return nil
+}
+
+// RecordLastSelection remembers the selection and updates a matching profile.
+func (pf *ProfilesFile) RecordLastSelection(profileName, modelID string) {
+	if pf == nil {
+		return
+	}
+	pf.LastProfile = strings.TrimSpace(profileName)
+	pf.LastModel = strings.TrimSpace(modelID)
+	if p := pf.profileByName(pf.LastProfile); p != nil {
+		pf.Active = p.Name
+		if pf.LastModel != "" {
+			p.Model = pf.LastModel
+		}
+	}
+}
+
+// ActiveProfile returns a copy of the selected profile with its effective model.
 func (pf *ProfilesFile) ActiveProfile() (*Profile, bool) {
 	if pf == nil || len(pf.Profiles) == 0 {
 		return nil, false
 	}
-	for i := range pf.Profiles {
-		if pf.Profiles[i].Name == pf.Active {
-			return &pf.Profiles[i], true
-		}
+	lastProfile := strings.TrimSpace(pf.LastProfile)
+	p := pf.profileByName(lastProfile)
+	if p == nil {
+		p = pf.profileByName(pf.Active)
 	}
-	return &pf.Profiles[0], true
+	if p == nil {
+		p = &pf.Profiles[0]
+	}
+	prof := *p
+	if model := strings.TrimSpace(pf.LastModel); model != "" && (lastProfile == "" || lastProfile == prof.Name) {
+		prof.Model = model
+	}
+	return &prof, true
 }
 
 // UpsertProfile adds or updates a profile and sets it active.
 func (pf *ProfilesFile) UpsertProfile(p Profile) {
+	if pf == nil {
+		return
+	}
 	if p.API == "" {
 		p.API = "chat"
 	}
+	pf.Active = p.Name
+	pf.LastProfile = p.Name
+	pf.LastModel = p.Model
 	for i := range pf.Profiles {
 		if pf.Profiles[i].Name == p.Name {
 			pf.Profiles[i] = p
-			pf.Active = p.Name
 			return
 		}
 	}
 	pf.Profiles = append(pf.Profiles, p)
-	pf.Active = p.Name
 }
 
 // SaveAPIKey stores an API key in keys/<name>.key with 0600 permissions.

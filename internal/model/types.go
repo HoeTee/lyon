@@ -29,6 +29,7 @@ type Message struct {
 	Content          string        `json:"content,omitempty"`
 	ContentParts     []ContentPart `json:"content_parts,omitempty"`
 	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	LyonThinking     string        `json:"lyon_thinking,omitempty"`
 	ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
 	ToolCallID       string        `json:"tool_call_id,omitempty"`
 	Name             string        `json:"name,omitempty"`
@@ -66,10 +67,11 @@ type StreamEvent struct {
 }
 
 type ChatRequest struct {
-	Model       string
-	Messages    []Message
-	Tools       []ToolDef
-	Temperature *float64
+	Model           string
+	Messages        []Message
+	Tools           []ToolDef
+	Temperature     *float64
+	ReasoningEffort string // "low", "medium" or "high"; empty and "none" send nothing
 }
 
 type ChatResponse struct {

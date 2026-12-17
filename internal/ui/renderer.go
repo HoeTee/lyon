@@ -11,6 +11,8 @@ import (
 	"github.com/king-ly01/lyonex/internal/model"
 )
 
+const spinnerThrottle = 85 * time.Millisecond
+
 var thinkingFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 type StreamPrinter struct {
@@ -89,6 +91,28 @@ func (sp *StreamPrinter) renderIndicatorLocked() {
 	sp.atLineStart = false
 }
 
+func (sp *StreamPrinter) clearIndicatorLocked() {
+	sp.thinking = false
+	sp.thinkingChars = 0
+	sp.thinkingBuf.Reset()
+	if sp.indicatorOn {
+		erase := "\r\x1b[2K"
+		if sp.term != nil && sp.term.Color() {
+			erase += "\x1b[0m"
+		}
+		sp.writeLocked(erase)
+		sp.indicatorOn = false
+		sp.atLineStart = true
+	}
+}
+
+// Clear discards pending thinking text and erases the active indicator.
+func (sp *StreamPrinter) Clear() {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	sp.clearIndicatorLocked()
+}
+
 func (sp *StreamPrinter) finishThinkingLocked(chars int, elapsed time.Duration) error {
 	wasThinking := sp.thinking
 	if chars <= 0 && sp.thinkingChars > 0 {
@@ -97,16 +121,9 @@ func (sp *StreamPrinter) finishThinkingLocked(chars int, elapsed time.Duration) 
 	if elapsed <= 0 && !sp.thinkingStart.IsZero() {
 		elapsed = time.Since(sp.thinkingStart)
 	}
-	sp.thinking = false
-	if sp.indicatorOn {
-		sp.writeLocked("\r\x1b[K")
-		sp.indicatorOn = false
-		sp.atLineStart = true
-	}
+	full := sp.thinkingBuf.String()
+	sp.clearIndicatorLocked()
 	if sp.showThinking {
-		full := sp.thinkingBuf.String()
-		sp.thinkingBuf.Reset()
-		sp.thinkingChars = 0
 		if full != "" {
 			sp.ensureLineStartLocked()
 			sp.writeLocked(sp.colorLocked("2", full))
@@ -117,8 +134,6 @@ func (sp *StreamPrinter) finishThinkingLocked(chars int, elapsed time.Duration) 
 		}
 		return nil
 	}
-	sp.thinkingBuf.Reset()
-	sp.thinkingChars = 0
 	if !wasThinking && chars == 0 && elapsed == 0 {
 		return nil
 	}
@@ -152,7 +167,7 @@ func (sp *StreamPrinter) OnThinkingDelta(delta string) {
 	}
 	if sp.term != nil && sp.term.isInteractive() {
 		now := time.Now()
-		if !sp.indicatorOn || now.Sub(sp.lastIndicatorAt) >= 80*time.Millisecond {
+		if !sp.indicatorOn || now.Sub(sp.lastIndicatorAt) >= spinnerThrottle {
 			sp.renderIndicatorLocked()
 			sp.lastIndicatorAt = now
 		}

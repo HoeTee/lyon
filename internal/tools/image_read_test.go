@@ -421,3 +421,67 @@ func TestReadFileImageTextUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// Images inside the global skill directories follow the same allowlist as text:
+// readable by absolute or "~/" path, never through a symlink or from a hidden
+// entry, and never from elsewhere under HOME.
+func TestReadFileImageFromGlobalSkillDir(t *testing.T) {
+	ctx := context.Background()
+	env, _ := newTestEnv(t) // isolates HOME and XDG_CONFIG_HOME
+	tool := &ReadFileTool{}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	pngBytes := encodeTestImage(t, ".png")
+	writePNG := func(path string) string {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+		}
+		if err := os.WriteFile(path, pngBytes, 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		return path
+	}
+	symlink := func(link, target string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(link), err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink %s: %v", link, err)
+		}
+	}
+
+	allowed := writePNG(filepath.Join(home, ".claude", "skills", "design", "assets", "shot.png"))
+	for _, path := range []string{allowed, "~/.claude/skills/design/assets/shot.png"} {
+		rich, err := tool.ExecuteRich(ctx, imageArgs(t, map[string]any{"path": path}), env)
+		if err != nil {
+			t.Fatalf("ExecuteRich %s: %v", path, err)
+		}
+		want := fmt.Sprintf("[image: %s (image/png, %d bytes)]", path, len(pngBytes))
+		if rich.Text != want || len(rich.Images) != 1 || rich.Images[0].MIMEType != "image/png" {
+			t.Errorf("ExecuteRich %s = (%q, %d images), want (%q, 1 image)", path, rich.Text, len(rich.Images), want)
+		}
+	}
+
+	outside := writePNG(filepath.Join(t.TempDir(), "secret.png"))
+	hidden := writePNG(filepath.Join(home, ".codex", "skills", ".system", "hidden.png"))
+	sshPNG := writePNG(filepath.Join(home, ".ssh", "id_png.png"))
+	symlink(filepath.Join(home, ".claude", "skills", "design", "leak.png"), outside)
+	symlink(filepath.Join(home, ".claude", "skills", "escape"), filepath.Dir(outside))
+	for _, path := range []string{
+		sshPNG,
+		"~/.ssh/id_png.png",
+		hidden,
+		"~/.codex/skills/.system/hidden.png",
+		filepath.Join(home, ".claude", "skills", "design", "leak.png"),
+		filepath.Join(home, ".claude", "skills", "escape", "secret.png"),
+	} {
+		rich, err := tool.ExecuteRich(ctx, imageArgs(t, map[string]any{"path": path}), env)
+		if err == nil || rich.Images != nil {
+			t.Errorf("ExecuteRich %s = (%q, %v, %d images), want an error and no image", path, rich.Text, err, len(rich.Images))
+		}
+	}
+}

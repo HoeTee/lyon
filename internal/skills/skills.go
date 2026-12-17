@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -30,31 +31,93 @@ const (
 	ScopeGlobal  = "global"
 
 	maxPromptBodyBytes = 2000
+
+	// defaultGlobalDir is reported when neither the config directory nor a home
+	// directory can be resolved. It is informational and not expected to exist.
+	defaultGlobalDir = "~/.config/lyonex/skills"
 )
 
+// GlobalDir returns Lyonex's global skills directory: "skills" under the config
+// directory ($XDG_CONFIG_HOME/lyonex or ~/.config/lyonex). If the config
+// directory cannot be resolved it falls back to ~/.config/lyonex/skills under
+// the user's home directory, or to that literal path when no home is available.
+func GlobalDir() string {
+	if cfgDir, err := config.ConfigDir(); err == nil {
+		if cfgDir = strings.TrimSpace(cfgDir); cfgDir != "" {
+			return filepath.Join(cfgDir, "skills")
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if home = strings.TrimSpace(home); home != "" {
+			return filepath.Join(home, ".config", "lyonex", "skills")
+		}
+	}
+	return defaultGlobalDir
+}
+
+// ProjectDir returns the project skills directory inside workspace
+// (<workspace>/.lyonex/skills), or the relative .lyonex/skills when workspace is
+// empty or blank.
+func ProjectDir(workspace string) string {
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		return filepath.Join(".lyonex", "skills")
+	}
+	return filepath.Join(workspace, ".lyonex", "skills")
+}
+
+// CompatGlobalDirs lists the global directories Lyonex reads skills from, in
+// priority order: GlobalDir() followed by the shared .agents, .codex and
+// .claude skill directories under the home directory. Unresolvable entries
+// (the literal "~" fallback, empty paths) and duplicates are omitted, so the
+// earliest occurrence of a directory wins.
+func CompatGlobalDirs() []string {
+	candidates := []string{GlobalDir()}
+	if home, err := os.UserHomeDir(); err == nil {
+		if home = strings.TrimSpace(home); home != "" {
+			for _, vendor := range []string{".agents", ".codex", ".claude"} {
+				candidates = append(candidates, filepath.Join(home, vendor, "skills"))
+			}
+		}
+	}
+	var dirs []string
+	seen := make(map[string]struct{}, len(candidates))
+	for _, dir := range candidates {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || strings.HasPrefix(dir, "~") {
+			continue
+		}
+		dir = filepath.Clean(dir)
+		if _, dup := seen[dir]; dup {
+			continue
+		}
+		seen[dir] = struct{}{}
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
 // Discover loads project and global skills for a workspace. Project skills take
-// precedence over global skills with the same name.
+// precedence over global skills with the same name. An empty workspace means no
+// workspace is active, so only global directories are scanned (never the cwd).
 func Discover(workspace string) ([]Skill, error) {
 	var specs []DirSpec
 	workspace = strings.TrimSpace(workspace)
 	if workspace != "" {
 		specs = append(specs,
-			DirSpec{Dir: filepath.Join(workspace, ".lyonex", "skills"), Scope: ScopeProject},
+			DirSpec{Dir: ProjectDir(workspace), Scope: ScopeProject},
 			DirSpec{Dir: filepath.Join(workspace, ".agents", "skills"), Scope: ScopeProject},
 		)
 	}
-	if dir, err := config.ConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
-		specs = append(specs, DirSpec{Dir: filepath.Join(dir, "skills"), Scope: ScopeGlobal})
-	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		specs = append(specs, DirSpec{Dir: filepath.Join(home, ".agents", "skills"), Scope: ScopeGlobal})
+	for _, dir := range CompatGlobalDirs() {
+		specs = append(specs, DirSpec{Dir: dir, Scope: ScopeGlobal})
 	}
 	return LoadFromDirs(specs)
 }
 
 // LoadFromDirs loads skills from each spec.Dir/*/SKILL.md. Missing or unreadable
-// directories and invalid entries are skipped. Duplicate skill names keep the
-// entry from the earliest directory.
+// directories, dot-prefixed entries and invalid entries are skipped. Duplicate
+// skill names keep the entry from the earliest directory.
 func LoadFromDirs(dirs []DirSpec) ([]Skill, error) {
 	var skills []Skill
 	seen := make(map[string]struct{})
@@ -72,6 +135,10 @@ func LoadFromDirs(dirs []DirSpec) ([]Skill, error) {
 			return entries[i].Name() < entries[j].Name()
 		})
 		for _, entry := range entries {
+			// Hidden entries such as .system, .git or .DS_Store are never skills.
+			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
 			skillDir := filepath.Join(root, entry.Name())
 			info, err := os.Stat(skillDir)
 			if err != nil || !info.IsDir() {
@@ -184,6 +251,37 @@ func unquoteYAML(value string) string {
 		return strings.TrimSpace(inner)
 	}
 	return value
+}
+
+// Format renders a skill the way load_skill returns it: a header naming the
+// skill, its scope, path and description, followed by the full body. An empty
+// body falls back to the raw SKILL.md at Path.
+func (s Skill) Format() (string, error) {
+	body := s.Body
+	if strings.TrimSpace(body) == "" && strings.TrimSpace(s.Path) != "" {
+		data, err := os.ReadFile(s.Path)
+		if err != nil {
+			return "", fmt.Errorf("read skill %q: %w", s.Name, err)
+		}
+		body = string(data)
+	}
+
+	var b strings.Builder
+	b.WriteString("Skill: ")
+	b.WriteString(s.Name)
+	if scope := strings.TrimSpace(s.Scope); scope != "" {
+		b.WriteString(" (")
+		b.WriteString(scope)
+		b.WriteString(")")
+	}
+	b.WriteString("\n")
+	fmt.Fprintf(&b, "Path: %s\n", s.Path)
+	if description := strings.TrimSpace(s.Description); description != "" {
+		fmt.Fprintf(&b, "Description: %s\n", s.Description)
+	}
+	b.WriteString("\n")
+	b.WriteString(body)
+	return b.String(), nil
 }
 
 // FormatPromptCatalog renders skills for inclusion in a ReAct system prompt.

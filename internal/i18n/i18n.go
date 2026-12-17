@@ -207,6 +207,16 @@ var catalog = map[string]map[string]string{
 		"cmd_clear":              "清屏",
 		"cmd_status":             "查看当前配置与会话状态",
 		"cmd_exit":               "退出 Lyonex",
+
+		"max_tool_calls_reached":     "已达到本轮最大工具调用次数限制 (%d 次)。",
+		"models_cache_refreshed":     "已刷新模型缓存：%d 个提供商，%d 个模型",
+		"models_cache_refresh_label": "刷新模型缓存",
+		"circuit_breaker_abort":      "连续或重复工具调用失败已触发熔断 (%s)，已中止当前轮次以防止死循环空转。",
+		"session_sharing_host":       "已开启会话实时共享：%s（PID %d）。",
+		"session_sharing_attached":   "已实时接入共享会话 %s（宿主 PID %d，%s）。",
+		"session_sharing_takeover":   "原宿主已退出，已自动接管会话（%s）。",
+		"session_replay_header":      "--- 会话历史回放 (%d 条消息) ---",
+		"session_replay_end":         "--- 回放结束 ---",
 	},
 	"zh-TW": {
 		"welcome_hint":           "輸入訊息開始對話，輸入 / 開啟命令選單，Ctrl+C 中斷目前任務。",
@@ -236,6 +246,16 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "已撤銷對 %s 的信任：專案設定只能收緊權限。",
 		"trust_action_allow":     "信任 — 允許專案設定放寬權限",
 		"trust_action_revoke":    "撤銷信任 — 專案設定只能收緊權限",
+
+		"max_tool_calls_reached":     "已達到本輪最大工具呼叫次數限制 (%d 次)。",
+		"models_cache_refreshed":     "已重新整理模型快取：%d 個供應商，%d 個模型",
+		"models_cache_refresh_label": "重新整理模型快取",
+		"circuit_breaker_abort":      "連續或重複工具呼叫失敗已觸發熔斷 (%s)，已中止目前輪次以防止死循環空轉。",
+		"session_sharing_host":       "已開啟工作階段即時共享：%s（PID %d）。",
+		"session_sharing_attached":   "已即時接入共享工作階段 %s（宿主 PID %d，%s）。",
+		"session_sharing_takeover":   "原宿主已退出，已自動接管工作階段（%s）。",
+		"session_replay_header":      "--- 工作階段歷史回放 (%d 則訊息) ---",
+		"session_replay_end":         "--- 回放結束 ---",
 	},
 	"en": {
 		"welcome_hint":           "Type a message to start, / for commands, Ctrl+C to cancel.",
@@ -342,6 +362,16 @@ var catalog = map[string]map[string]string{
 		"cmd_clear":              "Clear terminal screen",
 		"cmd_status":             "Show current config and session status",
 		"cmd_exit":               "Exit Lyonex",
+
+		"max_tool_calls_reached":     "Reached maximum tool call limit (%d) for this turn.",
+		"models_cache_refreshed":     "Refreshed model cache: %d provider(s), %d models",
+		"models_cache_refresh_label": "Refresh model cache",
+		"circuit_breaker_abort":      "Repeated tool failure circuit breaker tripped (%s); stopping turn to avoid an infinite loop.",
+		"session_sharing_host":       "Live session sharing active on %s (PID %d).",
+		"session_sharing_attached":   "Attached to live session %s (host PID %d at %s).",
+		"session_sharing_takeover":   "Session host exited; took over as host on %s.",
+		"session_replay_header":      "--- Session replay (%d messages) ---",
+		"session_replay_end":         "--- End of session replay ---",
 	},
 	"ja": {
 		"welcome_hint":           "メッセージを入力して開始。/ でコマンド、Ctrl+C で中断。",
@@ -360,6 +390,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "%s の信頼を取り消しました。プロジェクト設定は権限を強化のみ可能です。",
 		"trust_action_allow":     "許可 — このワークスペースを信頼し、プロジェクト設定による権限の緩和を許可",
 		"trust_action_revoke":    "取り消し — プロジェクト設定は権限を強化のみ可能",
+
+		"max_tool_calls_reached":     "このターンのツール呼び出し上限 (%d 回) に達しました。",
+		"models_cache_refreshed":     "モデルキャッシュを更新しました: プロバイダー %d 件、モデル %d 件",
+		"models_cache_refresh_label": "モデルキャッシュを更新",
 	},
 	"ko": {
 		"welcome_hint":           "메시지를 입력해 시작하세요. / 명령어 메뉴, Ctrl+C 중단.",
@@ -378,6 +412,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "%s의 신뢰를 취소했습니다. 프로젝트 설정은 권한을 강화하기만 합니다.",
 		"trust_action_allow":     "허용 — 이 워크스페이스를 신뢰하여 프로젝트 설정이 권한을 완화할 수 있게 함",
 		"trust_action_revoke":    "취소 — 프로젝트 설정은 권한을 강화만 가능",
+
+		"max_tool_calls_reached":     "이 턴의 도구 호출 한도 (%d회)에 도달했습니다.",
+		"models_cache_refreshed":     "모델 캐시를 새로 고쳤습니다: 제공자 %d개, 모델 %d개",
+		"models_cache_refresh_label": "모델 캐시 새로 고침",
 	},
 	"es": {
 		"welcome_hint":           "Escribe un mensaje para comenzar, / para comandos, Ctrl+C para cancelar.",
@@ -396,6 +434,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "Confianza revocada para %s: su configuración del proyecto solo puede restringir permisos.",
 		"trust_action_allow":     "permitir — confiar en este espacio de trabajo para que su configuración relaje permisos",
 		"trust_action_revoke":    "revocar — la configuración del proyecto solo puede restringir permisos",
+
+		"max_tool_calls_reached":     "Se alcanzó el límite de llamadas a herramientas (%d) para este turno.",
+		"models_cache_refreshed":     "Caché de modelos actualizada: %d proveedor(es), %d modelos",
+		"models_cache_refresh_label": "Actualizar caché de modelos",
 	},
 	"fr": {
 		"welcome_hint":           "Tapez un message pour commencer, / pour les commandes, Ctrl+C pour annuler.",
@@ -414,6 +456,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "Confiance révoquée pour %s : ses paramètres de projet ne peuvent que restreindre les permissions.",
 		"trust_action_allow":     "autoriser — approuver cet espace de travail pour que ses paramètres assouplissent les permissions",
 		"trust_action_revoke":    "révoquer — les paramètres du projet ne peuvent que restreindre les permissions",
+
+		"max_tool_calls_reached":     "Limite d'appels d'outils atteinte (%d) pour ce tour.",
+		"models_cache_refreshed":     "Cache des modèles actualisé : %d fournisseur(s), %d modèles",
+		"models_cache_refresh_label": "Actualiser le cache des modèles",
 	},
 	"de": {
 		"welcome_hint":           "Nachricht eingeben zum Starten, / für Befehle, Strg+C zum Abbrechen.",
@@ -432,6 +478,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "Vertrauen für %s entzogen: Projekteinstellungen dürfen Berechtigungen nur verschärfen.",
 		"trust_action_allow":     "erlauben — diesem Arbeitsbereich vertrauen, damit Projekteinstellungen Berechtigungen lockern dürfen",
 		"trust_action_revoke":    "entziehen — Projekteinstellungen dürfen Berechtigungen nur verschärfen",
+
+		"max_tool_calls_reached":     "Maximale Werkzeugaufruf-Grenze (%d) für diesen Zug erreicht.",
+		"models_cache_refreshed":     "Modell-Cache aktualisiert: %d Anbieter, %d Modelle",
+		"models_cache_refresh_label": "Modell-Cache aktualisieren",
 	},
 	"pt": {
 		"welcome_hint":           "Digite uma mensagem para começar, / para comandos, Ctrl+C para cancelar.",
@@ -450,6 +500,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "Confiança revogada para %s: suas configurações de projeto só podem restringir permissões.",
 		"trust_action_allow":     "permitir — confiar neste espaço de trabalho para que suas configurações relaxem permissões",
 		"trust_action_revoke":    "revogar — as configurações do projeto só podem restringir permissões",
+
+		"max_tool_calls_reached":     "Limite de chamadas de ferramentas atingido (%d) para este turno.",
+		"models_cache_refreshed":     "Cache de modelos atualizado: %d provedor(es), %d modelos",
+		"models_cache_refresh_label": "Atualizar cache de modelos",
 	},
 	"ru": {
 		"welcome_hint":           "Введите сообщение для начала, / для команд, Ctrl+C для отмены.",
@@ -468,6 +522,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "Доверие к %s отозвано: настройки проекта могут только ужесточать разрешения.",
 		"trust_action_allow":     "разрешить — доверять этому рабочему каталогу, чтобы настройки проекта могли смягчать разрешения",
 		"trust_action_revoke":    "отозвать — настройки проекта могут только ужесточать разрешения",
+
+		"max_tool_calls_reached":     "Достигнут предел вызовов инструментов (%d) для этого хода.",
+		"models_cache_refreshed":     "Кэш моделей обновлён (провайдеров: %d, моделей: %d)",
+		"models_cache_refresh_label": "Обновить кэш моделей",
 	},
 	"ar": {
 		"welcome_hint":           "اكتب رسالة للبدء، / للأوامر، Ctrl+C للإلغاء.",
@@ -486,6 +544,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "تم إلغاء الثقة في %s: يمكن لإعدادات المشروع تشديد الأذونات فقط.",
 		"trust_action_allow":     "السماح — الوثوق بمساحة العمل هذه لتتمكن إعدادات مشروعها من تخفيف الأذونات",
 		"trust_action_revoke":    "إلغاء — إعدادات المشروع يمكنها تشديد الأذونات فقط",
+
+		"max_tool_calls_reached":     "تم الوصول إلى الحد الأقصى لاستدعاءات الأداة (%d) لهذا الدور.",
+		"models_cache_refreshed":     "تم تحديث ذاكرة النماذج المؤقتة: %d مزوّد، %d نموذج",
+		"models_cache_refresh_label": "تحديث ذاكرة النماذج المؤقتة",
 	},
 	"hi": {
 		"welcome_hint":           "शुरू करने के लिए संदेश लिखें, कमांड के लिए /, रद्द करने के लिए Ctrl+C।",
@@ -504,6 +566,10 @@ var catalog = map[string]map[string]string{
 		"trust_revoked":          "%s का भरोसा हटाया गया: इसकी प्रोजेक्ट सेटिंग्स अनुमतियों को केवल सख्त कर सकती हैं।",
 		"trust_action_allow":     "अनुमति दें — इस वर्कस्पेस पर भरोसा करें ताकि इसकी प्रोजेक्ट सेटिंग्स अनुमतियाँ ढीली कर सकें",
 		"trust_action_revoke":    "हटाएँ — प्रोजेक्ट सेटिंग्स केवल अनुमतियाँ सख्त कर सकती हैं",
+
+		"max_tool_calls_reached":     "इस टर्न के लिए टूल कॉल सीमा (%d) तक पहुँच गई।",
+		"models_cache_refreshed":     "मॉडल कैश रीफ़्रेश किया गया: %d प्रदाता, %d मॉडल",
+		"models_cache_refresh_label": "मॉडल कैश रीफ़्रेश करें",
 	},
 }
 

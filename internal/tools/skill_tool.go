@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/skills"
 )
 
 type LoadSkillTool struct{}
@@ -41,44 +40,33 @@ func (t *LoadSkillTool) Execute(_ context.Context, raw json.RawMessage, env *Env
 	if name == "" {
 		return "", errors.New("skill name cannot be empty")
 	}
-	if env != nil && env.LoadSkill != nil {
-		return env.LoadSkill(name)
+	if env == nil {
+		return "", fmt.Errorf("skill %q not found (no skill loader configured)", name)
 	}
-	if env == nil || strings.TrimSpace(env.Workspace) == "" {
-		return "", fmt.Errorf("skill %q not found (no workspace or skill loader configured)", name)
+	if env.LoadSkill != nil {
+		return env.LoadSkill(name)
 	}
 	return loadWorkspaceSkillFallback(env.Workspace, name)
 }
 
+// loadWorkspaceSkillFallback finds a skill by name across every directory
+// skills.Discover scans (project first, then the global ones), without an
+// engine-provided loader. An empty workspace scans only the global directories.
 func loadWorkspaceSkillFallback(workspace, name string) (string, error) {
-	roots := []string{
-		filepath.Join(workspace, ".lyonex", "skills"),
-		filepath.Join(workspace, ".agents", "skills"),
+	found, err := skills.Discover(workspace)
+	if err != nil {
+		return "", err
 	}
-	var available []string
-	for _, root := range roots {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			skillPath := filepath.Join(root, e.Name(), "SKILL.md")
-			data, err := os.ReadFile(skillPath)
-			if err != nil {
-				continue
-			}
-			available = append(available, e.Name())
-			if strings.EqualFold(e.Name(), name) {
-				return fmt.Sprintf("Skill: %s\nPath: %s\n\n%s", e.Name(), skillPath, strings.TrimSpace(string(data))), nil
-			}
+	names := make([]string, 0, len(found))
+	for _, skill := range found {
+		names = append(names, skill.Name)
+		if strings.EqualFold(skill.Name, name) {
+			return skill.Format()
 		}
 	}
-	sort.Strings(available)
-	if len(available) == 0 {
+	sort.Strings(names)
+	if len(names) == 0 {
 		return "", fmt.Errorf("skill %q not found (no skills available)", name)
 	}
-	return "", fmt.Errorf("skill %q not found (available: %s)", name, strings.Join(available, ", "))
+	return "", fmt.Errorf("skill %q not found (available: %s)", name, strings.Join(names, ", "))
 }

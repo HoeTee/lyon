@@ -15,18 +15,24 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/king-ly01/lyonex/internal/agent"
 	"github.com/king-ly01/lyonex/internal/config"
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/sandbox"
 	"github.com/king-ly01/lyonex/internal/store"
+	"github.com/king-ly01/lyonex/internal/tools"
+	"github.com/king-ly01/lyonex/internal/ui"
 )
 
 func TestV030WorkspaceTrustE2E(t *testing.T) {
@@ -407,6 +413,9 @@ func TestV030AutoCompactTokenBudgetAndFallbackE2E(t *testing.T) {
 	}
 	st, err := store.OpenDir(dir)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendMessage(id, model.Message{Role: "user", Content: strings.Repeat("界", 148_000)}); err != nil {
 		t.Fatal(err)
 	}
 	recent := read("recent", 13_000)
@@ -853,7 +862,7 @@ func v030CheckRecovery(t *testing.T, sc v030RecoveryScenario) {
 	}
 
 	code, out, stderr = sc.again(t, fx, "again")
-	if code != 0 || strings.Contains(out+stderr, "Recovered") || !strings.Contains(out, "answer two") {
+	if code != 0 || strings.Contains(out+stderr, "interrupted tool WAL record") || !strings.Contains(out, "answer two") {
 		t.Errorf("second resume of the repaired session: code=%d\n%s%s", code, out, stderr)
 	}
 
@@ -1012,4 +1021,587 @@ func v030ReadFile(t *testing.T, path string) string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(data)
+}
+
+func TestV030LandlockFailClosedE2E(t *testing.T) {
+	ws, _, _ := e2eSetupEnv(t, "en")
+	cause := errors.New("landlock_create_ruleset (version): operation not permitted")
+	restore := sandbox.SetDetectABIFuncForTest(func() (int, error) { return 0, cause })
+	defer restore()
+	unavailable := "landlock sandbox unavailable: " + cause.Error() + "; re-run with --sandbox off or set sandbox=off to run without a sandbox"
+	blocked := "echo unsandboxed > leak.txt"
+	leak := filepath.Join(ws, "leak.txt")
+	absent := func(leg string) {
+		t.Helper()
+		if _, err := os.Stat(leak); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: the command ran without a sandbox (leak.txt: %v)", leg, err)
+		}
+	}
+	srv := newCLIChatServer(t,
+		sseHandler("", "", []model.ToolCall{
+			toolCall("fg", "shell", fmt.Sprintf(`{"command":%q}`, blocked)),
+			toolCall("bg", "background_run", fmt.Sprintf(`{"command":%q}`, blocked)),
+		}),
+		sseHandler("refused to run unsandboxed", "", nil),
+		sseHandler("", "", []model.ToolCall{toolCall("ro", "shell", fmt.Sprintf(`{"command":%q}`, blocked))}),
+		sseHandler("refused again", "", nil),
+		sseHandler("", "", []model.ToolCall{toolCall("off", "shell", `{"command":"echo unsandboxed > leak.txt && cat leak.txt"}`)}),
+		sseHandler("ran without sandbox", "", nil))
+	configureProfile(t, srv.URL(), "mock-model")
+
+	code, out, stderr := runHeadlessCLI(t, []string{"-C", ws, "--sandbox", "bogus", "--auto", "-p", "write"})
+	if code != 2 || out != "" || stderr != "unknown sandbox mode \"bogus\"\n" || len(srv.requestPaths()) != 0 {
+		t.Fatalf("invalid --sandbox: code=%d out=%q stderr=%q calls=%v", code, out, stderr, srv.requestPaths())
+	}
+
+	code, out, stderr = runHeadlessCLI(t, []string{"-C", ws, "--auto", "-p", "write"})
+	if code != 0 || out != "refused to run unsandboxed\n" {
+		t.Fatalf("default sandbox: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if !v030InOrder(stderr, i18n.T("en", "tool_running", "shell"), i18n.T("en", "tool_running", "background_run")) {
+		t.Errorf("default sandbox: tool notices missing from stderr:\n%s", stderr)
+	}
+	body := v030RequestBody(t, srv, 1)
+	for id, want := range map[string]string{"fg": "Error: build sandbox shell: " + unavailable, "bg": "Error: " + unavailable} {
+		if got, ok := findToolMessage(body, id); !ok || got != want {
+			t.Errorf("default sandbox: %s result = (ok=%t, %q), want %q", id, ok, got, want)
+		}
+	}
+	absent("default sandbox")
+
+	code, out, stderr = runHeadlessCLI(t, []string{"-C", ws, "--auto", "--sandbox", "read-only", "-p", "write"})
+	if code != 0 || out != "refused again\n" {
+		t.Fatalf("read-only sandbox: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if got, ok := findToolMessage(v030RequestBody(t, srv, 3), "ro"); !ok || got != "Error: build sandbox shell: "+unavailable {
+		t.Errorf("read-only sandbox: ro result = (ok=%t, %q)", ok, got)
+	}
+	absent("read-only sandbox")
+
+	code, out, stderr = runHeadlessCLI(t, []string{"-C", ws, "--auto", "--sandbox", "off", "-p", "write"})
+	if code != 0 || out != "ran without sandbox\n" {
+		t.Fatalf("--sandbox off: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if got, ok := findToolMessage(v030RequestBody(t, srv, 5), "off"); !ok || got != "unsandboxed" {
+		t.Errorf("--sandbox off: off result = (ok=%t, %q)", ok, got)
+	}
+	if got := v030ReadFile(t, leak); got != "unsandboxed\n" {
+		t.Errorf("--sandbox off: leak.txt = %q, want the command to have run", got)
+	}
+	if calls := len(srv.requestPaths()); calls != 6 {
+		t.Errorf("model calls = %d, want 6", calls)
+	}
+
+	code, out, stderr = runInteractiveCLI(t, []string{"-C", ws}, "/status\r/exit\r")
+	if code != 0 || !strings.Contains(out, "  Sandbox: workspace-write\n") || strings.Contains(out, "Sandbox: off") {
+		t.Errorf("/status must report the configured mode, never a silent downgrade: code=%d\n%s%s", code, out, stderr)
+	}
+}
+
+func TestV030BackgroundTaskCapE2E(t *testing.T) {
+	ws, _, _ := e2eSetupEnv(t, "en")
+	const marker = "lyonex-v030-cap"
+	command := "sleep 300.1234 # " + marker
+	args := fmt.Sprintf(`{"command":%q}`, command)
+	limit := tools.MaxBackgroundTasks
+	if limit != 16 {
+		t.Fatalf("MaxBackgroundTasks = %d, want 16", limit)
+	}
+	start := func(n int) model.ToolCall {
+		return toolCall(fmt.Sprintf("start_%d", n), "background_run", args)
+	}
+	started := regexp.MustCompile(`^started task-(\d+) \(pid=(\d+)\): ` + regexp.QuoteMeta(command) + `$`)
+	pids := make([]int, limit+2)
+	record := func(body map[string]any, id string, task int) {
+		t.Helper()
+		got, ok := findToolMessage(body, id)
+		m := started.FindStringSubmatch(got)
+		if !ok || m == nil {
+			t.Fatalf("%s result = (ok=%t, %q)", id, ok, got)
+		}
+		if m[1] != strconv.Itoa(task) {
+			t.Errorf("%s started task-%s, want task-%d", id, m[1], task)
+		}
+		pids[task], _ = strconv.Atoi(m[2])
+	}
+	listing := func(count int, killed bool) string {
+		var b strings.Builder
+		for i := 1; i <= count; i++ {
+			status := tools.TaskRunning
+			if killed && i == 3 {
+				status = tools.TaskKilled
+			}
+			fmt.Fprintf(&b, "task-%d [%s] pid=%d cmd=%q\n", i, status, pids[i], command)
+		}
+		return b.String()
+	}
+	fleet := make([]model.ToolCall, 0, limit+1)
+	for i := 1; i <= limit; i++ {
+		fleet = append(fleet, start(i))
+	}
+	fleet = append(fleet, toolCall("list_full", "manage_task", `{"action":"list"}`))
+	srv := newCLIChatServer(t,
+		sseHandler("", "", fleet),
+		sseHandler("", "", []model.ToolCall{start(limit + 1), toolCall("list_capped", "manage_task", `{"action":"list"}`)}),
+		sseHandler("", "", []model.ToolCall{
+			toolCall("kill_3", "manage_task", `{"action":"kill","task_id":"task-3"}`),
+			toolCall("status_3", "manage_task", `{"action":"status","task_id":"task-3"}`),
+		}),
+		sseHandler("", "", []model.ToolCall{start(limit + 2), toolCall("list_freed", "manage_task", `{"action":"list"}`)}),
+		sseHandler("cap enforced", "", nil))
+	configureProfile(t, srv.URL(), "mock-model")
+
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws, "--auto", "--sandbox", "off"},
+		"fill every task slot\r/tasks\r\r\r/exit\r")
+	if code != 0 || !strings.Contains(out, "cap enforced") {
+		t.Fatalf("code=%d stderr=%q\n%s", code, stderr, out)
+	}
+	assertNoForbiddenCLI(t, out)
+
+	body := v030RequestBody(t, srv, 1)
+	for i := 1; i <= limit; i++ {
+		record(body, fmt.Sprintf("start_%d", i), i)
+	}
+	if got, ok := findToolMessage(body, "list_full"); !ok || got != listing(limit, false) {
+		t.Errorf("manage_task list with a full fleet = (ok=%t, %q)", ok, got)
+	}
+	body = v030RequestBody(t, srv, 2)
+	if got, ok := findToolMessage(body, "start_17"); !ok || got != fmt.Sprintf("Error: background task limit reached (%d/%d running); kill one with manage_task and retry", limit, limit) {
+		t.Errorf("task %d over the cap = (ok=%t, %q)", limit+1, ok, got)
+	}
+	if got, ok := findToolMessage(body, "list_capped"); !ok || got != listing(limit, false) {
+		t.Errorf("the refused start must not occupy a slot (ok=%t, %q)", ok, got)
+	}
+	body = v030RequestBody(t, srv, 3)
+	if got, ok := findToolMessage(body, "kill_3"); !ok || got != "killed task-3" {
+		t.Errorf("manage_task kill = (ok=%t, %q)", ok, got)
+	}
+	if got, ok := findToolMessage(body, "status_3"); !ok || got != fmt.Sprintf("task-3 [killed] exit=0 pid=%d\n(no output yet)", pids[3]) {
+		t.Errorf("manage_task status of the killed task = (ok=%t, %q)", ok, got)
+	}
+	body = v030RequestBody(t, srv, 4)
+	record(body, "start_18", limit+1)
+	if got, ok := findToolMessage(body, "list_freed"); !ok || got != listing(limit+1, true) {
+		t.Errorf("manage_task list after the kill (ok=%t, %q)", ok, got)
+	}
+
+	var shown strings.Builder
+	shown.WriteString(i18n.T("en", "tasks_title") + "\n")
+	for i := 1; i <= limit+1; i++ {
+		status := tools.TaskRunning
+		if i == 3 {
+			status = tools.TaskKilled
+		}
+		fmt.Fprintf(&shown, "  task-%d [%s] pid=%d exit=0 cmd=%q\n", i, status, pids[i], command)
+	}
+	inspect := fmt.Sprintf("task-1 [running] exit=0 pid=%d cmd=%q\n", pids[1], command)
+	if !v030InOrder(out, "cap enforced", shown.String(), inspect, "killed task-1\n") {
+		t.Errorf("/tasks must list the fleet, then inspect and kill task-1:\n%s", out)
+	}
+	if got := strings.Count(out, "killed task-1\n"); got != 1 {
+		t.Errorf("/tasks kill printed %d times, want 1", got)
+	}
+	v030WaitNoTasks(t, []string{marker, "sleep 300.1234"}, pids[1:])
+}
+
+func TestV030AutoCompactionE2E(t *testing.T) {
+	ws, _, _ := e2eSetupEnv(t, "en")
+	names := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+	n := len(names)
+	output := map[string]string{}
+	for _, name := range names {
+		text := name + strings.Repeat("界", 23_000)
+		writeConfigFile(t, filepath.Join(ws, name+".txt"), text)
+		output[name] = "1: " + text + "\n"
+	}
+	steps := func() []http.HandlerFunc {
+		handlers := make([]http.HandlerFunc, 0, len(names))
+		for _, name := range names {
+			handlers = append(handlers, sseHandler("", "", []model.ToolCall{toolCall(name, "read_file", fmt.Sprintf(`{"path":%q}`, name+".txt"))}))
+		}
+		return handlers
+	}
+	const summary = "SUMMARY: the user asked to read all files; earlier ones were read."
+	handlers := append(steps(), sseHandler(summary, "", nil), sseHandler("done with summary", "", nil), sseHandler("resumed after compaction", "", nil))
+	handlers = append(handlers, steps()...)
+	handlers = append(handlers, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "summarizer unavailable", http.StatusInternalServerError)
+	}, sseHandler("done with pruning", "", nil))
+	srv := newCLIChatServer(t, handlers...)
+	configureProfile(t, srv.URL(), "mock-model")
+
+	for i, leg := range []struct {
+		flag, prompt, answer string
+	}{{"", "read all four files", "done with summary\n"}, {"-c", "what did I ask?", "resumed after compaction\n"}, {"", "read all four files again", "done with pruning\n"}} {
+		args := []string{"-C", ws}
+		if leg.flag != "" {
+			args = append(args, leg.flag)
+		}
+		code, out, stderr := runHeadlessCLI(t, append(args, "-p", leg.prompt))
+		if code != 0 || out != leg.answer {
+			t.Fatalf("run %d (%s): code=%d out=%q stderr=%q", i+1, leg.prompt, code, out, stderr)
+		}
+	}
+	if calls := len(srv.requestPaths()); calls != 2*n+5 {
+		t.Fatalf("model calls = %d, want %d: %v", calls, 2*n+5, srv.requestPaths())
+	}
+
+	before := v030RequestBody(t, srv, n-1)
+	msgs := v030Messages(t, before)
+	if len(msgs) != 2+2*(n-1) || msgs[0].Role != "system" || agent.EstimateTokens(msgs[1:]) > agent.DefaultAutoCompactTokens {
+		t.Errorf("pre-threshold request: %d messages, %d estimated tokens; want the %d-message history within the %d token budget", len(msgs), agent.EstimateTokens(msgs[1:]), 1+2*(n-1), agent.DefaultAutoCompactTokens)
+	}
+	for _, name := range names[:n-1] {
+		if got, ok := findToolMessage(before, name); !ok || got != output[name] {
+			t.Errorf("pre-threshold request must carry %s uncompacted (ok=%t)", name, ok)
+		}
+	}
+	if _, ok := findToolMessage(before, names[n-1]); ok {
+		t.Errorf("pre-threshold request must not carry %s before the model produces it", names[n-1])
+	}
+
+	summarizer := v030RequestBody(t, srv, n)
+	if _, hasTools := summarizer["tools"]; hasTools || summarizer["model"] != "mock-model" {
+		t.Errorf("summarizer request must be a plain completion: tools=%v model=%v", summarizer["tools"], summarizer["model"])
+	}
+	smsgs := v030Messages(t, summarizer)
+	if len(smsgs) != 2 || smsgs[0].Role != "system" || smsgs[0].Content != "Summarize the earlier conversation concisely. Preserve decisions, constraints, file paths, and open tasks." || smsgs[1].Role != "user" {
+		t.Fatalf("summarizer request shape: %+v", smsgs)
+	}
+	transcript := smsgs[1].Content
+	if !strings.HasPrefix(transcript, "Summarize this conversation history:\n\nuser: read all four files\nassistant: tool_calls: read_file\ntool: 1: a") ||
+		!strings.Contains(transcript, "\ntool: 1: b") || strings.Contains(transcript, "tool: 1: "+names[n-2]) || strings.Contains(transcript, "tool: 1: "+names[n-1]) {
+		t.Errorf("summarizer transcript = %q", transcript)
+	}
+
+	after := v030RequestBody(t, srv, n+1)
+	msgs = v030Messages(t, after)
+	if len(msgs) != 5 || !strings.HasSuffix(msgs[0].Content, "\n\n"+summary) || msgs[1].Role != "assistant" || len(msgs[1].ToolCalls) != 1 || msgs[1].ToolCalls[0].ID != names[n-2] {
+		t.Errorf("post-summary request: %+v", msgs)
+	}
+	for _, id := range names[:n-2] {
+		if _, ok := findToolMessage(after, id); ok {
+			t.Errorf("post-summary request still carries the summarized result %s", id)
+		}
+	}
+	for _, name := range names[n-2:] {
+		if got, ok := findToolMessage(after, name); !ok || got != output[name] {
+			t.Errorf("post-summary request must keep %s intact (ok=%t)", name, ok)
+		}
+	}
+
+	resumed := v030RequestBody(t, srv, n+2)
+	msgs = v030Messages(t, resumed)
+	if len(msgs) != 7 || !strings.HasSuffix(msgs[0].Content, "\n\n"+summary) || msgs[len(msgs)-1].Role != "user" || msgs[len(msgs)-1].Content != "what did I ask?" {
+		t.Errorf("resumed request must start from the compacted history: %+v", msgs)
+	}
+	if _, ok := findToolMessage(resumed, "a"); ok {
+		t.Error("resumed request carries a result that was summarized away")
+	}
+	if got, ok := findToolMessage(resumed, names[n-1]); !ok || got != output[names[n-1]] {
+		t.Errorf("resumed request lost the recent result %s (ok=%t)", names[n-1], ok)
+	}
+
+	if smsgs := v030Messages(t, v030RequestBody(t, srv, 2*n+3)); len(smsgs) != 2 || !strings.HasPrefix(smsgs[1].Content, "Summarize this conversation history:") {
+		t.Errorf("request %d must be the summarizer request that received HTTP 500: %+v", 2*n+4, smsgs)
+	}
+	pruned := v030RequestBody(t, srv, 2*n+4)
+	msgs = v030Messages(t, pruned)
+	if len(msgs) != 2+2*n {
+		t.Errorf("pruning changed the message count: %d messages including the system prompt", len(msgs))
+	}
+	want := fmt.Sprintf("[pruned earlier tool output (%d chars) after summarizer failure]\n%s", utf8.RuneCountInString(output["a"]), agent.TrimHeadTail(output["a"], 200))
+	if got, ok := findToolMessage(pruned, "a"); !ok || got != want || !v030InOrder(got, "1: a", "\n...[trimmed ", " chars]...\n") {
+		t.Errorf("oldest result after the fallback = (ok=%t, %q), want %q", ok, got, want)
+	}
+	for _, name := range names[1:] {
+		if got, ok := findToolMessage(pruned, name); !ok || got != output[name] {
+			t.Errorf("fallback must keep %s intact (ok=%t)", name, ok)
+		}
+	}
+	uncompacted := slices.Clone(msgs[1:])
+	for i := range uncompacted {
+		if uncompacted[i].ToolCallID == "a" {
+			uncompacted[i].Content = output["a"]
+		}
+	}
+	if kept, full := agent.EstimateTokens(msgs[1:]), agent.EstimateTokens(uncompacted); kept > agent.DefaultAutoCompactTokens || full <= agent.DefaultAutoCompactTokens {
+		t.Errorf("fallback kept %d tokens of %d; want at most %d from a history above %d", kept, full, agent.DefaultAutoCompactTokens, agent.DefaultAutoCompactTokens)
+	}
+}
+
+func TestV030RemoteHTTPMCPAndImageE2E(t *testing.T) {
+	ws, cfgDir, _ := e2eSetupEnv(t, "en")
+	png, err := base64.StdEncoding.DecodeString(e2eTestPNGBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bearerEnv = "LYONEX_V030_REMOTE_BEARER"
+	token, session := "v030-bearer-"+rand.Text(), rand.Text()
+	t.Setenv(bearerEnv, token)
+	var mu sync.Mutex
+	var calls []v030MCPCall
+	var rejected []string
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := v030MCPCall{
+			HTTPMethod: r.Method, Session: r.Header.Get("Mcp-Session-Id"), Auth: r.Header.Get("Authorization"),
+			Accept: r.Header.Get("Accept"), ContentType: r.Header.Get("Content-Type"), Client: r.Header.Get("X-Client"),
+		}
+		reject := func(problem string) {
+			mu.Lock()
+			rejected = append(rejected, problem)
+			mu.Unlock()
+			http.Error(w, problem, http.StatusBadRequest)
+		}
+		if call.Auth != "Bearer "+token {
+			reject("authorization " + call.Auth)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			mu.Lock()
+			calls = append(calls, call)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params map[string]any  `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			reject("decode rpc: " + err.Error())
+			return
+		}
+		call.ID, call.Method, call.Params = string(req.ID), req.Method, req.Params
+		mu.Lock()
+		calls = append(calls, call)
+		mu.Unlock()
+		reply := func(contentType, payload string) {
+			w.Header().Set("Content-Type", contentType)
+			fmt.Fprint(w, payload)
+		}
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", session)
+			reply("application/json", `{"jsonrpc":"2.0","id":`+call.ID+`,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"mock-remote","version":"0"}}}`)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			reply("text/event-stream", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+call.ID+",\"result\":{\"tools\":[{\"name\":\"snapshot\",\"description\":\"Capture a PNG\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"}}}},{\"name\":\"failing\",\"description\":\"Always fails\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n")
+		case "tools/call":
+			toolArgs, _ := req.Params["arguments"].(map[string]any)
+			switch req.Params["name"] {
+			case "snapshot":
+				label, _ := toolArgs["label"].(string)
+				reply("application/json", fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":%q},{"type":"image","mimeType":"image/png","data":%q}]}}`, call.ID, "captured "+label, e2eTestPNGBase64))
+			case "failing":
+				reply("application/json", `{"jsonrpc":"2.0","id":`+call.ID+`,"result":{"content":[{"type":"text","text":"sensor offline"}],"isError":true}}`)
+			default:
+				reject("unexpected tool " + fmt.Sprint(req.Params["name"]))
+			}
+		default:
+			reject("unexpected method " + req.Method)
+		}
+	}))
+	t.Cleanup(mcpSrv.Close)
+	writeConfigFile(t, filepath.Join(cfgDir, "lyonex", "permissions.json"), `{"rules":{"mcp":"allow"}}`)
+	writeConfigFile(t, filepath.Join(ws, ".lyonex", "mcp.json"), fmt.Sprintf(
+		`{"mcpServers":{"remote":{"url":%q,"bearer_env":%q,"headers":{"X-Client":"v030"}}}}`, mcpSrv.URL+"/mcp", bearerEnv))
+
+	srv := newCLIChatServer(t,
+		sseHandler("", "", []model.ToolCall{
+			toolCall("snap", "mcp__remote__snapshot", `{"label":"one"}`),
+			toolCall("fail", "mcp__remote__failing", `{}`),
+		}),
+		sseHandler("remote image received", "", nil))
+	configureProfile(t, srv.URL(), "mock-model")
+	code, out, stderr := runHeadlessCLI(t, []string{"-C", ws, "-p", "call the remote tools"})
+	if code != 0 || out != "remote image received\n" || strings.Contains(stderr, "warning") {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	mu.Lock()
+	got, problems := slices.Clone(calls), slices.Clone(rejected)
+	mu.Unlock()
+	if len(problems) > 0 {
+		t.Fatalf("mock MCP server rejected requests: %v", problems)
+	}
+	const accept = "application/json, text/event-stream"
+	with := func(method, id string, params map[string]any) v030MCPCall {
+		return v030MCPCall{HTTPMethod: "POST", Method: method, ID: id, Session: session, Auth: "Bearer " + token,
+			Accept: accept, ContentType: "application/json", Client: "v030", Params: params}
+	}
+	init := with("initialize", "1", map[string]any{
+		"protocolVersion": "2024-11-05", "capabilities": map[string]any{},
+		"clientInfo": map[string]any{"name": "lyonex", "version": "0.4.0"},
+	})
+	init.Session = ""
+	want := []v030MCPCall{
+		init,
+		with("notifications/initialized", "", nil),
+		with("tools/list", "2", map[string]any{}),
+		with("tools/call", "3", map[string]any{"name": "snapshot", "arguments": map[string]any{"label": "one"}}),
+		with("tools/call", "4", map[string]any{"name": "failing", "arguments": map[string]any{}}),
+		{HTTPMethod: "DELETE", Session: session, Auth: "Bearer " + token, Client: "v030"},
+	}
+	gotJSON, _ := json.Marshal(got)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Errorf("MCP wire exchange =\n%s\nwant\n%s", gotJSON, wantJSON)
+	}
+
+	first := v030RequestBody(t, srv, 0)
+	defs, err := json.Marshal(first["tools"])
+	for _, want := range []string{`"name":"mcp__remote__snapshot"`, `"name":"mcp__remote__failing"`, `"label"`} {
+		if err != nil || !strings.Contains(string(defs), want) {
+			t.Errorf("first request tool definitions lack %s: %v %s", want, err, defs)
+		}
+	}
+	second := v030RequestBody(t, srv, 1)
+	msgs, _ := second["messages"].([]any)
+	if len(msgs) != 6 {
+		t.Fatalf("second request must hold the prompt, the tool step and the image message: %v", second["messages"])
+	}
+	if got, ok := findToolMessage(second, "snap"); !ok || got != fmt.Sprintf("captured one\n[image: image/png, %d bytes]", len(png)) {
+		t.Errorf("snapshot result = (ok=%t, %q)", ok, got)
+	}
+	if got, ok := findToolMessage(second, "fail"); !ok || got != "sensor offline\nError: sensor offline" {
+		t.Errorf("isError result = (ok=%t, %q)", ok, got)
+	}
+	last, _ := msgs[len(msgs)-1].(map[string]any)
+	parts, _ := last["content"].([]any)
+	if last["role"] != "user" || len(parts) != 2 {
+		t.Fatalf("image message = %v", last)
+	}
+	text, _ := parts[0].(map[string]any)["text"].(string)
+	part, _ := parts[1].(map[string]any)
+	imageURL, _ := part["image_url"].(map[string]any)
+	if text != "Image output from tool mcp__remote__snapshot:" || part["type"] != "image_url" || imageURL["url"] != "data:image/png;base64,"+e2eTestPNGBase64 {
+		t.Errorf("image parts = %v", parts)
+	}
+	if strings.Contains(out+stderr, token) {
+		t.Error("MCP bearer token leaked into CLI output")
+	}
+
+	code, out, stderr = runInteractiveCLI(t, []string{"-C", ws}, "/status\r/exit\r")
+	if code != 0 || !strings.Contains(out, "    remote: connected (2 tools) [http]\n") {
+		t.Errorf("/status must report the remote server: code=%d\n%s%s", code, out, stderr)
+	}
+	mu.Lock()
+	problems = slices.Clone(rejected)
+	mu.Unlock()
+	if len(problems) > 0 {
+		t.Errorf("mock MCP server rejected requests during /status: %v", problems)
+	}
+}
+
+func TestV030TrustWithoutTTY(t *testing.T) {
+	ws, cfgDir, _ := e2eSetupEnv(t, "en")
+	canonical, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	untrusted := i18n.T("en", "trust_status_untrusted", ws)
+	trusted := i18n.T("en", "trust_status_trusted", ws)
+	allowed := i18n.T("en", "trust_allowed", ws)
+	revoked := i18n.T("en", "trust_revoked", ws)
+	usage := "Usage: /trust [allow|revoke]\n"
+	status := func(state string) string { return "  Workspace: " + ws + "\n  Trust: " + state + "\n" }
+
+	code, out, stderr := v030RunPlainCLI(t, []string{"-C", ws},
+		"/trust\n/status\n/trust allow\n/trust\n/status\n/trust revoke\n/trust\n/status\n/trust bogus\n/exit\n")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)\n%s", code, stderr, out)
+	}
+	assertNoForbiddenCLI(t, out)
+	for _, menu := range []string{i18n.T("en", "cmd_trust"), i18n.T("en", "trust_action_allow"), i18n.T("en", "trust_action_revoke")} {
+		if strings.Contains(out, menu) {
+			t.Errorf("plain /trust opened the interactive picker (%q found):\n%s", menu, out)
+		}
+	}
+	for want, count := range map[string]int{
+		untrusted: 2, trusted: 1, allowed: 1, revoked: 1, usage: 1,
+		status("untrusted"): 2, status("trusted"): 1,
+	} {
+		if got := strings.Count(out, want); got != count {
+			t.Errorf("%q appears %d times, want %d:\n%s", want, got, count, out)
+		}
+	}
+	if !v030InOrder(out, untrusted, status("untrusted"), allowed, trusted, status("trusted"),
+		revoked, untrusted, status("untrusted"), usage, i18n.T("en", "goodbye")) {
+		t.Errorf("plain /trust sequence out of order:\n%s", out)
+	}
+	if got := v030TrustedWorkspaces(t, cfgDir); slices.Contains(got, canonical) {
+		t.Errorf("trusted.json still lists %s after /trust revoke: %q", canonical, got)
+	}
+
+	code, out, stderr = v030RunPlainCLI(t, []string{"-C", ws}, "/trust\n/trust allow\n/trust\n/exit\n")
+	if code != 0 || !v030InOrder(out, untrusted, allowed, trusted, i18n.T("en", "goodbye")) {
+		t.Fatalf("second run: code=%d stderr=%q\n%s", code, stderr, out)
+	}
+	if got := v030TrustedWorkspaces(t, cfgDir); !slices.Contains(got, canonical) {
+		t.Errorf("trusted.json after plain /trust allow = %q, want it to list %s", got, canonical)
+	}
+}
+
+type v030MCPCall struct {
+	HTTPMethod, Method, ID, Session, Auth, Accept, ContentType, Client string
+	Params                                                             map[string]any
+}
+
+func v030Messages(t *testing.T, body map[string]any) []model.Message {
+	t.Helper()
+	raw, err := json.Marshal(body["messages"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msgs []model.Message
+	if err := json.Unmarshal(raw, &msgs); err != nil {
+		t.Fatalf("decode request messages: %v", err)
+	}
+	return msgs
+}
+
+func v030RunPlainCLI(t *testing.T, args []string, script string) (int, string, string) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	term := ui.NewTestTerminal(strings.NewReader(script), &out, 100, 30, false)
+	term.SetTTY(false)
+	code := Run(args, term, &out, &stderr)
+	return code, out.String(), stderr.String()
+}
+
+func v030LiveTaskProcesses(markers []string, pids []int) []string {
+	entries, _ := os.ReadDir("/proc")
+	var live []string
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(strings.ReplaceAll(string(cmdline), "\x00", " "))
+		if text == "" {
+			continue
+		}
+		if slices.ContainsFunc(markers, func(m string) bool { return strings.Contains(text, m) }) || slices.Contains(pids, pid) {
+			live = append(live, fmt.Sprintf("%d %s", pid, text))
+		}
+	}
+	return live
+}
+
+func v030WaitNoTasks(t *testing.T, markers []string, pids []int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for live := v030LiveTaskProcesses(markers, pids); len(live) > 0; live = v030LiveTaskProcesses(markers, pids) {
+		if time.Now().After(deadline) {
+			t.Fatalf("background tasks outlived the CLI: %v", live)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

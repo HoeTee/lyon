@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/skills"
 )
 
 const (
@@ -67,13 +68,13 @@ var _ RichTool = (*ReadFileTool)(nil)
 func (t *ReadFileTool) Name() string                       { return "read_file" }
 func (t *ReadFileTool) Capability() permissions.Capability { return permissions.CapRead }
 func (t *ReadFileTool) Description() string {
-	return "Read a workspace file. Text files come back with 1-indexed line numbers, optionally limited to start_line and end_line. Local images (.png, .jpg, .jpeg, .webp, .gif, up to 4 MiB) are returned directly as multimodal visual input."
+	return "Read a workspace file, or a file inside the global skill directories. Text files come back with 1-indexed line numbers, optionally limited to start_line and end_line. Local images (.png, .jpg, .jpeg, .webp, .gif, up to 4 MiB) are returned directly as multimodal visual input."
 }
 func (t *ReadFileTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"path": {"type": "string", "description": "File path relative to workspace."},
+			"path": {"type": "string", "description": "File path relative to the workspace, or a file inside the global skill directories."},
 			"start_line": {"type": "integer", "description": "1-indexed start line (inclusive)."},
 			"end_line": {"type": "integer", "description": "1-indexed end line (inclusive)."}
 		},
@@ -93,7 +94,7 @@ func (t *ReadFileTool) ExecuteRich(ctx context.Context, raw json.RawMessage, env
 	if err := decodeArgs(raw, &args); err != nil {
 		return RichOutput{}, err
 	}
-	p, err := ResolveSafePath(env.Workspace, args.Path)
+	p, err := resolveReadPath(env.Workspace, args.Path)
 	if err != nil {
 		return RichOutput{}, err
 	}
@@ -184,6 +185,82 @@ func readImage(f *os.File, path string, info fs.FileInfo, kind imageKind) (RichO
 		Text:   fmt.Sprintf("[image: %s (%s, %d bytes)]", path, kind.mime, len(data)),
 		Images: []ImageAttachment{{MIMEType: kind.mime, Base64Data: base64.StdEncoding.EncodeToString(data)}},
 	}, nil
+}
+
+// resolveReadPath keeps read_file inside the workspace. A "~/..." target is
+// never workspace-relative (ResolveSafePath would only join it to the root), and
+// any target ResolveSafePath rejects is outside the workspace; both may only
+// resolve inside the global skill directories.
+func resolveReadPath(workspace, target string) (string, error) {
+	p, err := ResolveSafePath(workspace, target)
+	if err == nil && !strings.HasPrefix(strings.TrimSpace(target), "~/") {
+		return p, nil
+	}
+	skillPath, skillErr := globalSkillReadPath(target)
+	if skillErr != nil {
+		if err != nil {
+			return "", err
+		}
+		return "", skillErr
+	}
+	return skillPath, nil
+}
+
+// globalSkillReadPath resolves target inside the global skill directories, the
+// only place read_file may reach outside the workspace. The target must be
+// absolute or start with "~/" (never cwd-relative), must sit strictly inside
+// one directory of skills.CompatGlobalDirs(), and must not sit under a
+// dot-prefixed top-level entry such as .system, .git or .DS_Store. A root that
+// is itself a symlink (symlinked HOME or XDG_CONFIG_HOME) is followed, but no
+// symlink below it is, so nothing can escape the real root.
+func globalSkillReadPath(target string) (string, error) {
+	p := strings.TrimSpace(target)
+	if strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		home = strings.TrimSpace(home)
+		if home == "" {
+			return "", errors.New("home directory is empty")
+		}
+		p = filepath.Join(home, strings.TrimPrefix(p, "~/"))
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("path %q is not inside the workspace or a global skill directory", target)
+	}
+	p = filepath.Clean(p)
+	for _, root := range skills.CompatGlobalDirs() {
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		realRoot, err := filepath.EvalSymlinks(absRoot)
+		if err != nil {
+			continue
+		}
+		base := absRoot
+		if !isWithin(absRoot, p) {
+			base = realRoot // target given through the real location of a symlinked root
+			if !isWithin(realRoot, p) {
+				continue
+			}
+		}
+		rel, err := filepath.Rel(base, p)
+		if err != nil {
+			continue
+		}
+		// The root itself, or a hidden top-level entry such as .system, .git or .DS_Store.
+		if top, _, _ := strings.Cut(rel, string(filepath.Separator)); strings.HasPrefix(top, ".") {
+			continue
+		}
+		candidate := filepath.Join(realRoot, rel)
+		if err := checkNoSymlinkEscape(realRoot, candidate); err != nil {
+			continue
+		}
+		return candidate, nil
+	}
+	return "", fmt.Errorf("path %q is not inside the workspace or a global skill directory", target)
 }
 
 // --- write_file ---

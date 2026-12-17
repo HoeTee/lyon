@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -21,6 +22,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/i18n"
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
+	"github.com/king-ly01/lyonex/internal/sandbox"
 	"github.com/king-ly01/lyonex/internal/skills"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
@@ -217,6 +219,7 @@ func requestRoles(t *testing.T, body []byte) []string {
 
 func isolateAgentTest(t *testing.T) {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 }
@@ -399,6 +402,397 @@ func TestRunTurnMaxSteps(t *testing.T) {
 	}
 	if fs.callCount() != MaxSteps {
 		t.Errorf("model calls = %d, want %d", fs.callCount(), MaxSteps)
+	}
+}
+
+// countingTool counts its executions so a test can tell which calls were
+// dispatched. Each instance picks its own name and capability.
+type countingTool struct {
+	name       string
+	capability permissions.Capability
+	runs       atomic.Int32
+}
+
+func (c *countingTool) Name() string                       { return c.name }
+func (c *countingTool) Description() string                { return "Count its own executions." }
+func (c *countingTool) Capability() permissions.Capability { return c.capability }
+func (c *countingTool) Parameters() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}}}`)
+}
+
+func (c *countingTool) Execute(context.Context, json.RawMessage, *tools.Env) (string, error) {
+	c.runs.Add(1)
+	return "ran " + c.name, nil
+}
+
+func (c *countingTool) ran() int { return int(c.runs.Load()) }
+
+// stepCalls builds n calls to tool for model step step, with IDs "s<step>_<k>".
+func stepCalls(step, n int, tool string) []model.ToolCall {
+	calls := make([]model.ToolCall, n)
+	for k := range calls {
+		calls[k] = makeToolCall(fmt.Sprintf("s%d_%d", step, k), tool, `{}`)
+	}
+	return calls
+}
+
+// toolCallSteps scripts stepCount model answers that each request callsPerStep
+// calls to tool.
+func toolCallSteps(stepCount, callsPerStep int, tool string) []fakeResponseFunc {
+	responses := make([]fakeResponseFunc, 0, stepCount)
+	for s := 0; s < stepCount; s++ {
+		responses = append(responses, respondChat("", "", stepCalls(s, callsPerStep, tool), model.Usage{}))
+	}
+	return responses
+}
+
+// newBudgetEngine builds a stored engine whose turns may dispatch at most
+// maxToolCalls tool calls, with 0 selecting the MaxTurnToolCalls default.
+func newBudgetEngine(t *testing.T, maxToolCalls int, fs *fakeServer, registered ...tools.Tool) (*Engine, *store.Store) {
+	t.Helper()
+	isolateAgentTest(t)
+	ws := t.TempDir()
+	st, err := store.OpenDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.OpenDir: %v", err)
+	}
+	meta, err := st.Create(ws, "mock-model", "budget")
+	if err != nil {
+		t.Fatalf("store.Create: %v", err)
+	}
+	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
+	if err != nil {
+		t.Fatalf("permissions.NewManager: %v", err)
+	}
+	reg := tools.NewRegistry()
+	for _, tool := range registered {
+		reg.Register(tool)
+	}
+	return &Engine{
+		Client:               fs.client(),
+		Registry:             reg,
+		Perms:                perms,
+		Store:                st,
+		SessionID:            meta.ID,
+		Model:                "mock-model",
+		Workspace:            ws,
+		Lang:                 "en",
+		MaxToolCallsOverride: maxToolCalls,
+	}, st
+}
+
+// walHighWater returns hooks that record the most WAL entries the turn held
+// at once, so an empty WAL afterwards is proven cleared rather than never
+// written.
+func walHighWater(t *testing.T, st *store.Store, sessionID string) (Hooks, *int) {
+	t.Helper()
+	high := 0
+	return Hooks{OnToolEnd: func(string, string, error) {
+		entries, err := st.ReadWAL(sessionID)
+		if err != nil {
+			t.Errorf("ReadWAL: %v", err)
+			return
+		}
+		if len(entries) > high {
+			high = len(entries)
+		}
+	}}, &high
+}
+
+func assertWALCleared(t *testing.T, st *store.Store, sessionID string, high *int) {
+	t.Helper()
+	if *high == 0 {
+		t.Errorf("the turn never held a WAL entry, so an empty WAL proves nothing")
+	}
+	entries, err := st.ReadWAL(sessionID)
+	if err != nil {
+		t.Fatalf("ReadWAL: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("WAL holds %d entries after the turn: %+v", len(entries), entries)
+	}
+}
+
+// assertToolCallsPaired fails when an assistant tool call lacks exactly one
+// tool reply directly after its message, or a tool reply answers no tool call.
+func assertToolCallsPaired(t *testing.T, msgs []model.Message) {
+	t.Helper()
+	for i, m := range msgs {
+		switch m.Role {
+		case "tool":
+			if i == 0 || (msgs[i-1].Role != "assistant" && msgs[i-1].Role != "tool") {
+				t.Errorf("message %d: tool reply %q follows a %s message", i, m.ToolCallID, msgs[i-1].Role)
+			}
+		case "assistant":
+			declared := map[string]bool{}
+			for _, tc := range m.ToolCalls {
+				declared[tc.ID] = true
+			}
+			replies := 0
+			for j := i + 1; j < len(msgs) && msgs[j].Role == "tool"; j++ {
+				if !declared[msgs[j].ToolCallID] {
+					t.Errorf("message %d: tool reply %q answers no tool call of assistant message %d", j, msgs[j].ToolCallID, i)
+				}
+				replies++
+			}
+			if replies != len(declared) {
+				t.Errorf("assistant message %d declares %d tool calls but %d tool replies follow", i, len(declared), replies)
+			}
+		}
+	}
+}
+
+// toolReplies maps every tool call ID to the content of its tool reply.
+func toolReplies(msgs []model.Message) map[string]string {
+	out := map[string]string{}
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			out[m.ToolCallID] = m.Content
+		}
+	}
+	return out
+}
+
+func skipNotice(limit int) string {
+	return fmt.Sprintf("Skipped: reached maximum tool call limit (%d) for this turn.", limit)
+}
+
+// budgetStop is what a turn looks like when it ends on its tool call budget.
+type budgetStop struct {
+	limit   int // budget in effect
+	steps   int // model steps taken, which is also the model request count
+	skipped int // tool calls answered with the skip notice
+}
+
+func assertStoppedOnToolBudget(t *testing.T, e *Engine, fs *fakeServer, res *TurnResult, want budgetStop) {
+	t.Helper()
+	if got := i18n.T("en", "max_tool_calls_reached", want.limit); res.Response != got {
+		t.Errorf("Response = %q, want %q", res.Response, got)
+	}
+	if res.Steps != want.steps {
+		t.Errorf("Steps = %d, want %d", res.Steps, want.steps)
+	}
+	if fs.callCount() != want.steps {
+		t.Errorf("model requests = %d, want %d", fs.callCount(), want.steps)
+	}
+	skipped := 0
+	for id, content := range toolReplies(e.Messages) {
+		if content == skipNotice(want.limit) {
+			skipped++
+		} else if strings.HasPrefix(content, "Skipped: reached maximum tool call limit") {
+			t.Errorf("tool reply %s carries a skip notice for another limit: %q", id, content)
+		}
+	}
+	if skipped != want.skipped {
+		t.Errorf("skipped tool replies = %d, want %d", skipped, want.skipped)
+	}
+	assertToolCallsPaired(t, e.Messages)
+}
+
+func TestTurnLimits(t *testing.T) {
+	if MaxSteps != 128 {
+		t.Errorf("MaxSteps = %d, want 128", MaxSteps)
+	}
+	if MaxTurnToolCalls != 256 {
+		t.Errorf("MaxTurnToolCalls = %d, want 256", MaxTurnToolCalls)
+	}
+
+	t.Run("seventy tool steps complete", func(t *testing.T) {
+		const steps = 70
+		echo := &countingTool{name: "echo", capability: permissions.CapRead}
+		script := append(toolCallSteps(steps, 1, "echo"), respondChat("done after seventy", "", nil, model.Usage{}))
+		fs := newFakeServer(t, script...)
+		e, _ := newBudgetEngine(t, 0, fs, echo)
+
+		res, err := e.RunTurn(context.Background(), "seventy steps", Hooks{})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Response != "done after seventy" {
+			t.Errorf("Response = %q, want the final answer", res.Response)
+		}
+		if res.Steps != steps+1 || fs.callCount() != steps+1 {
+			t.Errorf("steps = %d, model requests = %d, want %d", res.Steps, fs.callCount(), steps+1)
+		}
+		if echo.ran() != steps {
+			t.Errorf("tool ran %d times, want %d", echo.ran(), steps)
+		}
+		assertToolCallsPaired(t, e.Messages)
+	})
+}
+
+func TestRunTurnMaxToolCalls(t *testing.T) {
+	t.Run("last allowed call then final answer", func(t *testing.T) {
+		const budget = 3
+		echo := &countingTool{name: "echo", capability: permissions.CapRead}
+		script := append(toolCallSteps(budget, 1, "echo"), respondChat("final answer", "", nil, model.Usage{}))
+		fs := newFakeServer(t, script...)
+		e, st := newBudgetEngine(t, budget, fs, echo)
+		hooks, high := walHighWater(t, st, e.SessionID)
+
+		res, err := e.RunTurn(context.Background(), "three calls", hooks)
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Response != "final answer" {
+			t.Errorf("Response = %q, want the final answer", res.Response)
+		}
+		if res.Steps != budget+1 || fs.callCount() != budget+1 {
+			t.Errorf("steps = %d, model requests = %d, want %d", res.Steps, fs.callCount(), budget+1)
+		}
+		if echo.ran() != budget {
+			t.Errorf("tool ran %d times, want %d", echo.ran(), budget)
+		}
+		if got := toolReplies(e.Messages); len(got) != budget {
+			t.Errorf("tool replies = %d, want %d", len(got), budget)
+		}
+		assertToolCallsPaired(t, e.Messages)
+		assertWALCleared(t, st, e.SessionID, high)
+	})
+
+	t.Run("call after the budget is skipped", func(t *testing.T) {
+		const budget = 3
+		echo := &countingTool{name: "echo", capability: permissions.CapRead}
+		script := append(toolCallSteps(budget, 1, "echo"), respondChat("", "", stepCalls(budget, 3, "echo"), model.Usage{}))
+		fs := newFakeServer(t, script...)
+		e, st := newBudgetEngine(t, budget, fs, echo)
+		hooks, high := walHighWater(t, st, e.SessionID)
+
+		res, err := e.RunTurn(context.Background(), "keep calling", hooks)
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		assertStoppedOnToolBudget(t, e, fs, res, budgetStop{limit: budget, steps: budget + 1, skipped: 3})
+		if echo.ran() != budget {
+			t.Errorf("tool ran %d times, want %d", echo.ran(), budget)
+		}
+		assertWALCleared(t, st, e.SessionID, high)
+	})
+
+	t.Run("parallel batch stops at the remaining budget", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			firstStep   int
+			lastStep    int
+			wantSkipped int
+		}{
+			{"batch cut to the remainder", 2, 4, 1},
+			{"single call left runs alone", 4, 4, 3},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				const budget = 5
+				echo := &countingTool{name: "echo", capability: permissions.CapRead}
+				fs := newFakeServer(t,
+					respondChat("", "", stepCalls(0, tc.firstStep, "echo"), model.Usage{}),
+					respondChat("", "", stepCalls(1, tc.lastStep, "echo"), model.Usage{}),
+				)
+				e, st := newBudgetEngine(t, budget, fs, echo)
+				hooks, high := walHighWater(t, st, e.SessionID)
+
+				res, err := e.RunTurn(context.Background(), "fan out", hooks)
+				if err != nil {
+					t.Fatalf("RunTurn: %v", err)
+				}
+				assertStoppedOnToolBudget(t, e, fs, res, budgetStop{limit: budget, steps: 2, skipped: tc.wantSkipped})
+				if echo.ran() != budget {
+					t.Errorf("tool ran %d times, want %d", echo.ran(), budget)
+				}
+				assertWALCleared(t, st, e.SessionID, high)
+			})
+		}
+	})
+
+	t.Run("unknown and denied calls count", func(t *testing.T) {
+		const budget = 4
+		echo := &countingTool{name: "echo", capability: permissions.CapRead}
+		denied := &countingTool{name: "denied", capability: permissions.CapWrite}
+		fs := newFakeServer(t,
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("u1", "missing", `{}`),
+				makeToolCall("e1", "echo", `{}`),
+			}, model.Usage{}),
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("d1", "denied", `{}`),
+				makeToolCall("e2", "echo", `{}`),
+			}, model.Usage{}),
+			respondChat("", "", []model.ToolCall{
+				makeToolCall("e3", "echo", `{}`),
+			}, model.Usage{}),
+		)
+		e, st := newBudgetEngine(t, budget, fs, echo, denied)
+		approveCalls := 0
+		e.Approve = func(context.Context, string, permissions.Capability, json.RawMessage) (ApprovalChoice, error) {
+			approveCalls++
+			return ApproveDeny, nil
+		}
+		hooks, high := walHighWater(t, st, e.SessionID)
+
+		res, err := e.RunTurn(context.Background(), "mixed calls", hooks)
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		assertStoppedOnToolBudget(t, e, fs, res, budgetStop{limit: budget, steps: 3, skipped: 1})
+		if echo.ran() != 2 || denied.ran() != 0 {
+			t.Errorf("ran echo %d times and denied %d times, want 2 and 0", echo.ran(), denied.ran())
+		}
+		if approveCalls != 1 {
+			t.Errorf("approve called %d times, want 1", approveCalls)
+		}
+		replies := toolReplies(e.Messages)
+		for id, want := range map[string]string{
+			"u1": "unknown tool: missing",
+			"d1": i18n.T("en", "approval_denied_msg", "denied"),
+			"e3": skipNotice(budget),
+		} {
+			if replies[id] != want {
+				t.Errorf("tool reply %s = %q, want %q", id, replies[id], want)
+			}
+		}
+		assertWALCleared(t, st, e.SessionID, high)
+	})
+}
+
+func TestRunTurnMaxTurnToolCalls(t *testing.T) {
+	cases := []struct {
+		name      string
+		perStep   int // calls the model requests per step
+		steps     int // steps that spend the whole budget
+		ranInLast int // calls that still run in the step that spends the last of it
+	}{
+		{"batches land exactly on the budget", 8, 32, 0},
+		{"final batch is cut to the remainder", 7, 36, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const budget, lastCalls = MaxTurnToolCalls, 7
+			echo := &countingTool{name: "echo", capability: permissions.CapRead}
+			script := append(toolCallSteps(tc.steps, tc.perStep, "echo"), respondChat("", "", stepCalls(tc.steps, lastCalls, "echo"), model.Usage{}))
+			fs := newFakeServer(t, script...)
+			e, st := newBudgetEngine(t, 0, fs, echo)
+			hooks, high := walHighWater(t, st, e.SessionID)
+
+			res, err := e.RunTurn(context.Background(), "fan out forever", hooks)
+			if err != nil {
+				t.Fatalf("RunTurn: %v", err)
+			}
+			assertStoppedOnToolBudget(t, e, fs, res, budgetStop{limit: budget, steps: tc.steps + 1, skipped: lastCalls - tc.ranInLast})
+			if echo.ran() != budget {
+				t.Errorf("tool ran %d times, want %d", echo.ran(), budget)
+			}
+			replies := toolReplies(e.Messages)
+			for k := 0; k < lastCalls; k++ {
+				id := fmt.Sprintf("s%d_%d", tc.steps, k)
+				want := skipNotice(budget)
+				if k < tc.ranInLast {
+					want = "ran echo"
+				}
+				if replies[id] != want {
+					t.Errorf("reply to call #%d (%s) = %q, want %q", budget+k+1, id, replies[id], want)
+				}
+			}
+			assertWALCleared(t, st, e.SessionID, high)
+		})
 	}
 }
 
@@ -952,8 +1346,47 @@ func TestCompact(t *testing.T) {
 	})
 }
 
+// checkSkillInstallGuidance verifies the prompt establishes Lyonex's own identity
+// and names the directories where Lyonex actually installs skills.
+func checkSkillInstallGuidance(t *testing.T, prompt, workspace string) {
+	t.Helper()
+	for _, want := range []string{
+		"You are Lyonex",
+		"not Codex",
+		"not Claude Code",
+		"not OpenCode",
+		"## Skills Directories & Installation",
+		"Global skills directory: " + skills.GlobalDir() + " ",
+		"Project skills directory: " + skills.ProjectDir(workspace) + " ",
+		"<dir>/<skill-name>/SKILL.md",
+		"NEVER write to .codex/skills or .claude/skills",
+		"run /plugins reload",
+		"run /skills",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q\nprompt:\n%s", want, prompt)
+		}
+	}
+
+	// Every line naming another coding agent must negate it, so the model never
+	// adopts that identity or sends the user to restart that tool.
+	for _, line := range strings.Split(prompt, "\n") {
+		for _, name := range []string{"Codex", "Claude Code", "OpenCode"} {
+			if !strings.Contains(line, name) {
+				continue
+			}
+			lower := strings.ToLower(line)
+			if !strings.Contains(lower, "not ") && !strings.Contains(lower, "never") && !strings.Contains(lower, "no ") {
+				t.Errorf("line names %q without negating it: %q", name, line)
+			}
+		}
+	}
+}
+
 func TestBuildSystemPrompt(t *testing.T) {
 	isolateAgentTest(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	ws := t.TempDir()
 	agentsContent := "AGENTS-RULES-XYZ"
 	lyonexContent := "LYONEX-RULES-ABC"
@@ -986,11 +1419,57 @@ func TestBuildSystemPrompt(t *testing.T) {
 		"demo",
 		"Demo skill description",
 		"Follow the demo steps.",
+		// Every directory Discover scans is named, so the model knows where skills come from.
+		".lyonex/skills",
+		".agents/skills",
+		"~/.agents/skills",
+		"~/.codex/skills",
+		"~/.claude/skills",
+		// ... and how to use them.
+		"/skills",
+		"load_skill",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q\nprompt:\n%s", want, prompt)
 		}
 	}
+	checkSkillInstallGuidance(t, prompt, ws)
+	if strings.Contains(prompt, "does not read") {
+		t.Errorf("prompt still claims Lyonex ignores other tools' skills:\n%s", prompt)
+	}
+
+	t.Run("skill installation guidance", func(t *testing.T) {
+		t.Run("without skills", func(t *testing.T) {
+			prompt := BuildSystemPrompt(ws, "en", nil)
+			checkSkillInstallGuidance(t, prompt, ws)
+			if strings.Contains(prompt, "## Available Skills") {
+				t.Errorf("prompt lists skills when none are loaded:\n%s", prompt)
+			}
+		})
+
+		t.Run("custom XDG_CONFIG_HOME", func(t *testing.T) {
+			xdg := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_CONFIG_HOME", xdg)
+
+			prompt := BuildSystemPrompt(ws, "en", loaded)
+			checkSkillInstallGuidance(t, prompt, ws)
+			if want := "Global skills directory: " + filepath.Join(xdg, "lyonex", "skills") + " "; !strings.Contains(prompt, want) {
+				t.Errorf("prompt missing %q\nprompt:\n%s", want, prompt)
+			}
+			if strings.Contains(prompt, "Global skills directory: ~/.config") {
+				t.Errorf("prompt reports the default global dir instead of %s:\n%s", xdg, prompt)
+			}
+		})
+
+		t.Run("empty workspace", func(t *testing.T) {
+			prompt := BuildSystemPrompt("", "en", nil)
+			checkSkillInstallGuidance(t, prompt, "")
+			if strings.Contains(prompt, "Workspace:") {
+				t.Errorf("prompt reports a workspace when none is active:\n%s", prompt)
+			}
+		})
+	})
 
 	t.Run("bounded instruction files", func(t *testing.T) {
 		ws := t.TempDir()
@@ -1031,6 +1510,23 @@ func TestBuildSystemPrompt(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Background tasks started through the engine's tool env are attributed to the
+// engine's session, so each session can list and manage its own tasks.
+func TestToolEnvSessionID(t *testing.T) {
+	isolateAgentTest(t)
+	e := &Engine{Workspace: t.TempDir(), SessionID: "session-abc", Tasks: tools.NewTaskManager()}
+
+	env := e.toolEnv()
+	if env.SessionID != "session-abc" || env.Workspace != e.Workspace || env.Tasks != e.Tasks {
+		t.Errorf("toolEnv() = workspace %q session %q tasks %p, want workspace %q session %q tasks %p",
+			env.Workspace, env.SessionID, env.Tasks, e.Workspace, "session-abc", e.Tasks)
+	}
+	e.SessionID = ""
+	if env := e.toolEnv(); env.SessionID != "" {
+		t.Errorf("toolEnv().SessionID = %q, want empty when the engine has no session", env.SessionID)
+	}
 }
 
 func TestRecoverableToolErrorContinuesTurn(t *testing.T) {
@@ -1125,5 +1621,204 @@ func TestToolTimerStartsAfterApproval(t *testing.T) {
 	}
 	if d := endedAt.Sub(startedAt); d >= 120*time.Millisecond {
 		t.Fatalf("tool elapsed %v unexpectedly included approval wait", d)
+	}
+}
+
+func TestLyonThinkingPersistedAndStrippedFromNextRequest(t *testing.T) {
+	isolateAgentTest(t)
+	ws := t.TempDir()
+	st, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := st.Create(ws, "mock-model", "thinking replay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reqBodies []string
+	var mu sync.Mutex
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqBodies = append(reqBodies, string(body))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if step.Add(1) == 1 {
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step A\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer 1\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer 2\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	e := &Engine{
+		Client:    model.NewClient(srv.URL+"/v1", "k", "chat", "en"),
+		Registry:  tools.NewDefaultRegistry(),
+		Perms:     perms,
+		Store:     st,
+		SessionID: meta.ID,
+		Model:     "mock-model",
+		Workspace: ws,
+		Lang:      "en",
+	}
+	res1, err := e.RunTurn(context.Background(), "first", Hooks{})
+	if err != nil {
+		t.Fatalf("first RunTurn: %v", err)
+	}
+	if res1.Reasoning != "plan step A" {
+		t.Fatalf("TurnResult.Reasoning = %q, want %q", res1.Reasoning, "plan step A")
+	}
+
+	msgs, _, err := st.RecoverWAL(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) < 2 || msgs[1].LyonThinking != "plan step A" {
+		t.Fatalf("persisted messages = %+v, want assistant LyonThinking", msgs)
+	}
+
+	if _, err := e.RunTurn(context.Background(), "second", Hooks{}); err != nil {
+		t.Fatalf("second RunTurn: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqBodies) != 2 {
+		t.Fatalf("captured %d requests, want 2", len(reqBodies))
+	}
+	if strings.Contains(reqBodies[1], "lyon_thinking") {
+		t.Fatalf("second request leaked lyon_thinking: %s", reqBodies[1])
+	}
+}
+
+func TestCircuitBreakerRepeatedIdenticalFailure(t *testing.T) {
+	isolateAgentTest(t)
+	ws := t.TempDir()
+	st, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := st.Create(ws, "mock-model", "cb repeat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFakeServer(t,
+		respondChat("", "", []model.ToolCall{makeToolCall("c1", "read_file", `{"path":"missing.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("c2", "read_file", `{ "path" : "missing.txt" }`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("c3", "read_file", `{"path":"missing.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("c4", "read_file", `{"path":"missing.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("c5", "read_file", `{"path":"missing.txt"}`)}, model.Usage{}),
+		respondChat("should never reach step 6", "", nil, model.Usage{}),
+	)
+
+	e := &Engine{
+		Client:    fs.client(),
+		Registry:  tools.NewDefaultRegistry(),
+		Perms:     perms,
+		Store:     st,
+		SessionID: meta.ID,
+		Model:     "mock-model",
+		Workspace: ws,
+		Lang:      "en",
+	}
+	_, turnErr := e.RunTurn(context.Background(), "keep reading missing", Hooks{})
+	if !errors.Is(turnErr, ErrCircuitBreaker) {
+		t.Fatalf("err = %v, want ErrCircuitBreaker", turnErr)
+	}
+	if fs.calls != 5 {
+		t.Fatalf("model calls = %d, want 5 (aborted cleanly after 5th repeat failure)", fs.calls)
+	}
+
+	steeringCount := 0
+	for _, m := range e.Messages {
+		if m.Role == "user" && strings.Contains(m.Content, "[Loop Steering Notice]") {
+			steeringCount++
+		}
+	}
+	if steeringCount != 2 {
+		t.Fatalf("steering notices = %d, want 2 (at 3rd and 4th repeat failures)", steeringCount)
+	}
+
+	recovered, wal, err := st.RecoverWAL(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wal) != 0 {
+		t.Fatalf("unexpected WAL leftovers: %+v", wal)
+	}
+	if len(recovered) == 0 || recovered[len(recovered)-1].Role != "tool" {
+		t.Fatalf("expected paired terminal tool message on abort, last=%+v", recovered[len(recovered)-1])
+	}
+}
+
+func TestCircuitBreakerConsecutiveFailureStepsAndReset(t *testing.T) {
+	isolateAgentTest(t)
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("good"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	perms, err := permissions.NewManager(ws, permissions.CLIOverrides{AllowShell: true, Sandbox: sandbox.ModeOff})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail 2 steps -> succeed step 3 (resets consecutive counter) -> fail 8 consecutive
+	// steps with distinct args (includes shell non-zero exit code) -> abort at 8.
+	fs := newFakeServer(t,
+		respondChat("", "", []model.ToolCall{makeToolCall("s1", "read_file", `{"path":"miss-a.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("s2", "read_file", `{"path":"miss-b.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("s3", "read_file", `{"path":"ok.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f1", "shell", `{"command":"exit 1"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f2", "read_file", `{"path":"miss-2.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f3", "read_file", `{"path":"miss-3.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f4", "read_file", `{"path":"miss-4.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f5", "read_file", `{"path":"miss-5.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f6", "read_file", `{"path":"miss-6.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f7", "read_file", `{"path":"miss-7.txt"}`)}, model.Usage{}),
+		respondChat("", "", []model.ToolCall{makeToolCall("f8", "read_file", `{"path":"miss-8.txt"}`)}, model.Usage{}),
+		respondChat("should never run", "", nil, model.Usage{}),
+	)
+
+	e := &Engine{
+		Client:    fs.client(),
+		Registry:  tools.NewDefaultRegistry(),
+		Perms:     perms,
+		Model:     "mock-model",
+		Workspace: ws,
+		Lang:      "en",
+	}
+	_, turnErr := e.RunTurn(context.Background(), "consecutive failures", Hooks{})
+	if !errors.Is(turnErr, ErrCircuitBreaker) {
+		t.Fatalf("err = %v, want ErrCircuitBreaker", turnErr)
+	}
+	var cbErr *CircuitBreakerError
+	if !errors.As(turnErr, &cbErr) || cbErr.ConsecutiveFailSteps != 8 {
+		t.Fatalf("CircuitBreakerError = %+v, want ConsecutiveFailSteps=8", cbErr)
+	}
+	if fs.calls != 11 {
+		t.Fatalf("model calls = %d, want 11 (2 fail + 1 reset + 8 consecutive fail)", fs.calls)
+	}
+
+	steeringCount := 0
+	for _, m := range e.Messages {
+		if m.Role == "user" && strings.Contains(m.Content, "[Loop Steering Notice]") {
+			steeringCount++
+		}
+	}
+	if steeringCount != 4 {
+		t.Fatalf("steering notices = %d, want 4 (at consecutive fail steps 4, 5, 6, 7)", steeringCount)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/king-ly01/lyonex/internal/sandbox"
@@ -421,6 +422,102 @@ func TestTrustedProjectOverridesExceptGlobalDeny(t *testing.T) {
 	assertRules("revoked", map[Capability]Decision{CapWrite: Ask, CapRead: Ask, CapShell: Ask, CapWeb: Deny}, ModePlan)
 }
 
+func TestSessionIsolationAcrossWorkspaceReload(t *testing.T) {
+	isolateConfig(t)
+	m, err := NewManager(t.TempDir(), CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(id string, write Decision, mode Mode, sb sandbox.Mode) {
+		t.Helper()
+		if got := m.SessionID(); got != id {
+			t.Fatalf("SessionID = %q, want %q", got, id)
+		}
+		if got := m.EffectiveRule(CapWrite); got != write {
+			t.Errorf("%s: write = %s, want %s", id, got, write)
+		}
+		if got := m.EffectiveMode(); got != mode {
+			t.Errorf("%s: mode = %s, want %s", id, got, mode)
+		}
+		if got := m.EffectiveSandbox(); got != sb {
+			t.Errorf("%s: sandbox = %s, want %s", id, got, sb)
+		}
+		if m.session.Rules == nil || !reflect.DeepEqual(m.session, m.sessions[id]) {
+			t.Fatalf("%s: active policy is out of sync", id)
+		}
+	}
+	check("__default__", Ask, ModeAuto, sandbox.ModeWorkspaceWrite)
+	m.SetSessionID("sess-a")
+	if err := m.SetRule(ScopeSession, CapWrite, Allow); err != nil {
+		t.Fatal(err)
+	}
+	m.SetSessionMode(ModePlan)
+	if err := m.SetSandbox(ScopeSession, sandbox.ModeReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	check("sess-a", Allow, ModePlan, sandbox.ModeReadOnly)
+	m.SetSessionID("sess-b")
+	check("sess-b", Ask, ModeAuto, sandbox.ModeWorkspaceWrite)
+	if err := m.SetRule(ScopeSession, CapWrite, Deny); err != nil {
+		t.Fatal(err)
+	}
+	m.SetSessionID("sess-a")
+	check("sess-a", Allow, ModePlan, sandbox.ModeReadOnly)
+	if err := m.ReloadWorkspace(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	check("sess-a", Allow, ModePlan, sandbox.ModeReadOnly)
+	m.SetSessionID("sess-b")
+	check("sess-b", Deny, ModeAuto, sandbox.ModeWorkspaceWrite)
+	m.SetSessionID("sess-a")
+	check("sess-a", Allow, ModePlan, sandbox.ModeReadOnly)
+}
+
+func TestZeroValueManagerDefaultSession(t *testing.T) {
+	var m Manager
+	if got := m.SessionID(); got != "__default__" {
+		t.Fatalf("zero-value SessionID = %q", got)
+	}
+	if err := m.SetRule(ScopeSession, CapWrite, Allow); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", " \t\n"} {
+		m.SetSessionID("other")
+		m.SetSessionID(id)
+		if m.SessionID() != defaultSessionID || m.EffectiveRule(CapWrite) != Allow {
+			t.Fatalf("SetSessionID(%q) did not restore the default session", id)
+		}
+	}
+}
+
+func TestConcurrentSessionAccess(t *testing.T) {
+	var m Manager
+	m.SetSessionID("sess-a")
+	m.SetSessionMode(ModePlan)
+	var wg sync.WaitGroup
+	for _, id := range []string{"sess-a", "sess-b"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				m.SetSessionID(id)
+				if err := m.SetRule(ScopeSession, CapWrite, Allow); err != nil {
+					t.Error(err)
+					return
+				}
+				if d, blocked := m.Evaluate(CapWrite); (d == Deny) != blocked {
+					t.Errorf("inconsistent write decision: %s, blocked=%v", d, blocked)
+				}
+				summary := m.EffectiveSummary()
+				if (summary[CapWrite] == Deny) != (summary[CapShell] == Deny) {
+					t.Errorf("summary mixed sessions: %v", summary)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestSessionAndCLIBeatProjectAndIgnoreInvalidValues(t *testing.T) {
 	isolateConfig(t)
 	ws := t.TempDir()
@@ -612,6 +709,165 @@ func TestReloadWorkspaceUpdatesTrust(t *testing.T) {
 	}
 	if m.IsTrusted() {
 		t.Fatal("RevokeCurrent must drop trust for the active workspace")
+	}
+}
+
+// permissiveGlobalPolicy allows everything, so any deny observed beneath it comes from the
+// fail-closed path and not from a restrictive baseline.
+const permissiveGlobalPolicy = `{"mode":"auto","sandbox":"off","rules":{"read":"allow","write":"allow","shell":"allow","web":"allow","mcp":"allow"}}`
+
+// assertFailClosed checks that every observable permission decision is the most restrictive one.
+func assertFailClosed(t *testing.T, m *Manager) {
+	t.Helper()
+	if got := m.EffectiveMode(); got != ModePlan {
+		t.Errorf("EffectiveMode = %s, want plan", got)
+	}
+	if got := m.EffectiveSandbox(); got != sandbox.ModeReadOnly {
+		t.Errorf("EffectiveSandbox = %s, want read-only", got)
+	}
+	for _, cap := range AllCapabilities {
+		if got := m.EffectiveRule(cap); got != Deny {
+			t.Errorf("EffectiveRule(%s) = %s, want deny", cap, got)
+		}
+		if got, _ := m.Evaluate(cap); got != Deny {
+			t.Errorf("Evaluate(%s) = %s, want deny", cap, got)
+		}
+	}
+}
+
+func TestNewManagerRejectsUnreadableOrMalformedPolicy(t *testing.T) {
+	cases := []struct {
+		name       string
+		wantIs     error
+		skipAsRoot bool
+		setup      func(t *testing.T, ws string) string
+	}{
+		{"corrupt global policy", nil, false, func(t *testing.T, _ string) string {
+			writeGlobalPolicy(t, `{bad`)
+			return globalPolicyPath(t)
+		}},
+		{"corrupt project policy", nil, false, func(t *testing.T, ws string) string {
+			writeProjectPolicy(t, ws, `{bad`)
+			return filepath.Join(ws, ".lyonex", "permissions.json")
+		}},
+		{"directory as global policy", syscall.EISDIR, false, func(t *testing.T, _ string) string {
+			path := globalPolicyPath(t)
+			if err := os.MkdirAll(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}},
+		{"directory as project policy", syscall.EISDIR, false, func(t *testing.T, ws string) string {
+			path := filepath.Join(ws, ".lyonex", "permissions.json")
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}},
+		{"unreadable global policy", os.ErrPermission, true, func(t *testing.T, _ string) string {
+			writeGlobalPolicy(t, `{"rules":{"write":"allow"}}`)
+			path := globalPolicyPath(t)
+			if err := os.Chmod(path, 0); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}},
+		{"unreadable project policy", os.ErrPermission, true, func(t *testing.T, ws string) string {
+			writeProjectPolicy(t, ws, `{"rules":{"write":"allow"}}`)
+			path := filepath.Join(ws, ".lyonex", "permissions.json")
+			if err := os.Chmod(path, 0); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipAsRoot && os.Geteuid() == 0 {
+				t.Skip("root bypasses file permissions")
+			}
+			isolateConfig(t)
+			ws := t.TempDir()
+			path := tc.setup(t, ws)
+
+			m, err := NewManager(ws, CLIOverrides{})
+			if err == nil {
+				t.Fatalf("NewManager error = nil, want an error naming %s", path)
+			}
+			if m != nil {
+				t.Error("NewManager must not return a manager together with an error")
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("NewManager error = %q, want it to name %s", err, path)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("NewManager error = %q, want errors.Is(_, %v)", err, tc.wantIs)
+			}
+		})
+	}
+}
+
+func TestReloadWorkspaceCorruptProjectPolicyFailsClosed(t *testing.T) {
+	isolateConfig(t)
+	writeGlobalPolicy(t, permissiveGlobalPolicy)
+	corruptWS := t.TempDir()
+	writeProjectPolicy(t, corruptWS, `{bad`)
+	strictWS := t.TempDir()
+	writeProjectPolicy(t, strictWS, `{"rules":{"write":"deny"}}`)
+
+	if _, err := NewManager(corruptWS, CLIOverrides{}); err == nil {
+		t.Fatal("NewManager with a corrupt project policy must fail")
+	}
+
+	m, err := NewManager(strictWS, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.EffectiveMode(); got != ModeAuto {
+		t.Fatalf("before reload: mode = %s, want auto", got)
+	}
+	if got, want := m.EffectiveRule(CapRead), Allow; got != want {
+		t.Fatalf("before reload: read = %s, want %s", got, want)
+	}
+	if got, want := m.EffectiveRule(CapWrite), Deny; got != want {
+		t.Fatalf("before reload: write = %s, want %s from the strict project policy", got, want)
+	}
+
+	err = m.ReloadWorkspace(corruptWS)
+	if err == nil {
+		t.Fatal("ReloadWorkspace with a corrupt project policy must fail")
+	}
+	if want := filepath.Join(corruptWS, ".lyonex", "permissions.json"); !strings.Contains(err.Error(), want) {
+		t.Errorf("ReloadWorkspace error = %q, want it to name %s", err, want)
+	}
+	assertFailClosed(t, m)
+
+	// Reloading a valid workspace afterwards replaces the fail-closed policy completely.
+	if err := m.ReloadWorkspace(strictWS); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := m.EffectiveMode(), ModeAuto; got != want {
+		t.Errorf("after valid reload: mode = %s, want %s", got, want)
+	}
+	if got, want := m.EffectiveSandbox(), sandbox.ModeOff; got != want {
+		t.Errorf("after valid reload: sandbox = %s, want %s", got, want)
+	}
+	if got, want := m.EffectiveRule(CapRead), Allow; got != want {
+		t.Errorf("after valid reload: read = %s, want %s", got, want)
+	}
+	if got, want := m.EffectiveRule(CapWrite), Deny; got != want {
+		t.Errorf("after valid reload: write = %s, want %s", got, want)
+	}
+
+	// An empty workspace drops the project policy and leaves only the global one.
+	if err := m.ReloadWorkspace(""); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := m.EffectiveRule(CapWrite), Allow; got != want {
+		t.Errorf("after empty reload: write = %s, want %s", got, want)
+	}
+	if got, _ := m.Evaluate(CapWrite); got != Allow {
+		t.Errorf("after empty reload: Evaluate(write) = %s, want allow", got)
 	}
 }
 
@@ -813,10 +1069,10 @@ func TestTrustStoreRejectsSymlinkLoops(t *testing.T) {
 	if err := RevokeWorkspace(a); err == nil {
 		t.Error("RevokeWorkspace on a symlink loop must fail")
 	}
-	m, err := NewManager(a, CLIOverrides{})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := NewManager(a, CLIOverrides{}); err == nil {
+		t.Error("NewManager on a symlink loop must fail instead of falling back to the default policy")
 	}
+	m := &Manager{workspace: a}
 	if m.IsTrusted() {
 		t.Error("IsTrusted must fail closed on a symlink loop")
 	}
@@ -920,10 +1176,16 @@ func TestTrustStoreCorruptFileFailsClosed(t *testing.T) {
 }
 
 func TestTrustStoreConfigDirErrorFailsClosed(t *testing.T) {
+	isolateConfig(t)
+	ws := t.TempDir()
+	m, err := NewManager(ws, CLIOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// Without XDG_CONFIG_HOME or HOME, config.ConfigDir fails, so nothing can reach a real path.
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", "")
-	ws := t.TempDir()
 
 	if err := TrustWorkspace(ws); err == nil {
 		t.Error("TrustWorkspace must fail when the config dir is unavailable")
@@ -937,10 +1199,12 @@ func TestTrustStoreConfigDirErrorFailsClosed(t *testing.T) {
 	if trusted, err := IsWorkspaceTrusted(ws); err == nil || trusted {
 		t.Errorf("IsWorkspaceTrusted = %v, %v; want error and false", trusted, err)
 	}
-	m, err := NewManager(ws, CLIOverrides{})
-	if err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{ws, ""} {
+		if _, err := NewManager(dir, CLIOverrides{}); err == nil {
+			t.Errorf("NewManager(%q) must fail when the config dir is unavailable", dir)
+		}
 	}
+	// A manager built while the config dir was still available must keep failing closed.
 	if m.IsTrusted() {
 		t.Error("IsTrusted must fail closed when the config dir is unavailable")
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,15 +25,25 @@ const (
 	// MaxBackgroundTasks caps the background tasks a TaskManager keeps in TaskRunning.
 	MaxBackgroundTasks = 16
 
+	// MaxCompletedBackgroundTasks caps the finished (done, failed, killed) tasks a
+	// TaskManager retains. The oldest finished tasks are pruned beyond it; running
+	// tasks are never pruned.
+	MaxCompletedBackgroundTasks = 32
+
 	// sandboxStartupExit is the exit code the self-exec wrapper uses when Landlock
 	// could not be applied; see sandbox/exec_linux.go.
 	sandboxStartupExit = 126
 )
 
+// boundedBuffer is an io.Writer that keeps only the newest max bytes. Every
+// Write drains fully and reports success, so a full buffer never blocks or
+// SIGPIPEs the child; Output() reports how much was dropped.
 type boundedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	max int
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	max     int
+	dropped int64
+	total   int64
 }
 
 func newBoundedBuffer(max int) *boundedBuffer {
@@ -42,26 +53,48 @@ func newBoundedBuffer(max int) *boundedBuffer {
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.buf.Len()+len(p) > b.max {
-		// Copy into a fresh buffer before resetting to avoid slice aliasing.
-		existing := b.buf.Bytes()
-		combined := make([]byte, 0, len(existing)+len(p))
-		combined = append(combined, existing...)
-		combined = append(combined, p...)
-		if len(combined) > b.max {
-			combined = combined[len(combined)-b.max:]
-		}
-		b.buf.Reset()
-		_, _ = b.buf.Write(combined)
+	b.total += int64(len(p))
+	if b.max <= 0 {
+		b.dropped += int64(len(p))
 		return len(p), nil
 	}
-	return b.buf.Write(p)
+	overflow := b.buf.Len() + len(p) - b.max
+	if overflow <= 0 {
+		return b.buf.Write(p)
+	}
+	b.dropped += int64(overflow)
+	if len(p) >= b.max {
+		// The old contents are dropped entirely; keep only the tail of p without
+		// allocating for the rest.
+		b.buf.Reset()
+		_, _ = b.buf.Write(p[len(p)-b.max:])
+		return len(p), nil
+	}
+	// Evict the oldest overflow bytes in place (copy handles overlap), then append.
+	buf := b.buf.Bytes()
+	copy(buf, buf[overflow:])
+	b.buf.Truncate(len(buf) - overflow)
+	_, _ = b.buf.Write(p)
+	return len(p), nil
 }
 
+// String returns the raw retained tail.
 func (b *boundedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// Output returns the retained tail, prefixed with a truncation notice when
+// bytes were dropped.
+func (b *boundedBuffer) Output() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dropped == 0 {
+		return b.buf.String()
+	}
+	return fmt.Sprintf("[output truncated: omitted %d bytes, showing last %d of %d bytes]\n%s",
+		b.dropped, b.buf.Len(), b.total, b.buf.String())
 }
 
 // --- shell ---
@@ -146,7 +179,7 @@ func (t *ShellTool) Execute(ctx context.Context, raw json.RawMessage, env *Env) 
 		waitErr = <-done
 	}
 
-	output := strings.TrimSpace(outBuf.String())
+	output := strings.TrimSpace(outBuf.Output())
 	if timedOut {
 		if ctx.Err() != nil {
 			return output, fmt.Errorf("command cancelled (process group killed)")
@@ -189,6 +222,8 @@ const (
 type BackgroundTask struct {
 	ID        string
 	Command   string
+	WorkDir   string
+	SessionID string
 	StartedAt time.Time
 	EndedAt   time.Time
 	Status    TaskStatus
@@ -203,6 +238,8 @@ type BackgroundTask struct {
 type TaskSnapshot struct {
 	ID        string     `json:"id"`
 	Command   string     `json:"command"`
+	SessionID string     `json:"session_id,omitempty"`
+	WorkDir   string     `json:"work_dir,omitempty"`
 	Status    TaskStatus `json:"status"`
 	ExitCode  int        `json:"exit_code"`
 	PID       int        `json:"pid"`
@@ -212,8 +249,9 @@ type TaskSnapshot struct {
 }
 
 type TaskManager struct {
-	mu     sync.Mutex
-	nextID int
+	mu        sync.Mutex
+	nextID    int
+	sessionID string
 	// active counts tasks in TaskRunning. Lock order is always tm.mu before bt.mu, so
 	// a slot is reserved before spawn and released exactly once when a task leaves
 	// TaskRunning, whichever of Kill or wait gets there first.
@@ -229,7 +267,22 @@ func NewTaskManager() *TaskManager {
 }
 
 func (tm *TaskManager) Start(workDir, command string) (*TaskSnapshot, error) {
-	return tm.StartWithSandbox(workDir, command, sandbox.ModeWorkspaceWrite)
+	return tm.StartWithSession(workDir, "", command, sandbox.ModeWorkspaceWrite)
+}
+
+// SetSession attributes later Start, StartWithSandbox and blank-session
+// StartWithSession calls to sessionID.
+func (tm *TaskManager) SetSession(sessionID string) {
+	tm.mu.Lock()
+	tm.sessionID = sessionID
+	tm.mu.Unlock()
+}
+
+// Session returns the session bound with SetSession, or "" when none is.
+func (tm *TaskManager) Session() string {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	return tm.sessionID
 }
 
 // reserve takes a running slot before spawn so concurrent starters cannot exceed MaxBackgroundTasks.
@@ -250,6 +303,12 @@ func (tm *TaskManager) releaseLocked() {
 }
 
 func (tm *TaskManager) StartWithSandbox(workDir, command string, mode sandbox.Mode) (*TaskSnapshot, error) {
+	return tm.StartWithSession(workDir, "", command, mode)
+}
+
+// StartWithSession spawns command in the background under sessionID, falling
+// back to the session bound with SetSession when sessionID is blank.
+func (tm *TaskManager) StartWithSession(workDir, sessionID, command string, mode sandbox.Mode) (*TaskSnapshot, error) {
 	mode, err := sandbox.ParseMode(string(mode))
 	if err != nil {
 		return nil, err
@@ -274,11 +333,16 @@ func (tm *TaskManager) StartWithSandbox(workDir, command string, mode sandbox.Mo
 
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	if sessionID == "" {
+		sessionID = tm.sessionID
+	}
 	tm.nextID++
 	id := fmt.Sprintf("task-%d", tm.nextID)
 	bt := &BackgroundTask{
 		ID:        id,
 		Command:   command,
+		WorkDir:   workDir,
+		SessionID: sessionID,
 		StartedAt: time.Now().UTC(),
 		Status:    TaskRunning,
 		PID:       cmd.Process.Pid,
@@ -299,24 +363,59 @@ func (tm *TaskManager) wait(bt *BackgroundTask) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	bt.mu.Lock()
-	defer bt.mu.Unlock()
-	if bt.Status == TaskKilled {
-		return
-	}
-	bt.EndedAt = time.Now().UTC()
-	tm.releaseLocked()
-	if err != nil {
-		bt.Status = TaskFailed
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			bt.ExitCode = exitErr.ExitCode()
+	if bt.Status != TaskKilled {
+		bt.EndedAt = time.Now().UTC()
+		tm.releaseLocked()
+		if err != nil {
+			bt.Status = TaskFailed
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				bt.ExitCode = exitErr.ExitCode()
+			} else {
+				bt.ExitCode = 1
+			}
 		} else {
-			bt.ExitCode = 1
+			bt.Status = TaskDone
+			bt.ExitCode = 0
 		}
+	}
+	bt.mu.Unlock()
+	tm.pruneCompletedLocked()
+}
+
+// pruneCompletedLocked drops finished tasks beyond MaxCompletedBackgroundTasks,
+// least recently finished first, so a long-running task that started before the
+// kept ones still survives its own completion. The caller holds tm.mu and no
+// bt.mu, so the tm.mu before bt.mu lock order holds and only one bt.mu is taken
+// at a time.
+func (tm *TaskManager) pruneCompletedLocked() {
+	type finishedTask struct {
+		id      string
+		endedAt time.Time
+	}
+	var finished []finishedTask
+	for _, id := range tm.order {
+		bt := tm.tasks[id]
+		if bt == nil {
+			continue
+		}
+		bt.mu.Lock()
+		endedAt, running := bt.EndedAt, bt.Status == TaskRunning
+		bt.mu.Unlock()
+		if !running {
+			finished = append(finished, finishedTask{id, endedAt})
+		}
+	}
+	if len(finished) <= MaxCompletedBackgroundTasks {
 		return
 	}
-	bt.Status = TaskDone
-	bt.ExitCode = 0
+	slices.SortStableFunc(finished, func(a, b finishedTask) int { return a.endedAt.Compare(b.endedAt) })
+	drop := make(map[string]bool)
+	for _, f := range finished[:len(finished)-MaxCompletedBackgroundTasks] {
+		drop[f.id] = true
+		delete(tm.tasks, f.id)
+	}
+	tm.order = slices.DeleteFunc(tm.order, func(id string) bool { return drop[id] })
 }
 
 func (bt *BackgroundTask) snapshot(includeOutput bool) TaskSnapshot {
@@ -325,6 +424,8 @@ func (bt *BackgroundTask) snapshot(includeOutput bool) TaskSnapshot {
 	s := TaskSnapshot{
 		ID:        bt.ID,
 		Command:   bt.Command,
+		SessionID: bt.SessionID,
+		WorkDir:   bt.WorkDir,
 		Status:    bt.Status,
 		ExitCode:  bt.ExitCode,
 		PID:       bt.PID,
@@ -332,7 +433,7 @@ func (bt *BackgroundTask) snapshot(includeOutput bool) TaskSnapshot {
 		EndedAt:   bt.EndedAt,
 	}
 	if includeOutput {
-		s.Output = bt.output.String()
+		s.Output = bt.output.Output()
 	}
 	return s
 }
@@ -374,15 +475,18 @@ func (tm *TaskManager) Kill(id string) error {
 		return fmt.Errorf("task %q not found", id)
 	}
 	bt.mu.Lock()
-	defer bt.mu.Unlock()
-	if bt.Status != TaskRunning {
-		return nil
+	wasRunning := bt.Status == TaskRunning
+	if wasRunning {
+		bt.Status = TaskKilled
+		bt.EndedAt = time.Now().UTC()
+		tm.releaseLocked()
+		if bt.PID > 0 {
+			_ = syscall.Kill(-bt.PID, syscall.SIGKILL)
+		}
 	}
-	bt.Status = TaskKilled
-	bt.EndedAt = time.Now().UTC()
-	tm.releaseLocked()
-	if bt.PID > 0 {
-		_ = syscall.Kill(-bt.PID, syscall.SIGKILL)
+	bt.mu.Unlock()
+	if wasRunning {
+		tm.pruneCompletedLocked()
 	}
 	return nil
 }
@@ -431,7 +535,7 @@ func (t *BackgroundRunTool) Execute(ctx context.Context, raw json.RawMessage, en
 	if env.Sandbox != "" {
 		sbMode = env.Sandbox
 	}
-	snap, err := env.Tasks.StartWithSandbox(env.Workspace, args.Command, sbMode)
+	snap, err := env.Tasks.StartWithSession(env.Workspace, env.SessionID, args.Command, sbMode)
 	if err != nil {
 		return "", err
 	}

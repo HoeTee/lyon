@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/king-ly01/lyonex/internal/config"
@@ -48,6 +49,41 @@ func OpenDir(dir string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{dir: dir}, nil
+}
+
+// lockFileName is the flock target of a store directory. The file is never
+// removed: unlinking a flock'd file lets two processes lock different inodes.
+const lockFileName = ".lock"
+
+func (s *Store) lockPath() string {
+	return filepath.Join(s.dir, lockFileName)
+}
+
+// withFileLock runs fn while holding an exclusive advisory lock on the
+// store's .lock file, so concurrent processes and goroutines serialize on
+// every read and write of index.json, the transcripts and the WALs.
+func (s *Store) withFileLock(fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := config.EnsureDir(s.dir); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.lockPath(), os.O_CREATE|os.O_RDWR, config.FileMode)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
 }
 
 func newSessionID() string {
@@ -128,36 +164,37 @@ func (s *Store) saveIndexLocked(list []SessionMeta) error {
 
 // Create creates a new session and adds it to index.json.
 func (s *Store) Create(workDir, modelName, title string) (*SessionMeta, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var meta SessionMeta
+	err := s.withFileLock(func() error {
+		now := time.Now().UTC()
+		meta = SessionMeta{
+			ID:        newSessionID(),
+			Title:     strings.TrimSpace(title),
+			WorkDir:   workDir,
+			Model:     modelName,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if meta.Title == "" {
+			meta.Title = "New Session"
+		}
 
-	now := time.Now().UTC()
-	meta := SessionMeta{
-		ID:        newSessionID(),
-		Title:     strings.TrimSpace(title),
-		WorkDir:   workDir,
-		Model:     modelName,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	if meta.Title == "" {
-		meta.Title = "New Session"
-	}
+		p, err := s.sessionPath(meta.ID)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(p, nil); err != nil {
+			return err
+		}
 
-	p, err := s.sessionPath(meta.ID)
+		list, err := s.loadIndexLocked()
+		if err != nil {
+			return err
+		}
+		list = append(list, meta)
+		return s.saveIndexLocked(list)
+	})
 	if err != nil {
-		return nil, err
-	}
-	if err := writeFileAtomic(p, nil); err != nil {
-		return nil, err
-	}
-
-	list, err := s.loadIndexLocked()
-	if err != nil {
-		return nil, err
-	}
-	list = append(list, meta)
-	if err := s.saveIndexLocked(list); err != nil {
 		return nil, err
 	}
 	return &meta, nil
@@ -165,8 +202,6 @@ func (s *Store) Create(workDir, modelName, title string) (*SessionMeta, error) {
 
 // AppendMessage appends a message line to the session JSONL, fsyncs it and updates index metadata.
 func (s *Store) AppendMessage(id string, msg model.Message) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, err := s.sessionPath(id)
 	if err != nil {
 		return err
@@ -177,48 +212,58 @@ func (s *Store) AppendMessage(id string, msg model.Message) error {
 	}
 	line = append(line, '\n')
 
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, config.FileMode)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(line); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	list, err := s.loadIndexLocked()
-	if err != nil {
-		return err
-	}
-	for i := range list {
-		if list[i].ID == id {
-			list[i].UpdatedAt = time.Now().UTC()
-			list[i].MessageCount++
-			if (list[i].Title == "" || list[i].Title == "New Session") && msg.Role == "user" && msg.Content != "" {
-				list[i].Title = truncateRunes(msg.Content, 48)
-			}
-			break
+	return s.withFileLock(func() error {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, config.FileMode)
+		if err != nil {
+			return err
 		}
-	}
-	return s.saveIndexLocked(list)
+		if _, err := f.Write(line); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+
+		list, err := s.loadIndexLocked()
+		if err != nil {
+			return err
+		}
+		for i := range list {
+			if list[i].ID == id {
+				list[i].UpdatedAt = time.Now().UTC()
+				list[i].MessageCount++
+				if (list[i].Title == "" || list[i].Title == "New Session") && msg.Role == "user" && msg.Content != "" {
+					list[i].Title = truncateRunes(msg.Content, 48)
+				}
+				break
+			}
+		}
+		return s.saveIndexLocked(list)
+	})
 }
 
 // ReplaceMessages atomically rewrites the session JSONL (used by /compact) and updates index metadata.
 func (s *Store) ReplaceMessages(id string, msgs []model.Message) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.replaceMessagesLocked(id, msgs)
+	if _, err := s.sessionPath(id); err != nil {
+		return err
+	}
+	return s.withFileLock(func() error {
+		return s.replaceMessagesLocked(id, msgs)
+	})
 }
 
 func (s *Store) replaceMessagesLocked(id string, msgs []model.Message) error {
 	p, err := s.sessionPath(id)
+	if err != nil {
+		return err
+	}
+	// The index is read first so a broken one leaves the transcript untouched.
+	list, err := s.loadIndexLocked()
 	if err != nil {
 		return err
 	}
@@ -235,10 +280,6 @@ func (s *Store) replaceMessagesLocked(id string, msgs []model.Message) error {
 		return err
 	}
 
-	list, err := s.loadIndexLocked()
-	if err != nil {
-		return err
-	}
 	now := time.Now().UTC()
 	for i := range list {
 		if list[i].ID == id {
@@ -255,30 +296,37 @@ func (s *Store) replaceMessagesLocked(id string, msgs []model.Message) error {
 // so a live switch shows in /sessions and survives a later resume. The
 // transcript is untouched. A missing session returns os.ErrNotExist.
 func (s *Store) UpdateModel(id, modelName string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := validateID(id); err != nil {
 		return err
 	}
-	list, err := s.loadIndexLocked()
-	if err != nil {
-		return err
-	}
-	for i := range list {
-		if list[i].ID == id {
-			list[i].Model = modelName
-			list[i].UpdatedAt = time.Now().UTC()
-			return s.saveIndexLocked(list)
+	return s.withFileLock(func() error {
+		list, err := s.loadIndexLocked()
+		if err != nil {
+			return err
 		}
-	}
-	return os.ErrNotExist
+		for i := range list {
+			if list[i].ID == id {
+				list[i].Model = modelName
+				list[i].UpdatedAt = time.Now().UTC()
+				return s.saveIndexLocked(list)
+			}
+		}
+		return os.ErrNotExist
+	})
 }
 
 // LoadMessages reads all messages from a session JSONL file.
 func (s *Store) LoadMessages(id string) ([]model.Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.loadMessagesLocked(id)
+	if _, err := s.sessionPath(id); err != nil {
+		return nil, err
+	}
+	var msgs []model.Message
+	err := s.withFileLock(func() error {
+		var err error
+		msgs, err = s.loadMessagesLocked(id)
+		return err
+	})
+	return msgs, err
 }
 
 func (s *Store) loadMessagesLocked(id string) ([]model.Message, error) {
@@ -311,8 +359,17 @@ func (s *Store) loadMessagesLocked(id string) ([]model.Message, error) {
 
 // List returns all sessions sorted by UpdatedAt descending.
 func (s *Store) List() ([]SessionMeta, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var list []SessionMeta
+	err := s.withFileLock(func() error {
+		var err error
+		list, err = s.listLocked()
+		return err
+	})
+	return list, err
+}
+
+// listLocked loads and sorts the index; the caller holds the file lock.
+func (s *Store) listLocked() ([]SessionMeta, error) {
 	list, err := s.loadIndexLocked()
 	if err != nil {
 		return nil, err
@@ -325,21 +382,30 @@ func (s *Store) List() ([]SessionMeta, error) {
 
 // Get returns metadata for a single session by ID (or prefix match).
 func (s *Store) Get(idOrPrefix string) (*SessionMeta, error) {
-	list, err := s.List()
+	var meta *SessionMeta
+	err := s.withFileLock(func() error {
+		list, err := s.listLocked()
+		if err != nil {
+			return err
+		}
+		for i := range list {
+			if list[i].ID == idOrPrefix {
+				meta = &list[i]
+				return nil
+			}
+		}
+		for i := range list {
+			if strings.HasPrefix(list[i].ID, idOrPrefix) {
+				meta = &list[i]
+				return nil
+			}
+		}
+		return os.ErrNotExist
+	})
 	if err != nil {
 		return nil, err
 	}
-	for i := range list {
-		if list[i].ID == idOrPrefix {
-			return &list[i], nil
-		}
-	}
-	for i := range list {
-		if strings.HasPrefix(list[i].ID, idOrPrefix) {
-			return &list[i], nil
-		}
-	}
-	return nil, os.ErrNotExist
+	return meta, nil
 }
 
 // truncateRunes collapses newlines and caps s at maxRunes runes, ending with an ellipsis when cut.

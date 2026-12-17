@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -179,7 +180,7 @@ func (t *Terminal) SelectOne(title string, items []SelectItem, allowFilter bool)
 		}
 		lines := wrapText(title, maxCols)
 		if allowFilter {
-			lines = append(lines, truncateWidth("Filter: "+string(filter), maxCols))
+			lines = append(lines, truncateWidth("Filter: "+strings.ReplaceAll(string(filter), "\t", "    "), maxCols))
 		}
 		if len(vi) == 0 {
 			lines = append(lines, truncateWidth("  (no matches)", maxCols))
@@ -215,17 +216,22 @@ func (t *Terminal) SelectOne(title string, items []SelectItem, allowFilter bool)
 		}
 
 		ke, kerr := t.ReadKey()
-		if kerr != nil {
+		if kerr != nil || ke.Kind == KeyEsc || ke.Kind == KeyCtrlC || (ke.Kind == KeyCtrlD && len(filter) == 0) {
+			filter, sel = nil, 0
 			_ = rs.Clear()
-			if errors.Is(kerr, io.EOF) {
-				return -1, SelectItem{}, true, nil
+			if kerr != nil && !errors.Is(kerr, io.EOF) {
+				return -1, SelectItem{}, false, kerr
 			}
-			return -1, SelectItem{}, false, kerr
+			return -1, SelectItem{}, true, nil
 		}
 		switch ke.Kind {
-		case KeyEsc, KeyCtrlC:
-			_ = rs.Clear()
-			return -1, SelectItem{}, true, nil
+		case KeyPaste:
+			if allowFilter {
+				if ins := pasteToSingleLineRunes(ke.Text); len(ins) > 0 {
+					filter = append(filter, ins...)
+					sel = 0
+				}
+			}
 		case KeyUp:
 			if len(vi) > 0 {
 				sel--
@@ -303,6 +309,14 @@ func approvalSummary(choice int, toolName string) string {
 }
 
 func (t *Terminal) SelectApproval(toolName string, cap permissions.Capability, detail string, lang string) (choice int, err error) {
+	return t.SelectApprovalContext(context.Background(), toolName, cap, detail, lang)
+}
+
+// SelectApprovalContext presents an approval prompt that aborts cleanly with ctx.Err() if ctx cancels.
+func (t *Terminal) SelectApprovalContext(ctx context.Context, toolName string, cap permissions.Capability, detail string, lang string) (choice int, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cols, _ := t.Size()
 	maxCols := cols - 1
 	if maxCols < 1 {
@@ -385,16 +399,19 @@ func (t *Terminal) SelectApproval(toolName string, cap permissions.Capability, d
 			return 2, rerr
 		}
 
-		ke, kerr := t.ReadKey()
+		ke, kerr := t.ReadKeyContext(ctx)
 		if kerr != nil {
 			_ = rs.Clear()
+			if ctx.Err() != nil && errors.Is(kerr, ctx.Err()) {
+				return 2, kerr
+			}
 			if errors.Is(kerr, io.EOF) {
 				return finish(2)
 			}
 			return 2, kerr
 		}
 		switch ke.Kind {
-		case KeyEsc, KeyCtrlC:
+		case KeyEsc, KeyCtrlC, KeyCtrlD:
 			_ = rs.Clear()
 			return finish(2)
 		case KeyUp:
@@ -412,13 +429,19 @@ func (t *Terminal) SelectApproval(toolName string, cap permissions.Capability, d
 			return finish(cursor)
 		case KeyRune:
 			switch ke.Rune {
-			case 'y', 'Y', '1':
+			case 'y', 'Y':
+				cursor = 0
+			case 'a', 'A':
+				cursor = 1
+			case 'n', 'N':
+				cursor = 2
+			case '1':
 				_ = rs.Clear()
 				return finish(0)
-			case 'a', 'A', '2':
+			case '2':
 				_ = rs.Clear()
 				return finish(1)
-			case 'n', 'N', '3':
+			case '3':
 				_ = rs.Clear()
 				return finish(2)
 			}
@@ -441,6 +464,14 @@ type askItem struct {
 }
 
 func (t *Terminal) AskQuestion(req tools.QuestionRequest, lang string) (tools.QuestionResponse, error) {
+	return t.AskQuestionContext(context.Background(), req, lang)
+}
+
+// AskQuestionContext presents an interactive question prompt that aborts cleanly with ctx.Err() if ctx cancels.
+func (t *Terminal) AskQuestionContext(ctx context.Context, req tools.QuestionRequest, lang string) (tools.QuestionResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cols, rows := t.Size()
 	maxCols := cols - 1
 	if maxCols < 1 {
@@ -569,18 +600,19 @@ func (t *Terminal) AskQuestion(req tools.QuestionRequest, lang string) (tools.Qu
 			return tools.QuestionResponse{}, rerr
 		}
 
-		ke, kerr := t.ReadKey()
-		if kerr != nil {
+		ke, kerr := t.ReadKeyContext(ctx)
+		if kerr != nil || ke.Kind == KeyEsc || ke.Kind == KeyCtrlC || ke.Kind == KeyCtrlD {
+			checked, cursor = nil, 0
 			_ = rs.Clear()
-			if errors.Is(kerr, io.EOF) {
-				return tools.QuestionResponse{Canceled: true}, nil
+			if ctx.Err() != nil && errors.Is(kerr, ctx.Err()) {
+				return tools.QuestionResponse{Canceled: true}, kerr
 			}
-			return tools.QuestionResponse{}, kerr
+			if errors.Is(kerr, io.EOF) {
+				kerr = nil
+			}
+			return tools.QuestionResponse{Canceled: true}, kerr
 		}
 		switch ke.Kind {
-		case KeyEsc, KeyCtrlC:
-			_ = rs.Clear()
-			return tools.QuestionResponse{Canceled: true}, nil
 		case KeyUp:
 			cursor--
 			if cursor < 0 {
@@ -607,7 +639,7 @@ func (t *Terminal) AskQuestion(req tools.QuestionRequest, lang string) (tools.Qu
 			switch it.kind {
 			case askCustom:
 				_ = rs.Clear()
-				input, canceled, rerr := t.ReadLine(i18n.T(lang, "custom_input_prompt"), "", false)
+				input, canceled, rerr := t.ReadLineContext(ctx, i18n.T(lang, "custom_input_prompt"), "", false)
 				if rerr != nil {
 					return tools.QuestionResponse{}, rerr
 				}
@@ -632,6 +664,14 @@ func (t *Terminal) AskQuestion(req tools.QuestionRequest, lang string) (tools.Qu
 }
 
 func (t *Terminal) ReadLine(label, defaultVal string, secret bool) (string, bool, error) {
+	return t.ReadLineContext(context.Background(), label, defaultVal, secret)
+}
+
+// ReadLineContext reads one line interactively and aborts cleanly with ctx.Err() if ctx cancels.
+func (t *Terminal) ReadLineContext(ctx context.Context, label, defaultVal string, secret bool) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !t.isInteractive() {
 		if label != "" {
 			_ = t.writeString(label)
@@ -664,23 +704,20 @@ func (t *Terminal) ReadLine(label, defaultVal string, secret bool) (string, bool
 		if rerr := rs.RenderWithCursor([]string{lineText}, 0, cursorCol); rerr != nil {
 			return "", false, rerr
 		}
-		ke, kerr := t.ReadKey()
-		if kerr != nil {
+		ke, kerr := t.ReadKeyContext(ctx)
+		if kerr != nil || ke.Kind == KeyEsc || ke.Kind == KeyCtrlC || (ke.Kind == KeyCtrlD && len(buf) == 0) {
+			buf, cursor = nil, 0
 			_ = rs.Clear()
-			if errors.Is(kerr, io.EOF) {
-				return "", true, nil
+			if ctx.Err() != nil && errors.Is(kerr, ctx.Err()) {
+				return "", true, kerr
 			}
-			return "", false, kerr
+			if kerr != nil && !errors.Is(kerr, io.EOF) {
+				return "", false, kerr
+			}
+			return "", true, nil
 		}
 		switch ke.Kind {
-		case KeyEsc, KeyCtrlC:
-			_ = rs.Clear()
-			return "", true, nil
 		case KeyCtrlD:
-			if len(buf) == 0 {
-				_ = rs.Clear()
-				return "", true, nil
-			}
 			if cursor < len(buf) {
 				buf = append(buf[:cursor], buf[cursor+1:]...)
 			}

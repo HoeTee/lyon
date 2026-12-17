@@ -26,13 +26,14 @@ import (
 	"github.com/king-ly01/lyonex/internal/model"
 	"github.com/king-ly01/lyonex/internal/permissions"
 	"github.com/king-ly01/lyonex/internal/sandbox"
+	"github.com/king-ly01/lyonex/internal/sharing"
 	"github.com/king-ly01/lyonex/internal/skills"
 	"github.com/king-ly01/lyonex/internal/store"
 	"github.com/king-ly01/lyonex/internal/tools"
 	"github.com/king-ly01/lyonex/internal/ui"
 )
 
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 type cliOptions struct {
 	Sandbox      string
@@ -56,27 +57,52 @@ type cliOptions struct {
 }
 
 type app struct {
-	opts      cliOptions
-	term      *ui.Terminal
-	stdout    io.Writer
-	stderr    io.Writer
-	lang      string
-	workspace string
-	store     *store.Store
-	perms     *permissions.Manager
-	engine    *agent.Engine
-	registry  *tools.Registry
-	tasks     *tools.TaskManager
-	mcp       *mcp.Manager
-	profile   config.Profile
-	client    *model.Client
-	skills    []skills.Skill
-	hooks     *hooks.Manager
-	agents    []agents.AgentDef
-	undoStack []undoRecord
-	redoStack []undoRecord
-	history   []string
-	signals   *turnSignalState
+	opts               cliOptions
+	term               *ui.Terminal
+	stdout             io.Writer
+	stderr             io.Writer
+	lang               string
+	workspace          string
+	store              *store.Store
+	perms              *permissions.Manager
+	engine             *agent.Engine
+	registry           *tools.Registry
+	tasks              *tools.TaskManager
+	mcp                *mcp.Manager
+	profile            config.Profile
+	client             *model.Client
+	skills             []skills.Skill
+	hooks              *hooks.Manager
+	agents             []agents.AgentDef
+	undoStack          []undoRecord
+	redoStack          []undoRecord
+	history            []string
+	signals            *turnSignalState
+	bgCtx              context.Context
+	bgWG               sync.WaitGroup
+	bgMu               sync.Mutex
+	bgInFlight         map[string]struct{}
+	updateWG           sync.WaitGroup
+	updateCtx          context.Context
+	updateCancel       context.CancelFunc
+	noticeMu           sync.Mutex
+	pendingNotices     []string
+	foregroundWake     chan struct{}
+	mcpFingerprint     string
+	mcpLoaded          bool
+	shareHost          *sharing.Host
+	shareClient        *sharing.AttachClient
+	shareSubCancel     context.CancelFunc
+	shareSubWG         sync.WaitGroup
+	shareEvents        chan sharing.Event
+	shareErrs          chan error
+	shareRender        clientRenderState
+	hostTurnJobs       chan sharedTurnJob
+	clientPromptMu     sync.Mutex
+	clientPromptID     string
+	clientPromptCancel context.CancelFunc
+	// cacheWarned is only touched on the foreground goroutine.
+	cacheWarned bool
 }
 
 type turnSignalState struct {
@@ -224,6 +250,8 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 	if len(recovered) > 0 {
 		fmt.Fprintf(stderr, "Recovered %d interrupted tool WAL record(s) into session %s.\n", len(recovered), meta.ID)
 	}
+	perms.SetSessionID(meta.ID)
+	tasks.SetSession(meta.ID)
 
 	modelName := profile.Model
 	if strings.TrimSpace(modelName) == "" && meta != nil {
@@ -246,24 +274,26 @@ func Run(args []string, term *ui.Terminal, stdout, stderr io.Writer) int {
 	}
 
 	a := &app{
-		opts:      opts,
-		term:      term,
-		stdout:    stdout,
-		stderr:    stderr,
-		lang:      lang,
-		workspace: workspace,
-		store:     st,
-		perms:     perms,
-		engine:    engine,
-		hooks:     hooksMgr,
-		agents:    loadedAgents,
-		tasks:     tasks,
-		profile:   profile,
-		client:    client,
-		skills:    loadedSkills,
+		opts:           opts,
+		term:           term,
+		stdout:         stdout,
+		stderr:         stderr,
+		lang:           lang,
+		workspace:      workspace,
+		store:          st,
+		perms:          perms,
+		engine:         engine,
+		hooks:          hooksMgr,
+		agents:         loadedAgents,
+		tasks:          tasks,
+		profile:        profile,
+		client:         client,
+		skills:         loadedSkills,
+		foregroundWake: make(chan struct{}, 1),
+		hostTurnJobs:   make(chan sharedTurnJob, 8),
 	}
 
-	if err := a.reloadMCP(); err != nil {
+	if err := a.syncMCP(true); err != nil {
 		fmt.Fprintf(stderr, "warning: %v\n", err)
 	}
 	defer func() { _ = a.mcp.Close() }()
@@ -372,6 +402,9 @@ Interactive commands:
   /resume /compact /diff /cd /tasks /skills /clear /status /exit
   /hooks /agents /mcps (/mcp) /swarm /plugins /memory /remember /forget
   /undo /redo /fork /pin /unpin /export /worktrees /update
+  /models [refresh | <profile>/<model> | <model>]
+      Pick cached models across profiles, refresh the model cache
+      (model-cache.json), or switch profile and model directly
 `, Version)
 }
 
@@ -491,13 +524,18 @@ func (a *app) runHeadless(prompt string) int {
 	return 0
 }
 
+func (a *app) defaultAskQuestion(_ context.Context, req tools.QuestionRequest) (tools.QuestionResponse, error) {
+	return a.term.AskQuestion(req, a.lang)
+}
+
 func (a *app) runInteractive() int {
 	a.engine.Approve = a.approveTool
-	a.engine.AskQuestion = func(_ context.Context, req tools.QuestionRequest) (tools.QuestionResponse, error) {
-		return a.term.AskQuestion(req, a.lang)
-	}
+	a.engine.AskQuestion = a.defaultAskQuestion
 
 	fmt.Fprint(a.stdout, ui.RenderBanner(a.bannerInfo(), a.term.Color()))
+	if len(a.engine.Messages) > 0 {
+		renderSessionReplay(a.stdout, a.lang, a.engine.Messages, a.term.Color())
+	}
 
 	signals := &turnSignalState{}
 	a.signals = signals
@@ -528,11 +566,66 @@ func (a *app) runInteractive() int {
 		signalWG.Wait()
 	}()
 
+	// Background model-cache refreshes live no longer than the session: cancel
+	// them first and wait so Run never returns with a worker still running.
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	a.bgCtx = sessionCtx
+	updateCtx, updateCancel := context.WithCancel(context.Background())
+	a.updateCtx = updateCtx
+	a.updateCancel = updateCancel
+	defer func() {
+		a.leaveSessionSharing()
+		if signals.isTerminated() {
+			updateCancel()
+		}
+		a.updateWG.Wait()
+		a.flushNotices()
+		sessionCancel()
+		a.bgWG.Wait()
+	}()
+	a.joinSessionSharing()
+	a.refreshStaleModelsAtStartup()
+
+	draft := ""
 	for {
+		a.drainForegroundEvents()
+		for a.shareClient != nil && a.shareRender.turnActive {
+			if signals.isTerminated() {
+				return 0
+			}
+			select {
+			case <-sessionCtx.Done():
+				return 0
+			case <-a.foregroundWake:
+				a.drainForegroundEvents()
+			case <-time.After(150 * time.Millisecond):
+				a.drainForegroundEvents()
+			}
+		}
 		if signals.isTerminated() {
 			return 0
 		}
-		line, canceled, eof, err := a.term.ReadPrompt("lyonex> ", a.slashCommands(), a.history, a.lang)
+		promptCtx, promptCancel := context.WithCancel(sessionCtx)
+		promptDone := make(chan struct{})
+		go func() {
+			select {
+			case <-promptDone:
+			case <-sessionCtx.Done():
+				promptCancel()
+			case <-a.foregroundWake:
+				promptCancel()
+			}
+		}()
+		line, canceled, eof, err := a.term.ReadPromptDraft(promptCtx, "lyonex> ", draft, a.slashCommands(), a.history, a.lang)
+		close(promptDone)
+		promptErr := promptCtx.Err()
+		promptCancel()
+		if err != nil && errors.Is(err, context.Canceled) && promptErr != nil {
+			draft = line
+			a.drainForegroundEvents()
+			continue
+		}
+		draft = ""
 		if err != nil {
 			fmt.Fprintln(a.stderr, err.Error())
 			return 1
@@ -553,6 +646,7 @@ func (a *app) runInteractive() int {
 			if a.handleSlashCommand(trimmed) {
 				return 0
 			}
+			a.flushNotices()
 			if signals.isTerminated() {
 				return 0
 			}
@@ -560,88 +654,12 @@ func (a *app) runInteractive() int {
 		}
 
 		a.runAgentTurn(line)
+		a.flushNotices()
 	}
 }
 
-func (a *app) runAgentTurn(userPrompt string) {
-	if a.engine.CurrentClient() == nil {
-		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
-		return
-	}
-
-	signals := a.signals
-	beforeMsgs := cloneMessages(a.engine.Messages)
-	msgCount := len(a.engine.Messages)
-	tracker := turnFiles{workspace: a.workspace, before: make(map[string]fileState)}
-	sp := ui.NewStreamPrinter(a.term, a.lang, a.opts.ShowThinking)
-	anyText := false
-	needsTrailingNewline := false
-	hooks := agent.Hooks{
-		OnThinkingDelta: sp.OnThinkingDelta,
-		OnThinkingDone: func(totalChars int, elapsed time.Duration) {
-			sp.OnThinkingDone(totalChars, elapsed)
-			needsTrailingNewline = false
-		},
-		OnTextDelta: func(delta string) {
-			if delta == "" {
-				return
-			}
-			sp.OnTextDelta(delta)
-			anyText = true
-			needsTrailingNewline = !strings.HasSuffix(delta, "\n")
-		},
-		OnToolStart: func(name string, args json.RawMessage) {
-			tracker.capture(name, args)
-			sp.OnToolStart(name, string(args))
-			needsTrailingNewline = false
-		},
-		OnToolEnd: func(name, output string, err error) {
-			sp.OnToolEnd(name, output, err)
-			needsTrailingNewline = false
-		},
-		OnUsage: func(u model.Usage) {
-			sp.OnUsage(u)
-			if u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
-				needsTrailingNewline = false
-			}
-		},
-	}
-
-	turnCtx, cancel := context.WithCancel(context.Background())
-	signals.setCancel(cancel)
-	res, turnErr := a.engine.RunTurn(turnCtx, userPrompt, hooks)
-	turnCancelled := turnCtx.Err() == context.Canceled
-	signals.clearCancel()
-	cancel()
-
-	changes := tracker.changes(a.stderr)
-	if turnErr == nil || len(a.engine.Messages) > msgCount || len(changes) > 0 {
-		a.undoStack = append(a.undoStack, undoRecord{before: beforeMsgs, after: cloneMessages(a.engine.Messages), files: changes})
-		a.redoStack = nil
-	}
-	if signals.isTerminated() {
-		return
-	}
-	if turnErr != nil {
-		if needsTrailingNewline {
-			sp.OnTextDelta("\n")
-		}
-		var quotaErr *model.QuotaError
-		switch {
-		case errors.As(turnErr, &quotaErr):
-			fmt.Fprintln(a.stdout, quotaErr.Error())
-		case turnCancelled || errors.Is(turnErr, context.Canceled):
-			fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
-		default:
-			fmt.Fprintln(a.stdout, turnErr.Error())
-		}
-		return
-	}
-	if !anyText && res != nil && strings.TrimSpace(res.Response) != "" {
-		fmt.Fprintln(a.stdout, res.Response)
-	} else if needsTrailingNewline {
-		sp.OnTextDelta("\n")
-	}
+func (a *app) runAgentTurnDirect(userPrompt string) {
+	a.executeTurnOnForeground(context.Background(), sharing.TurnRequest{Actor: "host", Prompt: userPrompt, Local: true})
 }
 
 func (a *app) approveTool(_ context.Context, toolName string, cap permissions.Capability, args json.RawMessage) (agent.ApprovalChoice, error) {

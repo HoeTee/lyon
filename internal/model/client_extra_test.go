@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,11 +9,92 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestScanSSELinesSplitCRLF(t *testing.T) {
+	r := io.MultiReader(strings.NewReader("a\r"), strings.NewReader("\nb\rc\nd\r"))
+	s := bufio.NewScanner(r)
+	s.Split(scanSSELines)
+	var lines []string
+	for s.Scan() {
+		lines = append(lines, s.Text())
+	}
+	if err := s.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(lines, []string{"a", "b", "c", "d"}) {
+		t.Fatalf("unexpected lines: %q", lines)
+	}
+}
+
+func TestSSELineEndingsAndBOM(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		parse func(io.Reader, func(StreamEvent)) (*ChatResponse, error)
+		event string
+	}{
+		{"chat", parseChatSSE, `{"error":null,"choices":[{"delta":{"content":"%s"}}]}`},
+		{"responses", parseResponsesSSE, `{"error":null,"type":"response.output_text.delta","delta":"%s","response":{"error":null}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := io.MultiReader(
+				strings.NewReader("\ufeffdata: "+fmt.Sprintf(tc.event, "a")+"\r\rdata: \ufeff"+fmt.Sprintf(tc.event, "b")+"\r"),
+				strings.NewReader("\n\r\ndata: "+fmt.Sprintf(tc.event, "c")),
+			)
+			resp, err := tc.parse(r, nil)
+			if err != nil || resp.Content != "abc" {
+				t.Fatalf("got %+v, %v; want abc", resp, err)
+			}
+		})
+	}
+}
+
+func TestStreamChatHTTP200Errors(t *testing.T) {
+	for _, tc := range []struct {
+		name, api, contentType, body, code string
+	}{
+		{"JSON BOM and null", "chat", "application/json", "\ufeff" + `{"error": null, "choices":[{"message":{"content":"ok"}}]}`, ""},
+		{"chat SSE BOM CR and null", "chat", "text/event-stream", "\ufeffdata: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\rdata: [DONE]\r", ""},
+		{"responses SSE BOM CR and null", "responses", "text/event-stream", "\ufeffdata: {\"error\":null,\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\rdata: {\"type\":\"response.completed\",\"response\":{\"error\":null}}\r", ""},
+		{"JSON numeric code", "chat", "application/json", `{"error":{"code":123,"message":"failed"}}`, "123"},
+		{"chat type", "chat", "text/event-stream", `data: {"error":{"type":"invalid_request","message":"failed"}}`, "invalid_request"},
+		{"responses code", "responses", "text/event-stream", `data: {"error":{"code":"invalid","message":"failed"}}`, "invalid"},
+		{"responses nested quota", "responses", "text/event-stream", `data: {"type":"response.failed","error":null,"response":{"error":{"code":"quota_exhausted","message":"failed"}}}`, "quota_exhausted"},
+		{"chat string quota", "chat", "text/event-stream", `data: {"error":"quota_exhausted"}`, "quota_exhausted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			c := NewClient(srv.URL, "", tc.api, "en")
+			resp, err := c.StreamChat(context.Background(), ChatRequest{}, nil)
+			switch tc.code {
+			case "":
+				if err != nil || resp.Content != "ok" {
+					t.Fatalf("got %+v, %v; want ok", resp, err)
+				}
+			case "quota_exhausted":
+				var quota *QuotaError
+				if !errors.As(err, &quota) || quota.Code != tc.code {
+					t.Fatalf("want quota error, got %T: %v", err, err)
+				}
+			default:
+				var api *APIError
+				if !errors.As(err, &api) || api.StatusCode != http.StatusOK || api.Code != tc.code || api.Message != "failed" {
+					t.Fatalf("want HTTP 200 APIError with code %q, got %T: %v", tc.code, err, err)
+				}
+			}
+		})
+	}
+}
 
 func TestStreamChatCompletionsMultimodalWirePayload(t *testing.T) {
 	var mu sync.Mutex
@@ -189,6 +271,109 @@ func TestStreamResponsesMultimodalWirePayload(t *testing.T) {
 	fcoItem := inputItems[2].(map[string]any)
 	if fcoItem["type"] != "function_call_output" || fcoItem["call_id"] != "call_9" || fcoItem["output"] != "file-body" {
 		t.Errorf("unexpected function_call_output item: %#v", fcoItem)
+	}
+}
+
+func TestReasoningEffortWirePayload(t *testing.T) {
+	isolateXDGDirs(t)
+
+	var mu sync.Mutex
+	var capturedBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Errorf("unmarshal body: %v", err)
+		}
+		mu.Lock()
+		capturedBody = body
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		case "/v1/responses":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"analyzed\"}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n")
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name       string
+		api        string
+		effort     string
+		wantEffort string // effort sent on the wire; "" sends no reasoning field at all
+		wantText   string
+	}{
+		{"chat sends low", "chat", "low", "low", "ok"},
+		{"responses sends low", "responses", "low", "low", "analyzed"},
+		{"chat trims and lowercases", "chat", " Low ", "low", "ok"},
+		{"responses lowercases", "responses", "LOW", "low", "analyzed"},
+		{"chat omits none", "chat", "none", "", "ok"},
+		{"responses omits none", "responses", "none", "", "analyzed"},
+		{"chat omits spaced none", "chat", "  None  ", "", "ok"},
+		{"responses omits whitespace", "responses", "   ", "", "analyzed"},
+		{"chat omits empty", "chat", "", "", "ok"},
+		{"responses omits empty", "responses", "", "", "analyzed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			capturedBody = nil
+			mu.Unlock()
+
+			c := NewClient(srv.URL+"/v1", "", tc.api, "en")
+			resp, err := c.StreamChat(context.Background(), ChatRequest{
+				Model:           "gpt-4o",
+				Messages:        []Message{{Role: "user", Content: "ping"}},
+				ReasoningEffort: tc.effort,
+			}, nil)
+			if err != nil {
+				t.Fatalf("StreamChat %s: %v", tc.api, err)
+			}
+			if resp.Content != tc.wantText {
+				t.Errorf("Content = %q, want %q", resp.Content, tc.wantText)
+			}
+
+			mu.Lock()
+			body := capturedBody
+			mu.Unlock()
+			if body == nil {
+				t.Fatal("the server captured no request body")
+			}
+			key, other := "reasoning_effort", "reasoning"
+			if tc.api == "responses" {
+				key, other = "reasoning", "reasoning_effort"
+			}
+			got, ok := body[key]
+			switch {
+			case tc.wantEffort == "":
+				if ok {
+					t.Errorf("%s body must omit %s, got %#v", tc.api, key, got)
+				}
+			case !ok:
+				t.Errorf("%s body lacks %s, want %q", tc.api, key, tc.wantEffort)
+			case tc.api == "responses":
+				if want := map[string]any{"effort": tc.wantEffort}; !reflect.DeepEqual(got, want) {
+					t.Errorf("reasoning = %#v, want %#v", got, want)
+				}
+			case got != tc.wantEffort:
+				t.Errorf("reasoning_effort = %#v, want %q", got, tc.wantEffort)
+			}
+			if got, ok := body[other]; ok {
+				t.Errorf("%s body must not carry %s, got %#v", tc.api, other, got)
+			}
+		})
 	}
 }
 
@@ -845,5 +1030,67 @@ func TestRetryWaitIsCancellable(t *testing.T) {
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("hits = %d, want 1 (no retry after cancellation)", got)
+	}
+}
+
+func TestLyonThinkingStrippedFromRequests(t *testing.T) {
+	isolateXDGDirs(t)
+
+	msg := Message{
+		Role:         "assistant",
+		Content:      "done",
+		LyonThinking: "private replay scratchpad",
+	}
+	marshaled, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal message: %v", err)
+	}
+	if !strings.Contains(string(marshaled), `"lyon_thinking":"private replay scratchpad"`) {
+		t.Fatalf("expected lyon_thinking in serialized Message for storage, got %s", marshaled)
+	}
+
+	var bodies []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(bodyBytes))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.HasSuffix(r.URL.Path, "/responses") {
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	req := ChatRequest{
+		Model: "m",
+		Messages: []Message{
+			{Role: "user", Content: "hi"},
+			msg,
+			{Role: "user", Content: "next"},
+		},
+	}
+
+	for _, api := range []string{"chat", "responses"} {
+		c := NewClient(srv.URL+"/v1", "k", api, "en")
+		if _, err := c.StreamChat(context.Background(), req, nil); err != nil {
+			t.Fatalf("%s StreamChat failed: %v", api, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("got %d requests, want 2", len(bodies))
+	}
+	for i, body := range bodies {
+		if strings.Contains(body, "lyon_thinking") || strings.Contains(body, "private replay scratchpad") {
+			t.Errorf("request %d leaked lyon_thinking onto the wire: %s", i, body)
+		}
 	}
 }

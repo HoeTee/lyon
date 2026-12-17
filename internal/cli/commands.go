@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,35 +26,35 @@ func (a *app) slashCommands() []ui.SlashCommand {
 	return []ui.SlashCommand{
 		{Name: "/help", Aliases: []string{"/?"}, Description: i18n.T(a.lang, "cmd_help")},
 		{Name: "/connect", Description: i18n.T(a.lang, "cmd_connect")},
-		{Name: "/models", Aliases: []string{"/model"}, Description: i18n.T(a.lang, "cmd_models")},
-		{Name: "/permissions", Aliases: []string{"/perm"}, Description: i18n.T(a.lang, "cmd_permissions")},
-		{Name: "/trust", Description: i18n.T(a.lang, "cmd_trust")},
-		{Name: "/language", Aliases: []string{"/lang"}, Description: i18n.T(a.lang, "cmd_language")},
-		{Name: "/mode", Description: i18n.T(a.lang, "cmd_mode")},
+		{Name: "/models", Aliases: []string{"/model"}, Description: i18n.T(a.lang, "cmd_models"), TakesArg: true},
+		{Name: "/permissions", Aliases: []string{"/perm"}, Description: i18n.T(a.lang, "cmd_permissions"), TakesArg: true},
+		{Name: "/trust", Description: i18n.T(a.lang, "cmd_trust"), TakesArg: true},
+		{Name: "/language", Aliases: []string{"/lang"}, Description: i18n.T(a.lang, "cmd_language"), TakesArg: true},
+		{Name: "/mode", Description: i18n.T(a.lang, "cmd_mode"), TakesArg: true},
 		{Name: "/new", Description: i18n.T(a.lang, "cmd_new")},
 		{Name: "/sessions", Description: i18n.T(a.lang, "cmd_sessions")},
-		{Name: "/resume", Description: i18n.T(a.lang, "cmd_resume")},
+		{Name: "/resume", Description: i18n.T(a.lang, "cmd_resume"), TakesArg: true},
 		{Name: "/compact", Description: i18n.T(a.lang, "cmd_compact")},
 		{Name: "/diff", Description: i18n.T(a.lang, "cmd_diff")},
-		{Name: "/cd", Description: i18n.T(a.lang, "cmd_cd")},
-		{Name: "/tasks", Description: i18n.T(a.lang, "cmd_tasks")},
+		{Name: "/cd", Description: i18n.T(a.lang, "cmd_cd"), TakesArg: true},
+		{Name: "/tasks", Description: i18n.T(a.lang, "cmd_tasks"), TakesArg: true},
 		{Name: "/skills", Description: i18n.T(a.lang, "skills_title")},
-		{Name: "/hooks", Description: i18n.T(a.lang, "cmd_hooks")},
-		{Name: "/agents", Description: i18n.T(a.lang, "cmd_agents")},
-		{Name: "/mcps", Aliases: []string{"/mcp"}, Description: i18n.T(a.lang, "cmd_mcps")},
-		{Name: "/swarm", Description: i18n.T(a.lang, "cmd_swarm")},
-		{Name: "/plugins", Description: i18n.T(a.lang, "cmd_plugins")},
-		{Name: "/memory", Description: i18n.T(a.lang, "cmd_memory")},
-		{Name: "/remember", Description: i18n.T(a.lang, "cmd_remember")},
-		{Name: "/forget", Description: i18n.T(a.lang, "cmd_forget")},
+		{Name: "/hooks", Description: i18n.T(a.lang, "cmd_hooks"), TakesArg: true},
+		{Name: "/agents", Description: i18n.T(a.lang, "cmd_agents"), TakesArg: true},
+		{Name: "/mcps", Aliases: []string{"/mcp"}, Description: i18n.T(a.lang, "cmd_mcps"), TakesArg: true},
+		{Name: "/swarm", Description: i18n.T(a.lang, "cmd_swarm"), TakesArg: true},
+		{Name: "/plugins", Description: i18n.T(a.lang, "cmd_plugins"), TakesArg: true},
+		{Name: "/memory", Description: i18n.T(a.lang, "cmd_memory"), TakesArg: true},
+		{Name: "/remember", Description: i18n.T(a.lang, "cmd_remember"), TakesArg: true},
+		{Name: "/forget", Description: i18n.T(a.lang, "cmd_forget"), TakesArg: true},
 		{Name: "/undo", Description: i18n.T(a.lang, "cmd_undo")},
 		{Name: "/redo", Description: i18n.T(a.lang, "cmd_redo")},
-		{Name: "/fork", Description: i18n.T(a.lang, "cmd_fork")},
-		{Name: "/pin", Description: i18n.T(a.lang, "cmd_pin")},
-		{Name: "/unpin", Description: i18n.T(a.lang, "cmd_unpin")},
-		{Name: "/export", Description: i18n.T(a.lang, "cmd_export")},
-		{Name: "/worktrees", Description: i18n.T(a.lang, "cmd_worktrees")},
-		{Name: "/update", Description: i18n.T(a.lang, "cmd_update")},
+		{Name: "/fork", Description: i18n.T(a.lang, "cmd_fork"), TakesArg: true},
+		{Name: "/pin", Description: i18n.T(a.lang, "cmd_pin"), TakesArg: true},
+		{Name: "/unpin", Description: i18n.T(a.lang, "cmd_unpin"), TakesArg: true},
+		{Name: "/export", Description: i18n.T(a.lang, "cmd_export"), TakesArg: true},
+		{Name: "/worktrees", Description: i18n.T(a.lang, "cmd_worktrees"), TakesArg: true},
+		{Name: "/update", Description: i18n.T(a.lang, "cmd_update"), TakesArg: true},
 		{Name: "/clear", Description: i18n.T(a.lang, "cmd_clear")},
 		{Name: "/status", Description: i18n.T(a.lang, "cmd_status")},
 		{Name: "/exit", Aliases: []string{"/quit", "/q"}, Description: i18n.T(a.lang, "cmd_exit")},
@@ -522,95 +523,509 @@ func (a *app) cmdConnect() {
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "connect_saved", p.Name, p.BaseURL, p.Model))
 }
 
+const (
+	// modelsFetchTimeout bounds one foreground or background model listing.
+	modelsFetchTimeout = 15 * time.Second
+	// modelCacheTTL is how long a cached endpoint counts as current.
+	modelCacheTTL = 15 * time.Minute
+)
+
+// /models menu entries that are not models.
+const (
+	modelPickerRefresh = "__refresh__"
+	modelPickerCustom  = "__custom__"
+)
+
+// modelPickerValue addresses a model under the profile that serves it.
+func modelPickerValue(profileName, modelID string) string {
+	return profileName + "\x00" + modelID
+}
+
+// allProfiles returns the active profile followed by every profile stored in
+// profiles.json, one entry per name, for explicit <profile>/<model> lookups.
+func (a *app) allProfiles() []config.Profile {
+	profiles := []config.Profile{a.profile}
+	seen := map[string]struct{}{}
+	if a.profile.Name != "" {
+		seen[a.profile.Name] = struct{}{}
+	}
+	if pf, err := config.LoadProfiles(); err == nil {
+		for _, p := range pf.Profiles {
+			if p.Name == "" {
+				continue
+			}
+			if _, dup := seen[p.Name]; dup {
+				continue
+			}
+			seen[p.Name] = struct{}{}
+			profiles = append(profiles, p)
+		}
+	}
+	return profiles
+}
+
+// refreshTargets returns the configured profiles deduplicated by canonical
+// model endpoint, active profile first, so each endpoint is listed once.
+func (a *app) refreshTargets() []config.Profile {
+	seen := make(map[string]struct{})
+	var targets []config.Profile
+	for _, p := range a.allProfiles() {
+		endpoint := config.CanonicalModelEndpoint(p.BaseURL)
+		if endpoint == "" {
+			continue
+		}
+		if _, dup := seen[endpoint]; dup {
+			continue
+		}
+		seen[endpoint] = struct{}{}
+		targets = append(targets, p)
+	}
+	return targets
+}
+
+// findProfile looks a configured profile up by name.
+func (a *app) findProfile(name string) (config.Profile, bool) {
+	if name != "" {
+		for _, p := range a.allProfiles() {
+			if p.Name == name {
+				return p, true
+			}
+		}
+	}
+	return config.Profile{}, false
+}
+
+// clientFor builds a client for a configured profile with the key resolution
+// ResolveActiveConnection applies: profile env or key file, then LYONEX_API_KEY.
+func (a *app) clientFor(p config.Profile) *model.Client {
+	key := config.ResolveAPIKey(p)
+	if key == "" {
+		key = strings.TrimSpace(os.Getenv("LYONEX_API_KEY"))
+	}
+	return model.NewClient(p.BaseURL, key, p.API, a.lang)
+}
+
+// loadModelCache reads model-cache.json. An unreadable cache counts as empty
+// and is reported on stderr once per session, because MergeEndpointModels
+// refuses to overwrite it. Only the foreground goroutine calls it.
+func (a *app) loadModelCache() *config.ModelCache {
+	cache, err := config.LoadModelCache()
+	if err != nil {
+		if !a.cacheWarned {
+			a.cacheWarned = true
+			fmt.Fprintf(a.stderr, "warning: load model cache: %v\n", err)
+		}
+		return &config.ModelCache{}
+	}
+	return cache
+}
+
+// modelRefresh is one endpoint to list: its profile and the client to use,
+// or a nil client to build one from the profile.
+type modelRefresh struct {
+	profile config.Profile
+	client  *model.Client
+}
+
+// listModels fetches a model listing with at most one retry: the cache keeps
+// what it had, so the chat backoff schedule would only stall the picker.
+func listModels(ctx context.Context, client *model.Client) ([]model.ModelInfo, error) {
+	listing := *client
+	if listing.MaxRetries > 1 {
+		listing.MaxRetries = 1
+	}
+	return listing.ListModels(ctx)
+}
+
+// refreshEndpointModels fetches the model list of one profile and merges it
+// into model-cache.json, returning what the upstream listed. The merge is
+// append-only, so an upstream error or an empty list never drops previously
+// cached models.
+func (a *app) refreshEndpointModels(ctx context.Context, prof config.Profile, client *model.Client) ([]config.CachedModelInfo, error) {
+	if client == nil {
+		client = a.clientFor(prof)
+	}
+	if client == nil || strings.TrimSpace(client.BaseURL) == "" {
+		return nil, errors.New("empty model endpoint")
+	}
+	discovered, err := listModels(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	items := cachedModels(discovered)
+	if len(items) == 0 {
+		return nil, nil
+	}
+	entry, err := config.MergeEndpointModels(prof.BaseURL, prof.Provider, prof.Name, items)
+	if err != nil {
+		return items, err
+	}
+	return entry.Models, nil
+}
+
+// cachedModels converts a discovered list to cache entries, dropping blank IDs.
+func cachedModels(discovered []model.ModelInfo) []config.CachedModelInfo {
+	items := make([]config.CachedModelInfo, 0, len(discovered))
+	for _, m := range discovered {
+		if strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		items = append(items, config.CachedModelInfo{ID: m.ID, OwnedBy: m.OwnedBy})
+	}
+	return items
+}
+
+// refreshEndpoints lists every endpoint in turn under ctx, which carries the
+// overall budget, and returns how many listed models. Each endpoint gets an
+// even slice of the budget so a failing or hanging one cannot starve the rest.
+func (a *app) refreshEndpoints(ctx context.Context, pending []modelRefresh) int {
+	slice := max(modelsFetchTimeout/time.Duration(len(pending)), time.Second)
+	refreshed := 0
+	for _, r := range pending {
+		if ctx.Err() != nil || a.signals.isTerminated() {
+			break
+		}
+		deadline := time.Now().Add(slice)
+		if overall, ok := ctx.Deadline(); ok && overall.Before(deadline) {
+			deadline = overall
+		}
+		endpointCtx, cancel := context.WithDeadline(ctx, deadline)
+		if models, err := a.refreshEndpointModels(endpointCtx, r.profile, r.client); err == nil && len(models) > 0 {
+			refreshed++
+		}
+		cancel()
+	}
+	return refreshed
+}
+
+// startBackgroundRefresh refreshes the stale endpoints among targets without
+// touching the screen or the live session. Profiles and clients are
+// snapshotted on the caller's goroutine; the worker only reads the snapshot.
+func (a *app) startBackgroundRefresh(cache *config.ModelCache, targets []config.Profile) {
+	bgCtx := a.bgCtx
+	if bgCtx == nil || os.Getenv("LYONEX_NO_BG_REFRESH") == "1" {
+		return
+	}
+	var pending []modelRefresh
+	var claimed []string
+	a.bgMu.Lock()
+	if a.bgInFlight == nil {
+		a.bgInFlight = make(map[string]struct{})
+	}
+	for _, p := range targets {
+		ep := config.CanonicalModelEndpoint(p.BaseURL)
+		if ep == "" || !cache.IsStale(p.BaseURL, modelCacheTTL) {
+			continue
+		}
+		if _, busy := a.bgInFlight[ep]; busy {
+			continue
+		}
+		a.bgInFlight[ep] = struct{}{}
+		claimed = append(claimed, ep)
+		pending = append(pending, modelRefresh{profile: p, client: a.clientFor(p)})
+	}
+	a.bgMu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		defer func() {
+			a.bgMu.Lock()
+			for _, ep := range claimed {
+				delete(a.bgInFlight, ep)
+			}
+			a.bgMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(bgCtx, modelsFetchTimeout)
+		defer cancel()
+		_ = a.refreshEndpoints(ctx, pending)
+	}()
+}
+
+// refreshStaleModelsAtStartup refreshes stale cached endpoints in the
+// background once a cache exists, so /models opens on a current list.
+func (a *app) refreshStaleModelsAtStartup() {
+	if os.Getenv("LYONEX_NO_BG_REFRESH") == "1" {
+		return
+	}
+	cache := a.loadModelCache()
+	if len(cache.Endpoints) == 0 {
+		return
+	}
+	targets := a.refreshTargets()
+	endpoints := make([]string, 0, len(targets))
+	for _, p := range targets {
+		endpoints = append(endpoints, p.BaseURL)
+	}
+	if !cache.HasAnyStale(endpoints, modelCacheTTL) {
+		return
+	}
+	a.startBackgroundRefresh(cache, targets)
+}
+
+// cmdModelsRefresh fetches every configured endpoint in the foreground. It
+// returns false when Ctrl+C or termination stopped it, so nothing reopens.
+func (a *app) cmdModelsRefresh() bool {
+	targets := a.refreshTargets()
+	if len(targets) == 0 {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
+		return false
+	}
+	activeClient := a.engine.CurrentClient()
+	activeEndpoint := config.CanonicalModelEndpoint(a.profile.BaseURL)
+	pending := make([]modelRefresh, 0, len(targets))
+	for _, p := range targets {
+		var c *model.Client
+		if activeClient != nil && p.Name == a.profile.Name && config.CanonicalModelEndpoint(p.BaseURL) == activeEndpoint {
+			c = activeClient
+		}
+		pending = append(pending, modelRefresh{profile: p, client: c})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), modelsFetchTimeout)
+	a.signals.setCancel(cancel)
+	refreshed := a.refreshEndpoints(ctx, pending)
+	cancelled := ctx.Err() == context.Canceled
+	a.signals.clearCancel()
+	cancel()
+	switch {
+	case a.signals.isTerminated():
+		return false
+	case cancelled:
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
+		return false
+	}
+	total := 0
+	for _, entry := range a.loadModelCache().Endpoints {
+		total += len(entry.Models)
+	}
+	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_cache_refreshed", refreshed, total))
+	return true
+}
+
 func (a *app) cmdModels(arg string) {
-	if strings.TrimSpace(arg) != "" {
+	arg = strings.TrimSpace(arg)
+	if arg != "" {
+		if strings.EqualFold(arg, "refresh") {
+			a.cmdModelsRefresh()
+			return
+		}
 		a.applyModel(arg)
 		return
 	}
-	client := a.engine.CurrentClient()
-	if client == nil {
-		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
-		return
+	for a.modelPicker() {
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+}
+
+// modelPicker shows the /models menu and reports whether to reopen it after a
+// refresh. The active endpoint's cached models come first, then the cached
+// models of every other configured profile, then refresh and custom entries.
+// An endpoint without a cache is listed synchronously before the menu opens.
+func (a *app) modelPicker() bool {
+	cache := a.loadModelCache()
+	client := a.engine.CurrentClient()
+	targets := a.refreshTargets()
+	if client == nil && !anyConfiguredModel(cache, targets) {
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "no_model_hint"))
+		return false
+	}
+
+	current := a.engine.CurrentModel()
+	if current == "" {
+		current = a.profile.Model
+	}
+	active := cache.ModelsForEndpoint(a.profile.BaseURL)
+	var discoveryErr error
+	switch {
+	case len(active) > 0:
+		a.startBackgroundRefresh(cache, targets)
+	case client != nil:
+		discovered, err, aborted := a.discoverModels(client)
+		if aborted {
+			return false
+		}
+		active, discoveryErr = discovered, err
+	}
+	others := a.otherProfileModelItems(cache)
+
+	if len(active) == 0 && len(others) == 0 {
+		reason := "no models returned"
+		if discoveryErr != nil {
+			reason = discoveryErr.Error()
+		}
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_fallback", reason))
+		items := append(a.fallbackModelItems(), ui.SelectItem{Label: i18n.T(a.lang, "question_custom"), Value: modelPickerCustom})
+		_, item, canceled, selErr := a.term.SelectOne(i18n.T(a.lang, "models_title"), items, true)
+		if selErr != nil {
+			fmt.Fprintln(a.stdout, selErr.Error())
+			return false
+		}
+		if canceled {
+			return false
+		}
+		if item.Value == modelPickerCustom {
+			a.promptCustomModel()
+		} else {
+			a.applyModel(item.Value)
+		}
+		return false
+	}
+	if len(active) == 0 && client != nil {
+		reason := "no models returned"
+		if discoveryErr != nil {
+			reason = discoveryErr.Error()
+		}
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_fallback", reason))
+	}
+	sortCachedModels(active)
+
+	items := make([]ui.SelectItem, 0, len(active)+len(others)+3)
+	listed := false
+	for _, m := range active {
+		listed = listed || m.ID == current
+		items = append(items, ui.SelectItem{
+			Label:       m.ID,
+			Description: modelDescription(a.profile.Provider, m.OwnedBy),
+			Value:       modelPickerValue(a.profile.Name, m.ID),
+			Selected:    m.ID == current,
+		})
+	}
+	// Keep the current model reachable without moving the cursor off the first
+	// listed model when it is not part of the active endpoint's list.
+	if current != "" && !listed {
+		items = append(items, ui.SelectItem{
+			Label:       current,
+			Description: a.profile.Provider,
+			Value:       modelPickerValue(a.profile.Name, current),
+			Selected:    len(active) == 0,
+		})
+	}
+	items = append(items, others...)
+	items = append(items,
+		ui.SelectItem{Label: i18n.T(a.lang, "models_cache_refresh_label"), Value: modelPickerRefresh},
+		ui.SelectItem{Label: i18n.T(a.lang, "question_custom"), Value: modelPickerCustom})
+	_, item, canceled, selErr := a.term.SelectOne(i18n.T(a.lang, "models_title"), items, true)
+	if selErr != nil {
+		fmt.Fprintln(a.stdout, selErr.Error())
+		return false
+	}
+	if canceled {
+		return false
+	}
+	switch item.Value {
+	case modelPickerRefresh:
+		return a.cmdModelsRefresh() && a.term.TTY() && !a.signals.isTerminated()
+	case modelPickerCustom:
+		a.promptCustomModel()
+	default:
+		a.applyModel(item.Value)
+	}
+	return false
+}
+
+// discoverModels lists the active endpoint on the foreground goroutine and
+// caches the result. aborted is true when Ctrl+C or termination ended it.
+func (a *app) discoverModels(client *model.Client) (models []config.CachedModelInfo, err error, aborted bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), modelsFetchTimeout)
 	a.signals.setCancel(cancel)
 	if a.signals.isTerminated() {
 		a.signals.clearCancel()
 		cancel()
-		return
+		return nil, nil, true
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_fetching"))
-	models, err := client.ListModels(ctx)
+	models, err = a.refreshEndpointModels(ctx, a.profile, client)
 	cancelled := ctx.Err() == context.Canceled || errors.Is(err, context.Canceled)
 	a.signals.clearCancel()
 	cancel()
-
 	if a.signals.isTerminated() {
-		return
+		return nil, nil, true
 	}
 	if cancelled {
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
-		return
+		return nil, nil, true
 	}
+	return models, err, false
+}
 
-	if err == nil && len(models) > 0 {
-		items := make([]ui.SelectItem, 0, len(models)+1)
-		current := a.engine.CurrentModel()
-		if current == "" {
-			current = a.profile.Model
+// anyConfiguredModel reports whether any configured endpoint has cached or
+// configured models to choose from.
+func anyConfiguredModel(cache *config.ModelCache, targets []config.Profile) bool {
+	for _, p := range targets {
+		if len(cache.ModelsForEndpoint(p.BaseURL)) > 0 || strings.TrimSpace(p.Model) != "" {
+			return true
 		}
-		for _, m := range models {
+	}
+	return false
+}
+
+// otherProfileModelItems lists the cached models of every other configured
+// profile as "<profile>/<model>", one profile per distinct endpoint, plus
+// each profile's configured model.
+func (a *app) otherProfileModelItems(cache *config.ModelCache) []ui.SelectItem {
+	activeEndpoint := config.CanonicalModelEndpoint(a.profile.BaseURL)
+	endpoints := map[string]struct{}{activeEndpoint: {}}
+	var items []ui.SelectItem
+	for _, p := range a.allProfiles() {
+		endpoint := config.CanonicalModelEndpoint(p.BaseURL)
+		if p.Name == "" || endpoint == "" {
+			continue
+		}
+		if _, dup := endpoints[endpoint]; dup {
+			continue
+		}
+		endpoints[endpoint] = struct{}{}
+		listed := map[string]struct{}{}
+		add := func(id, owner string) {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				return
+			}
+			if _, dup := listed[id]; dup {
+				return
+			}
+			listed[id] = struct{}{}
 			items = append(items, ui.SelectItem{
-				Label:       m.ID,
-				Description: m.OwnedBy,
-				Value:       m.ID,
-				Selected:    m.ID == current,
+				Label:       p.Name + "/" + id,
+				Description: profileDescription(p, owner),
+				Value:       modelPickerValue(p.Name, id),
 			})
 		}
-		items = append(items, ui.SelectItem{
-			Label: i18n.T(a.lang, "question_custom"),
-			Value: "__custom__",
-		})
-		_, item, canceled, selErr := a.term.SelectOne(i18n.T(a.lang, "models_title"), items, true)
-		if selErr != nil {
-			fmt.Fprintln(a.stdout, selErr.Error())
-			return
+		cached := cache.ModelsForEndpoint(p.BaseURL)
+		sortCachedModels(cached)
+		for _, m := range cached {
+			add(m.ID, m.OwnedBy)
 		}
-		if canceled {
-			return
-		}
-		if item.Value == "__custom__" {
-			a.promptCustomModel()
-			return
-		}
-		a.applyModel(item.Value)
-		return
+		add(p.Model, "")
 	}
+	return items
+}
 
-	reason := "no models returned"
-	if err != nil {
-		reason = err.Error()
-	}
-	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_fallback", reason))
-
-	items := a.fallbackModelItems()
-	items = append(items, ui.SelectItem{
-		Label: i18n.T(a.lang, "question_custom"),
-		Value: "__custom__",
+func sortCachedModels(models []config.CachedModelInfo) {
+	slices.SortFunc(models, func(a, b config.CachedModelInfo) int {
+		return strings.Compare(a.ID, b.ID)
 	})
-	_, item, canceled, selErr := a.term.SelectOne(i18n.T(a.lang, "models_title"), items, true)
-	if selErr != nil {
-		fmt.Fprintln(a.stdout, selErr.Error())
-		return
+}
+
+// modelDescription names who serves a model on the active endpoint.
+func modelDescription(provider, owner string) string {
+	if owner != "" {
+		return owner
 	}
-	if canceled {
-		return
+	return provider
+}
+
+// profileDescription renders the non-empty parts among provider, base URL
+// without embedded credentials, and owner.
+func profileDescription(p config.Profile, owner string) string {
+	var parts []string
+	for _, part := range []string{p.Provider, redactURL(p.BaseURL), owner} {
+		if part != "" {
+			parts = append(parts, part)
+		}
 	}
-	if item.Value == "__custom__" {
-		a.promptCustomModel()
-		return
-	}
-	a.applyModel(item.Value)
+	return strings.Join(parts, " · ")
 }
 
 func (a *app) promptCustomModel() {
@@ -662,59 +1077,147 @@ func (a *app) fallbackModelItems() []ui.SelectItem {
 	return items
 }
 
-func (a *app) applyModel(newModel string) {
-	newModel = strings.TrimSpace(newModel)
+// applyModel switches the session to a model. raw is a picker value
+// ("<profile>\x00<model>") or a typed "<model>" or "<profile>/<model>". A model
+// that another configured profile serves takes the session with it: the
+// active profile and its client switch together, so the very next request
+// goes to the endpoint that owns the model. Messages, tasks and the session
+// id stay as they are.
+func (a *app) applyModel(raw string) {
+	profile, newModel := a.resolveModelTarget(raw)
 	if newModel == "" {
 		return
 	}
-	// Live switch: the engine picks the new model up before its next request.
-	// Messages, tasks and the session id stay as they are.
-	a.engine.SetModel(newModel)
-	a.profile.Model = newModel
-	if pf, err := config.LoadProfiles(); err == nil {
-		updated := false
-		if len(pf.Profiles) > 0 {
-			active := pf.Active
-			if active == "" {
-				active = pf.Profiles[0].Name
-			}
-			for i := range pf.Profiles {
-				if pf.Profiles[i].Name == active || (a.profile.Name != "" && pf.Profiles[i].Name == a.profile.Name) {
-					pf.Profiles[i].Model = newModel
-					pf.Active = pf.Profiles[i].Name
-					updated = true
-					break
-				}
-			}
-		}
-		if !updated && strings.TrimSpace(a.profile.BaseURL) != "" {
-			p := a.profile
-			if strings.TrimSpace(p.Name) == "" {
-				if strings.TrimSpace(p.Provider) != "" {
-					p.Name = p.Provider
-				} else {
-					p.Name = "default"
-				}
-			}
-			if strings.TrimSpace(p.Provider) == "" {
-				p.Provider = "custom"
-			}
-			pf.UpsertProfile(p)
-			a.profile = p
-			updated = true
-		}
-		if updated {
-			if serr := config.SaveProfiles(pf); serr != nil {
-				fmt.Fprintf(a.stderr, "warning: save profiles: %v\n", serr)
-			}
-		}
+	profileSwitched := profile.Name != a.profile.Name ||
+		config.CanonicalModelEndpoint(profile.BaseURL) != config.CanonicalModelEndpoint(a.profile.BaseURL) ||
+		profile.API != a.profile.API ||
+		profile.APIKeyEnv != a.profile.APIKeyEnv
+	if profileSwitched || (a.client == nil && strings.TrimSpace(profile.BaseURL) != "") {
+		a.profile = profile
+		a.client = a.clientFor(profile)
+		a.engine.SetClient(a.client)
 	}
+	a.profile.Model = newModel
+	a.persistActiveModel(a.profile, newModel)
+	// Live switch: the engine picks the new model up before its next request.
+	a.engine.SetModel(newModel)
 	if a.store != nil && strings.TrimSpace(a.engine.SessionID) != "" {
 		if err := a.store.UpdateModel(a.engine.SessionID, newModel); err != nil && !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(a.stderr, "warning: update session model: %v\n", err)
 		}
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "models_switched", newModel))
+	if profileSwitched {
+		baseDisplay := redactURL(profile.BaseURL)
+		if baseDisplay == "" {
+			baseDisplay = strings.TrimSpace(profile.BaseURL)
+		}
+		fmt.Fprintln(a.stdout, i18n.T(a.lang, "connect_saved", profile.Name, baseDisplay, newModel))
+	}
+}
+
+// resolveModelTarget maps a /models argument to the profile that serves the
+// model and the model ID. A picker value names its profile. A typed argument
+// keeps the active profile when that endpoint serves the model, and otherwise
+// moves to the first other configured profile that lists it.
+func (a *app) resolveModelTarget(raw string) (config.Profile, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return config.Profile{}, ""
+	}
+	cache := a.loadModelCache()
+	serves := func(p config.Profile, id string) bool {
+		if id == "" {
+			return false
+		}
+		if strings.TrimSpace(p.Model) == id {
+			return true
+		}
+		for _, m := range cache.ModelsForEndpoint(p.BaseURL) {
+			if m.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	if profileName, modelID, ok := strings.Cut(raw, "\x00"); ok {
+		if p, found := a.findProfile(profileName); found {
+			if strings.TrimSpace(modelID) == "" {
+				return config.Profile{}, ""
+			}
+			return p, strings.TrimSpace(modelID)
+		}
+		raw = strings.TrimSpace(modelID)
+	}
+	if profileName, modelID, ok := strings.Cut(raw, "/"); ok {
+		if p, found := a.findProfile(profileName); found {
+			modelID = strings.TrimSpace(modelID)
+			// A model ID that itself contains a slash (vendor/model) stays on
+			// the active endpoint when that endpoint lists it and the
+			// same-named profile does not serve the suffix.
+			if modelID == "" || (serves(a.profile, raw) && !serves(p, modelID)) {
+				return a.profile, raw
+			}
+			return p, modelID
+		}
+	}
+	if serves(a.profile, raw) {
+		return a.profile, raw
+	}
+	activeEndpoint := config.CanonicalModelEndpoint(a.profile.BaseURL)
+	for _, p := range a.allProfiles() {
+		if config.CanonicalModelEndpoint(p.BaseURL) == activeEndpoint {
+			continue
+		}
+		if serves(p, raw) {
+			return p, raw
+		}
+	}
+	return a.profile, raw
+}
+
+// persistActiveModel stores the model on the active profile in profiles.json
+// and marks the profile active. A session started from environment variables
+// without a stored profile gets one, named as /connect would name it.
+func (a *app) persistActiveModel(p config.Profile, newModel string) {
+	if strings.TrimSpace(p.BaseURL) == "" {
+		return
+	}
+	if strings.TrimSpace(p.Name) == "" {
+		if strings.TrimSpace(p.Provider) != "" {
+			p.Name = p.Provider
+		} else {
+			p.Name = "default"
+		}
+	}
+	if strings.TrimSpace(p.Provider) == "" {
+		p.Provider = "custom"
+	}
+	pf, err := config.LoadProfiles()
+	if err != nil {
+		pf = &config.ProfilesFile{}
+		fmt.Fprintf(a.stderr, "warning: load profiles: %v\n", err)
+	}
+	upsert := true
+	for i := range pf.Profiles {
+		if pf.Profiles[i].Name == p.Name {
+			pf.RecordLastSelection(p.Name, newModel)
+			upsert = false
+			break
+		}
+	}
+	if upsert {
+		p.Model = newModel
+		pf.UpsertProfile(p)
+	}
+	a.profile.Name = p.Name
+	if strings.TrimSpace(a.profile.Provider) == "" {
+		a.profile.Provider = p.Provider
+	}
+	if serr := config.SaveProfiles(pf); serr != nil {
+		fmt.Fprintf(a.stderr, "warning: save profiles: %v\n", serr)
+	}
 }
 
 func (a *app) cmdNew() {
@@ -723,12 +1226,20 @@ func (a *app) cmdNew() {
 		fmt.Fprintf(a.stdout, "Failed to create session: %v\n", err)
 		return
 	}
+	a.leaveSessionSharing()
 	a.engine.SessionID = meta.ID
 	a.engine.Messages = nil
 	a.engine.TotalUsage = model.Usage{}
 	a.undoStack, a.redoStack = nil, nil
 	a.engine.Todos = tools.NewTodoStore()
+	if a.perms != nil {
+		a.perms.SetSessionID(meta.ID)
+	}
+	if a.tasks != nil {
+		a.tasks.SetSession(meta.ID)
+	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_created", meta.ID))
+	a.joinSessionSharing()
 }
 
 func (a *app) cmdSessions() {
@@ -807,14 +1318,23 @@ func (a *app) cmdResume(arg string) {
 	if len(recovered) > 0 {
 		fmt.Fprintf(a.stdout, "Recovered %d interrupted tool WAL record(s) for session %s.\n", len(recovered), meta.ID)
 	}
+	a.leaveSessionSharing()
 	a.engine.SessionID = meta.ID
 	a.engine.Messages = msgs
 	a.engine.TotalUsage = model.Usage{}
 	a.undoStack, a.redoStack = nil, nil
+	if a.perms != nil {
+		a.perms.SetSessionID(meta.ID)
+	}
+	if a.tasks != nil {
+		a.tasks.SetSession(meta.ID)
+	}
 	if strings.TrimSpace(a.engine.CurrentModel()) == "" && strings.TrimSpace(meta.Model) != "" {
 		a.engine.SetModel(meta.Model)
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "session_resumed", meta.ID, len(msgs)))
+	renderSessionReplay(a.stdout, a.lang, msgs, a.term.Color())
+	a.joinSessionSharing()
 }
 
 func (a *app) cmdCompact() bool {
@@ -936,6 +1456,9 @@ func (a *app) cmdCD(arg string) {
 	a.workspace = newWS
 	a.engine.Workspace = newWS
 	if err := a.reloadLocal(); err != nil {
+		fmt.Fprintf(a.stderr, "warning: %v\n", err)
+	}
+	if err := a.syncMCP(false); err != nil {
 		fmt.Fprintf(a.stderr, "warning: %v\n", err)
 	}
 	fmt.Fprintln(a.stdout, i18n.T(a.lang, "cd_switched", newWS))
@@ -1083,6 +1606,7 @@ func (a *app) cmdStatus() {
 	fmt.Fprintf(a.stdout, "  Permissions: %s\n", strings.Join(permParts, " "))
 	fmt.Fprintf(a.stdout, "  Language: %s\n", a.lang)
 	fmt.Fprintf(a.stdout, "  Session: %s (%d messages)\n", a.engine.SessionID, len(a.engine.Messages))
+	fmt.Fprintf(a.stdout, "  Sharing: %s\n", a.sharingStatusLine())
 	fmt.Fprintf(a.stdout, "  Tokens: %d prompt, %d completion, %d total\n",
 		a.engine.TotalUsage.PromptTokens, a.engine.TotalUsage.CompletionTokens, a.engine.TotalUsage.TotalTokens)
 	fmt.Fprintf(a.stdout, "  Skills: %d\n", len(a.skills))

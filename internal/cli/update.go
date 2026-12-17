@@ -62,13 +62,18 @@ func (a *app) cmdUpdate(arg string) error {
 		return fmt.Errorf("unknown argument %q (usage: /update [apply])", raw)
 	}
 
+	if apply {
+		a.startAsyncUpdateApply()
+		return nil
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	a.signals.setCancel(cancel)
 	defer func() {
 		a.signals.clearCancel()
 		cancel()
 	}()
-	err := a.updateRelease(ctx, apply)
+	err := a.updateRelease(ctx, false)
 	if err != nil && ctx.Err() != nil {
 		fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
 		return nil
@@ -76,50 +81,122 @@ func (a *app) cmdUpdate(arg string) error {
 	return err
 }
 
-func (a *app) updateRelease(ctx context.Context, apply bool) error {
-	fmt.Fprintln(a.stdout, "Checking for updates...")
+func (a *app) updateBaseContext() context.Context {
+	if a.updateCtx != nil {
+		return a.updateCtx
+	}
+	return context.Background()
+}
+
+func (a *app) startAsyncUpdateApply() {
+	fmt.Fprintln(a.stdout, "Checking for updates in background...")
+	baseCtx := a.updateBaseContext()
+	a.updateWG.Add(1)
+	go func() {
+		defer a.updateWG.Done()
+		var out strings.Builder
+		rel, latest, binary, sums, upToDate, err := a.checkReleaseMeta(baseCtx, &out)
+		_ = rel
+		if err != nil {
+			if baseCtx.Err() != nil {
+				out.WriteString(i18n.T(a.lang, "cancelled") + "\n")
+			} else {
+				out.WriteString(err.Error() + "\n")
+			}
+			a.enqueueNotice(strings.TrimRight(out.String(), "\n"))
+			return
+		}
+		if upToDate {
+			a.enqueueNotice(strings.TrimRight(out.String(), "\n"))
+			return
+		}
+		if err := a.installReleaseTo(baseCtx, &out, binary, sums); err != nil {
+			if baseCtx.Err() != nil {
+				out.WriteString(i18n.T(a.lang, "cancelled") + "\n")
+			} else {
+				out.WriteString(err.Error() + "\n")
+			}
+			a.enqueueNotice(strings.TrimRight(out.String(), "\n"))
+			return
+		}
+		fmt.Fprintf(&out, "Updated Lyonex %s -> %s. Restart Lyonex to use the new version.", Version, latest)
+		a.enqueueNotice(strings.TrimRight(out.String(), "\n"))
+	}()
+}
+
+func (a *app) startAsyncInstallConfirmed(latest string, binary, sums githubAsset) {
+	fmt.Fprintf(a.stdout, "Downloading %s in background...\n", binary.Name)
+	baseCtx := a.updateBaseContext()
+	a.updateWG.Add(1)
+	go func() {
+		defer a.updateWG.Done()
+		var out strings.Builder
+		if err := a.installReleaseTo(baseCtx, &out, binary, sums); err != nil {
+			if baseCtx.Err() != nil {
+				out.WriteString(i18n.T(a.lang, "cancelled") + "\n")
+			} else {
+				out.WriteString(err.Error() + "\n")
+			}
+			a.enqueueNotice(strings.TrimRight(out.String(), "\n"))
+			return
+		}
+		fmt.Fprintf(&out, "Updated Lyonex %s -> %s. Restart Lyonex to use the new version.", Version, latest)
+		a.enqueueNotice(strings.TrimRight(out.String(), "\n"))
+	}()
+}
+
+func (a *app) checkReleaseMeta(ctx context.Context, out io.Writer) (githubRelease, string, githubAsset, githubAsset, bool, error) {
+	fmt.Fprintln(out, "Checking for updates...")
 	rel, err := fetchRelease(ctx)
 	if err != nil {
-		return err
+		return githubRelease{}, "", githubAsset{}, githubAsset{}, false, err
 	}
 	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
 	if latest == "" {
-		return errors.New("release metadata has no tag_name")
+		return githubRelease{}, "", githubAsset{}, githubAsset{}, false, errors.New("release metadata has no tag_name")
 	}
 	version, err := releaseVersion(latest)
 	if err != nil {
-		return err
+		return githubRelease{}, "", githubAsset{}, githubAsset{}, false, err
 	}
 	installed, err := releaseVersion(Version)
 	if err != nil {
-		return err
+		return githubRelease{}, "", githubAsset{}, githubAsset{}, false, err
 	}
 
-	fmt.Fprintf(a.stdout, "Latest release: %s (installed %s)\n", rel.TagName, Version)
+	fmt.Fprintf(out, "Latest release: %s (installed %s)\n", rel.TagName, Version)
 	switch slices.Compare(version, installed) {
 	case 0:
-		fmt.Fprintln(a.stdout, "Lyonex is up to date.")
-		return nil
+		fmt.Fprintln(out, "Lyonex is up to date.")
+		return rel, latest, githubAsset{}, githubAsset{}, true, nil
 	case -1:
-		fmt.Fprintf(a.stdout, "Installed %s is newer than release %s.\n", Version, latest)
-		return nil
+		fmt.Fprintf(out, "Installed %s is newer than release %s.\n", Version, latest)
+		return rel, latest, githubAsset{}, githubAsset{}, true, nil
 	}
 
 	assetName := "lyonex-" + runtime.GOOS + "-" + runtime.GOARCH
 	binary, err := rel.downloadable(assetName)
 	if err != nil {
-		return err
+		return githubRelease{}, "", githubAsset{}, githubAsset{}, false, err
 	}
 	sums, err := rel.downloadable("SHA256SUMS")
 	if err != nil {
-		return err
+		return githubRelease{}, "", githubAsset{}, githubAsset{}, false, err
 	}
 
-	fmt.Fprintf(a.stdout, "Update available: %s -> %s\n", Version, latest)
+	fmt.Fprintf(out, "Update available: %s -> %s\n", Version, latest)
 	if binary.Size > 0 {
-		fmt.Fprintf(a.stdout, "Asset: %s (%.1f MB)\n", assetName, float64(binary.Size)/(1<<20))
+		fmt.Fprintf(out, "Asset: %s (%.1f MB)\n", assetName, float64(binary.Size)/(1<<20))
 	} else {
-		fmt.Fprintf(a.stdout, "Asset: %s\n", assetName)
+		fmt.Fprintf(out, "Asset: %s\n", assetName)
+	}
+	return rel, latest, binary, sums, false, nil
+}
+
+func (a *app) updateRelease(ctx context.Context, apply bool) error {
+	_, latest, binary, sums, upToDate, err := a.checkReleaseMeta(ctx, a.stdout)
+	if err != nil || upToDate {
+		return err
 	}
 
 	if !apply {
@@ -135,16 +212,18 @@ func (a *app) updateRelease(ctx context.Context, apply bool) error {
 			fmt.Fprintln(a.stdout, i18n.T(a.lang, "cancelled"))
 			return nil
 		}
+		a.startAsyncInstallConfirmed(latest, binary, sums)
+		return nil
 	}
 
-	if err := a.installRelease(ctx, binary, sums); err != nil {
+	if err := a.installReleaseTo(ctx, a.stdout, binary, sums); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.stdout, "Updated Lyonex %s -> %s. Restart Lyonex to use the new version.\n", Version, latest)
 	return nil
 }
 
-func (a *app) installRelease(ctx context.Context, binary, sums githubAsset) error {
+func (a *app) installReleaseTo(ctx context.Context, out io.Writer, binary, sums githubAsset) error {
 	if binary.Size > maxReleaseBinarySize {
 		return fmt.Errorf("release asset %s exceeds maximum size (%d bytes)", binary.Name, binary.Size)
 	}
@@ -175,7 +254,7 @@ func (a *app) installRelease(ctx context.Context, binary, sums githubAsset) erro
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	fmt.Fprintf(a.stdout, "Downloading %s...\n", binary.Name)
+	fmt.Fprintf(out, "Downloading %s...\n", binary.Name)
 	err = stageRelease(ctx, tmp, binary, want, perm)
 	if closeErr := tmp.Close(); err != nil || closeErr != nil {
 		return errors.Join(err, closeErr)
@@ -186,7 +265,7 @@ func (a *app) installRelease(ctx context.Context, binary, sums githubAsset) erro
 	if err := os.Rename(tmpPath, exePath); err != nil {
 		return fmt.Errorf("replace %s: %w", exePath, err)
 	}
-	fmt.Fprintf(a.stdout, "Verified SHA256 %s\nInstalled to %s\n", want, exePath)
+	fmt.Fprintf(out, "Verified SHA256 %s\nInstalled to %s\n", want, exePath)
 	return nil
 }
 

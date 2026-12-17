@@ -9,6 +9,7 @@ hooks.json
 permissions.json
 trusted.json
 pinned.json
+model-cache.json
 *.key
 keys/
 .env

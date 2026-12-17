@@ -202,26 +202,42 @@ func readHTTPResponse(resp *http.Response, id int64) (json.RawMessage, error) {
 
 var errResponseTooLarge = errors.New("MCP response exceeds 16 MiB")
 
+func scanSSELines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexAny(data, "\r\n"); i >= 0 {
+		n := i + 1
+		if data[i] == '\r' {
+			if n == len(data) && !atEOF {
+				return 0, nil, nil
+			}
+			if n < len(data) && data[n] == '\n' {
+				n++
+			}
+		}
+		return n, data[:i], nil
+	}
+	if atEOF && len(data) > 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
 func readSSE(body *io.LimitedReader, id int64) (json.RawMessage, error) {
-	r := bufio.NewReader(body)
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxHTTPResponse+1)
+	scanner.Split(scanSSELines)
 	var data bytes.Buffer
 	var eventType string
 	var hasData bool
 	for {
-		line, err := r.ReadString('\n')
+		ok := scanner.Scan()
 		if body.N == 0 {
 			return nil, errResponseTooLarge
 		}
-		if err != nil && err != io.EOF {
+		if err := scanner.Err(); err != nil {
 			return nil, err
 		}
-		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-		if line != "" && !strings.HasPrefix(line, ":") {
-			field, value, hasColon := strings.Cut(line, ":")
-			if !hasColon {
-				field = line
-				value = ""
-			}
+		if line := strings.TrimPrefix(scanner.Text(), "\ufeff"); ok && line != "" {
+			field, value, _ := strings.Cut(line, ":")
 			value = strings.TrimPrefix(value, " ")
 			switch field {
 			case "event":
@@ -231,33 +247,27 @@ func readSSE(body *io.LimitedReader, id int64) (json.RawMessage, error) {
 				data.WriteByte('\n')
 				hasData = true
 			}
+			continue
 		}
-		if line == "" || err == io.EOF {
-			if hasData {
-				ev := eventType
-				frame := bytes.TrimSpace(data.Bytes())
-				if (ev == "" || ev == "message") && len(frame) != 0 && !bytes.Equal(frame, []byte("[DONE]")) {
-					result, matched, merr := matchResponse(frame, id)
-					if merr != nil {
-						return nil, merr
-					}
-					if matched {
-						return result, nil
-					}
+		if hasData && (eventType == "" || eventType == "message") {
+			frame := bytes.TrimSpace(data.Bytes())
+			if len(frame) != 0 && !bytes.Equal(frame, []byte("[DONE]")) {
+				if result, matched, err := matchResponse(frame, id); matched || err != nil {
+					return result, err
 				}
 			}
-			data.Reset()
-			eventType = ""
-			hasData = false
 		}
-		if err == io.EOF {
+		if !ok {
 			return nil, fmt.Errorf("SSE ended without a JSON-RPC response for id %d", id)
 		}
+		data.Reset()
+		eventType = ""
+		hasData = false
 	}
 }
 
 func matchResponse(data []byte, id int64) (json.RawMessage, bool, error) {
-	data = bytes.TrimSpace(data)
+	data = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(data), []byte("\ufeff")))
 	if len(data) == 0 {
 		return nil, false, errors.New("empty JSON-RPC response")
 	}

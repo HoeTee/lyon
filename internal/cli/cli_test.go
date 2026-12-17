@@ -358,7 +358,7 @@ func TestInteractiveHelpAndExit(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr)
 	}
 	for _, want := range []string{
-		"Lyonex 0.3.0 · Go",
+		"Lyonex 0.4.0 · Go",
 		"Lyonex Commands",
 		"/help",
 		"/language",
@@ -809,7 +809,7 @@ func TestInteractiveDiffTasksSkillsStatusClear(t *testing.T) {
 		if !strings.Contains(out, "\x1b[H\x1b[2J") {
 			t.Errorf("clear did not emit clear sequence: %q", out)
 		}
-		if count := strings.Count(out, "Lyonex 0.3.0 · Go"); count < 2 {
+		if count := strings.Count(out, "Lyonex 0.4.0 · Go"); count < 2 {
 			t.Errorf("banner count = %d, want at least 2 after clear", count)
 		}
 		assertNoForbiddenCLI(t, out)
@@ -863,8 +863,8 @@ func TestInteractiveChatToolApproval(t *testing.T) {
 	)
 	configureProfile(t, srv.URL(), "mock-model")
 
-	// y approves the tool once; the next prompt reads /exit.
-	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "write it\ry/exit\r")
+	// y highlights option 0 and Enter approves the tool once; the next prompt reads /exit.
+	code, out, stderr := runInteractiveCLI(t, []string{"-C", ws}, "write it\ry\r/exit\r")
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr)
 	}
@@ -974,7 +974,7 @@ func TestUpdateRejectsInvalidOrOlderTags(t *testing.T) {
 	oldURL, oldPath := releaseAPIURL, executablePath
 	t.Cleanup(func() { releaseAPIURL, executablePath = oldURL, oldPath })
 	executablePath = func() (string, error) { return filepath.Join(ws, "missing"), nil }
-	for tag, want := range map[string]string{"v0.2.9": "newer than release", "v0.3.0": "up to date", "v0.3.invalid": "invalid release version", "v0.10.0": "has no lyonex-"} {
+	for tag, want := range map[string]string{"v0.3.9": "newer than release", "v0.4.0": "up to date", "v0.4.invalid": "invalid release version", "v0.10.0": "has no lyonex-"} {
 		t.Run(tag, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				fmt.Fprintf(w, `{"tag_name":%q}`, tag)
@@ -1407,7 +1407,7 @@ func assertSessionRecovered(t *testing.T, notice, stream, other string) {
 	if !strings.Contains(stream, notice+"\n") {
 		t.Errorf("stream missing %q:\n%s", notice, stream)
 	}
-	if strings.Contains(other, "Recovered ") {
+	if strings.Contains(other, "interrupted tool WAL record") {
 		t.Errorf("recovery notice on the wrong stream:\n%s", other)
 	}
 }
@@ -1436,8 +1436,11 @@ func TestResumeRecoversInterruptedToolWAL(t *testing.T) {
 			t.Errorf("WAL not cleared after recovery: %v %v", entries, err)
 		}
 		code, out, stderr = runInteractiveCLI(t, []string{"-C", ws, "--resume", meta.ID}, "/status\r/exit\r")
-		if code != 0 || strings.Contains(out+stderr, "Recovered") || !strings.Contains(out, "Session: "+meta.ID+" (4 messages)") {
+		if code != 0 || strings.Contains(out+stderr, "interrupted tool WAL record") || !strings.Contains(out, "Session: "+meta.ID+" (4 messages)") {
 			t.Errorf("second resume code=%d:\n%s%s", code, out, stderr)
+		}
+		if !strings.Contains(out, "--- Session replay") || !strings.Contains(out, "Recovered from interrupted session: tool read_file") {
+			t.Errorf("second resume missing replay output:\n%s", out)
 		}
 	})
 

@@ -106,3 +106,51 @@ func TestTrustStringsAreDirectAndFormatCleanly(t *testing.T) {
 		t.Errorf("English trust_status_untrusted must explain tighten-only and point at /trust: %q", got)
 	}
 }
+
+func TestToolLimitAndModelCacheStringsAreDirect(t *testing.T) {
+	keys := []struct {
+		key   string
+		verbs int
+	}{
+		{"max_tool_calls_reached", 1},
+		{"models_cache_refreshed", 2},
+		{"models_cache_refresh_label", 0},
+	}
+	for _, l := range AllLanguages() {
+		direct := catalog[l.Code]
+		if len(direct) == 0 {
+			t.Errorf("%s has no direct catalog", l.Code)
+			continue
+		}
+		for _, k := range keys {
+			tmpl, ok := direct[k.key]
+			if !ok || strings.TrimSpace(tmpl) == "" {
+				t.Errorf("%s: %s missing from the direct catalog", l.Code, k.key)
+				continue
+			}
+			if l.Code != "en" && tmpl == catalog["en"][k.key] {
+				t.Errorf("%s: %s is the English string: %q", l.Code, k.key, tmpl)
+			}
+			if strings.Count(tmpl, "%") != k.verbs || strings.Count(tmpl, "%d") != k.verbs {
+				t.Errorf("%s: %s must contain exactly %d %%d verbs: %q", l.Code, k.key, k.verbs, tmpl)
+				continue
+			}
+			if k.verbs == 0 {
+				if got := T(l.Code, k.key); got != tmpl {
+					t.Errorf("%s: T(%s) = %q, want the direct string %q", l.Code, k.key, got, tmpl)
+				}
+				continue
+			}
+			args, wants := []any{12, 345}, []string{"12", "345"}
+			got := T(l.Code, k.key, args[:k.verbs]...)
+			for _, want := range wants[:k.verbs] {
+				if !strings.Contains(got, want) {
+					t.Errorf("%s: %s did not format cleanly: %q", l.Code, k.key, got)
+				}
+			}
+			if strings.Contains(got, "%") {
+				t.Errorf("%s: %s left a format verb behind: %q", l.Code, k.key, got)
+			}
+		}
+	}
+}
