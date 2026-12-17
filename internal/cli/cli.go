@@ -33,7 +33,7 @@ import (
 	"github.com/king-ly01/lyonex/internal/ui"
 )
 
-const Version = "0.4.0"
+const Version = "0.4.1"
 
 type cliOptions struct {
 	Sandbox      string

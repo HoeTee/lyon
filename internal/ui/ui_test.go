@@ -39,7 +39,7 @@ func assertNoForbiddenSeqs(t *testing.T, out string) {
 
 func TestRenderBanner(t *testing.T) {
 	info := BannerInfo{
-		Version:    "0.4.0",
+		Version:    "0.4.1",
 		Provider:   "demo-provider",
 		Model:      "demo-model",
 		API:        "chat",
@@ -56,7 +56,7 @@ func TestRenderBanner(t *testing.T) {
 		t.Fatalf("plain banner must not contain ANSI escapes: %q", plain)
 	}
 	for _, want := range []string{
-		"Lyonex 0.4.0 · Go",
+		"Lyonex 0.4.1 · Go",
 		"██",
 		"demo-provider",
 		"demo-model",
@@ -78,7 +78,7 @@ func TestRenderBanner(t *testing.T) {
 	if !strings.Contains(colored, "\x1b[") {
 		t.Fatalf("colored banner should contain ANSI color codes")
 	}
-	for _, want := range []string{"Lyonex 0.4.0 · Go", "██", "▀", "/workspace/sample"} {
+	for _, want := range []string{"Lyonex 0.4.1 · Go", "██", "▀", "/workspace/sample"} {
 		if !strings.Contains(colored, want) {
 			t.Errorf("colored banner missing %q:\n%s", want, colored)
 		}
@@ -87,7 +87,7 @@ func TestRenderBanner(t *testing.T) {
 
 	configured := BannerInfo{Lang: "en", Configured: true}
 	out := RenderBanner(configured, false)
-	if !strings.Contains(out, "Lyonex 0.4.0 · Go") {
+	if !strings.Contains(out, "Lyonex 0.4.1 · Go") {
 		t.Errorf("default version missing: %s", out)
 	}
 	if strings.Contains(out, "No model configured yet") {

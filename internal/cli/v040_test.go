@@ -419,6 +419,13 @@ func TestV040BackgroundModelRefresh(t *testing.T) {
 		// refresh has landed.
 		session := v040StartSession(t, ws)
 		v040WaitCached(t, providerA.URL(), "m-delta")
+		deadline := time.Now().Add(5 * time.Second)
+		for providerB.listingCount() < 1 {
+			if time.Now().After(deadline) {
+				t.Fatal("provider B background refresh did not run before exit")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		session.send(t, "/exit\r")
 		code, out, stderr := session.finish(t)
 		if code != 0 {
@@ -608,7 +615,7 @@ func TestV040CorruptPermissionsFailClosed(t *testing.T) {
 func TestV040VersionAndHelp(t *testing.T) {
 	v040SetupEnv(t)
 	code, out, stderr := runHeadlessCLI(t, []string{"--version"})
-	wantVersion := fmt.Sprintf("Lyonex 0.4.0 (%s/%s)", runtime.GOOS, runtime.GOARCH)
+	wantVersion := fmt.Sprintf("Lyonex 0.4.1 (%s/%s)", runtime.GOOS, runtime.GOARCH)
 	if code != 0 || !strings.Contains(out, wantVersion) {
 		t.Fatalf("--version: code=%d out=%q stderr=%q, want %q", code, out, stderr, wantVersion)
 	}
@@ -617,7 +624,7 @@ func TestV040VersionAndHelp(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("--help: code=%d stderr=%q", code, stderr)
 	}
-	for _, want := range []string{"Lyonex 0.4.0 - AI coding agent CLI", "/models [refresh | <profile>/<model> | <model>]", "model-cache.json"} {
+	for _, want := range []string{"Lyonex 0.4.1 - AI coding agent CLI", "/models [refresh | <profile>/<model> | <model>]", "model-cache.json"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("--help output missing %q:\n%s", want, out)
 		}
@@ -836,7 +843,7 @@ func TestV040AsyncManualUpdateNonBlockingAndPreservesOldBackup(t *testing.T) {
 	// Interactive commands must execute immediately while /bin download is still blocked.
 	sess.send(t, "/status\r")
 	deadline := time.Now().Add(3 * time.Second)
-	for !strings.Contains(sess.out.String(), "Version: 0.4.0") {
+	for !strings.Contains(sess.out.String(), "Version: 0.4.1") {
 		if time.Now().After(deadline) {
 			t.Fatalf("/status blocked while async /update apply was in progress:\n%s", sess.out.String())
 		}
@@ -849,7 +856,7 @@ func TestV040AsyncManualUpdateNonBlockingAndPreservesOldBackup(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%q\n%s", code, stderr, out)
 	}
-	if !strings.Contains(out, "Updated Lyonex 0.4.0 -> 0.5.0") {
+	if !strings.Contains(out, "Updated Lyonex 0.4.1 -> 0.5.0") {
 		t.Fatalf("expected completion notice before exit:\n%s", out)
 	}
 	if got, err := os.ReadFile(oldBackup); err != nil || string(got) != "user-backup" {

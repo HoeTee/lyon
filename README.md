@@ -1,6 +1,6 @@
 # Lyonex
 
-Pure Linux Go CLI AI coding agent (`Lyonex 0.4.0 · Go`), built with the Go standard library only (`CGO_ENABLED=0`, zero external dependencies).
+Pure Linux Go CLI AI coding agent (`Lyonex 0.4.1 · Go`), built with the Go standard library only (`CGO_ENABLED=0`, zero external dependencies).
 
 Lyonex is an independent tool with its own identity, configuration and session store: configuration lives under `~/.config/lyonex/`, sessions under `~/.local/share/lyonex/`, and skills in `<workspace>/.lyonex/skills`, `<workspace>/.agents/skills`, `~/.config/lyonex/skills`, `~/.agents/skills`, `~/.codex/skills`, and `~/.claude/skills` (earliest priority wins on duplicate names; `read_file` permits read-only access to global skill directories while Lyonex never writes to other tools' directories).
 
@@ -86,7 +86,7 @@ lyonex --help
 | `/pin [item]` / `/unpin [item]` | Pin or unpin models or custom items (`pinned.json`) |
 | `/export [path]` | Export the current session transcript to Markdown |
 | `/worktrees [prune]` | List or prune `git worktree` checkouts |
-| `/update [apply]` | Check GitHub Releases and verify SHA-256 to self-update non-blockingly in the background (manual only; nothing is checked at startup) |
+| `/update [apply]` | Check GitHub Releases and verify SHA-256 to self-update non-blockingly in the background (manual only; falls back to GNOME `gsettings` `org.gnome.system.proxy` when `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` env vars are unset) |
 | `/new` | Start a new session |
 | `/resume` | Resume a saved session (replaying interrupted tool calls from its WAL) |
 | `/sessions` | List saved sessions |

@@ -319,7 +319,9 @@ func releaseGet(ctx context.Context, url, accept string, timeout time.Duration, 
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "lyonex/"+Version)
-	resp, err := http.DefaultClient.Do(req)
+	client := newUpdateHTTPClient()
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}

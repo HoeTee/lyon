@@ -21,7 +21,7 @@ type BannerInfo struct {
 	Configured bool
 }
 
-const defaultBannerVersion = "0.4.0"
+const defaultBannerVersion = "0.4.1"
 
 var logoLines = []string{
 	"██   ██",
