@@ -1,0 +1,189 @@
+package k8s
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+func TestBuildPodManifestCompliance(t *testing.T) {
+	prov, err := New(Config{
+		APIServer:         "https://k8s.local",
+		Namespace:         "lyon-core",
+		BearerToken:       "sa-tok",
+		DefaultTunnelAddr: "control-plane.lyon-core.svc:9090",
+		ExtraEnv: map[string]string{
+			"CUSTOM_OK":                "1",
+			"GOMODCACHE":               "/bad/override",
+			"PLAYWRIGHT_BROWSERS_PATH": "/bad/override",
+			"XDG_CACHE_HOME":           "/bad/override",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	if prov.Kind() != "k8s-pod" {
+		t.Fatalf("expected kind k8s-pod, got %s", prov.Kind())
+	}
+
+	pod := prov.BuildPodManifest(seams.WorkspaceSpec{
+		WorkspaceID:  "ws_Alpha_01",
+		UserID:       "u1",
+		SessionID:    "s1",
+		ImageProfile: "browser",
+		TunnelAddr:   "cp.lyon-core.svc:9090",
+		PairToken:    "pair_xyz",
+	})
+
+	// 1. Assert /dev/shm 256Mi Memory emptyDir volume & mount
+	var foundShmVol, foundCPUVol bool
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "dshm" && v.EmptyDir != nil && v.EmptyDir.Medium == "Memory" && v.EmptyDir.SizeLimit == "256Mi" {
+			foundShmVol = true
+		}
+		if v.Name == "cpu-online" && v.HostPath != nil && v.HostPath.Path == "/sys/devices/system/cpu/online" {
+			foundCPUVol = true
+		}
+	}
+	if !foundShmVol {
+		t.Fatalf("missing /dev/shm emptyDir Memory 256Mi volume: %+v", pod.Spec.Volumes)
+	}
+	if !foundCPUVol {
+		t.Fatalf("missing /sys/devices/system/cpu/online hostPath volume: %+v", pod.Spec.Volumes)
+	}
+
+	// 2. Assert main container env vars, dual-UID layout, mounts, and NO forbidden env overrides
+	if len(pod.Spec.Containers) != 2 {
+		t.Fatalf("expected 2 containers (workspace + dind), got %d", len(pod.Spec.Containers))
+	}
+	mainC := pod.Spec.Containers[0]
+	envMap := make(map[string]string)
+	for _, e := range mainC.Env {
+		envMap[e.Name] = e.Value
+	}
+	for k, want := range map[string]string{
+		"WORKSPACE_ID":       "ws_Alpha_01",
+		"TUNNEL_ADDR":        "cp.lyon-core.svc:9090",
+		"PAIR_TOKEN":         "pair_xyz",
+		"MODE":               "CLOUD",
+		"DOCKER_HOST":        "unix:///var/run/dind/docker.sock",
+		"LYON_DAEMON_UID":    "1001",
+		"LYON_WORKSPACE_UID": "1000",
+		"CUSTOM_OK":          "1",
+	} {
+		if envMap[k] != want {
+			t.Errorf("env %s = %q, want %q", k, envMap[k], want)
+		}
+	}
+	for _, forbidden := range []string{"GOMODCACHE", "PLAYWRIGHT_BROWSERS_PATH", "XDG_CACHE_HOME"} {
+		if _, exists := envMap[forbidden]; exists {
+			t.Fatalf("forbidden env override %q MUST NOT be set", forbidden)
+		}
+	}
+	if mainC.SecurityContext == nil || mainC.SecurityContext.RunAsUser == nil || *mainC.SecurityContext.RunAsUser != 1001 {
+		t.Fatalf("expected dual-UID RunAsUser=1001, got %+v", mainC.SecurityContext)
+	}
+	var foundShmMount, foundCPUMountRO, foundDinDMount bool
+	for _, vm := range mainC.VolumeMounts {
+		if vm.MountPath == "/dev/shm" {
+			foundShmMount = true
+		}
+		if vm.MountPath == "/sys/devices/system/cpu/online" && vm.ReadOnly {
+			foundCPUMountRO = true
+		}
+		if vm.MountPath == "/var/run/dind" {
+			foundDinDMount = true
+		}
+	}
+	if !foundShmMount || !foundCPUMountRO || !foundDinDMount {
+		t.Fatalf("missing required mounts on workspace container: shm=%v cpuRO=%v dind=%v", foundShmMount, foundCPUMountRO, foundDinDMount)
+	}
+
+	// 3. Assert docker:27-dind-rootless sidecar with seccompProfile: Unconfined & /var/run/dind
+	dindC := pod.Spec.Containers[1]
+	if dindC.Image != "docker:27-dind-rootless" {
+		t.Fatalf("expected docker:27-dind-rootless sidecar, got %s", dindC.Image)
+	}
+	if dindC.SecurityContext == nil || dindC.SecurityContext.SeccompProfile == nil || dindC.SecurityContext.SeccompProfile.Type != "Unconfined" {
+		t.Fatalf("expected seccompProfile Unconfined on dind sidecar, got %+v", dindC.SecurityContext)
+	}
+}
+
+func TestK8sProvisionerLifecycleHTTP(t *testing.T) {
+	var mu sync.Mutex
+	pods := make(map[string]PodManifest)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-sa-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			name := r.URL.Path[len("/api/v1/namespaces/lyon-core/pods/"):]
+			pod, ok := pods[name]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(pod)
+		case http.MethodPost:
+			var pod PodManifest
+			if err := json.NewDecoder(r.Body).Decode(&pod); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			pod.Status = &PodStatus{Phase: "Running", PodIP: "10.42.0.9"}
+			pods[pod.Metadata.Name] = pod
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(pod)
+		case http.MethodDelete:
+			name := r.URL.Path[len("/api/v1/namespaces/lyon-core/pods/"):]
+			if _, ok := pods[name]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			delete(pods, name)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	prov, err := New(Config{
+		APIServer:   srv.URL,
+		Namespace:   "lyon-core",
+		BearerToken: "test-sa-token",
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	ctx := context.Background()
+	ep1, err := prov.EnsureRunning(ctx, seams.WorkspaceSpec{WorkspaceID: "ws-42", UserID: "u1", SessionID: "s1", PairToken: "pt"})
+	if err != nil || ep1.InstanceRef != "lyon-core/lyon-ws-ws-42" {
+		t.Fatalf("EnsureRunning create failed: ep=%+v err=%v", ep1, err)
+	}
+
+	// Second call sees existing Running pod
+	ep2, err := prov.EnsureRunning(ctx, seams.WorkspaceSpec{WorkspaceID: "ws-42", UserID: "u1", SessionID: "s1"})
+	if err != nil || ep2.Status != "RUNNING" {
+		t.Fatalf("EnsureRunning existing failed: ep=%+v err=%v", ep2, err)
+	}
+
+	// Hibernate removes pod
+	if err := prov.Hibernate(ctx, "ws-42"); err != nil {
+		t.Fatalf("Hibernate failed: %v", err)
+	}
+	// Destroy on already-deleted pod is idempotent
+	if err := prov.Destroy(ctx, "ws-42"); err != nil {
+		t.Fatalf("Destroy idempotent failed: %v", err)
+	}
+}

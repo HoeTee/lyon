@@ -1,0 +1,461 @@
+openapi: 3.1.0
+info:
+  title: lyon-core Grok Bot Runtime API
+  version: "1.1.0"
+  description: >
+    Versioned REST + Dual-Plane SSE wire contract between lyon-core Runtime
+    (github.com/king-ly01/lyon-core) and any decoupled Harness (such as lyonex
+    split-pane TUI/Headless CLI, Web, Mobile, or IM bots).
+servers:
+  - url: http://127.0.0.1:18240
+    description: radar-k3d Traefik Ingress (or NodePort 30808 on test host)
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: User or Admin Bearer token (zero LLM/WebSearch keys on client)
+  schemas:
+    APIError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        trace_id: { type: string }
+        field: { type: string }
+    UsageSnapshot:
+      type: object
+      properties:
+        prompt_tokens: { type: integer }
+        cached_tokens: { type: integer }
+        completion_tokens: { type: integer }
+        reasoning_tokens: { type: integer }
+        total_tokens: { type: integer }
+    CapabilitiesResp:
+      type: object
+      required: [api_major, contract_version, features]
+      properties:
+        api_major: { type: integer, example: 1 }
+        contract_version: { type: string, example: "1.1.0" }
+        runtime_version: { type: string }
+        features:
+          type: object
+          additionalProperties: { type: boolean }
+        routing:
+          type: object
+          properties:
+            default_model: { type: string }
+            vision: { type: string, enum: [unknown, ok, mismatch, unavailable] }
+            web_search: { type: string, enum: [configured, fallback_free, unavailable] }
+        budgets:
+          type: object
+          properties:
+            max_steps: { type: integer }
+            max_tool_calls: { type: integer }
+        streams:
+          type: object
+          properties:
+            user_feed: { type: boolean }
+            delta_resume: { type: boolean }
+            usage_counters: { type: integer, example: 5 }
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: Liveness and readiness check
+      responses:
+        "200": { description: OK }
+
+  /v1/capabilities:
+    get:
+      summary: Negotiate contract version, enabled features, routing, budgets, and stream capabilities
+      responses:
+        "200":
+          description: Capabilities manifest
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CapabilitiesResp" }
+
+  /v1/events:
+    get:
+      summary: Account-level Plane-1 user_feed SSE stream (aggregated by user_id; Last-Event-ID supported)
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: integer }
+      responses:
+        "200": { description: text/event-stream (event: user_feed) }
+
+  /v1/sessions:
+    get:
+      summary: List sessions / workspace views for authenticated user
+      responses:
+        "200": { description: Session list }
+    post:
+      summary: Create or open a session view bound to the user's resident Primary Bot & cloud/local workspace
+      responses:
+        "201": { description: Created session }
+
+  /v1/sessions/{sid}/events:
+    get:
+      summary: Session-scoped Plane-1 session_feed SSE stream (Last-Event-ID supported)
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: text/event-stream (event: session_feed) }
+
+  /v1/bots:
+    get:
+      summary: List all account-level persistent Bots (including primary flag, hidden state, and main_thread_id)
+      parameters:
+        - { name: include_hidden, in: query, schema: { type: boolean } }
+      responses:
+        "200": { description: Account-level Bot roster }
+    post:
+      summary: Create a persistent Bot (HUMAN_ORIGIN only; idempotent by request_id)
+      responses:
+        "201": { description: Created bot }
+
+  /v1/me/primary-bot:
+    put:
+      summary: Transfer Primary Bot coordinator status to another active Bot (HUMAN_ORIGIN only)
+      responses:
+        "200": { description: Primary Bot updated }
+
+  /v1/sessions/{sid}/bots:
+    get:
+      summary: List persistent Bots visible in session (compat alias to account-level roster)
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Bot list }
+    post:
+      summary: Create persistent Bot (HUMAN_ORIGIN only; max active quota enforced)
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "201": { description: Created bot }
+
+  /v1/bots/{bid}:
+    get:
+      summary: Get Bot details including main_thread_id and bound Project Threads
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Bot detail }
+    patch:
+      summary: Update Bot profile (model, reasoning_effort, instructions/system_prompt, hidden, budget_micros)
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Updated bot }
+    delete:
+      summary: Trigger 2-phase 5-state safe removal (HUMAN_ORIGIN only; rejected if Bot is currently Primary)
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "202": { description: Removing }
+        "409": { description: Cannot delete active Primary Bot before transferring primary status }
+
+  /v1/bots/{bid}/progress:
+    get:
+      summary: Cold-read structured Bot progress_json without waking sleeping workspace
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Structured progress }
+
+  /v1/bots/{bid}/history:
+    get:
+      summary: Cold-read paginated, redacted transcript history for a Bot's main thread
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+        - { name: before_seq, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
+      responses:
+        "200": { description: Bounded transcript page }
+
+  /v1/bots/{bid}/threads/project:
+    post:
+      summary: Get or create an isolated Project Thread for this Bot bound to a local workspace_binding_key
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Bound Project Thread }
+
+  /v1/threads/{tid}/turns:
+    post:
+      summary: Submit a Turn (idempotent by request_id; accepts target_workspace_id, execution_hint, attachment_artifact_ids, options)
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+      responses:
+        "202": { description: Queued turn }
+
+  /v1/threads/{tid}/turns/{turn_id}/control:
+    post:
+      summary: Strongly typed Turn control (STEER / CANCEL / PAUSE / RESUME with expected_revision CAS)
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: turn_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Accepted }
+        "409": { description: Stale revision conflict }
+
+  /v1/threads/{tid}/compact:
+    post:
+      summary: Trigger explicit context compaction checkpoint
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+      responses:
+        "202": { description: Compaction queued }
+
+  /v1/threads/{tid}/snapshot:
+    get:
+      summary: Fetch consistent Thread Projection snapshot with exact applied_seq, turn, and delta_cursor
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Projection snapshot }
+
+  /v1/threads/{tid}/history:
+    get:
+      summary: Fetch bounded committed message history for visual replay on terminal reopen
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: before_seq, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
+      responses:
+        "200": { description: Bounded history page }
+
+  /v1/threads/{tid}/events:
+    get:
+      summary: Plane-2 high-frequency Thread SSE stream (durable + delta w/ delta_id + resync)
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: cursor, in: query, schema: { type: integer } }
+        - { name: delta_cursor, in: query, schema: { type: string } }
+      responses:
+        "200": { description: text/event-stream }
+
+  /v1/inbox:
+    get:
+      summary: List unified Needs You inbox items (APPROVAL, QUESTION, MCP_TRUST, UNKNOWN_RECONCILE, BOT_ESCALATION, BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL)
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [OPEN, RESOLVED, CANCELLED] } }
+      responses:
+        "200": { description: Inbox items }
+
+  /v1/inbox/events:
+    get:
+      summary: Real-time inbox SSE stream
+      responses:
+        "200": { description: text/event-stream }
+
+  /v1/inbox/{item_id}/resolve:
+    post:
+      summary: Resolve an inbox item atomically (HUMAN_ORIGIN only; rejects UNKNOWN_RECONCILE which requires /admin reconcile)
+      parameters:
+        - { name: item_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Resolved }
+        "400": { description: Invalid decision or UNKNOWN_RECONCILE disallowed on generic resolve }
+
+  /v1/me/memories:
+    get:
+      summary: List or search user-level global shared memories
+      responses:
+        "200": { description: Memory items }
+    post:
+      summary: Create a user-level global memory entry
+      responses:
+        "201": { description: Created memory }
+
+  /v1/me/memories/{mid}:
+    patch:
+      summary: Update a user-level memory entry with expected_revision
+      parameters:
+        - { name: mid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Updated memory }
+    delete:
+      summary: Forget/delete a user-level memory entry
+      parameters:
+        - { name: mid, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /v1/bots/{bid}/schedules:
+    get:
+      summary: List scheduled Routines owned by this Bot
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Routine list }
+    post:
+      summary: Create a scheduled Routine (HUMAN_ORIGIN only; 5-field cron + IANA timezone)
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "201": { description: Created routine }
+
+  /v1/schedules/{id}:
+    patch:
+      summary: Enable/pause/update a Routine (HUMAN_ORIGIN only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Updated routine }
+    delete:
+      summary: Delete a Routine (HUMAN_ORIGIN only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /v1/me/webhooks:
+    get:
+      summary: List user offline notification Webhook endpoints (masked secrets)
+      responses:
+        "200": { description: Webhook list }
+    put:
+      summary: Upsert user offline notification Webhook (Feishu/DingTalk/Telegram/Bark/HTTP)
+      responses:
+        "200": { description: Saved webhook }
+
+  /v1/workspaces/local/pair:
+    post:
+      summary: Issue short-lived pairing token for local ws-daemon
+      responses:
+        "200": { description: Pair token }
+
+  /v1/me/computer/wake:
+    post:
+      summary: Provision or wake the user's shared persistent cloud computer
+      responses:
+        "200": { description: Shared cloud computer ready }
+
+  /v1/sessions/{sid}/workspaces/cloud/wake:
+    post:
+      summary: Compat alias to wake the user's shared cloud computer
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Cloud workspace ready }
+
+  /v1/workspaces/{wid}/fs/tree:
+    get:
+      summary: List workspace directory tree
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Directory tree }
+
+  /v1/workspaces/{wid}/fs/read:
+    get:
+      summary: Read workspace file
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: File content and etag }
+
+  /v1/workspaces/{wid}/fs/write:
+    put:
+      summary: Write workspace file with optional expected_etag CAS
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Written etag }
+
+  /v1/workspaces/{wid}/worktrees:
+    get:
+      summary: List active Swarm worktrees
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Worktree list }
+
+  /v1/workspaces/{wid}/worktrees/{mid}/merge:
+    post:
+      summary: Merge reviewed Swarm worktree diff into main workspace (HUMAN_ORIGIN only)
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+        - { name: mid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Merged }
+
+  /v1/workspaces/{wid}/worktrees/{mid}/discard:
+    post:
+      summary: Discard Swarm worktree (HUMAN_ORIGIN only)
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+        - { name: mid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Discarded }
+
+  /v1/uploads/presign:
+    post:
+      summary: Issue 15m scoped-prefix S3/OSS presigned PUT URL (supports image/file attachments)
+      responses:
+        "200": { description: Presigned URL }
+
+  /v1/artifacts/{artifact_id}/download:
+    get:
+      summary: Issue 15m scoped-prefix S3/OSS presigned GET URL
+      parameters:
+        - { name: artifact_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Presigned URL }
+
+  /v1/skills:
+    get:
+      summary: List available public and personal skills
+      responses:
+        "200": { description: Skills list }
+
+  /v1/skills/publish:
+    post:
+      summary: Publish content-addressed skill package
+      responses:
+        "201": { description: Published skill }
+
+  /v1/workspaces/{wid}/snapshots:
+    post:
+      summary: Trigger manual cloud workspace OSS snapshot
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "202": { description: Snapshot triggered }
+
+  /v1/models:
+    get:
+      summary: List models exposed by Control Plane AI Gateway
+      responses:
+        "200": { description: Model list }
+
+  /v1/workspaces/{wid}/mcp/status:
+    get:
+      summary: Inspect sanitized workspace .mcp.json trust & server catalog status
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: MCP status }
+
+  /v1/sessions/{sid}/mcps:
+    post:
+      summary: Bind remote MCP server to session
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "201": { description: Bound MCP }
+
+  /admin/threads/{tid}/steps/{step_id}/reconcile:
+    post:
+      summary: Privileged human-admin reconciliation for D5 UNKNOWN step
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: step_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Reconciled }

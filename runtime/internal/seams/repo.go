@@ -1,0 +1,541 @@
+package seams
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+// Domain entities matching the runtime migrations.
+
+type Session struct {
+	SessionID          string          `json:"session_id"`
+	UserID             string          `json:"user_id"`
+	DefaultWorkspaceID string          `json:"default_workspace_id,omitempty"`
+	CloudWorkspaceID   string          `json:"cloud_workspace_id,omitempty"`
+	ChannelJSON        json.RawMessage `json:"channel_json,omitempty"`
+	Status             string          `json:"status"` // OPEN | CLOSED
+	LastFeedSeq        int64           `json:"last_feed_seq"`
+	CreatedAt          time.Time       `json:"created_at"`
+}
+
+type Workspace struct {
+	WorkspaceID   string     `json:"workspace_id"`
+	UserID        string     `json:"user_id"`
+	SessionID     string     `json:"session_id,omitempty"`
+	ExecutionKind string     `json:"execution_kind"` // LOCAL | CLOUD
+	Provisioner   string     `json:"provisioner"`    // local-daemon | k8s-pod | incus
+	Status        string     `json:"status"`         // CREATING | RUNNING | DRAINING | SLEEPING | OFFLINE | DELETED
+	LocalRootHint string     `json:"local_root_hint,omitempty"`
+	OSArch        string     `json:"os_arch,omitempty"`
+	PolicyProfile string     `json:"policy_profile"`
+	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+type Thread struct {
+	WorkspaceBindingKey string     `json:"workspace_binding_key,omitempty"`
+	ThreadID            string     `json:"thread_id"`
+	UserID              string     `json:"user_id"`
+	SessionID           string     `json:"session_id"`
+	ParentThreadID      string     `json:"parent_thread_id,omitempty"`
+	AgentName           string     `json:"agent_name"`
+	Kind                string     `json:"kind"`             // BOT_MAIN | SWARM_WORKER | FORK
+	LifecycleStatus     string     `json:"lifecycle_status"` // ACTIVE | REMOVING | QUARANTINED_UNKNOWN | ARCHIVING | REMOVED
+	OwnerBotID          string     `json:"owner_bot_id,omitempty"`
+	ParentStepID        string     `json:"parent_step_id,omitempty"`
+	LeaseOwner          string     `json:"lease_owner,omitempty"`
+	LeaseEpoch          int64      `json:"lease_epoch"`
+	LeaseExpiresAt      *time.Time `json:"lease_expires_at,omitempty"`
+	NextReadyAt         *time.Time `json:"next_ready_at,omitempty"`
+	BlockedUnknown      bool       `json:"blocked_unknown"`
+	LastEventSeq        int64      `json:"last_event_seq"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+type Bot struct {
+	Hidden          bool            `json:"hidden"`
+	MainThreadID    string          `json:"main_thread_id"`
+	BotID           string          `json:"bot_id"`
+	UserID          string          `json:"user_id"`
+	SessionID       string          `json:"session_id"`
+	ThreadID        string          `json:"thread_id"`
+	Slug            string          `json:"slug"`
+	IsPrimary       bool            `json:"is_primary"`
+	LifecycleStatus string          `json:"lifecycle_status"`
+	ProfileJSON     json.RawMessage `json:"profile_json"`
+	ProgressJSON    json.RawMessage `json:"progress_json"`
+	BudgetMicros    *int64          `json:"budget_micros,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+}
+
+type UserFeedEvent struct {
+	UserID    string          `json:"user_id" db:"user_id"`
+	FeedSeq   int64           `json:"feed_seq" db:"feed_seq"`
+	Kind      string          `json:"kind" db:"kind"`
+	Payload   json.RawMessage `json:"payload" db:"payload"`
+	CreatedAt time.Time       `json:"created_at" db:"created_at"`
+}
+
+type UserComputer struct {
+	UserID           string    `json:"user_id" db:"user_id"`
+	CloudWorkspaceID string    `json:"cloud_workspace_id,omitempty" db:"cloud_workspace_id"`
+	State            string    `json:"state" db:"state"`
+	UpdatedAt        time.Time `json:"updated_at" db:"updated_at"`
+}
+
+type BotDispatch struct {
+	DispatchID    string    `json:"dispatch_id" db:"dispatch_id"`
+	UserID        string    `json:"user_id" db:"user_id"`
+	SenderBotID   string    `json:"sender_bot_id" db:"sender_bot_id"`
+	SourceTurnID  string    `json:"source_turn_id" db:"source_turn_id"`
+	TargetBotID   string    `json:"target_bot_id" db:"target_bot_id"`
+	TargetTurnID  string    `json:"target_turn_id,omitempty" db:"target_turn_id"`
+	RequestID     string    `json:"request_id" db:"request_id"`
+	Status        string    `json:"status" db:"status"`
+	ResultSummary string    `json:"result_summary,omitempty" db:"result_summary"`
+	CreatedAt     time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at" db:"updated_at"`
+}
+
+type UserMemory struct {
+	MemoryID  string     `json:"memory_id" db:"memory_id"`
+	UserID    string     `json:"user_id" db:"user_id"`
+	Scope     string     `json:"scope" db:"scope"`
+	BotID     string     `json:"bot_id,omitempty" db:"bot_id"`
+	Key       string     `json:"key" db:"key"`
+	Content   string     `json:"content" db:"content"`
+	Revision  int64      `json:"revision" db:"revision"`
+	CreatedAt time.Time  `json:"created_at" db:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at" db:"updated_at"`
+	DeletedAt *time.Time `json:"deleted_at,omitempty" db:"deleted_at"`
+}
+
+type Routine struct {
+	RoutineID     string     `json:"routine_id" db:"routine_id"`
+	UserID        string     `json:"user_id" db:"user_id"`
+	BotID         string     `json:"bot_id" db:"bot_id"`
+	CronExpr      string     `json:"cron_expr" db:"cron_expr"`
+	Timezone      string     `json:"timezone" db:"timezone"`
+	ExecutionHint string     `json:"execution_hint" db:"execution_hint"`
+	Prompt        string     `json:"prompt" db:"prompt"`
+	Enabled       bool       `json:"enabled" db:"enabled"`
+	NextFireAt    time.Time  `json:"next_fire_at" db:"next_fire_at"`
+	LastFireAt    *time.Time `json:"last_fire_at,omitempty" db:"last_fire_at"`
+	Revision      int64      `json:"revision" db:"revision"`
+	CreatedAt     time.Time  `json:"created_at" db:"created_at"`
+}
+
+type RoutineRun struct {
+	RoutineID   string    `json:"routine_id" db:"routine_id"`
+	ScheduledAt time.Time `json:"scheduled_at" db:"scheduled_at"`
+	TurnID      string    `json:"turn_id,omitempty" db:"turn_id"`
+	Status      string    `json:"status" db:"status"`
+	CreatedAt   time.Time `json:"created_at" db:"created_at"`
+}
+
+type UserWebhook struct {
+	WebhookID string    `json:"webhook_id" db:"webhook_id"`
+	UserID    string    `json:"user_id" db:"user_id"`
+	Channel   string    `json:"channel" db:"channel"`
+	URL       string    `json:"url" db:"url"`
+	SecretRef string    `json:"secret_ref,omitempty" db:"secret_ref"`
+	Enabled   bool      `json:"enabled" db:"enabled"`
+	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+}
+
+type NotificationItem struct {
+	NotifID     string          `json:"notif_id" db:"notif_id"`
+	UserID      string          `json:"user_id" db:"user_id"`
+	EventKind   string          `json:"event_kind" db:"event_kind"`
+	Payload     json.RawMessage `json:"payload" db:"payload"`
+	Attempts    int             `json:"attempts" db:"attempts"`
+	NextTryAt   time.Time       `json:"next_try_at" db:"next_try_at"`
+	DeliveredAt *time.Time      `json:"delivered_at,omitempty" db:"delivered_at"`
+	CreatedAt   time.Time       `json:"created_at" db:"created_at"`
+}
+
+// BotPatch extends the legacy profile/budget update without clearing omitted flags.
+type BotPatch struct {
+	Hidden          *bool
+	IsPrimary       *bool
+	LifecycleStatus string
+}
+
+type ControlInboxItem struct {
+	ID           int64           `json:"id"`
+	UserID       string          `json:"user_id"`
+	ThreadID     string          `json:"thread_id"`
+	RequestID    string          `json:"request_id"`
+	PayloadSHA   string          `json:"payload_sha"`
+	TurnID       string          `json:"turn_id,omitempty"`
+	Kind         string          `json:"kind"`        // SUBMIT | STEER | CANCEL | PAUSE | RESUME | RESPOND | SYSTEM_EVENT | BOT_MESSAGE
+	SenderKind   string          `json:"sender_kind"` // HUMAN | BOT | SWARM | SYSTEM
+	SenderID     string          `json:"sender_id,omitempty"`
+	HopCount     int             `json:"hop_count"`
+	Payload      json.RawMessage `json:"payload"`
+	ResponseJSON json.RawMessage `json:"response_json,omitempty"`
+	Status       string          `json:"status"` // PENDING | CONSUMED | REJECTED
+	CreatedAt    time.Time       `json:"created_at"`
+}
+
+type Turn struct {
+	TargetWorkspaceID string     `json:"target_workspace_id,omitempty"`
+	ExecutionHint     string     `json:"execution_hint,omitempty"`
+	TurnID            string     `json:"turn_id"`
+	UserID            string     `json:"user_id"`
+	ThreadID          string     `json:"thread_id"`
+	Status            string     `json:"status"` // QUEUED | RUNNING | WAITING | PAUSED | SUCCEEDED | FAILED | CANCELLED
+	Revision          int64      `json:"revision"`
+	Serial            int64      `json:"serial"`
+	Failures          int        `json:"failures"`
+	MaxRetries        int        `json:"max_retries"`
+	NoProgressStreak  int        `json:"no_progress_streak"`
+	LastErrorDigest   string     `json:"last_error_digest,omitempty"`
+	SameErrorStreak   int        `json:"same_error_streak"`
+	RetryAt           *time.Time `json:"retry_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type Run struct {
+	RunID         string     `json:"run_id"`
+	UserID        string     `json:"user_id"`
+	TurnID        string     `json:"turn_id"`
+	PreviousRunID string     `json:"previous_run_id,omitempty"`
+	OwnerNode     string     `json:"owner_node"`
+	LeaseEpoch    int64      `json:"lease_epoch"`
+	Status        string     `json:"status"` // RUNNING | STOPPED | COMPLETED | LOST | FAILED
+	StartedAt     time.Time  `json:"started_at"`
+	EndedAt       *time.Time `json:"ended_at,omitempty"`
+}
+
+type Checkpoint struct {
+	ThreadID  string          `json:"thread_id"`
+	Seq       int64           `json:"seq"`
+	UserID    string          `json:"user_id"`
+	StateJSON json.RawMessage `json:"state_json"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type ToolStep struct {
+	StepID            string          `json:"step_id"`
+	UserID            string          `json:"user_id"`
+	ThreadID          string          `json:"thread_id"`
+	TurnID            string          `json:"turn_id"`
+	RunID             string          `json:"run_id"`
+	ParentStepID      string          `json:"parent_step_id,omitempty"`
+	CallSeq           int             `json:"call_seq"`
+	IsCodemode        bool            `json:"is_codemode"`
+	ScriptSource      string          `json:"script_source,omitempty"`
+	ToolName          string          `json:"tool_name"`
+	Idempotent        bool            `json:"idempotent"`
+	Status            string          `json:"status"` // PENDING | COMPLETED | FAILED | CANCELLED | UNKNOWN
+	ArgsDigest        string          `json:"args_digest"`
+	WorkspaceID       string          `json:"workspace_id,omitempty"`
+	RemoteHandle      string          `json:"remote_handle,omitempty"`
+	OutputOffset      int64           `json:"output_offset"`
+	UnknownProbes     int             `json:"unknown_probes"`
+	NextProbeAt       *time.Time      `json:"next_probe_at,omitempty"`
+	ReconciledBy      string          `json:"reconciled_by,omitempty"`
+	ReconcileEvidence string          `json:"reconcile_evidence,omitempty"`
+	ArtifactID        string          `json:"artifact_id,omitempty"`
+	ResultSummary     string          `json:"result_summary,omitempty"`
+	ResultJSON        json.RawMessage `json:"result_json,omitempty"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+}
+
+type Interaction struct {
+	InteractionID string          `json:"interaction_id"`
+	UserID        string          `json:"user_id"`
+	ThreadID      string          `json:"thread_id"`
+	TurnID        string          `json:"turn_id"`
+	StepID        string          `json:"step_id,omitempty"`
+	Kind          string          `json:"kind"` // APPROVAL | QUESTION | MCP_TRUST
+	PromptJSON    json.RawMessage `json:"prompt_json"`
+	Status        string          `json:"status"` // PENDING | RESOLVED | CANCELLED
+	DecisionJSON  json.RawMessage `json:"decision_json,omitempty"`
+	ResolvedBy    string          `json:"resolved_by,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	ResolvedAt    *time.Time      `json:"resolved_at,omitempty"`
+}
+
+type ThreadEvent struct {
+	ThreadID  string          `json:"thread_id"`
+	Seq       int64           `json:"seq"`
+	UserID    string          `json:"user_id"`
+	TurnID    string          `json:"turn_id,omitempty"`
+	RunID     string          `json:"run_id,omitempty"`
+	StepID    string          `json:"step_id,omitempty"`
+	Kind      string          `json:"kind"`
+	Status    string          `json:"status"` // COMMITTED | FAILED | ABORTED
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type Projection struct {
+	ThreadID     string          `json:"thread_id"`
+	UserID       string          `json:"user_id"`
+	LastSeq      int64           `json:"last_seq"`
+	SnapshotJSON json.RawMessage `json:"snapshot_json"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+}
+
+type WorkspaceMount struct {
+	MountID         string    `json:"mount_id"`
+	UserID          string    `json:"user_id"`
+	WorkspaceID     string    `json:"workspace_id"`
+	ThreadID        string    `json:"thread_id"`
+	Alias           string    `json:"alias"`
+	MountMode       string    `json:"mount_mode"` // OWNED | BORROWED_WORKTREE | BORROWED_RO
+	WorktreeRelPath string    `json:"worktree_rel_path,omitempty"`
+	BaseCommit      string    `json:"base_commit,omitempty"`
+	Status          string    `json:"status"` // ACTIVE | MERGED | DISCARDED
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type SwarmJob struct {
+	JobID          string     `json:"job_id"`
+	UserID         string     `json:"user_id"`
+	SessionID      string     `json:"session_id"`
+	ParentThreadID string     `json:"parent_thread_id"`
+	ParentTurnID   string     `json:"parent_turn_id"`
+	Status         string     `json:"status"` // RUNNING | COMPLETED | PARTIAL | CANCELLED
+	CreatedAt      time.Time  `json:"created_at"`
+	EndedAt        *time.Time `json:"ended_at,omitempty"`
+}
+
+type SwarmWorker struct {
+	WorkerID       string          `json:"worker_id"`
+	JobID          string          `json:"job_id"`
+	UserID         string          `json:"user_id"`
+	ThreadID       string          `json:"thread_id"`
+	MountID        string          `json:"mount_id,omitempty"`
+	RoleDesc       string          `json:"role_desc"`
+	Status         string          `json:"status"` // QUEUED | RUNNING | SUCCEEDED | FAILED | CANCELLED
+	TelemetryJSON  json.RawMessage `json:"telemetry_json"`
+	SummaryText    string          `json:"summary_text,omitempty"`
+	DiffArtifactID string          `json:"diff_artifact_id,omitempty"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+type UserInboxItem struct {
+	ItemID      string          `json:"item_id"`
+	UserID      string          `json:"user_id"`
+	SessionID   string          `json:"session_id"`
+	ThreadID    string          `json:"thread_id"`
+	BotID       string          `json:"bot_id,omitempty"`
+	Kind        string          `json:"kind"` // APPROVAL | QUESTION | MCP_TRUST | UNKNOWN_RECONCILE | BOT_ESCALATION
+	Priority    int             `json:"priority"`
+	DedupKey    string          `json:"dedup_key"`
+	Title       string          `json:"title"`
+	PayloadJSON json.RawMessage `json:"payload_json"`
+	LineageJSON json.RawMessage `json:"lineage_json"`
+	Status      string          `json:"status"` // OPEN | RESOLVED | CANCELLED
+	ResolvedBy  string          `json:"resolved_by,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	ResolvedAt  *time.Time      `json:"resolved_at,omitempty"`
+}
+
+type Artifact struct {
+	ArtifactID  string     `json:"artifact_id"`
+	UserID      string     `json:"user_id"`
+	WorkspaceID string     `json:"workspace_id,omitempty"`
+	SessionID   string     `json:"session_id,omitempty"`
+	Kind        string     `json:"kind"` // UPLOAD | SPILL_LOG | GENERATED_FILE | SWARM_DIFF | SYNC_BUNDLE
+	Filename    string     `json:"filename"`
+	MimeType    string     `json:"mime_type,omitempty"`
+	SizeBytes   int64      `json:"size_bytes"`
+	ContentSHA  string     `json:"content_sha"`
+	OSSKey      string     `json:"oss_key"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+type Skill struct {
+	SkillID     string    `json:"skill_id"`
+	OwnerUserID string    `json:"owner_user_id,omitempty"`
+	Name        string    `json:"name"`
+	Version     string    `json:"version"`
+	ContentSHA  string    `json:"content_sha"`
+	ArtifactURI string    `json:"artifact_uri"`
+	Summary     string    `json:"summary"`
+	Enabled     bool      `json:"enabled"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type MCPBinding struct {
+	BindingID   string    `json:"binding_id"`
+	ScopeKind   string    `json:"scope_kind"` // GLOBAL | USER | SESSION
+	ScopeID     string    `json:"scope_id"`
+	UserID      string    `json:"user_id,omitempty"`
+	Name        string    `json:"name"`
+	Transport   string    `json:"transport"` // HTTP_SSE | STREAMABLE_HTTP
+	EndpointURL string    `json:"endpoint_url"`
+	SecretRef   string    `json:"secret_ref,omitempty"`
+	Enabled     bool      `json:"enabled"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type WorkspaceSnapshot struct {
+	SnapshotID  string    `json:"snapshot_id"`
+	UserID      string    `json:"user_id"`
+	WorkspaceID string    `json:"workspace_id"`
+	TriggerKind string    `json:"trigger_kind"`
+	ParentID    string    `json:"parent_id,omitempty"`
+	ManifestKey string    `json:"manifest_key"`
+	ArchiveKey  string    `json:"archive_key"`
+	FileCount   int       `json:"file_count"`
+	SizeBytes   int64     `json:"size_bytes"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// LeaseGuard identifies the caller holding a Thread's distributed lease.
+type LeaseGuard struct {
+	ThreadID   string
+	OwnerNode  string
+	LeaseEpoch int64
+}
+
+// Repository is the typed persistence seam backed by PostgreSQL (pgx/v5 with dual roles)
+// or the in-memory store for deterministic unit/invariant testing.
+type Repository interface {
+	ListBotsByUser(ctx context.Context, userID string, includeHidden bool) ([]Bot, error)
+	SetPrimaryBot(ctx context.Context, userID, botID string) error
+	GetOrCreateProjectThread(ctx context.Context, userID, sessionID, botID, bindingKey string) (*Thread, error)
+	AppendUserFeed(ctx context.Context, userID, kind string, payload []byte) (int64, error)
+	ListUserFeed(ctx context.Context, userID string, afterSeq int64, limit int) ([]UserFeedEvent, error)
+	GetUserComputer(ctx context.Context, userID string) (*UserComputer, error)
+	UpsertUserComputer(ctx context.Context, uc UserComputer) error
+	CreateBotDispatch(ctx context.Context, d BotDispatch) (*BotDispatch, error)
+	GetBotDispatch(ctx context.Context, dispatchID string) (*BotDispatch, error)
+	UpdateBotDispatch(ctx context.Context, d BotDispatch) error
+	ListBotDispatchesByTarget(ctx context.Context, userID, targetBotID string) ([]BotDispatch, error)
+	ListBotDispatchesBySourceTurn(ctx context.Context, userID, sourceTurnID string) ([]BotDispatch, error)
+	ListUserMemories(ctx context.Context, userID, scope, botID, query string, limit int) ([]UserMemory, error)
+	UpsertUserMemory(ctx context.Context, m UserMemory) (*UserMemory, error)
+	DeleteUserMemory(ctx context.Context, userID, memoryID string) error
+	ListRoutines(ctx context.Context, userID, botID string) ([]Routine, error)
+	GetRoutine(ctx context.Context, userID, routineID string) (*Routine, error)
+	CreateRoutine(ctx context.Context, r Routine) (*Routine, error)
+	UpdateRoutine(ctx context.Context, r Routine) error
+	DeleteRoutine(ctx context.Context, userID, routineID string) error
+	ListDueRoutines(ctx context.Context, now time.Time, limit int) ([]Routine, error)
+	RecordRoutineRun(ctx context.Context, run RoutineRun) (bool, error)
+	ListUserWebhooks(ctx context.Context, userID string) ([]UserWebhook, error)
+	UpsertUserWebhook(ctx context.Context, wh UserWebhook) (*UserWebhook, error)
+	EnqueueNotification(ctx context.Context, n NotificationItem) error
+	ListPendingNotifications(ctx context.Context, now time.Time, limit int) ([]NotificationItem, error)
+	MarkNotificationDelivered(ctx context.Context, notifID string, deliveredAt time.Time) error
+
+	StateStore
+	AuditSink
+
+	// Sessions & Workspaces
+	CreateSessionWithPrimaryBot(ctx context.Context, userID string, sess Session, primaryBot Bot, mainThread Thread, ws *Workspace) error
+	ListSessions(ctx context.Context, userID string) ([]Session, error)
+	GetSession(ctx context.Context, userID, sessionID string) (*Session, error)
+	UpdateSessionWorkspaces(ctx context.Context, userID, sessionID, defaultWSID, cloudWSID string) error
+
+	CreateWorkspace(ctx context.Context, ws Workspace) error
+	GetWorkspace(ctx context.Context, userID, workspaceID string) (*Workspace, error)
+	UpdateWorkspaceStatus(ctx context.Context, workspaceID, status string) error
+	ListActiveWorkspaceMounts(ctx context.Context, workspaceID string) ([]WorkspaceMount, error)
+	CreateWorkspaceMount(ctx context.Context, m WorkspaceMount) error
+	UpdateWorkspaceMountStatus(ctx context.Context, userID, workspaceID, mountID, status string) error
+	GetWorkspaceMount(ctx context.Context, userID, workspaceID, mountID string) (*WorkspaceMount, error)
+
+	// Bots & Threads
+	ListBots(ctx context.Context, userID, sessionID string) ([]Bot, error)
+	CountActiveBots(ctx context.Context, sessionID string) (int, error)
+	CreateBot(ctx context.Context, bot Bot, thread Thread) error
+	GetBot(ctx context.Context, userID, botID string) (*Bot, error)
+	GetBotBySlug(ctx context.Context, userID, sessionID, slug string) (*Bot, error)
+	GetBotByThread(ctx context.Context, threadID string) (*Bot, error)
+	UpdateBot(ctx context.Context, userID, botID string, profileJSON, progressJSON json.RawMessage, budgetMicros *int64, patches ...BotPatch) (*Bot, error)
+	SetBotLifecycle(ctx context.Context, botID, threadID, lifecycleStatus string) error
+
+	GetThread(ctx context.Context, threadID string) (*Thread, error)
+	ListThreadsBySession(ctx context.Context, sessionID string) ([]Thread, error)
+	ReleaseLease(ctx context.Context, threadID, ownerNode string, epoch int64, nextReadyAt *time.Time) error
+	ExtendLease(ctx context.Context, guard LeaseGuard) error
+	SetThreadBlockedUnknown(ctx context.Context, threadID string, blocked bool) error
+	SetThreadLifecycle(ctx context.Context, threadID, lifecycle string) error
+	MarkThreadReady(ctx context.Context, threadID string, at time.Time) error
+
+	// Control Inbox & Turns (Atomic guards)
+	EnqueueControl(ctx context.Context, item ControlInboxItem) (existing *ControlInboxItem, inserted bool, err error)
+	// DeliverCrossBotMessage locks threads ORDER BY thread_id ASC to prevent AB-BA deadlocks,
+	// writes control_inbox(BOT_MESSAGE) and wakes IDLE target thread atomically.
+	DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThreadID string, item ControlInboxItem) error
+	// NotifySwarmWorkerDone writes deterministic swarm_done:<workerID> into parent control_inbox
+	// and updates parent next_ready_at in the same transaction.
+	NotifySwarmWorkerDone(ctx context.Context, userID, parentThreadID, workerID string, payload json.RawMessage) error
+	ListPendingInbox(ctx context.Context, threadID string, limit int) ([]ControlInboxItem, error)
+	MarkInboxStatus(ctx context.Context, guard *LeaseGuard, id int64, status string, responseJSON json.RawMessage) error
+
+	CreateTurn(ctx context.Context, guard *LeaseGuard, turn Turn) error
+	GetTurn(ctx context.Context, turnID string) (*Turn, error)
+	GetActiveTurn(ctx context.Context, threadID string) (*Turn, error)
+	ListTurnsByThread(ctx context.Context, threadID string) ([]Turn, error)
+	UpdateTurn(ctx context.Context, guard *LeaseGuard, turn Turn) error
+	IncrementTurnSerialAndCancel(ctx context.Context, guard *LeaseGuard, threadID, turnID string) (*Turn, error)
+
+	CreateRun(ctx context.Context, run Run) error
+	UpdateRunStatus(ctx context.Context, runID, status string) error
+
+	// Checkpoints, Events, Projections
+	SaveCheckpoint(ctx context.Context, guard *LeaseGuard, cp Checkpoint) error
+	GetLatestCheckpoint(ctx context.Context, threadID string) (*Checkpoint, error)
+	AppendThreadEvent(ctx context.Context, guard *LeaseGuard, evt ThreadEvent) (int64, error)
+	ListThreadEvents(ctx context.Context, threadID string, afterSeq int64, committedOnly bool, limit int) ([]ThreadEvent, error)
+	UpsertProjection(ctx context.Context, guard *LeaseGuard, proj Projection) error
+	GetProjection(ctx context.Context, userID, threadID string) (*Projection, error)
+
+	// Session Feed (Guard #4: strict row-locked monotonic feed_seq)
+	AppendSessionFeed(ctx context.Context, userID, sessionID, kind string, payload json.RawMessage) (SessionFeedEvent, error)
+	ListSessionFeed(ctx context.Context, userID, sessionID string, afterSeq int64, limit int) ([]SessionFeedEvent, error)
+
+	// Tool Steps & Codemode Journal & UNKNOWN
+	CreateToolStep(ctx context.Context, guard *LeaseGuard, step ToolStep) error
+	GetToolStep(ctx context.Context, stepID string) (*ToolStep, error)
+	GetCodemodeJournalStep(ctx context.Context, parentStepID string, callSeq int) (*ToolStep, error)
+	UpdateToolStep(ctx context.Context, guard *LeaseGuard, step ToolStep) error
+	ListPendingStepsForTurn(ctx context.Context, turnID string) ([]ToolStep, error)
+	ListUnknownStepsDue(ctx context.Context, now time.Time, maxProbes, limit int) ([]ToolStep, error)
+	CountUnknownStepsForThread(ctx context.Context, threadID string) (int, error)
+	ReconcileUnknownStep(ctx context.Context, threadID, stepID, outcome, adminUser, evidence, resultSummary string) error
+
+	// Interactions & Unified User Inbox
+	CreateInteraction(ctx context.Context, guard *LeaseGuard, inter Interaction) error
+	GetInteraction(ctx context.Context, interactionID string) (*Interaction, error)
+	ResolveInteraction(ctx context.Context, interactionID, status, resolvedBy string, decisionJSON json.RawMessage) error
+	CancelPendingInteractionsForThread(ctx context.Context, threadID string) error
+
+	OpenUserInboxItem(ctx context.Context, item UserInboxItem) (*UserInboxItem, error)
+	GetUserInboxItem(ctx context.Context, userID, itemID string) (*UserInboxItem, error)
+	ListUserInboxItems(ctx context.Context, userID, status string) ([]UserInboxItem, error)
+	ResolveUserInboxItem(ctx context.Context, userID, itemID, status, resolvedBy string) (*UserInboxItem, error)
+	CancelOpenInboxItemsForThread(ctx context.Context, threadID string) error
+
+	// Swarm
+	CreateSwarmJob(ctx context.Context, job SwarmJob) error
+	GetSwarmJob(ctx context.Context, jobID string) (*SwarmJob, error)
+	UpdateSwarmJobStatus(ctx context.Context, jobID, status string) error
+	CreateSwarmWorker(ctx context.Context, worker SwarmWorker, thread Thread) error
+	GetSwarmWorker(ctx context.Context, workerID string) (*SwarmWorker, error)
+	GetSwarmWorkerByThread(ctx context.Context, threadID string) (*SwarmWorker, error)
+	ListSwarmWorkersByJob(ctx context.Context, jobID string) ([]SwarmWorker, error)
+	CountActiveSwarmWorkers(ctx context.Context, sessionID string) (int, error)
+	UpdateSwarmWorker(ctx context.Context, worker SwarmWorker) error
+
+	// Artifacts, Skills, MCP Bindings, Snapshots
+	CreateArtifact(ctx context.Context, art Artifact) error
+	GetArtifact(ctx context.Context, userID, artifactID string) (*Artifact, error)
+	ListSkills(ctx context.Context, userID string) ([]Skill, error)
+	PublishSkill(ctx context.Context, skill Skill) error
+	ListMCPBindings(ctx context.Context, userID, sessionID string) ([]MCPBinding, error)
+	CreateMCPBinding(ctx context.Context, b MCPBinding) error
+	CreateWorkspaceSnapshot(ctx context.Context, snap WorkspaceSnapshot) error
+	ListWorkspaceSnapshots(ctx context.Context, userID, workspaceID string) ([]WorkspaceSnapshot, error)
+}

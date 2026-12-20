@@ -1,0 +1,7 @@
+# Copy to deploy/helm/values-k3d-local.yaml (gitignored) to inject real upstream LLM/Search keys on 100.99.32.117.
+secrets:
+  llmBaseURL: "https://api.openai.com/v1"
+  llmApiKey: "sk-replace-me"
+  llmDefaultModel: "gpt-4o"
+  webSearchProvider: "tavily"
+  webSearchApiKey: "tvly-replace-me"

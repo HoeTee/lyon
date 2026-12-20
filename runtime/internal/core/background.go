@@ -1,0 +1,139 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/king-ly01/lyon-core/internal/plugins/websearch"
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+func (b *Brain) startLoop(ctx context.Context, poll func(context.Context, time.Time)) {
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		ticker := time.NewTicker(b.cfg.PollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-b.stopAcquireCh:
+				return
+			case now := <-ticker.C:
+				poll(ctx, now.UTC())
+			}
+		}
+	}()
+}
+func (b *Brain) startRoutineLoop(ctx context.Context) { b.startLoop(ctx, b.pollRoutines) }
+func (b *Brain) pollRoutines(ctx context.Context, now time.Time) {
+	due, err := b.Repo.ListDueRoutines(ctx, now, 32)
+	if err != nil {
+		return
+	}
+	for _, r := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := b.fireRoutine(ctx, r, now); err != nil {
+			b.Logger.WarnContext(ctx, "routine enqueue failed", "routine_id", r.RoutineID, "error", err)
+		}
+	}
+}
+func (b *Brain) fireRoutine(ctx context.Context, r seams.Routine, now time.Time) error {
+	bot, err := b.Repo.GetBot(ctx, r.UserID, r.BotID)
+	if err != nil {
+		return err
+	}
+	if bot.LifecycleStatus != "ACTIVE" {
+		return nil
+	}
+	next, err := nextFire(r.CronExpr, r.Timezone, now)
+	if err != nil {
+		return err
+	}
+	at := r.NextFireAt.UTC()
+	key := "routine:" + r.RoutineID + ":" + at.Format(time.RFC3339Nano)
+	id := "trn_" + hashDigest(key)[:24]
+	// Both writes are idempotent. A crash after recording the slot must not
+	// prevent a later poll from completing its control-inbox write.
+	_, err = b.Repo.RecordRoutineRun(ctx, seams.RoutineRun{RoutineID: r.RoutineID, ScheduledAt: at, TurnID: id, Status: "QUEUED", CreatedAt: now})
+	if err != nil {
+		return err
+	}
+	payload := map[string]string{"content": r.Prompt, "routine_id": r.RoutineID}
+	if r.ExecutionHint != "AUTO" {
+		args, _ := json.Marshal(map[string]string{"workspace": r.ExecutionHint})
+		if ws, err := b.resolveWorkspaceForArgs(ctx, r.UserID, bot.SessionID, args); err == nil && ws != nil {
+			payload["target_workspace_id"] = ws.WorkspaceID
+		}
+	}
+	data, _ := json.Marshal(payload)
+	_, _, err = b.Repo.EnqueueControl(ctx, seams.ControlInboxItem{UserID: r.UserID, ThreadID: bot.ThreadID, TurnID: id, RequestID: key, Kind: "SUBMIT", SenderKind: "SYSTEM", SenderID: r.RoutineID, Payload: data, Status: "PENDING", CreatedAt: now})
+	if err != nil {
+		return err
+	}
+	b.triggerPoll()
+	current, err := b.Repo.GetRoutine(ctx, r.UserID, r.RoutineID)
+	if err != nil {
+		return err
+	}
+	if current.Revision != r.Revision {
+		return nil
+	}
+	r.LastFireAt = &at
+	r.NextFireAt = next
+	return b.Repo.UpdateRoutine(ctx, r)
+}
+
+func (b *Brain) startWebhookLoop(ctx context.Context) {
+	client := websearch.NewSSRFProtectedClient(4*time.Second, nil)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	b.startLoop(ctx, func(ctx context.Context, now time.Time) { b.deliverNotifications(ctx, client, now) })
+}
+func (b *Brain) deliverNotifications(ctx context.Context, client *http.Client, now time.Time) {
+	items, err := b.Repo.ListPendingNotifications(ctx, now, 32)
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		hooks, err := b.Repo.ListUserWebhooks(ctx, item.UserID)
+		if err != nil {
+			continue
+		}
+		delivered := false
+		for _, hook := range hooks {
+			if !hook.Enabled {
+				continue
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook.URL, bytes.NewReader(item.Payload))
+			if err != nil || req.URL.User != nil {
+				delivered = false
+				break
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", item.NotifID)
+			req.Header.Set("X-Lyon-Event", item.EventKind)
+			res, err := client.Do(req)
+			if err != nil {
+				delivered = false
+				break
+			}
+			res.Body.Close()
+			delivered = res.StatusCode >= 200 && res.StatusCode < 300
+			if !delivered {
+				break
+			}
+		}
+		if delivered {
+			_ = b.Repo.MarkNotificationDelivered(ctx, item.NotifID, time.Now().UTC())
+		}
+	}
+}

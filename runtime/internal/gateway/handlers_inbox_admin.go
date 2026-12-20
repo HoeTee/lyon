@@ -1,0 +1,260 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+func (s *PublicServer) handleListInbox(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	status := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status")))
+	if status == "" {
+		status = "OPEN"
+	}
+	if status == "ALL" || status == "*" {
+		status = ""
+	}
+	items, err := s.repo.ListUserInboxItems(r.Context(), p.UserID, status)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if items == nil {
+		items = []seams.UserInboxItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+type resolveInboxReq struct {
+	RequestID    string `json:"request_id,omitempty"`
+	Decision     string `json:"decision,omitempty"`
+	Comment      string `json:"comment,omitempty"`
+	Answer       string `json:"answer,omitempty"`
+	ConfigSHA256 string `json:"config_sha256,omitempty"`
+}
+
+func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	// Invariant I6: BOT_ORIGIN can NEVER resolve Needs You inbox items.
+	if err := s.requireHumanOrigin(p); err != nil {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "HUMAN_ORIGIN required to resolve inbox item")
+		return
+	}
+
+	itemID := r.PathValue("item_id")
+	var req resolveInboxReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	defer s.lockAccount(p.UserID)()
+	item, err := s.repo.GetUserInboxItem(ctx, p.UserID, itemID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if item.Kind == "UNKNOWN_RECONCILE" {
+		writeError(w, r, 400, "INVALID", "UNKNOWN_RECONCILE requires /admin/threads/{tid}/steps/{step_id}/reconcile")
+		return
+	}
+	if item.Status != "OPEN" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"item_id":     item.ItemID,
+			"kind":        item.Kind,
+			"status":      item.Status,
+			"resolved_by": item.ResolvedBy,
+		})
+		return
+	}
+
+	resolutionBytes, _ := json.Marshal(req)
+
+	var itemPayload struct {
+		InteractionID string `json:"interaction_id"`
+		TurnID        string `json:"turn_id"`
+		WorkspaceID   string `json:"workspace_id"`
+		ConfigSHA256  string `json:"config_sha256"`
+	}
+	if len(item.PayloadJSON) > 0 {
+		_ = json.Unmarshal(item.PayloadJSON, &itemPayload)
+	}
+
+	decision := strings.ToUpper(strings.TrimSpace(req.Decision))
+	if item.Kind == "MCP_TRUST" && decision == "TRUST" && (itemPayload.ConfigSHA256 == "" || req.ConfigSHA256 != itemPayload.ConfigSHA256) {
+		writeError(w, r, 400, "INVALID", "config_sha256 must match the offered configuration")
+		return
+	}
+	approved := decision == "APPROVE" || decision == "CONFIRM" || decision == "ALLOW_ONCE"
+	proposal := item.Kind == "BOT_CREATE_PROPOSAL" || item.Kind == "ROUTINE_CREATE_PROPOSAL"
+	if proposal && !approved && decision != "DENY" && decision != "REJECT" && decision != "CANCEL" {
+		writeError(w, r, 400, "INVALID", "invalid proposal decision")
+		return
+	}
+	reqID := strings.TrimSpace(req.RequestID)
+	if reqID == "" || proposal {
+		reqID = "inbox_resolved:" + item.ItemID
+	}
+	control := seams.ControlInboxItem{UserID: item.UserID, ThreadID: item.ThreadID, RequestID: reqID, PayloadSHA: sha256Hex(resolutionBytes), TurnID: itemPayload.TurnID, Kind: "RESPOND", SenderKind: "HUMAN", SenderID: p.UserID, Payload: resolutionBytes, Status: "PENDING", CreatedAt: time.Now().UTC()}
+	if itemPayload.InteractionID != "" {
+		inter, err := s.repo.GetInteraction(ctx, itemPayload.InteractionID)
+		if err != nil {
+			mapError(w, r, err)
+			return
+		}
+		if inter.UserID != p.UserID || inter.ThreadID != item.ThreadID {
+			mapError(w, r, seams.ErrForbidden)
+			return
+		}
+	}
+	resolution := inboxResolution{item: *item, interactionID: itemPayload.InteractionID, control: control, decision: req.Decision}
+	if proposal && approved {
+		if err := s.prepareProposal(ctx, &resolution); err != nil {
+			mapError(w, r, err)
+			return
+		}
+	}
+	if err := s.commitResolution(ctx, resolution); err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	// For MCP_TRUST approval, forward TrustMcpReq to ws-daemon if connected.
+	if item.Kind == "MCP_TRUST" && strings.EqualFold(strings.TrimSpace(req.Decision), "TRUST") {
+		cfgSHA := itemPayload.ConfigSHA256
+		wsID := itemPayload.WorkspaceID
+		if wsID == "" && item.SessionID != "" {
+			if sess, sErr := s.repo.GetSession(ctx, p.UserID, item.SessionID); sErr == nil {
+				wsID = sess.DefaultWorkspaceID
+			}
+		}
+		if wsID != "" && cfgSHA != "" {
+			s.markMcpCatalogTrusted(wsID, cfgSHA)
+			if s.execHost != nil {
+				callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_, _ = s.execHost.Call(callCtx, wsID, &handsv1.HostFrame{
+					Priority:    handsv1.PriorityNormal,
+					WorkspaceID: wsID,
+					TrustMcp: &handsv1.TrustMcpReq{
+						ConfigSHA256: cfgSHA,
+					},
+				})
+				cancel()
+			}
+		}
+	}
+
+	if item.ThreadID != "" {
+		s.wakeThread(ctx, item.UserID, item.SessionID, item.ThreadID, itemPayload.TurnID, "APPROVAL_RESOLVED", 0, traceIDFromContext(ctx))
+	}
+	writeJSON(w, 200, map[string]any{"item_id": item.ItemID, "kind": item.Kind, "status": "RESOLVED", "resolved_by": p.UserID})
+}
+
+type adminReconcileReq struct {
+	RequestID     string `json:"request_id,omitempty"`
+	Outcome       string `json:"outcome"` // COMPLETED | FAILED | CANCELLED
+	Evidence      string `json:"evidence"`
+	ResultSummary string `json:"result_summary,omitempty"`
+}
+
+func (s *PublicServer) handleAdminReconcile(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	// Invariant I6: Only HUMAN_ORIGIN admin can reconcile D5 UNKNOWN steps.
+	if err := requireAdminPrincipal(p); err != nil {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "admin HUMAN_ORIGIN required for reconciliation")
+		return
+	}
+
+	tid := r.PathValue("tid")
+	stepID := r.PathValue("step_id")
+
+	var req adminReconcileReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	outcome := strings.ToUpper(strings.TrimSpace(req.Outcome))
+	switch outcome {
+	case "COMPLETED", "FAILED", "CANCELLED":
+	default:
+		writeError(w, r, http.StatusBadRequest, "INVALID", "outcome must be COMPLETED, FAILED, or CANCELLED")
+		return
+	}
+	if strings.TrimSpace(req.Evidence) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "evidence is required")
+		return
+	}
+
+	ctx := r.Context()
+	th, err := s.repo.GetThread(ctx, tid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	if err := s.repo.ReconcileUnknownStep(ctx, tid, stepID, outcome, p.UserID, req.Evidence, req.ResultSummary); err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	unknownCount, err := s.repo.CountUnknownStepsForThread(ctx, tid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	// Re-read thread to see current lifecycle status.
+	th, err = s.repo.GetThread(ctx, tid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	finalLifecycle := th.LifecycleStatus
+
+	if unknownCount == 0 {
+		if th.LifecycleStatus == "QUARANTINED_UNKNOWN" {
+			// Invariant I8: Once all UNKNOWN steps are reconciled, advance QUARANTINED_UNKNOWN -> ARCHIVING -> REMOVED.
+			if bot, bErr := s.repo.GetBotByThread(ctx, tid); bErr == nil && bot != nil {
+				if err := s.archiveAndRemoveBot(ctx, bot); err != nil {
+					mapError(w, r, err)
+					return
+				}
+			} else {
+				_ = s.repo.SetThreadLifecycle(ctx, tid, "ARCHIVING")
+				s.releaseThreadMounts(ctx, th.UserID, th.SessionID, tid)
+				_ = s.repo.SetThreadLifecycle(ctx, tid, "REMOVED")
+			}
+			finalLifecycle = "REMOVED"
+		} else {
+			_ = s.repo.SetThreadBlockedUnknown(ctx, tid, false)
+			s.wakeThread(ctx, th.UserID, th.SessionID, tid, "", "RECONCILED", 0, traceIDFromContext(ctx))
+		}
+	}
+
+	// Always publish RECONCILED doorbell if an owner Brain node is listening.
+	s.publishBrainCtrl(ctx, th.UserID, th.SessionID, tid, "", "RECONCILED", 0, traceIDFromContext(ctx))
+	s.appendSessionFeed(ctx, th.UserID, th.SessionID, "step.reconciled", map[string]any{
+		"thread_id":         tid,
+		"step_id":           stepID,
+		"outcome":           outcome,
+		"reconciled_by":     p.UserID,
+		"remaining_unknown": unknownCount,
+		"lifecycle_status":  finalLifecycle,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"thread_id":         tid,
+		"step_id":           stepID,
+		"outcome":           outcome,
+		"reconciled_by":     p.UserID,
+		"remaining_unknown": unknownCount,
+		"lifecycle_status":  finalLifecycle,
+	})
+}

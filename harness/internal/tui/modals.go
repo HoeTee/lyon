@@ -1,0 +1,703 @@
+package tui
+
+import (
+	"cmp"
+	"fmt"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	l "github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/king-ly01/lyonex/internal/i18n"
+)
+
+func (m *AppModel) drawer() tea.Cmd {
+	if m.modal == "drawer" || m.modal == "answer" {
+		m.modal = ""
+		return m.setFocus(FocusInput)
+	}
+	m.modal = "drawer"
+	m.selected = 0
+	m.input.Blur()
+	return m.fetchInbox(false)
+}
+
+func (m *AppModel) openBotsDashboard() tea.Cmd {
+	if m.modal == "bots_dashboard" {
+		m.modal = ""
+		return m.setFocus(FocusInput)
+	}
+	m.modal = "bots_dashboard"
+	m.sideIndex = min(m.sideIndex, max(0, len(m.targets())-1))
+	m.input.Blur()
+	return tea.Batch(m.fetchBots(), dashTickCmd())
+}
+
+func (m *AppModel) activateDashboardItem() tea.Cmd {
+	items := m.targets()
+	if m.busy || m.sideIndex < 0 || m.sideIndex >= len(items) {
+		return nil
+	}
+	item := items[m.sideIndex]
+	m.modal = ""
+	if item.newBot {
+		return m.openNewBotModal()
+	}
+	if item.worker != nil {
+		return m.openWorker(*item.worker)
+	}
+	m.leavePeek()
+	m.setFocus(FocusInput)
+	if item.bot != "" {
+		if item.bot == m.BotID {
+			delete(m.unreadDone, m.BotID)
+			return nil
+		}
+		return m.fallback("/bot use " + item.bot)
+	}
+	if item.mode != "" {
+		return m.workspace(item.mode)
+	}
+	return m.drawer()
+}
+
+func (m *AppModel) findBotByID(id string) *BotItem {
+	for i := range m.Bots {
+		if m.Bots[i].ID == id {
+			return &m.Bots[i]
+		}
+	}
+	return nil
+}
+
+func (m *AppModel) openNewBotModal() tea.Cmd {
+	m.modal = "new_bot"
+	m.newBotField = 0
+	m.newBotSlug.Reset()
+	m.newBotInstr.Reset()
+	m.newBotInstr.Blur()
+	m.input.Blur()
+	return m.newBotSlug.Focus()
+}
+
+func (m *AppModel) createBot(slug, instructions string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	slug = strings.TrimPrefix(strings.TrimSpace(slug), "@")
+	if slug == "" {
+		m.notice = "请输入 Bot 名称（例如 security）"
+		return nil
+	}
+	m.busy = true
+	m.notice = "正在创建 @" + slug + "…"
+	ctx, b := m.ctx, m.backend
+	return func() tea.Msg {
+		bot, err := b.CreateBot(ctx, slug, instructions)
+		return result(func(m *AppModel) tea.Cmd {
+			m.busy = false
+			if err != nil {
+				m.notice = "创建 Bot 失败: " + err.Error()
+				return nil
+			}
+			m.modal = ""
+			m.BotID = bot.ID
+			m.Slug = bot.Slug
+			m.notice = "已创建并切换到 @" + clean(bot.Slug)
+			m.setFocus(FocusInput)
+			return tea.Batch(m.fetchBots(), m.changeThread(bot.ThreadID))
+		})
+	}
+}
+
+func (m *AppModel) picker(title string, opts []PickerOption) {
+	m.modal = title
+	m.options = opts
+	m.selected = 0
+	m.input.Blur()
+}
+
+func (m *AppModel) slash(line string) tea.Cmd {
+	fields := strings.Fields(line)
+	name := strings.ToLower(fields[0])
+	ctx, b := m.ctx, m.backend
+	if len(fields) == 1 {
+		var opts []PickerOption
+		switch name {
+		case "/copy":
+			m.copyLastReply()
+			return nil
+		case "/new":
+			return m.openNewBotModal()
+		case "/drawer", "/inbox":
+			return m.drawer()
+		case "/model", "/models":
+			m.picker("/model", nil)
+			return func() tea.Msg {
+				o, err := b.ListModels(ctx)
+				return result(func(m *AppModel) tea.Cmd {
+					if m.modal == "/model" {
+						if err != nil {
+							m.notice = err.Error()
+							m.modal = ""
+							m.setFocus(FocusInput)
+						} else {
+							m.picker("/model", o)
+						}
+					}
+					return nil
+				})
+			}
+		case "/bot":
+			opts = append(opts, PickerOption{"+ 新建 Bot (Ctrl+N)", "__new__"})
+			for _, bot := range m.Bots {
+				opts = append(opts, PickerOption{"@" + bot.Slug, bot.ID})
+			}
+		case "/lang":
+			for _, lang := range i18n.AllLanguages() {
+				opts = append(opts, PickerOption{lang.NativeName + " · " + lang.Code, lang.Code})
+			}
+		case "/theme", "/density", "/effort", "/workspace", "/ws":
+			if name == "/ws" {
+				name = "/workspace"
+			}
+			for _, v := range strings.Fields(map[string]string{"/theme": "edge sigil", "/density": "rich compact plain", "/effort": "none low medium high", "/workspace": "AUTO LOCAL CLOUD WAKE_CLOUD ATTACH_LOCAL"}[name]) {
+				opts = append(opts, PickerOption{v, v})
+			}
+		default:
+			return m.fallback(line)
+		}
+		m.picker(name, opts)
+		return nil
+	}
+	if name == "/workspace" || name == "/ws" {
+		return m.workspace(strings.ToUpper(strings.ReplaceAll(fields[1], "-", "_")))
+	}
+	if name == "/model" || name == "/models" {
+		id := cmp.Or(m.modelTargetBotID, m.BotID)
+		m.modelTargetBotID = ""
+		v := fields[1]
+		m.busy = true
+		return func() tea.Msg {
+			err := b.SwitchModel(ctx, id, v)
+			return result(func(m *AppModel) tea.Cmd {
+				m.busy = false
+				if err != nil {
+					m.notice = err.Error()
+				} else {
+					if id == m.BotID {
+						m.Model = v
+					}
+					for i := range m.Bots {
+						if m.Bots[i].ID == id {
+							m.Bots[i].Model = v
+						}
+					}
+					m.notice = "已切换模型为 " + v
+				}
+				return nil
+			})
+		}
+	}
+	return m.fallback(line)
+}
+
+func (m *AppModel) workspace(mode string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	m.busy = true
+	ctx, b := m.ctx, m.backend
+	return func() tea.Msg {
+		ws, err := b.SwitchWorkspaceMode(ctx, mode)
+		return result(func(m *AppModel) tea.Cmd {
+			m.busy = false
+			if err != nil {
+				m.notice = err.Error()
+				return nil
+			}
+			m.Workspace = ws
+			m.notice = "Workspace 模式已切换为 " + clean(ws.Mode)
+			return m.changeThread(ws.ThreadID)
+		})
+	}
+}
+
+func (m *AppModel) changeThread(id string) tea.Cmd {
+	if id == "" || id == m.main.id {
+		return nil
+	}
+	m.leavePeek()
+	if m.main.cancel != nil {
+		m.main.cancel()
+	}
+	m.ThreadID = id
+	m.main = &thread{id: id}
+	m.turnRunning = false
+	m.cancelPending = false
+	m.followBottom = true
+	delete(m.unreadDone, m.BotID)
+	m.input.SetPlaceholder("Message @" + clean(m.Slug) + "  ·  / commands  ·  Shift+Enter 换行")
+	return m.stream(m.main, true)
+}
+
+func (m *AppModel) fallback(line string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	m.busy = true
+	ctx, b := m.ctx, m.backend
+	return func() tea.Msg {
+		out, quit, err := b.RunSlashFallback(ctx, line)
+		var state *Session
+		if provider, ok := b.(interface{ Session() Session }); ok {
+			s := provider.Session()
+			state = &s
+		}
+		return result(func(m *AppModel) tea.Cmd {
+			m.busy = false
+			if quit {
+				return tea.Quit
+			}
+			if err != nil {
+				m.notice = err.Error()
+				return nil
+			}
+			var cmds []tea.Cmd
+			fields := strings.Fields(line)
+			if state != nil {
+				m.Session = *state
+				delete(m.unreadDone, m.BotID)
+				m.input.SetPlaceholder("Message @" + clean(m.Slug) + "  ·  / commands  ·  Shift+Enter 换行")
+				cmds = append(cmds, m.changeThread(state.ThreadID))
+			}
+			switch strings.ToLower(fields[0]) {
+			case "/theme":
+				if len(fields) > 1 {
+					m.Theme = fields[1]
+				}
+				m.styles = NewStyles(m.Theme)
+			case "/density":
+				if len(fields) > 1 {
+					m.Density = fields[1]
+				}
+			case "/bot":
+				cmds = append(cmds, m.fetchBots())
+			case "/inbox":
+				cmds = append(cmds, m.fetchInbox(false))
+			}
+			if out != "" {
+				trimmed := strings.TrimSpace(out)
+				m.main.append("notice", trimmed)
+			}
+			return tea.Batch(cmds...)
+		})
+	}
+}
+
+func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
+	key := k.String()
+	if key == "esc" || (key == "tab" && m.modal == "drawer") {
+		m.modal = ""
+		m.modelTargetBotID = ""
+		return m.setFocus(FocusInput)
+	}
+	if m.modal == "bots_dashboard" {
+		items := m.targets()
+		switch key {
+		case "up", "k":
+			if len(items) > 0 {
+				m.sideIndex = (m.sideIndex - 1 + len(items)) % len(items)
+			}
+			return nil
+		case "down", "j":
+			if len(items) > 0 {
+				m.sideIndex = (m.sideIndex + 1) % len(items)
+			}
+			return nil
+		case "enter":
+			return m.activateDashboardItem()
+		case "n":
+			return m.openNewBotModal()
+		case "r":
+			m.notice = "正在刷新 Bot 状态…"
+			return m.fetchBots()
+		case "w":
+			next := map[string]string{"AUTO": "LOCAL", "LOCAL": "CLOUD", "CLOUD": "AUTO"}[m.Workspace.Mode]
+			if next == "" {
+				next = "AUTO"
+			}
+			return m.workspace(next)
+		case "d", "delete":
+			if m.sideIndex >= 0 && m.sideIndex < len(items) && items[m.sideIndex].bot != "" {
+				bt := m.findBotByID(items[m.sideIndex].bot)
+				if bt == nil {
+					return nil
+				}
+				if bt.IsPrimary {
+					m.notice = "主 Bot @" + clean(bt.Slug) + " 不能删除"
+					return nil
+				}
+				m.notice = "正在移除 @" + clean(bt.Slug) + "…"
+				return m.fallback("/bot rm " + bt.Slug)
+			}
+			return nil
+		case "p":
+			if m.sideIndex >= 0 && m.sideIndex < len(items) && items[m.sideIndex].bot != "" {
+				bt := m.findBotByID(items[m.sideIndex].bot)
+				if bt != nil {
+					m.notice = "正在设 @" + clean(bt.Slug) + " 为主 Bot…"
+					return m.fallback("/bot primary " + bt.Slug)
+				}
+			}
+			return nil
+		case "m":
+			if m.sideIndex >= 0 && m.sideIndex < len(items) && items[m.sideIndex].bot != "" {
+				m.modelTargetBotID = items[m.sideIndex].bot
+			} else {
+				m.modelTargetBotID = m.BotID
+			}
+			return m.slash("/model")
+		}
+		return nil
+	}
+	if m.modal == "new_bot" {
+		switch key {
+		case "tab", "down", "up":
+			if m.newBotField == 0 {
+				m.newBotField = 1
+				m.newBotSlug.Blur()
+				return m.newBotInstr.Focus()
+			}
+			m.newBotField = 0
+			m.newBotInstr.Blur()
+			return m.newBotSlug.Focus()
+		case "enter":
+			slug := strings.TrimSpace(m.newBotSlug.Value())
+			if slug == "" {
+				m.notice = "请输入 Bot 名称（例如 security）"
+				return nil
+			}
+			return m.createBot(slug, m.newBotInstr.Value())
+		}
+		var cmd tea.Cmd
+		if m.newBotField == 0 {
+			m.newBotSlug, cmd = m.newBotSlug.Update(k)
+		} else {
+			m.newBotInstr, cmd = m.newBotInstr.Update(k)
+		}
+		return cmd
+	}
+	if m.modal == "answer" {
+		if key == "enter" {
+			v := strings.TrimSpace(m.answer.Value())
+			if v != "" && m.selected < len(m.Inbox) {
+				return m.resolve(m.Inbox[m.selected], "ANSWER", v)
+			}
+			return nil
+		}
+		var cmd tea.Cmd
+		m.answer, cmd = m.answer.Update(k)
+		return cmd
+	}
+	n := len(m.options)
+	if m.modal == "drawer" {
+		n = len(m.Inbox)
+	}
+	if n == 0 {
+		return nil
+	}
+	switch key {
+	case "up":
+		m.selected = (m.selected + n - 1) % n
+		return nil
+	case "down":
+		m.selected = (m.selected + 1) % n
+		return nil
+	}
+	if m.modal != "drawer" {
+		if key != "enter" {
+			return nil
+		}
+		cmd, v := m.modal, m.options[m.selected].Value
+		m.modal = ""
+		m.setFocus(FocusInput)
+		if cmd == "/bot" && v == "__new__" {
+			return m.openNewBotModal()
+		}
+		if cmd == "/bot" {
+			cmd = "/bot use"
+		}
+		return m.slash(cmd + " " + v)
+	}
+	it := m.Inbox[m.selected]
+	if m.resolving != "" {
+		return nil
+	}
+	if it.Kind == "QUESTION" || it.Kind == "BOT_ESCALATION" {
+		opts := parse(it.PayloadJSON).list("options")
+		for i, v := range opts {
+			if key == fmt.Sprint(i+1) {
+				return m.resolve(it, "ANSWER", fmt.Sprint(v))
+			}
+		}
+		if key == "a" || key == "enter" {
+			m.modal = "answer"
+			m.answer.Reset()
+			return m.answer.Focus()
+		}
+		return nil
+	}
+	decision := map[string]string{"APPROVAL": "ALLOW_ONCE", "MCP_TRUST": "TRUST", "BOT_CREATE_PROPOSAL": "APPROVE", "ROUTINE_CREATE_PROPOSAL": "CONFIRM"}[it.Kind]
+	if decision == "" {
+		return nil
+	}
+	switch key {
+	case "a", "enter":
+	case "s":
+		if it.Kind != "APPROVAL" {
+			return nil
+		}
+		decision = "ALWAYS_ALLOW_IN_SESSION"
+	case "d":
+		decision = "DENY"
+		if it.Kind == "MCP_TRUST" {
+			decision = "REJECT"
+		}
+	default:
+		return nil
+	}
+	return m.resolve(it, decision, "")
+}
+
+func (m *AppModel) resolve(it InboxItem, decision, comment string) tea.Cmd {
+	if m.resolving != "" {
+		return nil
+	}
+	m.resolving = it.ItemID
+	ctx, b := m.ctx, m.backend
+	sha := parse(it.PayloadJSON).str("config_sha256", "config_sha")
+	return func() tea.Msg {
+		err := b.ResolveInbox(ctx, it.ItemID, decision, comment, sha)
+		return result(func(m *AppModel) tea.Cmd {
+			m.resolving = ""
+			if err != nil {
+				m.notice = err.Error()
+				return nil
+			}
+			if m.modal == "drawer" || m.modal == "answer" {
+				m.modal = ""
+				m.setFocus(FocusInput)
+			}
+			m.notice = "Resolved · " + decision
+			return tea.Batch(m.fetchInbox(true), m.fetchBots())
+		})
+	}
+}
+
+func inboxDetails(it InboxItem) (string, string) {
+	p := parse(it.PayloadJSON)
+	args := parse([]byte(p.raw("args", "arguments")))
+	var details []string
+	keys := "slug instructions role_prompt cron_expr timezone prompt command question config_sha256 config_sha"
+	for _, k := range strings.Fields(keys) {
+		if v := cmp.Or(p.str(k), args.str(k)); v != "" {
+			details = append(details, k+": "+clean(v))
+		}
+	}
+	for i, opt := range p.list("options") {
+		details = append(details, fmt.Sprintf("%d · %s", i+1, clean(fmt.Sprint(opt))))
+	}
+	hints := "a/Enter Confirm · d Deny"
+	switch it.Kind {
+	case "APPROVAL":
+		hints = "a/Enter Allow · s Session · d Deny"
+	case "QUESTION", "BOT_ESCALATION":
+		hints = "1–9 Choose · Enter Write answer"
+	case "UNKNOWN_RECONCILE":
+		hints = "Requires admin reconcile"
+	}
+	return strings.Join(details, "\n"), hints
+}
+
+func (m *AppModel) inlineModalView(avail int) string {
+	w := max(20, min(68, avail-4))
+	s := m.styles
+	body := []string{}
+	title := m.modal
+	footer := "↑↓ 选择 · Enter 确认 · Esc 关闭"
+	if title == "new_bot" {
+		title = "+ 新建独立 Bot"
+		m.newBotSlug.Width = max(10, w-12)
+		m.newBotInstr.Width = max(10, w-12)
+		body = append(body,
+			s.Muted.Render("每个 Bot 拥有独立线程与记忆，创建后将常驻左侧栏并自动切换进入："),
+			"",
+			m.newBotSlug.View(),
+			m.newBotInstr.View(),
+		)
+		if m.notice != "" {
+			body = append(body, "", s.Wait.Render(clip(clean(m.notice), w-4)))
+		}
+		footer = "Tab 切换输入框 · Enter 创建 · Esc 取消"
+	} else if title == "drawer" || title == "answer" {
+		title = "NEEDS YOU"
+		footer = "↑↓ 切换 · Esc 关闭"
+		if len(m.Inbox) == 0 {
+			body = append(body, "暂无待办事项")
+		} else {
+			it := m.Inbox[m.selected]
+			title += fmt.Sprintf("  %d/%d · %s", m.selected+1, len(m.Inbox), clean(it.Kind))
+			details, hints := inboxDetails(it)
+			body = append(body, clean(it.Title))
+			if details != "" {
+				body = append(body, details)
+			}
+			if m.modal == "answer" {
+				m.answer.Width = max(10, w-6)
+				body = append(body, m.answer.View())
+				hints = "Enter 发送回答"
+			}
+			footer = hints + " · " + footer
+		}
+		if m.notice != "" {
+			body = append(body, s.Wait.Render(clip(clean(m.notice), w-4)))
+		}
+	} else {
+		start := max(0, m.selected-5)
+		for i := start; i < min(len(m.options), start+8); i++ {
+			row := clip(clean(m.options[i].Label), max(10, w-6))
+			if i == m.selected {
+				row = s.Selected.Render("› " + row)
+			} else {
+				row = "  " + row
+			}
+			body = append(body, row)
+		}
+		if len(body) == 0 {
+			body = append(body, "暂无可选项")
+		}
+	}
+	text := ansi.Hardwrap(strings.Join(body, "\n"), max(12, w-4), true)
+	return s.Card.Width(w).Render(s.Heading.Render(title) + "\n\n" + text + "\n\n" + s.Muted.Render(footer))
+}
+
+func (m *AppModel) renderBotsDashboard() string {
+	s := m.styles
+	w := max(36, min(92, m.width-4))
+	innerW := max(28, w-4)
+	items := m.targets()
+	if m.sideIndex >= len(items) {
+		m.sideIndex = max(0, len(items)-1)
+	}
+
+	title := fmt.Sprintf("BOT 指挥台  ·  %d 个 Bot  ·  Workspace: %s  ·  待办: %d",
+		len(m.Bots), clean(m.Workspace.Mode), len(m.Inbox))
+
+	var body []string
+	// Track each selectable item's relative line index inside body for exact mouse clicking
+	bodyRowToIdx := map[int]int{}
+	maxRows := max(6, min(len(items), m.height-14))
+	start := 0
+	if m.sideIndex >= maxRows {
+		start = m.sideIndex - maxRows + 1
+	}
+	end := min(len(items), start+maxRows)
+
+	for i := start; i < end; i++ {
+		it := items[i]
+		rowText := it.label
+		if it.bot != "" {
+			if bt := m.findBotByID(it.bot); bt != nil {
+				_, tag, _ := m.botPriority(*bt)
+				mark := "○"
+				if bt.ID == m.BotID {
+					mark = "●"
+				}
+				if bt.IsPrimary {
+					mark = "★"
+				}
+				meta := []string{tag}
+				if bt.Model != "" {
+					meta = append(meta, clip(clean(bt.Model), 22))
+				}
+				if bt.ActiveSwarmCount > 0 {
+					meta = append(meta, fmt.Sprintf("Swarm:%d", bt.ActiveSwarmCount))
+				}
+				if ps := clean(bt.ProgressSummary); ps != "" {
+					meta = append(meta, clip(ps, 26))
+				}
+				rowText = fmt.Sprintf("%s @%-14s  %s", mark, clip(clean(bt.Slug), 14), strings.Join(meta, " · "))
+			}
+		}
+		rowText = clip(rowText, max(12, innerW-3))
+		bodyRowToIdx[len(body)] = i
+		if i == m.sideIndex {
+			body = append(body, s.Selected.Render("› "+rowText))
+		} else if it.bot != "" && m.unreadDone[it.bot] {
+			body = append(body, s.Heading.Render("  "+rowText))
+		} else if it.newBot {
+			body = append(body, s.Good.Render("  "+rowText))
+		} else {
+			body = append(body, "  "+rowText)
+		}
+	}
+
+	// Detail section for currently highlighted Bot / Worker
+	body = append(body, s.Muted.Render(strings.Repeat("─", innerW)))
+	if m.sideIndex >= 0 && m.sideIndex < len(items) {
+		sel := items[m.sideIndex]
+		if sel.bot != "" {
+			if bt := m.findBotByID(sel.bot); bt != nil {
+				model := cmp.Or(clean(bt.Model), clean(m.Model), "gateway-managed")
+				body = append(body, s.Heading.Render("@"+clean(bt.Slug))+"  "+s.Muted.Render("模型: "+model+"  ·  线程: "+clip(clean(bt.ThreadID), 24)))
+				if bt.Instructions != "" {
+					body = append(body, s.Muted.Render("人设: "+clip(clean(bt.Instructions), max(12, innerW-6))))
+				}
+				prog := cmp.Or(clean(bt.ProgressSummary), "暂无最新进度摘要")
+				body = append(body, "进度: "+clip(prog, max(12, innerW-6)))
+			}
+		} else if sel.worker != nil {
+			wk := sel.worker
+			body = append(body, s.Heading.Render("Swarm 工兵 · "+clean(wk.role))+"  "+s.Muted.Render("["+clean(wk.status)+"]"))
+			prog := cmp.Or(clean(wk.summary), "后台运行中，按 Enter 实时围观输出")
+			body = append(body, "摘要: "+clip(prog, max(12, innerW-6)))
+		} else if sel.newBot {
+			body = append(body, s.Muted.Render("按 Enter 或 n 创建新的独立 Bot（拥有独立线程与记忆）"))
+		} else if sel.mode != "" {
+			body = append(body, s.Muted.Render(fmt.Sprintf("Workspace 状态: LOCAL=%s · CLOUD=%s  ·  按 Enter 切换至 %s",
+				strings.ToLower(cmp.Or(m.Workspace.Local.Status, "offline")),
+				strings.ToLower(cmp.Or(m.Workspace.Cloud.Status, "offline")),
+				sel.mode)))
+		} else if sel.inbox {
+			body = append(body, s.Muted.Render(fmt.Sprintf("当前有 %d 条待办审批/提问，按 Enter 打开 Needs You", len(m.Inbox))))
+		}
+	}
+	if m.notice != "" {
+		body = append(body, s.Wait.Render(clip(clean(m.notice), innerW)))
+	}
+
+	footer := "↑↓/滚轮 选择 · Enter/点击 切换 · n 新建 · d 删除 · p 设主Bot · m 换模型 · w 切WS · r 刷新 · Esc/Ctrl+B 关"
+	card := s.Card.Width(w).Render(
+		s.Heading.Render(clip(title, innerW)) + "\n\n" +
+			strings.Join(body, "\n") + "\n\n" +
+			s.Muted.Render(clip(footer, innerW)),
+	)
+
+	// Map exact screen Y coordinates for mouse click inside the centered card
+	cardLines := strings.Split(card, "\n")
+	topY := max(0, (m.height-len(cardLines))/2)
+	// Inside s.Card: row 0 = top border, row 1 = title, row 2 = blank line, row 3 = body[0]
+	m.dashRowMap = make(map[int]int, len(bodyRowToIdx))
+	for relRow, idx := range bodyRowToIdx {
+		m.dashRowMap[topY+3+relRow] = idx
+	}
+	return l.Place(m.width, m.height, l.Center, l.Center, card)
+}
+
+func (m *AppModel) modalView() string {
+	if m.modal == "bots_dashboard" {
+		return m.renderBotsDashboard()
+	}
+	return l.Place(m.width, m.height, l.Center, l.Center, m.inlineModalView(m.width))
+}

@@ -1,0 +1,1327 @@
+<!doctype html>
+<html lang="zh-CN" data-am-theme="blueprint" data-theme="blueprint" data-mode="light" data-style="80">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="Answer me with HTML 0.4.9">
+<title>`lyon-core` 核心运行时容错与数据流专题图（Go v4.2）</title>
+<style>
+html[data-am-theme="blueprint"], html[data-am-theme="blueprint"][data-mode="light"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 0px;
+  --shadow: none;
+  --bw: 1.5px;
+  --head-font: var(--font-sans);
+  --bg: #f6f6f3;
+  --paper: #ffffff;
+  --ink: #16181d;
+  --ink-2: #4b5260;
+  --ink-3: #8b929e;
+  --line: #1d2026;
+  --line-2: #d6dae1;
+  --fill: #f3f5f8;
+  --accent: #1d5fbf;
+  --accent-bg: #e4ecf8;
+  --ok: #1d5fbf;
+  --ok-bg: #e4ecf8;
+  --err: #c62828;
+  --err-bg: #fbeaea;
+  --warn: #a8620a;
+  --warn-bg: #fdf3e2;
+  --head-bg: #16181d;
+  --head-fg: #ffffff;
+}
+html[data-am-theme="blueprint"][data-mode="dark"] {
+  --bg: #081322;
+  --paper: #0d1c31;
+  --ink: #e6edf7;
+  --ink-2: #a9b8cc;
+  --ink-3: #6b7f99;
+  --line: #c9d6e8;
+  --line-2: #23385a;
+  --fill: #12253f;
+  --accent: #6ea8ff;
+  --accent-bg: #16305a;
+  --ok: #6ea8ff;
+  --ok-bg: #16305a;
+  --err: #ff7070;
+  --err-bg: #3b1620;
+  --warn: #f0b14a;
+  --warn-bg: #3a2a10;
+  --head-bg: #e6edf7;
+  --head-fg: #081322;
+}
+@media (prefers-color-scheme: dark) {
+html[data-am-theme="blueprint"][data-mode="auto"] {
+  --bg: #081322;
+  --paper: #0d1c31;
+  --ink: #e6edf7;
+  --ink-2: #a9b8cc;
+  --ink-3: #6b7f99;
+  --line: #c9d6e8;
+  --line-2: #23385a;
+  --fill: #12253f;
+  --accent: #6ea8ff;
+  --accent-bg: #16305a;
+  --ok: #6ea8ff;
+  --ok-bg: #16305a;
+  --err: #ff7070;
+  --err-bg: #3b1620;
+  --warn: #f0b14a;
+  --warn-bg: #3a2a10;
+  --head-bg: #e6edf7;
+  --head-fg: #081322;
+}
+}
+
+html[data-am-theme="shadcn"], html[data-am-theme="shadcn"][data-mode="light"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 8px;
+  --shadow: 0 1px 2px 0 rgba(0,0,0,0.05);
+  --bw: 1px;
+  --head-font: var(--font-sans);
+  --bg: #fafafa;
+  --paper: #ffffff;
+  --ink: #09090b;
+  --ink-2: #71717a;
+  --ink-3: #a1a1aa;
+  --line: #e4e4e7;
+  --line-2: #f0f0f2;
+  --fill: #f4f4f5;
+  --accent: #2563eb;
+  --accent-bg: #eff6ff;
+  --ok: #16a34a;
+  --ok-bg: #f0fdf4;
+  --err: #dc2626;
+  --err-bg: #fef2f2;
+  --warn: #d97706;
+  --warn-bg: #fffbeb;
+  --head-bg: #18181b;
+  --head-fg: #fafafa;
+}
+html[data-am-theme="shadcn"][data-mode="dark"] {
+  --bg: #09090b;
+  --paper: #121215;
+  --ink: #fafafa;
+  --ink-2: #a1a1aa;
+  --ink-3: #71717a;
+  --line: #27272a;
+  --line-2: #1c1c1f;
+  --fill: #18181b;
+  --accent: #60a5fa;
+  --accent-bg: #172554;
+  --ok: #4ade80;
+  --ok-bg: #052e16;
+  --err: #f87171;
+  --err-bg: #450a0a;
+  --warn: #fbbf24;
+  --warn-bg: #451a03;
+  --head-bg: #fafafa;
+  --head-fg: #18181b;
+}
+@media (prefers-color-scheme: dark) {
+html[data-am-theme="shadcn"][data-mode="auto"] {
+  --bg: #09090b;
+  --paper: #121215;
+  --ink: #fafafa;
+  --ink-2: #a1a1aa;
+  --ink-3: #71717a;
+  --line: #27272a;
+  --line-2: #1c1c1f;
+  --fill: #18181b;
+  --accent: #60a5fa;
+  --accent-bg: #172554;
+  --ok: #4ade80;
+  --ok-bg: #052e16;
+  --err: #f87171;
+  --err-bg: #450a0a;
+  --warn: #fbbf24;
+  --warn-bg: #451a03;
+  --head-bg: #fafafa;
+  --head-fg: #18181b;
+}
+}
+
+html[lang="ja"][data-am-theme][data-mode] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", Meiryo, "Noto Sans CJK JP", "Noto Sans JP", "PingFang SC", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+html[lang="ja"][data-am-theme="3b1b"][data-mode] {
+  --v-title-font: "CMU Serif", "Latin Modern Roman", "Iowan Old Style", "Palatino", "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP", "Noto Serif JP", "Songti SC", serif;
+}
+
+/* Answer me with HTML base — uses theme variables only, never hard-coded colors (theme tokens: themes/index.js). Exception: the var() fallbacks of diagrams (flow / sequence) equal the blueprint light tokens, guarded by a test. */
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-sans); font-size: 14px; line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+code, pre, kbd { font-family: var(--font-mono); }
+
+/* ── Toolbar ─────────────────────────────── */
+.am-toolbar {
+  position: fixed; top: 12px; right: 12px; z-index: 10; display: flex; gap: 6px;
+}
+.am-btn {
+  font: 12px/1 var(--font-sans); color: var(--ink); background: var(--paper);
+  border: 1px solid var(--line-2); border-radius: var(--radius); padding: 7px 10px; cursor: pointer;
+}
+.am-btn:hover { border-color: var(--ink-3); }
+.am-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ── Header ───────────────────────────────── */
+.am-head { margin: 0 0 20px; padding-right: 260px; }
+.am-head h1 { margin: 0; font-size: 24px; line-height: 1.25; letter-spacing: -0.01em; }
+.am-sub { margin: 4px 0 0; color: var(--ink-2); }
+.am-head-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: 12px; color: var(--ink-2); }
+.am-head-meta b { font-family: var(--font-mono); font-weight: 400; color: var(--ink-3); margin-right: 6px; }
+.am-intro { margin-top: 12px; max-width: 80ch; }
+
+/* ── sheet template ────────────────────────── */
+.am-sheet { max-width: 1680px; margin: 0 auto; padding: 32px 28px 40px; }
+.am-frame { position: relative; }
+.am-grid {
+  display: grid; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr));
+  gap: 20px; align-items: start;
+}
+.am-ruler { display: none; }
+html[data-am-theme="blueprint"] .am-frame { border: 1px solid var(--line); padding: 30px; }
+html[data-am-theme="blueprint"] .am-frame::before {
+  content: ""; position: absolute; inset: 18px; border: 1px solid var(--line); pointer-events: none;
+}
+html[data-am-theme="blueprint"] .am-ruler {
+  display: flex; position: absolute; font: 10px/1 var(--font-mono); color: var(--ink-3);
+}
+.am-ruler span { flex: 1; display: flex; align-items: center; justify-content: center; }
+.am-ruler--top, .am-ruler--bottom { left: 18px; right: 18px; height: 18px; }
+.am-ruler--top { top: 0; }
+.am-ruler--bottom { bottom: 0; }
+.am-ruler--left, .am-ruler--right { top: 18px; bottom: 18px; width: 18px; flex-direction: column; }
+.am-ruler--left { left: 0; }
+.am-ruler--right { right: 0; }
+.am-ruler--top span + span, .am-ruler--bottom span + span { border-left: 1px solid var(--line); }
+.am-ruler--left span + span, .am-ruler--right span + span { border-top: 1px solid var(--line); }
+
+/* ── Panels ───────────────────────────────── */
+.am-panel {
+  background: var(--paper); border: var(--bw) solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); min-width: 0; overflow: hidden;
+}
+.am-panel-head {
+  display: flex; align-items: stretch; gap: 0; border-bottom: var(--bw) solid var(--line); min-height: 34px;
+}
+.am-panel-id {
+  display: flex; align-items: center; justify-content: center; min-width: 34px; padding: 0 8px;
+  background: var(--head-bg); color: var(--head-fg); font-weight: 600; font-size: 14px;
+}
+html[data-am-theme="shadcn"] .am-panel-id { border-radius: 6px; min-width: 24px; height: 24px; margin: 9px 0 9px 14px; font-size: 12px; }
+html[data-am-theme="shadcn"] .am-panel-head { border-bottom-width: 1px; }
+.am-panel-head h2 { margin: 0; padding: 7px 12px; font-size: 15px; font-weight: 600; flex: 1; display: flex; align-items: center; }
+.am-panel-meta { align-self: center; padding: 0 12px; font: 11px/1.3 var(--font-mono); color: var(--ink-2); text-align: right; }
+.am-panel-body { padding: 14px 16px 16px; }
+.am-panel-body > * + * { margin-top: 12px; }
+
+/* ── Markdown body ───────────────────────── */
+.am-md > :first-child { margin-top: 0; }
+.am-md > :last-child { margin-bottom: 0; }
+.am-md p { margin: 0 0 8px; }
+.am-md ul, .am-md ol { margin: 0 0 8px; padding-left: 20px; }
+.am-md li + li { margin-top: 3px; }
+.am-md h3, .am-md h4 { margin: 14px 0 6px; font-size: 13px; }
+.am-md a { color: var(--accent); }
+.am-md blockquote { margin: 0 0 8px; padding: 2px 12px; border-left: 3px solid var(--line-2); color: var(--ink-2); }
+.am-md :not(pre) > code { font-size: 0.9em; background: var(--fill); padding: 1px 5px; border-radius: 4px; }
+.am-md hr { border: 0; border-top: 1px solid var(--line-2); margin: 12px 0; }
+.am-md table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.am-md th {
+  text-align: left; font: 11px/1.3 var(--font-mono); color: var(--ink-2); font-weight: 400;
+  padding: 6px 10px; border-bottom: 1px solid var(--line-2);
+}
+/* th { text-align: left } outranks the align attribute from Markdown alignment, so restore right and center columns explicitly. */
+.am-md th[align="right"] { text-align: right; }
+.am-md th[align="center"] { text-align: center; }
+.am-md td { padding: 7px 10px; border-bottom: 1px solid var(--line-2); vertical-align: top; }
+.am-md tbody tr:nth-child(even) td { background: var(--fill); }
+.am-table-wrap { overflow-x: auto; }
+.am-code {
+  margin: 0; padding: 12px 14px; background: var(--fill); border: 1px solid var(--line-2);
+  border-radius: var(--radius); overflow-x: auto; font-size: 12.5px; line-height: 1.5;
+}
+
+/* ── Status badges ok / no / warn ──────────────── */
+.am-status { white-space: nowrap; font-weight: 500; }
+.am-status--ok { color: var(--ok); }
+.am-status--no { color: var(--err); }
+.am-status--warn { color: var(--warn); }
+.am-status-icon { display: inline-block; width: 1.1em; font-weight: 700; }
+
+/* ── callout ─────────────────────────────── */
+.am-callout {
+  border: 1px solid var(--line-2); border-left: 3px solid var(--accent); background: var(--accent-bg);
+  padding: 10px 14px; border-radius: var(--radius);
+}
+.am-callout--ok { border-left-color: var(--ok); background: var(--ok-bg); }
+.am-callout--warn { border-left-color: var(--warn); background: var(--warn-bg); }
+.am-callout--err { border-left-color: var(--err); background: var(--err-bg); }
+.am-callout-title { font-weight: 600; margin-bottom: 4px; }
+
+/* ── kv title block ─────────────────────────── */
+.am-kv {
+  display: grid; grid-template-columns: repeat(var(--kv-cols, 2), minmax(0, 1fr)); margin: 0;
+  border-top: var(--bw) solid var(--line); border-left: var(--bw) solid var(--line);
+}
+.am-kv-cell { border-right: var(--bw) solid var(--line); border-bottom: var(--bw) solid var(--line); padding: 6px 10px 8px; min-width: 0; }
+.am-kv-cell--wide { grid-column: 1 / -1; }
+.am-kv dt { font: 11px/1.4 var(--font-mono); color: var(--ink-2); }
+.am-kv dd { margin: 2px 0 0; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.am-kv-cell--wide dd { font-size: 17px; font-weight: 600; }
+html[data-am-theme="shadcn"] .am-kv { border-color: var(--line); border-radius: var(--radius); overflow: hidden; }
+
+/* ── timeline ────────────────────────────── */
+.am-timeline { list-style: none; margin: 0; padding: 0; }
+.am-timeline--h { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); padding-top: 4px; }
+.am-timeline--h li { position: relative; text-align: center; padding: 0 6px; }
+.am-timeline--h li::before {
+  content: ""; position: absolute; top: 31px; left: 0; right: 0; border-top: var(--bw) solid var(--line);
+}
+.am-timeline--h li:first-child::before { left: 50%; }
+.am-timeline--h li:last-child::before { right: 50%; }
+.am-tl-when { display: block; font-size: 15px; font-weight: 500; height: 24px; }
+.am-tl-dot {
+  position: relative; display: block; width: 11px; height: 11px; margin: 2px auto 8px;
+  border: var(--bw) solid var(--line); border-radius: 50%; background: var(--paper);
+}
+.am-tl-item--hi .am-tl-dot { background: var(--accent); border-color: var(--accent); }
+.am-tl-title { display: block; font-size: 12.5px; font-weight: 500; }
+.am-tl-text { display: block; font-size: 12px; color: var(--ink-2); line-height: 1.45; }
+.am-timeline--v li { position: relative; padding: 0 0 14px 22px; }
+.am-timeline--v li::before { content: ""; position: absolute; left: 5px; top: 6px; bottom: -6px; border-left: var(--bw) solid var(--line-2); }
+.am-timeline--v li:last-child::before { display: none; }
+.am-timeline--v .am-tl-dot { position: absolute; left: 0; top: 4px; margin: 0; }
+.am-timeline--v .am-tl-when { display: inline; height: auto; font: 12px var(--font-mono); color: var(--ink-2); margin-right: 8px; }
+.am-timeline--v .am-tl-title { display: inline; font-size: 14px; }
+.am-timeline--v .am-tl-text { margin-top: 2px; }
+
+/* ── annot sentence notes ──────────────────────── */
+.am-annot + .am-annot { border-top: 1px solid var(--line-2); padding-top: 12px; }
+.am-annot-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.am-annot-meta { font: 11px var(--font-mono); font-weight: 400; color: var(--ink-2); }
+.am-annot-scroll { overflow-x: auto; }
+.am-annot-line {
+  position: relative; display: inline-block; white-space: pre; font: 14px/1.6 var(--font-mono);
+  padding-bottom: calc(var(--rows, 0) * 17px + 14px);
+}
+.am-annot-line--wrap { display: block; white-space: normal; padding-bottom: 10px; }
+.am-annot-line--wrap .am-seg { white-space: nowrap; }
+.am-seg { position: relative; }
+.am-seg::after {
+  content: ""; position: absolute; left: 1px; right: 1px; top: calc(100% + 1px); height: 5px;
+  border: 1px solid var(--accent); border-top: 0;
+}
+.am-seg-n {
+  position: absolute; left: 0; top: calc(100% + 8px + var(--row, 0) * 17px);
+  font: 11px/16px var(--font-sans); color: var(--accent); white-space: nowrap;
+}
+.am-seg--err { color: var(--err); }
+.am-seg--err::after { border-color: var(--err); }
+.am-seg--err .am-seg-n { color: var(--err); }
+.am-annot-caption { font-size: 12px; color: var(--ink-2); }
+
+/* ── limits bars ───────────────────────── */
+.am-lim + .am-lim { margin-top: 14px; }
+.am-lim-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; margin-bottom: 4px; }
+.am-lim-val { font: 12px var(--font-mono); color: var(--accent); white-space: nowrap; }
+.am-lim-track { position: relative; height: 12px; border: 1px solid var(--line-2); background: var(--fill); border-radius: calc(var(--radius) / 2); }
+.am-lim-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent-bg); border-right: 1px solid var(--accent); }
+.am-lim-mark { position: absolute; top: -4px; bottom: -4px; border-left: 2px solid var(--accent); }
+.am-lim.is-over .am-lim-fill { background: var(--err-bg); border-right-color: var(--err); }
+.am-lim.is-over .am-lim-val { color: var(--err); }
+.am-lim-ticks { position: relative; height: 16px; font: 10px/16px var(--font-mono); color: var(--ink-3); }
+.am-lim-ticks span { position: absolute; transform: translateX(-50%); }
+.am-lim-ticks span:first-child { transform: none; }
+.am-lim-note { font-size: 11px; color: var(--ink-2); margin-left: 6px; }
+
+/* ── tree ─────────────────────────── */
+.am-tree { font-size: 13px; }
+.am-tree-root { display: flex; justify-content: center; position: relative; padding-bottom: 18px; }
+.am-tree-root::after { content: ""; position: absolute; bottom: 0; left: 50%; height: 18px; border-left: var(--bw) solid var(--line); }
+.am-tree-root--solo { padding-bottom: 12px; }
+.am-tree-root--solo::after { display: none; }
+.am-tree-box {
+  border: var(--bw) solid var(--line); background: var(--paper); padding: 6px 14px; text-align: center;
+  border-radius: var(--radius); font-weight: 600;
+}
+.am-tree-box small { display: block; font-weight: 400; color: var(--ink-2); font-size: 12px; }
+.am-tree-box--root { background: var(--accent-bg); font-size: 15px; padding: 8px 28px; }
+.am-tree-cols { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); }
+.am-tree-col { position: relative; padding: 18px 8px 0; min-width: 0; }
+.am-tree-col::before { content: ""; position: absolute; top: 0; left: 0; right: 0; border-top: var(--bw) solid var(--line); }
+.am-tree-col:first-child::before { left: 50%; }
+.am-tree-col:last-child::before { right: 50%; }
+.am-tree-col::after { content: ""; position: absolute; top: 0; left: 50%; height: 18px; border-left: var(--bw) solid var(--line); }
+.am-tree-list, .am-tree-list ul { list-style: none; margin: 0; padding: 0; }
+.am-tree-col > .am-tree-list { margin: 8px 0 0 14px; }
+.am-tree-list ul { margin-left: 16px; }
+.am-tree-list li { position: relative; padding: 3px 0 3px 18px; }
+.am-tree-list li::before { content: ""; position: absolute; left: 0; top: 0.95em; width: 12px; border-top: 1px solid var(--ink-3); }
+.am-tree-list li::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; border-left: 1px solid var(--ink-3); }
+.am-tree-list li:last-child::after { bottom: auto; height: 0.95em; }
+.am-tree-tag { font: 11px var(--font-mono); color: var(--ink-3); margin-right: 4px; }
+.am-tree code { font: 12px var(--font-mono); }
+.am-tree-sub { display: block; font-size: 11.5px; color: var(--ink-2); }
+.am-tree-hi > .am-tree-label { color: var(--accent); font-weight: 600; }
+
+/* ── Diagrams (flow / sequence) ───────────────── */
+.am-diagram { margin: 0; overflow-x: auto; text-align: center; }
+/* Embedded previews can lose html[data-am-theme]; the fallbacks keep diagrams readable, and defined theme variables still win. */
+.am-diagram svg { max-width: 100%; height: auto; font-family: var(--font-sans, sans-serif); }
+.am-diagram text { fill: var(--ink, #16181d); font-size: 13px; }
+.am-node-shape { fill: var(--paper, #ffffff); stroke: var(--line, #1d2026); stroke-width: var(--bw, 1.5px); }
+.am-node--hi .am-node-shape { fill: var(--accent-bg, #e4ecf8); stroke: var(--accent, #1d5fbf); }
+.am-node--hi text { fill: var(--accent, #1d5fbf); font-weight: 600; }
+.am-edge { fill: none; stroke: var(--ink-2, #4b5260); stroke-width: 1.3; }
+.am-edge--dashed { stroke-dasharray: 5 4; }
+.am-arrow { fill: var(--ink-2, #4b5260); }
+.am-edge-label rect { fill: var(--paper, #ffffff); }
+.am-diagram .am-edge-label text { fill: var(--accent, #1d5fbf); font-size: 11.5px; }
+.am-cluster { fill: var(--fill, #f3f5f8); stroke: var(--line-2, #d6dae1); stroke-width: 1; stroke-dasharray: 4 3; }
+.am-diagram .am-cluster-label { fill: var(--ink-2, #4b5260); font: 11px var(--font-mono, monospace); }
+.am-lifeline { stroke: var(--ink-3, #8b929e); stroke-width: 1; stroke-dasharray: 4 4; }
+.am-actor { fill: var(--paper, #ffffff); stroke: var(--line, #1d2026); stroke-width: var(--bw, 1.5px); }
+.am-note { fill: var(--warn-bg, #fdf3e2); stroke: var(--warn, #a8620a); stroke-width: 1; }
+.am-diagram .am-step { fill: var(--ink-3, #8b929e); font: 10px var(--font-mono, monospace); }
+
+/* ── doc template ────────────────────────── */
+.am-doc { max-width: 1120px; margin: 0 auto; padding: 40px 28px 64px; }
+.am-doc-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 32px; align-items: start; }
+.am-doc-layout--notoc { grid-template-columns: minmax(0, 1fr); max-width: 860px; }
+.am-toc { position: sticky; top: 24px; font-size: 13px; }
+.am-toc a { display: block; color: var(--ink-2); text-decoration: none; padding: 4px 0 4px 10px; border-left: 2px solid var(--line-2); }
+.am-toc a:hover { color: var(--ink); border-left-color: var(--accent); }
+.am-doc-body > .am-panel + .am-panel { margin-top: 20px; }
+
+/* ── Responsive and print ─────────────────────────── */
+@media (max-width: 1100px) {
+  .am-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .am-grid > .am-panel { grid-column: auto !important; }
+  .am-grid > .am-panel.am-span-wide { grid-column: 1 / -1 !important; }
+}
+@media (max-width: 760px) {
+  .am-sheet, .am-doc { padding: 56px 12px 24px; }
+  .am-head { padding-right: 0; }
+  .am-grid { grid-template-columns: minmax(0, 1fr); }
+  .am-grid > .am-panel.am-span-wide { grid-column: auto !important; }
+  html[data-am-theme="blueprint"] .am-frame { padding: 0; border: 0; }
+  html[data-am-theme="blueprint"] .am-frame::before, html[data-am-theme="blueprint"] .am-ruler { display: none; }
+  .am-doc-layout { grid-template-columns: minmax(0, 1fr); }
+  .am-toc { position: static; }
+  .am-timeline--h { grid-template-columns: minmax(0, 1fr); }
+  .am-tree-cols { grid-template-columns: minmax(0, 1fr); }
+  /* Tables and diagrams keep their size: the wrapper scrolls horizontally when they overflow. */
+  .am-md th, .am-md td { min-width: 6em; }
+  .am-diagram svg { max-width: none; }
+}
+.am-colophon { text-align: center; padding: 0 0 28px; font: 11px var(--font-mono); color: var(--ink-3); }
+
+@media print {
+  .am-toolbar { display: none; }
+  body { background: var(--paper); }
+  .am-panel { break-inside: avoid; box-shadow: none; }
+}
+.am-panel--bare { border: 0; background: transparent; box-shadow: none; }
+.am-panel--bare > .am-panel-body { padding: 0; }
+.am-panel--bare .am-kv { background: var(--paper); }
+
+</style>
+</head>
+<body>
+<div class="am-toolbar">
+<button class="am-btn" type="button" data-am="theme" data-labels="{&quot;blueprint&quot;:&quot;主题：图纸&quot;,&quot;shadcn&quot;:&quot;主题：卡片&quot;}">主题：图纸</button>
+<button class="am-btn" type="button" data-am="mode" data-labels="{&quot;auto&quot;:&quot;明暗：跟随系统&quot;,&quot;light&quot;:&quot;明暗：亮&quot;,&quot;dark&quot;:&quot;明暗：暗&quot;}">明暗：亮</button>
+<button class="am-btn" type="button" data-am="copy" data-done="已复制 ✓">复制源稿</button>
+</div>
+<main class="am-sheet">
+<header class="am-head"><h1>`lyon-core` 核心运行时容错与数据流专题图（Go v4.2）</h1><p class="am-sub">跨副本秒取消 · Codemode 杀机重放 · UNKNOWN 5 态销毁 · 默认 Local / 按需 Cloud 双执行面</p><div class="am-head-meta"><span><b>source</b>spec/01-domain-lifecycle.md · spec/03-storage-cache-oss.md · spec/04-brain-runtime.md · spec/05-hands-daemon-protocol.md · 2026-12-18</span></div><div class="am-intro am-md"><div class="am-md"><p>结论：四条主干数据流全部先落 PG 再发 Redis 门铃，大文件走 OSS 绕过脑层，任意杀 Pod 不丢进度。</p>
+</div></div></header>
+<div class="am-frame">
+<div class="am-ruler am-ruler--top" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><div class="am-ruler am-ruler--bottom" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><div class="am-ruler am-ruler--left" aria-hidden="true"><span>A</span><span>B</span><span>C</span><span>D</span></div><div class="am-ruler am-ruler--right" aria-hidden="true"><span>A</span><span>B</span><span>C</span><span>D</span></div>
+<div class="am-grid" style="--cols: 3">
+<section class="am-panel am-span-wide" id="panel-A" style="grid-column: span 3" data-span="3">
+<header class="am-panel-head"><span class="am-panel-id">A</span><h2>四条核心运行与容错链路全景图</h2><span class="am-panel-meta">极简蓝图 · 零单点 · 全链路可跨机接管</span></header>
+<div class="am-panel-body"><svg viewBox="0 0 1160 560" style="width:100%;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="lyon-core 四条核心运行与容错链路全景图">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1.5 L8.5,5 L0,8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1.5 L8.5,5 L0,8.5 z" fill="#2563eb"/>
+    </marker>
+    <style>
+      .bg { fill: #ffffff; }
+      .lane { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.1; rx: 8; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.1; rx: 6; }
+      .box-hi { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.3; rx: 6; }
+      .box-warn { fill: #ffffff; stroke: #dc2626; stroke-width: 1.2; stroke-dasharray: 5 3; rx: 6; }
+      .ln { fill: none; stroke: #475569; stroke-width: 1.4; }
+      .ln-b { fill: none; stroke: #2563eb; stroke-width: 1.5; }
+      .t-lane { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+      .t-note { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11px; fill: #64748b; }
+      .t-title { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12.5px; font-weight: 600; fill: #0f172a; }
+      .t-title-b { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12.5px; font-weight: 700; fill: #1d4ed8; }
+      .t-title-r { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12.5px; font-weight: 700; fill: #dc2626; }
+      .t-sub { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11px; fill: #475569; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1160" height="560"/>
+
+  <!-- 链路 1: 跨副本秒取消 -->
+  <rect class="lane" x="16" y="14" width="1128" height="118"/>
+  <text class="t-lane" x="32" y="36">链路 1 · 跨副本秒级取消（&lt; 200ms · 不误伤同容器其他工兵）</text>
+  <text class="t-note" x="1128" y="36" text-anchor="end">涉及：CP#2 → PG → Redis → Brain#1 → TunnelRelay(:9091) → CP#1 → ws-daemon</text>
+
+  <rect class="box" x="32" y="50" width="180" height="64"/>
+  <text class="t-title" x="122" y="74" text-anchor="middle">CP#2 收 CANCEL</text>
+  <text class="t-sub" x="122" y="94" text-anchor="middle">先落 PG control_inbox</text>
+
+  <line class="ln" x1="212" y1="82" x2="252" y2="82" marker-end="url(#arr)"/>
+
+  <rect class="box" x="254" y="50" width="180" height="64"/>
+  <text class="t-title" x="344" y="74" text-anchor="middle">Redis 按门铃</text>
+  <text class="t-sub" x="344" y="94" text-anchor="middle">查 owner 推 Pub/Sub</text>
+
+  <line class="ln" x1="434" y1="82" x2="474" y2="82" marker-end="url(#arr)"/>
+
+  <rect class="box-hi" x="476" y="50" width="190" height="64"/>
+  <text class="t-title-b" x="571" y="74" text-anchor="middle">Brain#1 秒触发</text>
+  <text class="t-sub" x="571" y="94" text-anchor="middle">ctx.Cancel() · serial+1</text>
+
+  <line class="ln-b" x1="666" y1="82" x2="706" y2="82" marker-end="url(#arr-b)"/>
+
+  <rect class="box" x="708" y="50" width="196" height="64"/>
+  <text class="t-title" x="806" y="74" text-anchor="middle">TunnelRelay (:9091)</text>
+  <text class="t-sub" x="806" y="94" text-anchor="middle">查 rt:ws:tunnel 转 CP#1</text>
+
+  <line class="ln" x1="904" y1="82" x2="944" y2="82" marker-end="url(#arr)"/>
+
+  <rect class="box-hi" x="946" y="50" width="182" height="64"/>
+  <text class="t-title-b" x="1037" y="74" text-anchor="middle">ws-daemon 强杀</text>
+  <text class="t-sub" x="1037" y="94" text-anchor="middle">按 (tid,step) 杀 PGID</text>
+
+  <!-- 链路 2: UNKNOWN 核账与 5 态销毁 -->
+  <rect class="lane" x="16" y="148" width="1128" height="118"/>
+  <text class="t-lane" x="32" y="170">链路 2 · Effect Sandwich 宕机防重、8 次核账与 5 态安全销毁</text>
+  <text class="t-note" x="1128" y="170" text-anchor="end">原则：非幂等写绝不盲重跑 · 删 Bot 不抹毁 QueryStep 索引</text>
+
+  <rect class="box" x="32" y="184" width="180" height="64"/>
+  <text class="t-title" x="122" y="208" text-anchor="middle">Brain#1 写 PENDING</text>
+  <text class="t-sub" x="122" y="228" text-anchor="middle">2ms 短事务后外发写工具</text>
+
+  <line class="ln" x1="212" y1="216" x2="252" y2="216" marker-end="url(#arr)"/>
+
+  <rect class="box-warn" x="254" y="184" width="180" height="64"/>
+  <text class="t-title-r" x="344" y="208" text-anchor="middle">Pod 强杀 · 标 UNKNOWN</text>
+  <text class="t-sub" x="344" y="228" text-anchor="middle">锁死 Thread 阻塞后续任务</text>
+
+  <line class="ln" x1="434" y1="216" x2="474" y2="216" marker-end="url(#arr)"/>
+
+  <rect class="box-hi" x="476" y="184" width="190" height="64"/>
+  <text class="t-title-b" x="571" y="208" text-anchor="middle">核账器 QueryStep×8</text>
+  <text class="t-sub" x="571" y="228" text-anchor="middle">查 Daemon 24h 本地索引</text>
+
+  <line class="ln-b" x1="666" y1="216" x2="706" y2="216" marker-end="url(#arr-b)"/>
+
+  <rect class="box" x="708" y="184" width="196" height="64"/>
+  <text class="t-title" x="806" y="208" text-anchor="middle">Needs You / 冻结销毁</text>
+  <text class="t-sub" x="806" y="228" text-anchor="middle">删 Bot 进 QUARANTINED</text>
+
+  <line class="ln" x1="904" y1="216" x2="944" y2="216" marker-end="url(#arr)"/>
+
+  <rect class="box-hi" x="946" y="184" width="182" height="64"/>
+  <text class="t-title-b" x="1037" y="208" text-anchor="middle">Admin reconcile 解锁</text>
+  <text class="t-sub" x="1037" y="228" text-anchor="middle">提交证据恢复或归档销毁</text>
+
+  <!-- 链路 3: Codemode 无状态重放 -->
+  <rect class="lane" x="16" y="282" width="1128" height="118"/>
+  <text class="t-lane" x="32" y="304">链路 3 · goja 短命子进程 Codemode 杀机无状态重放（PG Journal）</text>
+  <text class="t-note" x="1128" y="304" text-anchor="end">OS 硬限 16 MiB / 5s · 单 Brain 限 4 并发 · 脑层 100% 无状态</text>
+
+  <rect class="box" x="32" y="318" width="180" height="64"/>
+  <text class="t-title" x="122" y="342" text-anchor="middle">落父步 script_source</text>
+  <text class="t-sub" x="122" y="362" text-anchor="middle">拉起 codemode-worker</text>
+
+  <line class="ln" x1="212" y1="350" x2="252" y2="350" marker-end="url(#arr)"/>
+
+  <rect class="box" x="254" y="318" width="180" height="64"/>
+  <text class="t-title" x="344" y="342" text-anchor="middle">seq=1..2 落 PG Journal</text>
+  <text class="t-sub" x="344" y="362" text-anchor="middle">stdio RPC 穿完整洋葱链</text>
+
+  <line class="ln" x1="434" y1="350" x2="474" y2="350" marker-end="url(#arr)"/>
+
+  <rect class="box-warn" x="476" y="318" width="190" height="64"/>
+  <text class="t-title-r" x="571" y="342" text-anchor="middle">seq=3 时 Brain#1 崩溃</text>
+  <text class="t-sub" x="571" y="362" text-anchor="middle">Brain#2 抢 Lease(epoch+1)</text>
+
+  <line class="ln-b" x1="666" y1="350" x2="706" y2="350" marker-end="url(#arr-b)"/>
+
+  <rect class="box-hi" x="708" y="318" width="196" height="64"/>
+  <text class="t-title-b" x="806" y="342" text-anchor="middle">新 worker 0.1ms 重放</text>
+  <text class="t-sub" x="806" y="362" text-anchor="middle">seq=1..2 命中 PG 复原变量</text>
+
+  <line class="ln" x1="904" y1="350" x2="944" y2="350" marker-end="url(#arr)"/>
+
+  <rect class="box-hi" x="946" y="318" width="182" height="64"/>
+  <text class="t-title-b" x="1037" y="342" text-anchor="middle">无缝续跑 seq=3..5</text>
+  <text class="t-sub" x="1037" y="362" text-anchor="middle">超 64KiB 溢出 OSS 防 OOM</text>
+
+  <!-- 链路 4: 默认 Local + 按需 Cloud 双执行面 -->
+  <rect class="lane" x="16" y="416" width="1128" height="124"/>
+  <text class="t-lane" x="32" y="438">链路 4 · 工作区 &gt; 双执行沙箱（默认 LOCAL · 按需 CLOUD · OSS 与 Git 自由同步）</text>
+  <text class="t-note" x="1128" y="438" text-anchor="end">本机零 LLM Key · 1:N git worktree 产出 diff 待审阅合并</text>
+
+  <rect class="box-hi" x="32" y="454" width="180" height="68"/>
+  <text class="t-title-b" x="122" y="478" text-anchor="middle">默认 LOCAL 启动</text>
+  <text class="t-sub" x="122" y="498" text-anchor="middle">lyonex --local 拉起 daemon</text>
+
+  <line class="ln-b" x1="212" y1="488" x2="252" y2="488" marker-end="url(#arr-b)"/>
+
+  <rect class="box" x="254" y="454" width="180" height="68"/>
+  <text class="t-title" x="344" y="478" text-anchor="middle">os.Root + 白名单 exec</text>
+  <text class="t-sub" x="344" y="498" text-anchor="middle">高危命令进 Needs You</text>
+
+  <line class="ln" x1="434" y1="488" x2="474" y2="488" marker-end="url(#arr)"/>
+
+  <rect class="box" x="476" y="454" width="190" height="68"/>
+  <text class="t-title" x="571" y="478" text-anchor="middle">按需 /cloud wake</text>
+  <text class="t-sub" x="571" y="498" text-anchor="middle">OSS 直传或 Git 分支同步</text>
+
+  <line class="ln-b" x1="666" y1="488" x2="706" y2="488" marker-end="url(#arr-b)"/>
+
+  <rect class="box-hi" x="708" y="454" width="196" height="68"/>
+  <text class="t-title-b" x="806" y="478" text-anchor="middle">CLOUD 跑 Docker/浏览器</text>
+  <text class="t-sub" x="806" y="498" text-anchor="middle">dind-rootless + 懒启动核</text>
+
+  <line class="ln" x1="904" y1="488" x2="944" y2="488" marker-end="url(#arr)"/>
+
+  <rect class="box" x="946" y="454" width="182" height="68"/>
+  <text class="t-title" x="1037" y="478" text-anchor="middle">产物回工作区 / 休眠</text>
+  <text class="t-sub" x="1037" y="498" text-anchor="middle">云休眠前刷 OSS + manifest</text>
+</svg></div>
+</section>
+<section class="am-panel am-span-wide" id="panel-B" style="grid-column: span 2" data-span="2">
+<header class="am-panel-head"><span class="am-panel-id">B</span><h2>时序 1：跨副本秒取消与 Codemode 杀机重放</h2><span class="am-panel-meta">双副本 TunnelRelay 转发 · PG Journal 无状态恢复</span></header>
+<div class="am-panel-body"><figure class="am-diagram am-seq"><svg viewBox="0 0 1454 682" width="1454" height="682" role="img" aria-label="时序图：lyonex CLI、CP#2、PostgreSQL、Redis、Brain#1、Brain#2、CP#1、ws-daemon" xmlns="http://www.w3.org/2000/svg"><defs><marker id="am1-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="am-arrow" d="M0,0 L10,5 L0,10 z"/></marker></defs><line class="am-lifeline" x1="59.2" y1="42" x2="59.2" y2="678"/><g data-key="lyonex CLI"><rect class="am-actor" x="12" y="8" width="94.3" height="34" rx="2"/><text x="59.2" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">lyonex CLI</text></g><line class="am-lifeline" x1="291" y1="42" x2="291" y2="678"/><g data-key="CP#2"><rect class="am-actor" x="249" y="8" width="84" height="34" rx="2"/><text x="291" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">CP#2</text></g><line class="am-lifeline" x1="526.8" y1="42" x2="526.8" y2="678"/><g data-key="PostgreSQL"><rect class="am-actor" x="475.2" y="8" width="103.1" height="34" rx="2"/><text x="526.8" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">PostgreSQL</text></g><line class="am-lifeline" x1="648.3" y1="42" x2="648.3" y2="678"/><g data-key="Redis"><rect class="am-actor" x="606.3" y="8" width="84" height="34" rx="2"/><text x="648.3" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">Redis</text></g><line class="am-lifeline" x1="888.8" y1="42" x2="888.8" y2="678"/><g data-key="Brain#1"><rect class="am-actor" x="846.8" y="8" width="84" height="34" rx="2"/><text x="888.8" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">Brain#1</text></g><line class="am-lifeline" x1="1000.8" y1="42" x2="1000.8" y2="678"/><g data-key="Brain#2"><rect class="am-actor" x="958.8" y="8" width="84" height="34" rx="2"/><text x="1000.8" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">Brain#2</text></g><line class="am-lifeline" x1="1125.1" y1="42" x2="1125.1" y2="678"/><g data-key="CP#1"><rect class="am-actor" x="1083.1" y="8" width="84" height="34" rx="2"/><text x="1125.1" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">CP#1</text></g><line class="am-lifeline" x1="1390.5" y1="42" x2="1390.5" y2="678"/><g data-key="ws-daemon"><rect class="am-actor" x="1339.8" y="8" width="101.3" height="34" rx="2"/><text x="1390.5" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">ws-daemon</text></g><g data-step="0"><line class="am-lifeline" x1="12" y1="74" x2="1441.1" y2="74"/><rect class="am-actor" x="650.7" y="64" width="151.8" height="20" rx="2"/><text x="726.6" y="74" text-anchor="middle" dominant-baseline="central" font-size="12">场景 A：跨副本秒级取消</text></g><g data-step="1"><text x="175.1" y="104" text-anchor="middle">1. POST control {kind: CANCEL}</text><path class="am-edge" d="M59.2,114 L289,114" marker-end="url(#am1-arrow)"/><text class="am-step" x="65.2" y="108" text-anchor="start">1</text></g><g data-step="2"><text x="408.9" y="144" text-anchor="middle">2. 事务落 control_inbox(CANCEL)</text><path class="am-edge" d="M291,154 L524.8,154" marker-end="url(#am1-arrow)"/><text class="am-step" x="297" y="148" text-anchor="start">2</text></g><g data-step="3"><text x="469.7" y="184" text-anchor="middle">3. 查 owner=Brain#1，推 Pub/Sub 门铃</text><path class="am-edge" d="M291,194 L646.3,194" marker-end="url(#am1-arrow)"/><text class="am-step" x="297" y="188" text-anchor="start">3</text></g><g data-step="4"><text x="768.6" y="224" text-anchor="middle">4. 毫秒触发 ctx.Cancel()，serial+1</text><path class="am-edge" d="M648.3,234 L886.8,234" marker-end="url(#am1-arrow)"/><text class="am-step" x="654.3" y="228" text-anchor="start">4</text></g><g data-step="5"><text x="1006.9" y="264" text-anchor="middle">5. 经 :9091 TunnelRelay 转发高优</text><text x="1006.9" y="280" text-anchor="middle">Cancel 帧</text><path class="am-edge" d="M888.8,290 L1123.1,290" marker-end="url(#am1-arrow)"/><text class="am-step" x="894.8" y="284" text-anchor="start">5</text></g><g data-step="6"><text x="1257.8" y="320" text-anchor="middle">6. 按 (thread_id, step_id) 精准强杀进程</text><text x="1257.8" y="336" text-anchor="middle">组</text><path class="am-edge" d="M1125.1,346 L1388.5,346" marker-end="url(#am1-arrow)"/><text class="am-step" x="1131.1" y="340" text-anchor="start">6</text></g><g data-step="7"><line class="am-lifeline" x1="12" y1="380" x2="1441.1" y2="380"/><rect class="am-actor" x="608.3" y="370" width="236.5" height="20" rx="2"/><text x="726.6" y="380" text-anchor="middle" dominant-baseline="central" font-size="12">场景 B：Codemode 跑一半强杀 Brain#1</text></g><g data-step="8"><text x="707.8" y="410" text-anchor="middle">7. 落 script_source 与子步 seq=1..2 结</text><text x="707.8" y="426" text-anchor="middle">果</text><path class="am-edge" d="M888.8,436 L528.8,436" marker-end="url(#am1-arrow)"/><text class="am-step" x="882.8" y="430" text-anchor="end">7</text></g><g data-step="9"><rect class="am-note" x="796" y="460" width="185.6" height="28" rx="2"/><text x="888.8" y="474" text-anchor="middle" dominant-baseline="central" font-size="12">执行 seq=3 时 Pod 被强制杀掉</text></g><g data-step="10"><text x="763.8" y="510" text-anchor="middle">8. 抢新 Lease (epoch+1)，读 script 与</text><text x="763.8" y="526" text-anchor="middle">子步记录</text><path class="am-edge" d="M1000.8,536 L528.8,536" marker-end="url(#am1-arrow)"/><text class="am-step" x="994.8" y="530" text-anchor="end">8</text></g><g data-step="11"><rect class="am-note" x="883.4" y="560" width="234.8" height="44" rx="2"/><text x="1000.8" y="574" text-anchor="middle" dominant-baseline="central" font-size="12">拉起新 goja 子进程重放，seq=1..2 命中</text><text x="1000.8" y="590" text-anchor="middle" dominant-baseline="central" font-size="12">PG 自动复原变量</text></g><g data-step="12"><text x="1195.6" y="626" text-anchor="middle">9. seq=3 调 QueryStep 核实后无缝跑完</text><text x="1195.6" y="642" text-anchor="middle">seq=3..5</text><path class="am-edge" d="M1000.8,652 L1388.5,652" marker-end="url(#am1-arrow)"/><text class="am-step" x="1006.8" y="646" text-anchor="start">9</text></g></svg></figure></div>
+</section>
+<section class="am-panel" id="panel-C">
+<header class="am-panel-head"><span class="am-panel-id">C</span><h2>五态安全销毁与 `UNKNOWN` 兼容</h2><span class="am-panel-meta">不抹毁核账索引 · 消灭幽灵审批</span></header>
+<div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
+<thead>
+<tr>
+<th align="left">阶段状态</th>
+<th align="left">运行时强制动作</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left"><code>ACTIVE</code></td>
+<td align="left">正常参与 <code>SKIP LOCKED</code> 调度</td>
+</tr>
+<tr>
+<td align="left"><code>REMOVING</code></td>
+<td align="left">立栅栏拒新消息；原子取消挂起审批；强杀 PGID 并回 <code>NACK</code></td>
+</tr>
+<tr>
+<td align="left"><code>QUARANTINED_UNKNOWN</code></td>
+<td align="left">存在未核账 <code>UNKNOWN</code> 时冻结容器与 <code>QueryStep</code> 索引待解锁</td>
+</tr>
+<tr>
+<td align="left"><code>ARCHIVING</code></td>
+<td align="left">释放 <code>workspace_mounts</code> 挂载；云独占容器刷最终 OSS 快照</td>
+</tr>
+<tr>
+<td align="left"><code>REMOVED</code></td>
+<td align="left">墓碑归档，释放 <code>slug</code> 供新 Bot 复用</td>
+</tr>
+</tbody></table></div>
+</div></div>
+</section>
+<section class="am-panel am-span-wide" id="panel-D" style="grid-column: span 2" data-span="2">
+<header class="am-panel-head"><span class="am-panel-id">D</span><h2>时序 2：平级 Bot 委托、后台 Swarm Worktree 与 Needs You 审批</h2><span class="am-panel-meta">AB-BA 序锁 · 防伪来源信封 · 工兵 Fail-Closed</span></header>
+<div class="am-panel-body"><figure class="am-diagram am-seq"><svg viewBox="0 0 1063 590" width="1063" height="590" role="img" aria-label="时序图：人类(lyonex)、Primary Bot、专职 Bot、后台 Swarm 工兵、PostgreSQL、Needs You 收件箱" xmlns="http://www.w3.org/2000/svg"><defs><marker id="am2-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="am-arrow" d="M0,0 L10,5 L0,10 z"/></marker></defs><line class="am-lifeline" x1="63.4" y1="42" x2="63.4" y2="586"/><g data-key="人类(lyonex)"><rect class="am-actor" x="12" y="8" width="102.9" height="34" rx="2"/><text x="63.4" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">人类(lyonex)</text></g><line class="am-lifeline" x1="323.1" y1="42" x2="323.1" y2="586"/><g data-key="Primary Bot"><rect class="am-actor" x="273.5" y="8" width="99.2" height="34" rx="2"/><text x="323.1" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">Primary Bot</text></g><line class="am-lifeline" x1="442.7" y1="42" x2="442.7" y2="586"/><g data-key="专职 Bot"><rect class="am-actor" x="400.7" y="8" width="84" height="34" rx="2"/><text x="442.7" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">专职 Bot</text></g><line class="am-lifeline" x1="578" y1="42" x2="578" y2="586"/><g data-key="后台 Swarm 工兵"><rect class="am-actor" x="512.7" y="8" width="130.4" height="34" rx="2"/><text x="578" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">后台 Swarm 工兵</text></g><line class="am-lifeline" x1="835" y1="42" x2="835" y2="586"/><g data-key="PostgreSQL"><rect class="am-actor" x="783.5" y="8" width="103.1" height="34" rx="2"/><text x="835" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">PostgreSQL</text></g><line class="am-lifeline" x1="982.7" y1="42" x2="982.7" y2="586"/><g data-key="Needs You 收件箱"><rect class="am-actor" x="914.6" y="8" width="136.2" height="34" rx="2"/><text x="982.7" y="25" text-anchor="middle" dominant-baseline="central" font-weight="600">Needs You 收件箱</text></g><g data-step="0"><line class="am-lifeline" x1="12" y1="74" x2="1050.8" y2="74"/><rect class="am-actor" x="438.5" y="64" width="185.8" height="20" rx="2"/><text x="531.4" y="74" text-anchor="middle" dominant-baseline="central" font-size="12">平级委托 + 并行 Worktree 改码</text></g><g data-step="1"><text x="193.3" y="104" text-anchor="middle">1. 提交重构需求（默认 LOCAL 或按需</text><text x="193.3" y="120" text-anchor="middle">CLOUD）</text><path class="am-edge" d="M63.4,130 L321.1,130" marker-end="url(#am2-arrow)"/><text class="am-step" x="69.4" y="124" text-anchor="start">1</text></g><g data-step="2"><text x="579.1" y="160" text-anchor="middle">2. bot_dispatch 按 thread_id ASC 序锁</text><text x="579.1" y="176" text-anchor="middle">写 BOT_MESSAGE</text><path class="am-edge" d="M323.1,186 L833,186" marker-end="url(#am2-arrow)"/><text class="am-step" x="329.1" y="180" text-anchor="start">2</text></g><g data-step="3"><text x="638.9" y="216" text-anchor="middle">3. 脑层拼权威来源信封 [From @main ·</text><text x="638.9" y="232" text-anchor="middle">...] 唤醒</text><path class="am-edge" d="M835,242 L444.7,242" marker-end="url(#am2-arrow)"/><text class="am-step" x="829" y="236" text-anchor="end">3</text></g><g data-step="4"><text x="450.5" y="272" text-anchor="middle">4. swarm_spawn 借用</text><text x="450.5" y="288" text-anchor="middle">.worktrees/wt_01 并行改码</text><path class="am-edge" d="M323.1,298 L576,298" marker-end="url(#am2-arrow)"/><text class="am-step" x="329.1" y="292" text-anchor="start">4</text></g><g data-step="5"><rect class="am-note" x="463.7" y="322" width="228.6" height="44" rx="2"/><text x="578" y="336" text-anchor="middle" dominant-baseline="central" font-size="12">命中高危 Ask 走 Fail-Closed，绝不直</text><text x="578" y="352" text-anchor="middle" dominant-baseline="central" font-size="12">接向用户弹审批</text></g><g data-step="6"><text x="706.5" y="388" text-anchor="middle">5. 终态同事务写父收件箱 + diff 产物，</text><text x="706.5" y="404" text-anchor="middle">250ms 合并唤醒</text><path class="am-edge" d="M578,414 L833,414" marker-end="url(#am2-arrow)"/><text class="am-step" x="584" y="408" text-anchor="start">5</text></g><g data-step="7"><line class="am-lifeline" x1="12" y1="448" x2="1050.8" y2="448"/><rect class="am-actor" x="479.4" y="438" width="104" height="20" rx="2"/><text x="531.4" y="448" text-anchor="middle" dominant-baseline="central" font-size="12">人类唯一审批权</text></g><g data-step="8"><text x="652.9" y="478" text-anchor="middle">6. 汇总高危动作落 user_inbox_items +</text><text x="652.9" y="494" text-anchor="middle">session_feed</text><path class="am-edge" d="M323.1,504 L980.7,504" marker-end="url(#am2-arrow)"/><text class="am-step" x="329.1" y="498" text-anchor="start">6</text></g><g data-step="9"><text x="523.1" y="534" text-anchor="middle">7. /inbox 校验 HUMAN_ORIGIN 批复，</text><text x="523.1" y="550" text-anchor="middle">执行 /swarm merge</text><path class="am-edge" d="M63.4,560 L980.7,560" marker-end="url(#am2-arrow)"/><text class="am-step" x="69.4" y="554" text-anchor="start">7</text></g></svg></figure></div>
+</section>
+<section class="am-panel" id="panel-E">
+<header class="am-panel-head"><span class="am-panel-id">E</span><h2>四层数据存储与流向边界速查</h2><span class="am-panel-meta">PG 22 表 + RLS · Redis 不备份 · OSS 个人隔离</span></header>
+<div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
+<thead>
+<tr>
+<th align="left">存储层</th>
+<th align="left">存放内容</th>
+<th align="left">丢失影响与策略</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left">PostgreSQL (<code>0001+0002</code>)</td>
+<td align="left">状态、Lease、收件箱、Journal、脱敏审计、资产索引</td>
+<td align="left">权威真相不可丢；开 PITR + 双角色 RLS</td>
+</tr>
+<tr>
+<td align="left">Redis</td>
+<td align="left">Pub/Sub 门铃、30s 路由、15m 碎流、工具热目录、限流</td>
+<td align="left">纯加速对讲机；不备份，全丢回源 PG</td>
+</tr>
+<tr>
+<td align="left">OSS / MinIO</td>
+<td align="left"><code>users/{uid}/</code> 上传、大日志溢出、已发布 Skill、云快照</td>
+<td align="left">15m 限定前缀预签名直传，绕过脑层</td>
+</tr>
+<tr>
+<td align="left">工作区热盘</td>
+<td align="left">本机目录或云 PVC/ZFS，由 <code>ws-daemon</code> <code>&lt;1ms</code> 读写</td>
+<td align="left">云端休眠前刷 OSS；本地留本机盘</td>
+</tr>
+</tbody></table></div>
+</div></div>
+</section>
+</div>
+</div>
+</main>
+<footer class="am-colophon">Generated by Answer me with HTML 0.4.9 · 2026-12-18 17:57</footer>
+<textarea id="am-source" hidden readonly aria-hidden="true">---
+template: sheet
+theme: blueprint
+lang: zh
+cols: 3
+title: `lyon-core` 核心运行时容错与数据流专题图（Go v4.2）
+subtitle: 跨副本秒取消 · Codemode 杀机重放 · UNKNOWN 5 态销毁 · 默认 Local / 按需 Cloud 双执行面
+source: spec/01-domain-lifecycle.md · spec/03-storage-cache-oss.md · spec/04-brain-runtime.md · spec/05-hands-daemon-protocol.md · 2026-12-18
+---
+结论：四条主干数据流全部先落 PG 再发 Redis 门铃，大文件走 OSS 绕过脑层，任意杀 Pod 不丢进度。
+
+## A 四条核心运行与容错链路全景图 {span=3 meta=&quot;极简蓝图 · 零单点 · 全链路可跨机接管&quot;}
+```svg
+&lt;svg viewBox=&quot;0 0 1160 560&quot; style=&quot;width:100%;height:auto;display:block;&quot; xmlns=&quot;http://www.w3.org/2000/svg&quot; role=&quot;img&quot; aria-label=&quot;lyon-core 四条核心运行与容错链路全景图&quot;&gt;
+  &lt;defs&gt;
+    &lt;marker id=&quot;arr&quot; viewBox=&quot;0 0 10 10&quot; refX=&quot;9&quot; refY=&quot;5&quot; markerWidth=&quot;6.5&quot; markerHeight=&quot;6.5&quot; orient=&quot;auto-start-reverse&quot;&gt;
+      &lt;path d=&quot;M0,1.5 L8.5,5 L0,8.5 z&quot; fill=&quot;#475569&quot;/&gt;
+    &lt;/marker&gt;
+    &lt;marker id=&quot;arr-b&quot; viewBox=&quot;0 0 10 10&quot; refX=&quot;9&quot; refY=&quot;5&quot; markerWidth=&quot;6.5&quot; markerHeight=&quot;6.5&quot; orient=&quot;auto-start-reverse&quot;&gt;
+      &lt;path d=&quot;M0,1.5 L8.5,5 L0,8.5 z&quot; fill=&quot;#2563eb&quot;/&gt;
+    &lt;/marker&gt;
+    &lt;style&gt;
+      .bg { fill: #ffffff; }
+      .lane { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.1; rx: 8; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.1; rx: 6; }
+      .box-hi { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.3; rx: 6; }
+      .box-warn { fill: #ffffff; stroke: #dc2626; stroke-width: 1.2; stroke-dasharray: 5 3; rx: 6; }
+      .ln { fill: none; stroke: #475569; stroke-width: 1.4; }
+      .ln-b { fill: none; stroke: #2563eb; stroke-width: 1.5; }
+      .t-lane { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+      .t-note { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11px; fill: #64748b; }
+      .t-title { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 12.5px; font-weight: 600; fill: #0f172a; }
+      .t-title-b { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 12.5px; font-weight: 700; fill: #1d4ed8; }
+      .t-title-r { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 12.5px; font-weight: 700; fill: #dc2626; }
+      .t-sub { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11px; fill: #475569; }
+    &lt;/style&gt;
+  &lt;/defs&gt;
+
+  &lt;rect class=&quot;bg&quot; x=&quot;0&quot; y=&quot;0&quot; width=&quot;1160&quot; height=&quot;560&quot;/&gt;
+
+  &lt;!-- 链路 1: 跨副本秒取消 --&gt;
+  &lt;rect class=&quot;lane&quot; x=&quot;16&quot; y=&quot;14&quot; width=&quot;1128&quot; height=&quot;118&quot;/&gt;
+  &lt;text class=&quot;t-lane&quot; x=&quot;32&quot; y=&quot;36&quot;&gt;链路 1 · 跨副本秒级取消（&amp;lt; 200ms · 不误伤同容器其他工兵）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1128&quot; y=&quot;36&quot; text-anchor=&quot;end&quot;&gt;涉及：CP#2 → PG → Redis → Brain#1 → TunnelRelay(:9091) → CP#1 → ws-daemon&lt;/text&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;32&quot; y=&quot;50&quot; width=&quot;180&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;122&quot; y=&quot;74&quot; text-anchor=&quot;middle&quot;&gt;CP#2 收 CANCEL&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;122&quot; y=&quot;94&quot; text-anchor=&quot;middle&quot;&gt;先落 PG control_inbox&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;212&quot; y1=&quot;82&quot; x2=&quot;252&quot; y2=&quot;82&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;254&quot; y=&quot;50&quot; width=&quot;180&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;344&quot; y=&quot;74&quot; text-anchor=&quot;middle&quot;&gt;Redis 按门铃&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;344&quot; y=&quot;94&quot; text-anchor=&quot;middle&quot;&gt;查 owner 推 Pub/Sub&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;434&quot; y1=&quot;82&quot; x2=&quot;474&quot; y2=&quot;82&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;476&quot; y=&quot;50&quot; width=&quot;190&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;571&quot; y=&quot;74&quot; text-anchor=&quot;middle&quot;&gt;Brain#1 秒触发&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;571&quot; y=&quot;94&quot; text-anchor=&quot;middle&quot;&gt;ctx.Cancel() · serial+1&lt;/text&gt;
+
+  &lt;line class=&quot;ln-b&quot; x1=&quot;666&quot; y1=&quot;82&quot; x2=&quot;706&quot; y2=&quot;82&quot; marker-end=&quot;url(#arr-b)&quot;/&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;708&quot; y=&quot;50&quot; width=&quot;196&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;806&quot; y=&quot;74&quot; text-anchor=&quot;middle&quot;&gt;TunnelRelay (:9091)&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;806&quot; y=&quot;94&quot; text-anchor=&quot;middle&quot;&gt;查 rt:ws:tunnel 转 CP#1&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;904&quot; y1=&quot;82&quot; x2=&quot;944&quot; y2=&quot;82&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;946&quot; y=&quot;50&quot; width=&quot;182&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;1037&quot; y=&quot;74&quot; text-anchor=&quot;middle&quot;&gt;ws-daemon 强杀&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;1037&quot; y=&quot;94&quot; text-anchor=&quot;middle&quot;&gt;按 (tid,step) 杀 PGID&lt;/text&gt;
+
+  &lt;!-- 链路 2: UNKNOWN 核账与 5 态销毁 --&gt;
+  &lt;rect class=&quot;lane&quot; x=&quot;16&quot; y=&quot;148&quot; width=&quot;1128&quot; height=&quot;118&quot;/&gt;
+  &lt;text class=&quot;t-lane&quot; x=&quot;32&quot; y=&quot;170&quot;&gt;链路 2 · Effect Sandwich 宕机防重、8 次核账与 5 态安全销毁&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1128&quot; y=&quot;170&quot; text-anchor=&quot;end&quot;&gt;原则：非幂等写绝不盲重跑 · 删 Bot 不抹毁 QueryStep 索引&lt;/text&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;32&quot; y=&quot;184&quot; width=&quot;180&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;122&quot; y=&quot;208&quot; text-anchor=&quot;middle&quot;&gt;Brain#1 写 PENDING&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;122&quot; y=&quot;228&quot; text-anchor=&quot;middle&quot;&gt;2ms 短事务后外发写工具&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;212&quot; y1=&quot;216&quot; x2=&quot;252&quot; y2=&quot;216&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box-warn&quot; x=&quot;254&quot; y=&quot;184&quot; width=&quot;180&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-r&quot; x=&quot;344&quot; y=&quot;208&quot; text-anchor=&quot;middle&quot;&gt;Pod 强杀 · 标 UNKNOWN&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;344&quot; y=&quot;228&quot; text-anchor=&quot;middle&quot;&gt;锁死 Thread 阻塞后续任务&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;434&quot; y1=&quot;216&quot; x2=&quot;474&quot; y2=&quot;216&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;476&quot; y=&quot;184&quot; width=&quot;190&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;571&quot; y=&quot;208&quot; text-anchor=&quot;middle&quot;&gt;核账器 QueryStep×8&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;571&quot; y=&quot;228&quot; text-anchor=&quot;middle&quot;&gt;查 Daemon 24h 本地索引&lt;/text&gt;
+
+  &lt;line class=&quot;ln-b&quot; x1=&quot;666&quot; y1=&quot;216&quot; x2=&quot;706&quot; y2=&quot;216&quot; marker-end=&quot;url(#arr-b)&quot;/&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;708&quot; y=&quot;184&quot; width=&quot;196&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;806&quot; y=&quot;208&quot; text-anchor=&quot;middle&quot;&gt;Needs You / 冻结销毁&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;806&quot; y=&quot;228&quot; text-anchor=&quot;middle&quot;&gt;删 Bot 进 QUARANTINED&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;904&quot; y1=&quot;216&quot; x2=&quot;944&quot; y2=&quot;216&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;946&quot; y=&quot;184&quot; width=&quot;182&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;1037&quot; y=&quot;208&quot; text-anchor=&quot;middle&quot;&gt;Admin reconcile 解锁&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;1037&quot; y=&quot;228&quot; text-anchor=&quot;middle&quot;&gt;提交证据恢复或归档销毁&lt;/text&gt;
+
+  &lt;!-- 链路 3: Codemode 无状态重放 --&gt;
+  &lt;rect class=&quot;lane&quot; x=&quot;16&quot; y=&quot;282&quot; width=&quot;1128&quot; height=&quot;118&quot;/&gt;
+  &lt;text class=&quot;t-lane&quot; x=&quot;32&quot; y=&quot;304&quot;&gt;链路 3 · goja 短命子进程 Codemode 杀机无状态重放（PG Journal）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1128&quot; y=&quot;304&quot; text-anchor=&quot;end&quot;&gt;OS 硬限 16 MiB / 5s · 单 Brain 限 4 并发 · 脑层 100% 无状态&lt;/text&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;32&quot; y=&quot;318&quot; width=&quot;180&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;122&quot; y=&quot;342&quot; text-anchor=&quot;middle&quot;&gt;落父步 script_source&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;122&quot; y=&quot;362&quot; text-anchor=&quot;middle&quot;&gt;拉起 codemode-worker&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;212&quot; y1=&quot;350&quot; x2=&quot;252&quot; y2=&quot;350&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;254&quot; y=&quot;318&quot; width=&quot;180&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;344&quot; y=&quot;342&quot; text-anchor=&quot;middle&quot;&gt;seq=1..2 落 PG Journal&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;344&quot; y=&quot;362&quot; text-anchor=&quot;middle&quot;&gt;stdio RPC 穿完整洋葱链&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;434&quot; y1=&quot;350&quot; x2=&quot;474&quot; y2=&quot;350&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box-warn&quot; x=&quot;476&quot; y=&quot;318&quot; width=&quot;190&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-r&quot; x=&quot;571&quot; y=&quot;342&quot; text-anchor=&quot;middle&quot;&gt;seq=3 时 Brain#1 崩溃&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;571&quot; y=&quot;362&quot; text-anchor=&quot;middle&quot;&gt;Brain#2 抢 Lease(epoch+1)&lt;/text&gt;
+
+  &lt;line class=&quot;ln-b&quot; x1=&quot;666&quot; y1=&quot;350&quot; x2=&quot;706&quot; y2=&quot;350&quot; marker-end=&quot;url(#arr-b)&quot;/&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;708&quot; y=&quot;318&quot; width=&quot;196&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;806&quot; y=&quot;342&quot; text-anchor=&quot;middle&quot;&gt;新 worker 0.1ms 重放&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;806&quot; y=&quot;362&quot; text-anchor=&quot;middle&quot;&gt;seq=1..2 命中 PG 复原变量&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;904&quot; y1=&quot;350&quot; x2=&quot;944&quot; y2=&quot;350&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;946&quot; y=&quot;318&quot; width=&quot;182&quot; height=&quot;64&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;1037&quot; y=&quot;342&quot; text-anchor=&quot;middle&quot;&gt;无缝续跑 seq=3..5&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;1037&quot; y=&quot;362&quot; text-anchor=&quot;middle&quot;&gt;超 64KiB 溢出 OSS 防 OOM&lt;/text&gt;
+
+  &lt;!-- 链路 4: 默认 Local + 按需 Cloud 双执行面 --&gt;
+  &lt;rect class=&quot;lane&quot; x=&quot;16&quot; y=&quot;416&quot; width=&quot;1128&quot; height=&quot;124&quot;/&gt;
+  &lt;text class=&quot;t-lane&quot; x=&quot;32&quot; y=&quot;438&quot;&gt;链路 4 · 工作区 &amp;gt; 双执行沙箱（默认 LOCAL · 按需 CLOUD · OSS 与 Git 自由同步）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1128&quot; y=&quot;438&quot; text-anchor=&quot;end&quot;&gt;本机零 LLM Key · 1:N git worktree 产出 diff 待审阅合并&lt;/text&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;32&quot; y=&quot;454&quot; width=&quot;180&quot; height=&quot;68&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;122&quot; y=&quot;478&quot; text-anchor=&quot;middle&quot;&gt;默认 LOCAL 启动&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;122&quot; y=&quot;498&quot; text-anchor=&quot;middle&quot;&gt;lyonex --local 拉起 daemon&lt;/text&gt;
+
+  &lt;line class=&quot;ln-b&quot; x1=&quot;212&quot; y1=&quot;488&quot; x2=&quot;252&quot; y2=&quot;488&quot; marker-end=&quot;url(#arr-b)&quot;/&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;254&quot; y=&quot;454&quot; width=&quot;180&quot; height=&quot;68&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;344&quot; y=&quot;478&quot; text-anchor=&quot;middle&quot;&gt;os.Root + 白名单 exec&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;344&quot; y=&quot;498&quot; text-anchor=&quot;middle&quot;&gt;高危命令进 Needs You&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;434&quot; y1=&quot;488&quot; x2=&quot;474&quot; y2=&quot;488&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;476&quot; y=&quot;454&quot; width=&quot;190&quot; height=&quot;68&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;571&quot; y=&quot;478&quot; text-anchor=&quot;middle&quot;&gt;按需 /cloud wake&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;571&quot; y=&quot;498&quot; text-anchor=&quot;middle&quot;&gt;OSS 直传或 Git 分支同步&lt;/text&gt;
+
+  &lt;line class=&quot;ln-b&quot; x1=&quot;666&quot; y1=&quot;488&quot; x2=&quot;706&quot; y2=&quot;488&quot; marker-end=&quot;url(#arr-b)&quot;/&gt;
+
+  &lt;rect class=&quot;box-hi&quot; x=&quot;708&quot; y=&quot;454&quot; width=&quot;196&quot; height=&quot;68&quot;/&gt;
+  &lt;text class=&quot;t-title-b&quot; x=&quot;806&quot; y=&quot;478&quot; text-anchor=&quot;middle&quot;&gt;CLOUD 跑 Docker/浏览器&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;806&quot; y=&quot;498&quot; text-anchor=&quot;middle&quot;&gt;dind-rootless + 懒启动核&lt;/text&gt;
+
+  &lt;line class=&quot;ln&quot; x1=&quot;904&quot; y1=&quot;488&quot; x2=&quot;944&quot; y2=&quot;488&quot; marker-end=&quot;url(#arr)&quot;/&gt;
+
+  &lt;rect class=&quot;box&quot; x=&quot;946&quot; y=&quot;454&quot; width=&quot;182&quot; height=&quot;68&quot;/&gt;
+  &lt;text class=&quot;t-title&quot; x=&quot;1037&quot; y=&quot;478&quot; text-anchor=&quot;middle&quot;&gt;产物回工作区 / 休眠&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;1037&quot; y=&quot;498&quot; text-anchor=&quot;middle&quot;&gt;云休眠前刷 OSS + manifest&lt;/text&gt;
+&lt;/svg&gt;
+```
+
+## B 时序 1：跨副本秒取消与 Codemode 杀机重放 {span=2 meta=&quot;双副本 TunnelRelay 转发 · PG Journal 无状态恢复&quot;}
+```sequence num
+participants: lyonex CLI, CP#2, PostgreSQL, Redis, Brain#1, Brain#2, CP#1, ws-daemon
+== 场景 A：跨副本秒级取消 ==
+lyonex CLI -&gt; CP#2: 1. POST control {kind: CANCEL}
+CP#2 -&gt; PostgreSQL: 2. 事务落 control_inbox(CANCEL)
+CP#2 -&gt; Redis: 3. 查 owner=Brain#1，推 Pub/Sub 门铃
+Redis -&gt; Brain#1: 4. 毫秒触发 ctx.Cancel()，serial+1
+Brain#1 -&gt; CP#1: 5. 经 :9091 TunnelRelay 转发高优 Cancel 帧
+CP#1 -&gt; ws-daemon: 6. 按 (thread_id, step_id) 精准强杀进程组
+== 场景 B：Codemode 跑一半强杀 Brain#1 ==
+Brain#1 -&gt; PostgreSQL: 7. 落 script_source 与子步 seq=1..2 结果
+note Brain#1: 执行 seq=3 时 Pod 被强制杀掉
+Brain#2 -&gt; PostgreSQL: 8. 抢新 Lease (epoch+1)，读 script 与子步记录
+note Brain#2: 拉起新 goja 子进程重放，seq=1..2 命中 PG 自动复原变量
+Brain#2 -&gt; ws-daemon: 9. seq=3 调 QueryStep 核实后无缝跑完 seq=3..5
+```
+
+## C 五态安全销毁与 `UNKNOWN` 兼容 {meta=&quot;不抹毁核账索引 · 消灭幽灵审批&quot;}
+| 阶段状态 | 运行时强制动作 |
+| :--- | :--- |
+| `ACTIVE` | 正常参与 `SKIP LOCKED` 调度 |
+| `REMOVING` | 立栅栏拒新消息；原子取消挂起审批；强杀 PGID 并回 `NACK` |
+| `QUARANTINED_UNKNOWN` | 存在未核账 `UNKNOWN` 时冻结容器与 `QueryStep` 索引待解锁 |
+| `ARCHIVING` | 释放 `workspace_mounts` 挂载；云独占容器刷最终 OSS 快照 |
+| `REMOVED` | 墓碑归档，释放 `slug` 供新 Bot 复用 |
+
+## D 时序 2：平级 Bot 委托、后台 Swarm Worktree 与 Needs You 审批 {span=2 meta=&quot;AB-BA 序锁 · 防伪来源信封 · 工兵 Fail-Closed&quot;}
+```sequence num
+participants: 人类(lyonex), Primary Bot, 专职 Bot, 后台 Swarm 工兵, PostgreSQL, Needs You 收件箱
+== 平级委托 + 并行 Worktree 改码 ==
+人类(lyonex) -&gt; Primary Bot: 1. 提交重构需求（默认 LOCAL 或按需 CLOUD）
+Primary Bot -&gt; PostgreSQL: 2. bot_dispatch 按 thread_id ASC 序锁写 BOT_MESSAGE
+PostgreSQL -&gt; 专职 Bot: 3. 脑层拼权威来源信封 [From @main · ...] 唤醒
+Primary Bot -&gt; 后台 Swarm 工兵: 4. swarm_spawn 借用 .worktrees/wt_01 并行改码
+note 后台 Swarm 工兵: 命中高危 Ask 走 Fail-Closed，绝不直接向用户弹审批
+后台 Swarm 工兵 -&gt; PostgreSQL: 5. 终态同事务写父收件箱 + diff 产物，250ms 合并唤醒
+== 人类唯一审批权 ==
+Primary Bot -&gt; Needs You 收件箱: 6. 汇总高危动作落 user_inbox_items + session_feed
+人类(lyonex) -&gt; Needs You 收件箱: 7. /inbox 校验 HUMAN_ORIGIN 批复，执行 /swarm merge
+```
+
+## E 四层数据存储与流向边界速查 {meta=&quot;PG 22 表 + RLS · Redis 不备份 · OSS 个人隔离&quot;}
+| 存储层 | 存放内容 | 丢失影响与策略 |
+| :--- | :--- | :--- |
+| PostgreSQL (`0001+0002`) | 状态、Lease、收件箱、Journal、脱敏审计、资产索引 | 权威真相不可丢；开 PITR + 双角色 RLS |
+| Redis | Pub/Sub 门铃、30s 路由、15m 碎流、工具热目录、限流 | 纯加速对讲机；不备份，全丢回源 PG |
+| OSS / MinIO | `users/{uid}/` 上传、大日志溢出、已发布 Skill、云快照 | 15m 限定前缀预签名直传，绕过脑层 |
+| 工作区热盘 | 本机目录或云 PVC/ZFS，由 `ws-daemon` `&lt;1ms` 读写 | 云端休眠前刷 OSS；本地留本机盘 |
+</textarea>
+<script>
+(() => {
+  const root = document.documentElement;
+  const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
+  const label = (btn, value) => {
+    const map = JSON.parse(btn.dataset.labels || '{}');
+    btn.textContent = map[value] || value;
+  };
+  const bind = (name, attr, values) => {
+    const btn = document.querySelector(`[data-am="${name}"]`);
+    if (!btn) return;
+    label(btn, root.getAttribute(attr));
+    btn.addEventListener('click', () => {
+      const next = cycle(values, root.getAttribute(attr));
+      root.setAttribute(attr, next);
+      label(btn, next);
+    });
+  };
+  bind('theme', 'data-am-theme', ['blueprint', 'shadcn']);
+  bind('mode', 'data-mode', ['auto', 'light', 'dark']);
+
+  const copyBtn = document.querySelector('[data-am="copy"]');
+  copyBtn?.addEventListener('click', async () => {
+    const nodes = document.querySelectorAll('#am-source');
+    const text = nodes[nodes.length - 1]?.value ?? '';
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = Object.assign(document.createElement('textarea'), { value: text });
+      document.body.append(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    const original = copyBtn.textContent;
+    copyBtn.textContent = copyBtn.dataset.done;
+    setTimeout(() => { copyBtn.textContent = original; }, 1400);
+  });
+})();
+(() => {
+// Pure planner for justified ("photo wall") rows on sheet pages. No DOM access.
+//
+// This file must stay inlinable into the page script: top-level declarations only, no imports, and the exports are
+// `planLayout` and the constants the DOM adapter shares (STEP, MAX_SCALE, MIN_SCALE). The page build strips the `export ` keyword,
+// and test/layout-plan.test.js checks that this still works.
+//
+// planLayout({ width, gap, cols, panels }) -> { rows: [{ columns: [{ panels: [index, ...], width }], height }] }
+//
+// Input (all lengths in px):
+//   width   container width
+//   gap     space between columns, and between two panels stacked in one column
+//   cols    most columns in one row (the planner never uses more than MAX_COLUMNS, but spans stay shares of `cols`)
+//   panels  one entry per panel, in reading order:
+//     samples   [{ w, h }] panel height at sampled widths, ascending by w (heights between samples are interpolated)
+//     minWidth  narrowest feasible width (clamped to `width`)
+//     maxWidth  widest useful width; beyond it the panel only gains empty space (default: no limit)
+//     natural   natural diagram width for a diagram-only panel (default: none)
+//     pad       panel width not used by the diagram (padding and border; default 0)
+//     span      the author's width hint in grid columns (default 1); span >= cols keeps the panel alone in its row
+//
+// Output: { rows, maxScale }. Rows are in reading order; a row is a list of columns (at most `cols`); a column holds one panel or two
+// consecutive panels, stacked. For integer inputs the column widths plus the gaps between them equal `width`.
+// Rows are chosen by dynamic programming over break points; widths by a search in STEP px steps. Cost per row:
+//   H = tallest column; waste = sum((H - columnHeight) * columnWidth) + sum over diagrams wider than maxWidth of (w - maxWidth) * h
+//   dev = sum(((w - preferred) / oneColumn)^2) + SCALE_WEIGHT * sum over diagrams of (ln(scale) / ln(MAX_SCALE))^2
+//   cost = waste / 1000 + PREF_WEIGHT * dev * H
+// Scale band: diagrams on one page stay at similar sizes. With the result's `maxScale` as the diagram size limit, a diagram is
+// shown at scale min(maxScale, (width - pad) / natural). The planner tries a few bands [lo, lo * BAND_RATIO] (lo in BAND_LOS) and
+// keeps the cheapest plan in which no diagram is narrower than scale lo and none is shown above the band's top, so the largest and
+// smallest diagram scale on the page differ by at most BAND_RATIO. A panel wider than its diagram's top size keeps the diagram at
+// that size, and the page script must set the diagram's max-width to natural * maxScale. The band starts no higher than the
+// largest scale the page allows the least roomy diagram, so one wide diagram lowers the band for the others.
+// If no band is feasible the plan is made without a band (maxScale = MAX_SCALE); if no plan fits (or the input is unusable) the
+// result is a single column: one panel per row at the full width.
+
+const STEP = 10;
+const MAX_SCALE = 1.25;
+const MIN_SCALE = 0.75; // the narrowest a diagram is shown, as a share of its natural width
+const MAX_COLUMNS = 6; // rows with more columns are unreadable, and the search grows steeply with the column count
+const BAND_RATIO = 1.25; // the largest and smallest diagram scale on a page differ by at most this
+const BAND_LOS = [MIN_SCALE, 0.85, 0.95, 1]; // lower ends tried for the band; lo * BAND_RATIO is the upper end (1.25 means no upper limit)
+const SCALE_WEIGHT = 3;
+const PREF_WEIGHT = 0.15;
+
+function heightAt(samples, w) {
+  const i = samples.findIndex((s) => s.w >= w);
+  if (i === -1) return samples[samples.length - 1].h;
+  if (i === 0) return samples[0].h;
+  const a = samples[i - 1];
+  const b = samples[i];
+  return a.h + ((b.h - a.h) * (w - a.w)) / (b.w - a.w);
+}
+
+// Every way to split `len` consecutive panels into columns of 1 or 2 panels, as lists of column sizes.
+function splits(len) {
+  if (len === 0) return [[]];
+  return [1, 2].filter((k) => k <= len).flatMap((k) => splits(len - k).map((rest) => [k, ...rest]));
+}
+
+function singleColumn(width, panels) {
+  return { rows: panels.map((_, i) => ({ columns: [{ panels: [i], width }], height: 0 })) };
+}
+
+function planLayout({ width, gap = 0, cols = 3, panels }) {
+  const usable = Number.isFinite(width) && width > 0 && panels.every((p) => Array.isArray(p.samples) && p.samples.length > 0);
+  if (!usable) return singleColumn(width, panels);
+
+  // `cols` stays the unit of the author's spans; no row gets more than MAX_COLUMNS columns however large `cols` is.
+  const maxColumns = Math.min(cols, MAX_COLUMNS);
+  const oneColumn = Math.max(1, (width - gap * (cols - 1)) / cols);
+  // Per-panel limits. With a band [lo, lo * BAND_RATIO], a diagram is no narrower than scale lo and shown at most at the top of the
+  // band: a wider panel keeps it at that size and gains empty space, which the cost counts as waste.
+  const prepare = (lo) => panels.map((p) => {
+    const pad = p.pad ?? 0;
+    const diagram = lo > 0 && p.natural > 0;
+    const scaleCap = diagram ? Math.min(MAX_SCALE, lo * BAND_RATIO) : MAX_SCALE;
+    return {
+      ...p,
+      minWidth: Math.min(width, Math.max(Math.ceil(p.minWidth || 0), diagram ? Math.ceil(p.natural * lo + pad) : 0)),
+      maxWidth: Math.min(p.maxWidth ?? Infinity, diagram ? p.natural * scaleCap + pad : Infinity),
+      scaleCap,
+      pad,
+      preferred: Math.min(width, (p.span ?? 1) * oneColumn + ((p.span ?? 1) - 1) * gap),
+      alone: (p.span ?? 1) >= cols,
+    };
+  });
+  let info = prepare(0);
+  // Beyond its maxWidth a panel only gains empty space, so its height stops changing there (matters when a band lowers maxWidth).
+  const heightOf = (p, w) => heightAt(p.samples, Math.min(w, p.maxWidth));
+  const columnHeight = (col, w) => col.reduce((h, k) => h + heightOf(info[k], w), 0) + gap * (col.length - 1);
+
+  function bestColumns(columns) {
+    const avail = width - gap * (columns.length - 1);
+    const mins = columns.map((c) => Math.max(...c.map((k) => info[k].minWidth)));
+    const minsFrom = mins.map((_, n) => mins.slice(n).reduce((s, w) => s + w, 0));
+    if (minsFrom[0] > avail) return null;
+    let best = null;
+    const evaluate = (ws) => {
+      const hs = ws.map((w, n) => columnHeight(columns[n], w));
+      const H = Math.max(...hs);
+      let waste = 0;
+      let dev = 0;
+      ws.forEach((w, n) => {
+        waste += (H - hs[n]) * w;
+        for (const k of columns[n]) {
+          const p = info[k];
+          if (w > p.maxWidth) waste += (w - p.maxWidth) * heightOf(p, w);
+          dev += ((w - p.preferred) / oneColumn) ** 2;
+          if (p.natural > 0) {
+            const scale = Math.min(p.scaleCap, Math.max(w - p.pad, 1) / p.natural);
+            dev += SCALE_WEIGHT * (Math.log(scale) / Math.log(MAX_SCALE)) ** 2;
+          }
+        }
+      });
+      const cost = waste / 1000 + PREF_WEIGHT * dev * H;
+      if (!best || cost < best.cost) best = { cost, ws, height: H, columns };
+    };
+    const choose = (n, used, ws) => {
+      if (n === columns.length - 1) {
+        const w = avail - used;
+        if (w >= mins[n]) evaluate([...ws, w]);
+        return;
+      }
+      for (let w = mins[n]; used + w + minsFrom[n + 1] <= avail; w += STEP) choose(n + 1, used + w, [...ws, w]);
+    };
+    choose(0, 0, []);
+    return best;
+  }
+
+  // Best columns for one row of panels i..j.
+  function bestRow(i, j) {
+    if (j > i && info.slice(i, j + 1).some((p) => p.alone)) return null;
+    let best = null;
+    for (const split of splits(j - i + 1)) {
+      if (split.length > maxColumns) continue;
+      let next = i;
+      const columns = split.map((size) => Array.from({ length: size }, () => next++));
+      const r = bestColumns(columns);
+      if (r && (!best || r.cost < best.cost)) best = r;
+    }
+    return best;
+  }
+
+  // Row breaks in reading order, for the band set up in `info`. A row holds at most 2 * maxColumns panels. Null if nothing fits.
+  function solve() {
+    const n = panels.length;
+    const total = Array(n + 1).fill(Infinity);
+    const from = Array(n + 1).fill(-1);
+    const chosen = Array(n + 1).fill(null);
+    total[0] = 0;
+    for (let j = 1; j <= n; j++) {
+      for (let i = Math.max(0, j - 2 * maxColumns); i < j; i++) {
+        if (total[i] === Infinity) continue;
+        const r = bestRow(i, j - 1);
+        if (r && total[i] + r.cost < total[j]) {
+          total[j] = total[i] + r.cost;
+          from[j] = i;
+          chosen[j] = r;
+        }
+      }
+    }
+    if (total[n] === Infinity) return null;
+    const rows = [];
+    for (let j = n; j > 0; j = from[j]) {
+      const r = chosen[j];
+      rows.unshift({ columns: r.columns.map((panelsInColumn, c) => ({ panels: panelsInColumn, width: r.ws[c] })), height: r.height });
+    }
+    return { rows, cost: total[n] };
+  }
+
+  let best = null;
+  const diagrams = panels.filter((p) => p.natural > 0);
+  if (diagrams.length > 1) {
+    // No diagram can be shown larger than the page allows, so the band cannot start above the smallest of those limits.
+    const reach = Math.min(...diagrams.map((p) => Math.min(MAX_SCALE, Math.max(width - (p.pad ?? 0), 1) / p.natural)));
+    for (const lo of new Set([...BAND_LOS.filter((x) => x < reach), reach])) {
+      info = prepare(lo);
+      const r = solve();
+      if (r && (!best || r.cost < best.cost)) best = { ...r, maxScale: Math.min(MAX_SCALE, lo * BAND_RATIO) };
+    }
+    info = prepare(0);
+  }
+  best ??= solve();
+  return best ? { rows: best.rows, maxScale: best.maxScale ?? MAX_SCALE } : singleColumn(width, panels);
+}
+
+// DOM adapter for the sheet's justified ("photo wall") layout. Not a module: compose.js puts it after src/runtime/layout-plan.js
+// (which defines planLayout and the shared STEP, MAX_SCALE, MIN_SCALE) inside one function scope of the page script.
+//
+// It measures every panel at sampled widths, asks planLayout for rows and column widths, and applies them with flexbox.
+// The rendered HTML keeps the plain CSS grid: with JavaScript off, at the single-column breakpoint, or while printing, the grid is what
+// shows (the planned widths belong to the screen width, so print never gets a mix of the two); after printing the layout comes back.
+
+const grid = document.querySelector('.am-grid');
+const panels = grid ? [...grid.children].filter((el) => el.classList.contains('am-panel')) : [];
+
+if (panels.length > 1) {
+  const SINGLE_COLUMN = '(max-width: 760px)'; // the single-column breakpoint in src/themes/base.css
+  const TWO_COLUMNS = '(max-width: 1100px)'; // below this the CSS grid has two columns
+  const SAMPLE_STEP = 20; // width sampling step, px; the planner interpolates between samples
+  const TEXT_MIN = 260; // text keeps at least about 16 CJK characters per line
+  const TABLE_COL_MIN = 96; // per table column, px
+  const DIAGRAM_MIN = 160;
+  const RESIZE_DELAY = 150;
+  const OVERFLOWING = '.am-table-wrap, .am-diagram, .am-annot-scroll, pre';
+
+  const original = new Map([grid, ...panels, ...grid.querySelectorAll('.am-diagram > svg')].map((el) => [el, el.getAttribute('style')]));
+  const restoreStyle = (el) => (original.get(el) === null ? el.removeAttribute('style') : el.setAttribute('style', original.get(el)));
+
+  // Back to the plain grid markup and styles.
+  const restore = () => {
+    for (const box of grid.querySelectorAll(':scope > .am-col')) box.replaceWith(...box.children);
+    for (const el of original.keys()) restoreStyle(el);
+  };
+
+  // The author's width hint, rendered as data-span only when the author wrote one. The inline grid-column is the no-JavaScript fallback
+  // and may hold spans the server added, so it is never read here.
+  const spanHint = (el) => Number(el.dataset.span) || 1;
+  const diagramOnly = (el) => {
+    const body = el.querySelector(':scope > .am-panel-body');
+    return body && body.children.length === 1 ? body.querySelector(':scope > .am-diagram > svg') : null;
+  };
+  const naturalWidth = (svg) => Number(svg.getAttribute('width')) || 0;
+
+  // Height (and, for panels with tables or code, the narrowest width without sideways scrolling) at sampled widths.
+  // Only one panel is displayed while it is measured, so each width change lays out that panel alone.
+  function measure(width) {
+    grid.style.display = 'block';
+    for (const el of panels) {
+      el.style.display = 'none';
+      el.style.boxSizing = 'border-box';
+      for (const svg of el.querySelectorAll('.am-diagram > svg')) {
+        svg.style.width = '100%';
+        svg.style.maxWidth = `${naturalWidth(svg) * MAX_SCALE}px`;
+      }
+    }
+    const info = panels.map((el) => {
+      const svg = diagramOnly(el);
+      const svgs = [...el.querySelectorAll('.am-diagram > svg')];
+      const scrollers = el.querySelectorAll(OVERFLOWING);
+      const tableCols = Math.max(0, ...[...el.querySelectorAll('table tr:first-child')].map((tr) => tr.children.length));
+      el.style.display = '';
+      el.style.width = `${width}px`;
+      const pad = svg ? el.offsetWidth - svg.parentElement.clientWidth : 0;
+      const natural = svg ? naturalWidth(svg) : 0;
+      const shrunk = Math.max(0, ...svgs.map((s) => naturalWidth(s) * MIN_SCALE)) + (svg ? pad : 34);
+      const floor = svg ? Math.max(DIAGRAM_MIN, natural * MIN_SCALE + pad) : Math.max(TEXT_MIN, shrunk, tableCols * TABLE_COL_MIN + 34);
+      const from = Math.min(width, Math.floor(floor / STEP) * STEP);
+      const samples = [];
+      let fits = null;
+      for (let w = from; ; w += SAMPLE_STEP) {
+        w = Math.min(w, width);
+        el.style.width = `${w}px`;
+        if (fits === null && !svg && scrollers.length && ![...scrollers].some((s) => s.scrollWidth > s.clientWidth + 1)) fits = w;
+        samples.push({ w, h: el.offsetHeight });
+        if (w === width) break;
+      }
+      el.style.display = 'none';
+      return {
+        samples,
+        minWidth: svg ? floor : Math.max(floor, fits ?? (scrollers.length ? width : 0)),
+        maxWidth: svg ? natural * MAX_SCALE + pad : Infinity,
+        natural,
+        pad,
+        span: spanHint(el),
+      };
+    });
+    for (const el of panels) {
+      el.style.display = '';
+      el.style.width = '';
+    }
+    return info;
+  }
+
+  // Each column gets a fixed width. A row adds up to the full width, so flex-wrap breaks rows by itself.
+  // Stacked panels go into a column wrapper whose last panel absorbs the extra height.
+  function apply(plan, gap) {
+    grid.style.display = 'flex';
+    grid.style.flexWrap = 'wrap';
+    grid.style.alignItems = 'stretch';
+    grid.style.gap = `${gap}px`;
+    for (const el of panels) {
+      el.style.gridColumn = '';
+      el.style.gridRow = '';
+      el.style.flex = '0 0 auto';
+    }
+    for (const row of plan.rows) {
+      for (const col of row.columns) {
+        const width = `${col.width}px`;
+        if (col.panels.length === 1) {
+          panels[col.panels[0]].style.width = width;
+          continue;
+        }
+        const box = document.createElement('div');
+        box.className = 'am-col';
+        box.style.cssText = `width:${width};flex:0 0 auto;display:flex;flex-direction:column;gap:${gap}px`;
+        panels[col.panels[0]].before(box);
+        for (const k of col.panels) {
+          panels[k].style.width = '';
+          box.append(panels[k]);
+        }
+        panels[col.panels[col.panels.length - 1]].style.flex = '1 1 auto';
+      }
+    }
+  }
+
+  // Diagram-only panels show their diagram at most at the top of the page's scale band; a wider panel gains empty space instead.
+  function capDiagrams(maxScale) {
+    for (const el of panels) {
+      const svg = diagramOnly(el);
+      if (svg) svg.style.maxWidth = `${naturalWidth(svg) * maxScale}px`;
+    }
+  }
+
+  const containerWidth = () => Math.floor(grid.getBoundingClientRect().width);
+
+  function justify() {
+    if (printing || printQuery.matches) return;
+    try {
+      // A vertical scrollbar can appear or vanish once the rows change height; plan again if the width moved.
+      let planned = -1;
+      for (let pass = 0; pass < 3 && planned !== containerWidth(); pass++) {
+        restore();
+        if (matchMedia(SINGLE_COLUMN).matches) return;
+        planned = containerWidth();
+        const gap = parseFloat(getComputedStyle(grid).columnGap) || 0;
+        const cols = Math.max(1, Number(getComputedStyle(grid).getPropertyValue('--cols')) || 3);
+        const plan = planLayout({ width: planned, gap, cols: matchMedia(TWO_COLUMNS).matches ? Math.min(cols, 2) : cols, panels: measure(planned) });
+        apply(plan, gap);
+        capDiagrams(plan.maxScale);
+      }
+      // The width never settled: columns planned for another width would overflow or leave gaps, so show the plain grid.
+      if (planned !== containerWidth()) restore();
+    } catch {
+      restore();
+    }
+  }
+
+  // Printing: back to the plain grid (spans and all), and the layout again afterwards. Browsers disagree on which of the
+  // `beforeprint` event and the print media query change fires first, or at all, so listen to both; both are idempotent.
+  // While `printing` is set (beforeprint to afterprint) justify() does nothing, so a late resize cannot bring flex widths into the print layout.
+  let printing = false;
+  const printQuery = matchMedia('print');
+  let timer = 0;
+  const later = () => {
+    clearTimeout(timer);
+    timer = setTimeout(justify, RESIZE_DELAY);
+  };
+  const toPrint = () => {
+    clearTimeout(timer);
+    restore();
+  };
+  justify();
+  addEventListener('resize', later);
+  addEventListener('beforeprint', () => {
+    printing = true;
+    toPrint();
+  });
+  addEventListener('afterprint', () => {
+    printing = false;
+    later();
+  });
+  printQuery.addEventListener('change', (e) => (e.matches ? toPrint() : later()));
+  // Late changes to panel heights: web fonts arriving, and images inside the grid finishing their load (load does not bubble, so capture it).
+  document.fonts?.ready.then(later);
+  grid.addEventListener('load', later, true);
+  // Switching theme changes paddings and fonts, hence panel heights.
+  document.querySelector('[data-am="theme"]')?.addEventListener('click', later);
+}
+})();
+</script>
+</body>
+</html>

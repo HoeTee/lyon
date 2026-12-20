@@ -1,0 +1,393 @@
+package middleware
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+var (
+	ErrCircuitOpen      = errors.New("model circuit breaker open")
+	ErrPrefixCacheDrift = errors.New("prefix cache drift: immutable core tool prefix modified")
+)
+
+// CoreFixedToolNames defines the 16 immutable core built-in tools from spec/06
+// placed in the L3 KV-cacheable prompt prefix in fixed order.
+var CoreFixedToolNames = []string{
+	"fs_read",
+	"fs_tree",
+	"fs_search",
+	"fs_write",
+	"apply_patch",
+	"exec",
+	"web_search",
+	"web_fetch",
+	"tools_search",
+	"tools_describe",
+	"codemode_exec",
+	"ask_question",
+	"swarm_spawn",
+	"swarm_wait",
+	"swarm_cancel",
+	"bot_dispatch",
+}
+
+// ModelHandler handles a single streaming model call.
+type ModelHandler func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error)
+
+// ModelMiddleware wraps a ModelHandler in an onion chain.
+type ModelMiddleware func(next ModelHandler) ModelHandler
+
+// ChainModel composes middlewares so mws[0] is outermost and mws[len-1] wraps final.
+func ChainModel(final ModelHandler, mws ...ModelMiddleware) ModelHandler {
+	h := final
+	for i := len(mws) - 1; i >= 0; i-- {
+		if mws[i] != nil {
+			h = mws[i](h)
+		}
+	}
+	return h
+}
+
+// ModelProviderHandler adapts a seams.ModelProvider to a terminal ModelHandler.
+func ModelProviderHandler(p seams.ModelProvider) ModelHandler {
+	return func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+		if p == nil {
+			return nil, errors.New("nil model provider")
+		}
+		return p.StreamChat(ctx, *req, onChunk)
+	}
+}
+
+// ModelOtelEvent captures timing, token usage, and error telemetry for a model call.
+type ModelOtelEvent struct {
+	UserID       string
+	BotID        string
+	ThreadID     string
+	Model        string
+	Duration     time.Duration
+	TokensIn     int
+	TokensOut    int
+	CachedTokens int
+	CostMicros   int64
+	Err          error
+}
+
+// ModelOtelMiddleware records structured logs, trace timing, and optional metrics callbacks.
+func ModelOtelMiddleware(logger *slog.Logger, hook func(context.Context, ModelOtelEvent)) ModelMiddleware {
+	return func(next ModelHandler) ModelHandler {
+		return func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+			start := time.Now()
+			resp, err := next(ctx, req, onChunk)
+			dur := time.Since(start)
+
+			evt := ModelOtelEvent{
+				Duration: dur,
+				Err:      err,
+			}
+			if req != nil {
+				evt.UserID = req.UserID
+				evt.BotID = req.BotID
+				evt.ThreadID = req.ThreadID
+				evt.Model = req.Model
+			}
+			if resp != nil {
+				evt.TokensIn = resp.TokensIn
+				evt.TokensOut = resp.TokensOut
+				evt.CachedTokens = resp.CachedTokens
+				evt.CostMicros = resp.CostMicros
+			}
+			if hook != nil {
+				hook(ctx, evt)
+			}
+			if logger != nil {
+				attrs := []any{
+					slog.String("user_id", evt.UserID),
+					slog.String("bot_id", evt.BotID),
+					slog.String("thread_id", evt.ThreadID),
+					slog.String("model", evt.Model),
+					slog.Duration("duration", evt.Duration),
+					slog.Int("tokens_in", evt.TokensIn),
+					slog.Int("tokens_out", evt.TokensOut),
+					slog.Int("cached_tokens", evt.CachedTokens),
+					slog.Int64("cost_micros", evt.CostMicros),
+				}
+				if err != nil {
+					attrs = append(attrs, slog.String("error", err.Error()))
+					logger.WarnContext(ctx, "model.call.failed", attrs...)
+				} else {
+					logger.InfoContext(ctx, "model.call.completed", attrs...)
+				}
+			}
+			return resp, err
+		}
+	}
+}
+
+// RateLimitAndSpendCap enforces per-user and per-bot RPM and daily spend caps via CacheAndSignal.
+func RateLimitAndSpendCap(cache seams.CacheAndSignal, rpmLimit int64, dailyMicrosLimit int64) ModelMiddleware {
+	return func(next ModelHandler) ModelHandler {
+		return func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+			if cache == nil || req == nil {
+				return next(ctx, req, onChunk)
+			}
+			now := time.Now().UTC()
+			minuteBucket := now.Format("200601021504")
+			dayBucket := now.Format("20060102")
+
+			if rpmLimit > 0 {
+				userRPMKey := fmt.Sprintf("rpm:user:%s:%s", req.UserID, minuteBucket)
+				if err := cache.CheckAndConsumeQuota(ctx, userRPMKey, 1, rpmLimit); err != nil {
+					return nil, err
+				}
+				if req.BotID != "" {
+					botRPMKey := fmt.Sprintf("rpm:bot:%s:%s:%s", req.UserID, req.BotID, minuteBucket)
+					if err := cache.CheckAndConsumeQuota(ctx, botRPMKey, 1, rpmLimit); err != nil {
+						return nil, err
+					}
+				}
+			}
+
+			userSpendKey := fmt.Sprintf("spend:user:%s:%s", req.UserID, dayBucket)
+			botSpendKey := fmt.Sprintf("spend:bot:%s:%s:%s", req.UserID, req.BotID, dayBucket)
+
+			if dailyMicrosLimit > 0 {
+				if err := cache.CheckAndConsumeQuota(ctx, userSpendKey, 0, dailyMicrosLimit); err != nil {
+					return nil, err
+				}
+				if req.BotID != "" {
+					if err := cache.CheckAndConsumeQuota(ctx, botSpendKey, 0, dailyMicrosLimit); err != nil {
+						return nil, err
+					}
+				}
+			}
+
+			resp, err := next(ctx, req, onChunk)
+			if err != nil {
+				return resp, err
+			}
+
+			if dailyMicrosLimit > 0 && resp != nil && resp.CostMicros > 0 {
+				if qErr := cache.CheckAndConsumeQuota(ctx, userSpendKey, resp.CostMicros, dailyMicrosLimit); qErr != nil {
+					return resp, qErr
+				}
+				if req.BotID != "" {
+					if qErr := cache.CheckAndConsumeQuota(ctx, botSpendKey, resp.CostMicros, dailyMicrosLimit); qErr != nil {
+						return resp, qErr
+					}
+				}
+			}
+			return resp, nil
+		}
+	}
+}
+
+// CircuitState represents the 3-state circuit breaker state machine.
+type CircuitState string
+
+const (
+	CircuitClosed   CircuitState = "CLOSED"
+	CircuitOpen     CircuitState = "OPEN"
+	CircuitHalfOpen CircuitState = "HALF_OPEN"
+)
+
+// CircuitBreaker implements a thread-safe 3-state CLOSED -> OPEN -> HALF_OPEN -> CLOSED breaker.
+type CircuitBreaker struct {
+	mu                  sync.Mutex
+	state               CircuitState
+	failureThreshold    int
+	cooldown            time.Duration
+	consecutiveFailures int
+	openedAt            time.Time
+	halfOpenInFlight    bool
+	now                 func() time.Time
+}
+
+// NewCircuitBreaker creates a 3-state circuit breaker.
+func NewCircuitBreaker(failureThreshold int, cooldown time.Duration) *CircuitBreaker {
+	if failureThreshold <= 0 {
+		failureThreshold = 5
+	}
+	if cooldown <= 0 {
+		cooldown = 30 * time.Second
+	}
+	return &CircuitBreaker{
+		state:            CircuitClosed,
+		failureThreshold: failureThreshold,
+		cooldown:         cooldown,
+		now:              time.Now,
+	}
+}
+
+// SetClock overrides the internal clock (useful for deterministic unit tests).
+func (cb *CircuitBreaker) SetClock(now func() time.Time) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if now != nil {
+		cb.now = now
+	}
+}
+
+// State returns the current effective state of the circuit breaker.
+func (cb *CircuitBreaker) State() CircuitState {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == CircuitOpen && cb.now().Sub(cb.openedAt) >= cb.cooldown {
+		return CircuitHalfOpen
+	}
+	return cb.state
+}
+
+func (cb *CircuitBreaker) allow() (isProbe bool, err error) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	switch cb.state {
+	case CircuitClosed:
+		return false, nil
+	case CircuitOpen:
+		if cb.now().Sub(cb.openedAt) >= cb.cooldown {
+			cb.state = CircuitHalfOpen
+			cb.halfOpenInFlight = true
+			return true, nil
+		}
+		return false, ErrCircuitOpen
+	case CircuitHalfOpen:
+		if cb.halfOpenInFlight {
+			return false, ErrCircuitOpen
+		}
+		cb.halfOpenInFlight = true
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (cb *CircuitBreaker) onSuccess(isProbe bool) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	cb.consecutiveFailures = 0
+	if isProbe || cb.state == CircuitHalfOpen {
+		cb.state = CircuitClosed
+		cb.halfOpenInFlight = false
+	}
+}
+
+func (cb *CircuitBreaker) onFailure(isProbe bool) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if isProbe || cb.state == CircuitHalfOpen {
+		cb.state = CircuitOpen
+		cb.openedAt = cb.now()
+		cb.halfOpenInFlight = false
+		return
+	}
+	cb.consecutiveFailures++
+	if cb.consecutiveFailures >= cb.failureThreshold {
+		cb.state = CircuitOpen
+		cb.openedAt = cb.now()
+	}
+}
+
+// Middleware returns a ModelMiddleware backed by this CircuitBreaker instance.
+func (cb *CircuitBreaker) Middleware() ModelMiddleware {
+	return func(next ModelHandler) ModelHandler {
+		return func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+			isProbe, err := cb.allow()
+			if err != nil {
+				return nil, err
+			}
+			resp, callErr := next(ctx, req, onChunk)
+			if callErr != nil {
+				errStr := callErr.Error()
+				isNonTrip := errors.Is(callErr, context.Canceled) ||
+					strings.Contains(errStr, "HTTP 400") ||
+					strings.Contains(errStr, "HTTP 422") ||
+					strings.Contains(errStr, "invalid_request_error")
+				if isNonTrip {
+					if isProbe {
+						cb.mu.Lock()
+						cb.halfOpenInFlight = false
+						cb.mu.Unlock()
+					}
+					return resp, callErr
+				}
+				cb.onFailure(isProbe)
+				return resp, callErr
+			}
+			cb.onSuccess(isProbe)
+			return resp, nil
+		}
+	}
+}
+
+// ModelCircuitBreaker constructs a ModelMiddleware with its own 3-state CircuitBreaker.
+func ModelCircuitBreaker(failureThreshold int, cooldown time.Duration) ModelMiddleware {
+	return NewCircuitBreaker(failureThreshold, cooldown).Middleware()
+}
+
+// PrefixCacheGuard verifies that the immutable prefix tool list order, names, and
+// serialized definitions remain byte-identical across turns and rejects accidental
+// dynamic tool injection into the fixed prefix.
+func PrefixCacheGuard(fixedToolNames []string) ModelMiddleware {
+	expected := make([]string, len(fixedToolNames))
+	copy(expected, fixedToolNames)
+
+	var (
+		mu         sync.Mutex
+		lockedHash string
+	)
+
+	return func(next ModelHandler) ModelHandler {
+		return func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+			if req == nil {
+				return next(ctx, req, onChunk)
+			}
+
+			if len(expected) > 0 {
+				if len(req.Tools) != len(expected) {
+					return nil, fmt.Errorf("%w: expected %d fixed tools, got %d", ErrPrefixCacheDrift, len(expected), len(req.Tools))
+				}
+				for i, name := range expected {
+					if req.Tools[i].Name != name {
+						return nil, fmt.Errorf("%w: tool[%d] expected %q, got %q", ErrPrefixCacheDrift, i, name, req.Tools[i].Name)
+					}
+				}
+			}
+
+			digest, err := hashToolDefs(req.Tools)
+			if err != nil {
+				return nil, fmt.Errorf("%w: marshal tools: %v", ErrPrefixCacheDrift, err)
+			}
+
+			mu.Lock()
+			if lockedHash == "" {
+				lockedHash = digest
+			} else if lockedHash != digest {
+				mu.Unlock()
+				return nil, fmt.Errorf("%w: prefix tool definitions changed across turns", ErrPrefixCacheDrift)
+			}
+			mu.Unlock()
+
+			return next(ctx, req, onChunk)
+		}
+	}
+}
+
+func hashToolDefs(tools []seams.ModelToolDef) (string, error) {
+	b, err := json.Marshal(tools)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}

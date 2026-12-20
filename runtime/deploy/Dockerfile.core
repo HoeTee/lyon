@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1
+FROM golang:1.24-bookworm AS builder
+WORKDIR /src
+ENV GOTOOLCHAIN=local
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY}
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/lyon-core ./cmd/lyon-core \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/ws-daemon ./cmd/ws-daemon
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=builder /out/lyon-core /usr/local/bin/lyon-core
+COPY --from=builder /out/ws-daemon /usr/local/bin/ws-daemon
+COPY migrations /app/migrations
+RUN chmod -R a+rX /app/migrations && adduser -D -u 10001 lyon
+USER 10001:10001
+WORKDIR /app
+
+EXPOSE 8080 8081 9090 9091
+ENTRYPOINT ["/usr/local/bin/lyon-core"]

@@ -1,0 +1,1503 @@
+<!doctype html>
+<html lang="zh-CN" data-am-theme="blueprint" data-theme="blueprint" data-mode="light" data-style="80">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="Answer me with HTML 0.4.9">
+<title>企业级 Workspace Agent Runtime 架构规范（Go 方案 v4.2 定稿）</title>
+<style>
+html[data-am-theme="blueprint"], html[data-am-theme="blueprint"][data-mode="light"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 0px;
+  --shadow: none;
+  --bw: 1.5px;
+  --head-font: var(--font-sans);
+  --bg: #f6f6f3;
+  --paper: #ffffff;
+  --ink: #16181d;
+  --ink-2: #4b5260;
+  --ink-3: #8b929e;
+  --line: #1d2026;
+  --line-2: #d6dae1;
+  --fill: #f3f5f8;
+  --accent: #1d5fbf;
+  --accent-bg: #e4ecf8;
+  --ok: #1d5fbf;
+  --ok-bg: #e4ecf8;
+  --err: #c62828;
+  --err-bg: #fbeaea;
+  --warn: #a8620a;
+  --warn-bg: #fdf3e2;
+  --head-bg: #16181d;
+  --head-fg: #ffffff;
+}
+html[data-am-theme="blueprint"][data-mode="dark"] {
+  --bg: #081322;
+  --paper: #0d1c31;
+  --ink: #e6edf7;
+  --ink-2: #a9b8cc;
+  --ink-3: #6b7f99;
+  --line: #c9d6e8;
+  --line-2: #23385a;
+  --fill: #12253f;
+  --accent: #6ea8ff;
+  --accent-bg: #16305a;
+  --ok: #6ea8ff;
+  --ok-bg: #16305a;
+  --err: #ff7070;
+  --err-bg: #3b1620;
+  --warn: #f0b14a;
+  --warn-bg: #3a2a10;
+  --head-bg: #e6edf7;
+  --head-fg: #081322;
+}
+@media (prefers-color-scheme: dark) {
+html[data-am-theme="blueprint"][data-mode="auto"] {
+  --bg: #081322;
+  --paper: #0d1c31;
+  --ink: #e6edf7;
+  --ink-2: #a9b8cc;
+  --ink-3: #6b7f99;
+  --line: #c9d6e8;
+  --line-2: #23385a;
+  --fill: #12253f;
+  --accent: #6ea8ff;
+  --accent-bg: #16305a;
+  --ok: #6ea8ff;
+  --ok-bg: #16305a;
+  --err: #ff7070;
+  --err-bg: #3b1620;
+  --warn: #f0b14a;
+  --warn-bg: #3a2a10;
+  --head-bg: #e6edf7;
+  --head-fg: #081322;
+}
+}
+
+html[data-am-theme="shadcn"], html[data-am-theme="shadcn"][data-mode="light"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 8px;
+  --shadow: 0 1px 2px 0 rgba(0,0,0,0.05);
+  --bw: 1px;
+  --head-font: var(--font-sans);
+  --bg: #fafafa;
+  --paper: #ffffff;
+  --ink: #09090b;
+  --ink-2: #71717a;
+  --ink-3: #a1a1aa;
+  --line: #e4e4e7;
+  --line-2: #f0f0f2;
+  --fill: #f4f4f5;
+  --accent: #2563eb;
+  --accent-bg: #eff6ff;
+  --ok: #16a34a;
+  --ok-bg: #f0fdf4;
+  --err: #dc2626;
+  --err-bg: #fef2f2;
+  --warn: #d97706;
+  --warn-bg: #fffbeb;
+  --head-bg: #18181b;
+  --head-fg: #fafafa;
+}
+html[data-am-theme="shadcn"][data-mode="dark"] {
+  --bg: #09090b;
+  --paper: #121215;
+  --ink: #fafafa;
+  --ink-2: #a1a1aa;
+  --ink-3: #71717a;
+  --line: #27272a;
+  --line-2: #1c1c1f;
+  --fill: #18181b;
+  --accent: #60a5fa;
+  --accent-bg: #172554;
+  --ok: #4ade80;
+  --ok-bg: #052e16;
+  --err: #f87171;
+  --err-bg: #450a0a;
+  --warn: #fbbf24;
+  --warn-bg: #451a03;
+  --head-bg: #fafafa;
+  --head-fg: #18181b;
+}
+@media (prefers-color-scheme: dark) {
+html[data-am-theme="shadcn"][data-mode="auto"] {
+  --bg: #09090b;
+  --paper: #121215;
+  --ink: #fafafa;
+  --ink-2: #a1a1aa;
+  --ink-3: #71717a;
+  --line: #27272a;
+  --line-2: #1c1c1f;
+  --fill: #18181b;
+  --accent: #60a5fa;
+  --accent-bg: #172554;
+  --ok: #4ade80;
+  --ok-bg: #052e16;
+  --err: #f87171;
+  --err-bg: #450a0a;
+  --warn: #fbbf24;
+  --warn-bg: #451a03;
+  --head-bg: #fafafa;
+  --head-fg: #18181b;
+}
+}
+
+html[lang="ja"][data-am-theme][data-mode] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", Meiryo, "Noto Sans CJK JP", "Noto Sans JP", "PingFang SC", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+html[lang="ja"][data-am-theme="3b1b"][data-mode] {
+  --v-title-font: "CMU Serif", "Latin Modern Roman", "Iowan Old Style", "Palatino", "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP", "Noto Serif JP", "Songti SC", serif;
+}
+
+/* Answer me with HTML base — uses theme variables only, never hard-coded colors (theme tokens: themes/index.js). Exception: the var() fallbacks of diagrams (flow / sequence) equal the blueprint light tokens, guarded by a test. */
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-sans); font-size: 14px; line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+code, pre, kbd { font-family: var(--font-mono); }
+
+/* ── Toolbar ─────────────────────────────── */
+.am-toolbar {
+  position: fixed; top: 12px; right: 12px; z-index: 10; display: flex; gap: 6px;
+}
+.am-btn {
+  font: 12px/1 var(--font-sans); color: var(--ink); background: var(--paper);
+  border: 1px solid var(--line-2); border-radius: var(--radius); padding: 7px 10px; cursor: pointer;
+}
+.am-btn:hover { border-color: var(--ink-3); }
+.am-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ── Header ───────────────────────────────── */
+.am-head { margin: 0 0 20px; padding-right: 260px; }
+.am-head h1 { margin: 0; font-size: 24px; line-height: 1.25; letter-spacing: -0.01em; }
+.am-sub { margin: 4px 0 0; color: var(--ink-2); }
+.am-head-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: 12px; color: var(--ink-2); }
+.am-head-meta b { font-family: var(--font-mono); font-weight: 400; color: var(--ink-3); margin-right: 6px; }
+.am-intro { margin-top: 12px; max-width: 80ch; }
+
+/* ── sheet template ────────────────────────── */
+.am-sheet { max-width: 1680px; margin: 0 auto; padding: 32px 28px 40px; }
+.am-frame { position: relative; }
+.am-grid {
+  display: grid; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr));
+  gap: 20px; align-items: start;
+}
+.am-ruler { display: none; }
+html[data-am-theme="blueprint"] .am-frame { border: 1px solid var(--line); padding: 30px; }
+html[data-am-theme="blueprint"] .am-frame::before {
+  content: ""; position: absolute; inset: 18px; border: 1px solid var(--line); pointer-events: none;
+}
+html[data-am-theme="blueprint"] .am-ruler {
+  display: flex; position: absolute; font: 10px/1 var(--font-mono); color: var(--ink-3);
+}
+.am-ruler span { flex: 1; display: flex; align-items: center; justify-content: center; }
+.am-ruler--top, .am-ruler--bottom { left: 18px; right: 18px; height: 18px; }
+.am-ruler--top { top: 0; }
+.am-ruler--bottom { bottom: 0; }
+.am-ruler--left, .am-ruler--right { top: 18px; bottom: 18px; width: 18px; flex-direction: column; }
+.am-ruler--left { left: 0; }
+.am-ruler--right { right: 0; }
+.am-ruler--top span + span, .am-ruler--bottom span + span { border-left: 1px solid var(--line); }
+.am-ruler--left span + span, .am-ruler--right span + span { border-top: 1px solid var(--line); }
+
+/* ── Panels ───────────────────────────────── */
+.am-panel {
+  background: var(--paper); border: var(--bw) solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); min-width: 0; overflow: hidden;
+}
+.am-panel-head {
+  display: flex; align-items: stretch; gap: 0; border-bottom: var(--bw) solid var(--line); min-height: 34px;
+}
+.am-panel-id {
+  display: flex; align-items: center; justify-content: center; min-width: 34px; padding: 0 8px;
+  background: var(--head-bg); color: var(--head-fg); font-weight: 600; font-size: 14px;
+}
+html[data-am-theme="shadcn"] .am-panel-id { border-radius: 6px; min-width: 24px; height: 24px; margin: 9px 0 9px 14px; font-size: 12px; }
+html[data-am-theme="shadcn"] .am-panel-head { border-bottom-width: 1px; }
+.am-panel-head h2 { margin: 0; padding: 7px 12px; font-size: 15px; font-weight: 600; flex: 1; display: flex; align-items: center; }
+.am-panel-meta { align-self: center; padding: 0 12px; font: 11px/1.3 var(--font-mono); color: var(--ink-2); text-align: right; }
+.am-panel-body { padding: 14px 16px 16px; }
+.am-panel-body > * + * { margin-top: 12px; }
+
+/* ── Markdown body ───────────────────────── */
+.am-md > :first-child { margin-top: 0; }
+.am-md > :last-child { margin-bottom: 0; }
+.am-md p { margin: 0 0 8px; }
+.am-md ul, .am-md ol { margin: 0 0 8px; padding-left: 20px; }
+.am-md li + li { margin-top: 3px; }
+.am-md h3, .am-md h4 { margin: 14px 0 6px; font-size: 13px; }
+.am-md a { color: var(--accent); }
+.am-md blockquote { margin: 0 0 8px; padding: 2px 12px; border-left: 3px solid var(--line-2); color: var(--ink-2); }
+.am-md :not(pre) > code { font-size: 0.9em; background: var(--fill); padding: 1px 5px; border-radius: 4px; }
+.am-md hr { border: 0; border-top: 1px solid var(--line-2); margin: 12px 0; }
+.am-md table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.am-md th {
+  text-align: left; font: 11px/1.3 var(--font-mono); color: var(--ink-2); font-weight: 400;
+  padding: 6px 10px; border-bottom: 1px solid var(--line-2);
+}
+/* th { text-align: left } outranks the align attribute from Markdown alignment, so restore right and center columns explicitly. */
+.am-md th[align="right"] { text-align: right; }
+.am-md th[align="center"] { text-align: center; }
+.am-md td { padding: 7px 10px; border-bottom: 1px solid var(--line-2); vertical-align: top; }
+.am-md tbody tr:nth-child(even) td { background: var(--fill); }
+.am-table-wrap { overflow-x: auto; }
+.am-code {
+  margin: 0; padding: 12px 14px; background: var(--fill); border: 1px solid var(--line-2);
+  border-radius: var(--radius); overflow-x: auto; font-size: 12.5px; line-height: 1.5;
+}
+
+/* ── Status badges ok / no / warn ──────────────── */
+.am-status { white-space: nowrap; font-weight: 500; }
+.am-status--ok { color: var(--ok); }
+.am-status--no { color: var(--err); }
+.am-status--warn { color: var(--warn); }
+.am-status-icon { display: inline-block; width: 1.1em; font-weight: 700; }
+
+/* ── callout ─────────────────────────────── */
+.am-callout {
+  border: 1px solid var(--line-2); border-left: 3px solid var(--accent); background: var(--accent-bg);
+  padding: 10px 14px; border-radius: var(--radius);
+}
+.am-callout--ok { border-left-color: var(--ok); background: var(--ok-bg); }
+.am-callout--warn { border-left-color: var(--warn); background: var(--warn-bg); }
+.am-callout--err { border-left-color: var(--err); background: var(--err-bg); }
+.am-callout-title { font-weight: 600; margin-bottom: 4px; }
+
+/* ── kv title block ─────────────────────────── */
+.am-kv {
+  display: grid; grid-template-columns: repeat(var(--kv-cols, 2), minmax(0, 1fr)); margin: 0;
+  border-top: var(--bw) solid var(--line); border-left: var(--bw) solid var(--line);
+}
+.am-kv-cell { border-right: var(--bw) solid var(--line); border-bottom: var(--bw) solid var(--line); padding: 6px 10px 8px; min-width: 0; }
+.am-kv-cell--wide { grid-column: 1 / -1; }
+.am-kv dt { font: 11px/1.4 var(--font-mono); color: var(--ink-2); }
+.am-kv dd { margin: 2px 0 0; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.am-kv-cell--wide dd { font-size: 17px; font-weight: 600; }
+html[data-am-theme="shadcn"] .am-kv { border-color: var(--line); border-radius: var(--radius); overflow: hidden; }
+
+/* ── timeline ────────────────────────────── */
+.am-timeline { list-style: none; margin: 0; padding: 0; }
+.am-timeline--h { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); padding-top: 4px; }
+.am-timeline--h li { position: relative; text-align: center; padding: 0 6px; }
+.am-timeline--h li::before {
+  content: ""; position: absolute; top: 31px; left: 0; right: 0; border-top: var(--bw) solid var(--line);
+}
+.am-timeline--h li:first-child::before { left: 50%; }
+.am-timeline--h li:last-child::before { right: 50%; }
+.am-tl-when { display: block; font-size: 15px; font-weight: 500; height: 24px; }
+.am-tl-dot {
+  position: relative; display: block; width: 11px; height: 11px; margin: 2px auto 8px;
+  border: var(--bw) solid var(--line); border-radius: 50%; background: var(--paper);
+}
+.am-tl-item--hi .am-tl-dot { background: var(--accent); border-color: var(--accent); }
+.am-tl-title { display: block; font-size: 12.5px; font-weight: 500; }
+.am-tl-text { display: block; font-size: 12px; color: var(--ink-2); line-height: 1.45; }
+.am-timeline--v li { position: relative; padding: 0 0 14px 22px; }
+.am-timeline--v li::before { content: ""; position: absolute; left: 5px; top: 6px; bottom: -6px; border-left: var(--bw) solid var(--line-2); }
+.am-timeline--v li:last-child::before { display: none; }
+.am-timeline--v .am-tl-dot { position: absolute; left: 0; top: 4px; margin: 0; }
+.am-timeline--v .am-tl-when { display: inline; height: auto; font: 12px var(--font-mono); color: var(--ink-2); margin-right: 8px; }
+.am-timeline--v .am-tl-title { display: inline; font-size: 14px; }
+.am-timeline--v .am-tl-text { margin-top: 2px; }
+
+/* ── annot sentence notes ──────────────────────── */
+.am-annot + .am-annot { border-top: 1px solid var(--line-2); padding-top: 12px; }
+.am-annot-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.am-annot-meta { font: 11px var(--font-mono); font-weight: 400; color: var(--ink-2); }
+.am-annot-scroll { overflow-x: auto; }
+.am-annot-line {
+  position: relative; display: inline-block; white-space: pre; font: 14px/1.6 var(--font-mono);
+  padding-bottom: calc(var(--rows, 0) * 17px + 14px);
+}
+.am-annot-line--wrap { display: block; white-space: normal; padding-bottom: 10px; }
+.am-annot-line--wrap .am-seg { white-space: nowrap; }
+.am-seg { position: relative; }
+.am-seg::after {
+  content: ""; position: absolute; left: 1px; right: 1px; top: calc(100% + 1px); height: 5px;
+  border: 1px solid var(--accent); border-top: 0;
+}
+.am-seg-n {
+  position: absolute; left: 0; top: calc(100% + 8px + var(--row, 0) * 17px);
+  font: 11px/16px var(--font-sans); color: var(--accent); white-space: nowrap;
+}
+.am-seg--err { color: var(--err); }
+.am-seg--err::after { border-color: var(--err); }
+.am-seg--err .am-seg-n { color: var(--err); }
+.am-annot-caption { font-size: 12px; color: var(--ink-2); }
+
+/* ── limits bars ───────────────────────── */
+.am-lim + .am-lim { margin-top: 14px; }
+.am-lim-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; margin-bottom: 4px; }
+.am-lim-val { font: 12px var(--font-mono); color: var(--accent); white-space: nowrap; }
+.am-lim-track { position: relative; height: 12px; border: 1px solid var(--line-2); background: var(--fill); border-radius: calc(var(--radius) / 2); }
+.am-lim-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent-bg); border-right: 1px solid var(--accent); }
+.am-lim-mark { position: absolute; top: -4px; bottom: -4px; border-left: 2px solid var(--accent); }
+.am-lim.is-over .am-lim-fill { background: var(--err-bg); border-right-color: var(--err); }
+.am-lim.is-over .am-lim-val { color: var(--err); }
+.am-lim-ticks { position: relative; height: 16px; font: 10px/16px var(--font-mono); color: var(--ink-3); }
+.am-lim-ticks span { position: absolute; transform: translateX(-50%); }
+.am-lim-ticks span:first-child { transform: none; }
+.am-lim-note { font-size: 11px; color: var(--ink-2); margin-left: 6px; }
+
+/* ── tree ─────────────────────────── */
+.am-tree { font-size: 13px; }
+.am-tree-root { display: flex; justify-content: center; position: relative; padding-bottom: 18px; }
+.am-tree-root::after { content: ""; position: absolute; bottom: 0; left: 50%; height: 18px; border-left: var(--bw) solid var(--line); }
+.am-tree-root--solo { padding-bottom: 12px; }
+.am-tree-root--solo::after { display: none; }
+.am-tree-box {
+  border: var(--bw) solid var(--line); background: var(--paper); padding: 6px 14px; text-align: center;
+  border-radius: var(--radius); font-weight: 600;
+}
+.am-tree-box small { display: block; font-weight: 400; color: var(--ink-2); font-size: 12px; }
+.am-tree-box--root { background: var(--accent-bg); font-size: 15px; padding: 8px 28px; }
+.am-tree-cols { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); }
+.am-tree-col { position: relative; padding: 18px 8px 0; min-width: 0; }
+.am-tree-col::before { content: ""; position: absolute; top: 0; left: 0; right: 0; border-top: var(--bw) solid var(--line); }
+.am-tree-col:first-child::before { left: 50%; }
+.am-tree-col:last-child::before { right: 50%; }
+.am-tree-col::after { content: ""; position: absolute; top: 0; left: 50%; height: 18px; border-left: var(--bw) solid var(--line); }
+.am-tree-list, .am-tree-list ul { list-style: none; margin: 0; padding: 0; }
+.am-tree-col > .am-tree-list { margin: 8px 0 0 14px; }
+.am-tree-list ul { margin-left: 16px; }
+.am-tree-list li { position: relative; padding: 3px 0 3px 18px; }
+.am-tree-list li::before { content: ""; position: absolute; left: 0; top: 0.95em; width: 12px; border-top: 1px solid var(--ink-3); }
+.am-tree-list li::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; border-left: 1px solid var(--ink-3); }
+.am-tree-list li:last-child::after { bottom: auto; height: 0.95em; }
+.am-tree-tag { font: 11px var(--font-mono); color: var(--ink-3); margin-right: 4px; }
+.am-tree code { font: 12px var(--font-mono); }
+.am-tree-sub { display: block; font-size: 11.5px; color: var(--ink-2); }
+.am-tree-hi > .am-tree-label { color: var(--accent); font-weight: 600; }
+
+/* ── Diagrams (flow / sequence) ───────────────── */
+.am-diagram { margin: 0; overflow-x: auto; text-align: center; }
+/* Embedded previews can lose html[data-am-theme]; the fallbacks keep diagrams readable, and defined theme variables still win. */
+.am-diagram svg { max-width: 100%; height: auto; font-family: var(--font-sans, sans-serif); }
+.am-diagram text { fill: var(--ink, #16181d); font-size: 13px; }
+.am-node-shape { fill: var(--paper, #ffffff); stroke: var(--line, #1d2026); stroke-width: var(--bw, 1.5px); }
+.am-node--hi .am-node-shape { fill: var(--accent-bg, #e4ecf8); stroke: var(--accent, #1d5fbf); }
+.am-node--hi text { fill: var(--accent, #1d5fbf); font-weight: 600; }
+.am-edge { fill: none; stroke: var(--ink-2, #4b5260); stroke-width: 1.3; }
+.am-edge--dashed { stroke-dasharray: 5 4; }
+.am-arrow { fill: var(--ink-2, #4b5260); }
+.am-edge-label rect { fill: var(--paper, #ffffff); }
+.am-diagram .am-edge-label text { fill: var(--accent, #1d5fbf); font-size: 11.5px; }
+.am-cluster { fill: var(--fill, #f3f5f8); stroke: var(--line-2, #d6dae1); stroke-width: 1; stroke-dasharray: 4 3; }
+.am-diagram .am-cluster-label { fill: var(--ink-2, #4b5260); font: 11px var(--font-mono, monospace); }
+.am-lifeline { stroke: var(--ink-3, #8b929e); stroke-width: 1; stroke-dasharray: 4 4; }
+.am-actor { fill: var(--paper, #ffffff); stroke: var(--line, #1d2026); stroke-width: var(--bw, 1.5px); }
+.am-note { fill: var(--warn-bg, #fdf3e2); stroke: var(--warn, #a8620a); stroke-width: 1; }
+.am-diagram .am-step { fill: var(--ink-3, #8b929e); font: 10px var(--font-mono, monospace); }
+
+/* ── doc template ────────────────────────── */
+.am-doc { max-width: 1120px; margin: 0 auto; padding: 40px 28px 64px; }
+.am-doc-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 32px; align-items: start; }
+.am-doc-layout--notoc { grid-template-columns: minmax(0, 1fr); max-width: 860px; }
+.am-toc { position: sticky; top: 24px; font-size: 13px; }
+.am-toc a { display: block; color: var(--ink-2); text-decoration: none; padding: 4px 0 4px 10px; border-left: 2px solid var(--line-2); }
+.am-toc a:hover { color: var(--ink); border-left-color: var(--accent); }
+.am-doc-body > .am-panel + .am-panel { margin-top: 20px; }
+
+/* ── Responsive and print ─────────────────────────── */
+@media (max-width: 1100px) {
+  .am-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .am-grid > .am-panel { grid-column: auto !important; }
+  .am-grid > .am-panel.am-span-wide { grid-column: 1 / -1 !important; }
+}
+@media (max-width: 760px) {
+  .am-sheet, .am-doc { padding: 56px 12px 24px; }
+  .am-head { padding-right: 0; }
+  .am-grid { grid-template-columns: minmax(0, 1fr); }
+  .am-grid > .am-panel.am-span-wide { grid-column: auto !important; }
+  html[data-am-theme="blueprint"] .am-frame { padding: 0; border: 0; }
+  html[data-am-theme="blueprint"] .am-frame::before, html[data-am-theme="blueprint"] .am-ruler { display: none; }
+  .am-doc-layout { grid-template-columns: minmax(0, 1fr); }
+  .am-toc { position: static; }
+  .am-timeline--h { grid-template-columns: minmax(0, 1fr); }
+  .am-tree-cols { grid-template-columns: minmax(0, 1fr); }
+  /* Tables and diagrams keep their size: the wrapper scrolls horizontally when they overflow. */
+  .am-md th, .am-md td { min-width: 6em; }
+  .am-diagram svg { max-width: none; }
+}
+.am-colophon { text-align: center; padding: 0 0 28px; font: 11px var(--font-mono); color: var(--ink-3); }
+
+@media print {
+  .am-toolbar { display: none; }
+  body { background: var(--paper); }
+  .am-panel { break-inside: avoid; box-shadow: none; }
+}
+.am-panel--bare { border: 0; background: transparent; box-shadow: none; }
+.am-panel--bare > .am-panel-body { padding: 0; }
+.am-panel--bare .am-kv { background: var(--paper); }
+
+</style>
+</head>
+<body>
+<div class="am-toolbar">
+<button class="am-btn" type="button" data-am="theme" data-labels="{&quot;blueprint&quot;:&quot;主题：图纸&quot;,&quot;shadcn&quot;:&quot;主题：卡片&quot;}">主题：图纸</button>
+<button class="am-btn" type="button" data-am="mode" data-labels="{&quot;auto&quot;:&quot;明暗：跟随系统&quot;,&quot;light&quot;:&quot;明暗：亮&quot;,&quot;dark&quot;:&quot;明暗：暗&quot;}">明暗：亮</button>
+<button class="am-btn" type="button" data-am="copy" data-done="已复制 ✓">复制源稿</button>
+</div>
+<main class="am-sheet">
+<header class="am-head"><h1>企业级 Workspace Agent Runtime 架构规范（Go 方案 v4.2 定稿）</h1><p class="am-sub">平级 Bot + 后台 Swarm · 工作区 &gt; 双沙箱(含懒启动无头浏览器) · M1/M2 交付 lyonex CLI</p><div class="am-head-meta"><span><b>source</b>enterprise-agent-architecture-go-spec.md · 2026-12-17</span></div><div class="am-intro am-md"><div class="am-md"><p>结论：Bot 平级协作无子 Bot 套娃，云沙箱预装懒启动无头浏览器，16 核心工具平铺前缀吃满缓存。</p>
+</div></div></header>
+<div class="am-frame">
+<div class="am-ruler am-ruler--top" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><div class="am-ruler am-ruler--bottom" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><div class="am-ruler am-ruler--left" aria-hidden="true"><span>A</span><span>B</span><span>C</span><span>D</span></div><div class="am-ruler am-ruler--right" aria-hidden="true"><span>A</span><span>B</span><span>C</span><span>D</span></div>
+<div class="am-grid" style="--cols: 3">
+<section class="am-panel am-span-wide" id="panel-A" style="grid-column: span 3" data-span="3">
+<header class="am-panel-head"><span class="am-panel-id">A</span><h2>六层架构全景图（Go 方案 v4.2 · 工作区 &gt; 双执行沙箱）</h2><span class="am-panel-meta">Session ⊃ 平级 Bot → Thread → Turn → Run → Step · 默认 LOCAL · 按需 CLOUD</span></header>
+<div class="am-panel-body"><svg viewBox="0 0 1160 850" style="width:100%;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="企业级 Workspace Agent Runtime Go 方案 v4.0 六层架构图">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1.5 L8.5,5 L0,8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1.5 L8.5,5 L0,8.5 z" fill="#2563eb"/>
+    </marker>
+    <style>
+      .canvas { fill: #ffffff; }
+      .zone { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 8; }
+      .card { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.1; rx: 6; }
+      .card-hi { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.4; rx: 6; }
+      .row-card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 5; }
+      .line { fill: none; stroke: #475569; stroke-width: 1.4; }
+      .line-dash { fill: none; stroke: #475569; stroke-width: 1.4; stroke-dasharray: 5 4; }
+      .line-accent { fill: none; stroke: #2563eb; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .redline { fill: none; stroke: #dc2626; stroke-width: 1.4; stroke-dasharray: 6 4; }
+      .pill { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 10; }
+      .t-zone { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .t-note { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11.5px; fill: #64748b; }
+      .t-name { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; font-weight: 600; fill: #0f172a; }
+      .t-name-hi { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; font-weight: 700; fill: #1d4ed8; }
+      .t-sub { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11px; fill: #475569; }
+      .t-edge { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11px; font-weight: 500; fill: #334155; }
+      .t-red { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11.5px; font-weight: 600; fill: #dc2626; }
+    </style>
+  </defs>
+
+  <rect class="canvas" x="0" y="0" width="1160" height="850"/>
+
+  <!-- 入口层 -->
+  <rect class="zone" x="20" y="16" width="1120" height="66"/>
+  <text class="t-zone" x="36" y="36">入口层 · Channel（V1 纯瘦 lyonex CLI 不留本地引擎 · V2 预留 Grok Bot 多端）</text>
+  <text class="t-note" x="1124" y="36" text-anchor="end">单仓 github.com/king-ly01/lyonex · Go 1.24</text>
+
+  <rect class="card-hi" x="36" y="45" width="260" height="28"/>
+  <text class="t-name-hi" x="166" y="63" text-anchor="middle">lyonex CLI（V1 主入口 · 零本地大脑）</text>
+  <rect class="card-hi" x="312" y="45" width="260" height="28"/>
+  <text class="t-name-hi" x="442" y="63" text-anchor="middle">双平面 SSE（看板流 + Thread 详情流）</text>
+  <rect class="card" x="588" y="45" width="260" height="28"/>
+  <text class="t-name" x="718" y="63" text-anchor="middle">lyonex --local（拉起本地 ws-daemon）</text>
+  <rect class="card" x="864" y="45" width="260" height="28"/>
+  <text class="t-name" x="994" y="63" text-anchor="middle">Grok Bot 桌面/IM/VNC/Routine (V2)</text>
+
+  <!-- 0 -> 1 -->
+  <line class="line" x1="580" y1="82" x2="580" y2="112" marker-end="url(#arrow)"/>
+  <rect class="pill" x="378" y="87" width="404" height="20"/>
+  <text class="t-edge" x="580" y="101" text-anchor="middle">HTTPS / 双平面 SSE（radar-k3d Ingress :18240 · HUMAN_ORIGIN 鉴权）</text>
+
+  <!-- ① 控制面 -->
+  <rect class="zone" x="20" y="114" width="1120" height="98"/>
+  <text class="t-zone" x="36" y="136">① 控制面 · Control Plane（lyon-core --role=control · replicas=2 · 唯一密钥层）</text>
+  <text class="t-note" x="1124" y="136" text-anchor="end">端口：:8080 API/SSE · :8081 内网 AI/Search · :9090 Tunnel · :9091 Headless Relay</text>
+
+  <rect class="card" x="36" y="148" width="206" height="52"/>
+  <text class="t-name" x="139" y="169" text-anchor="middle">REST / 双平面 SSE</text>
+  <text class="t-sub" x="139" y="188" text-anchor="middle">session_feed 保序 · 双轨文件</text>
+
+  <rect class="card" x="256" y="148" width="206" height="52"/>
+  <text class="t-name" x="359" y="169" text-anchor="middle">Auth &amp; 防自越权</text>
+  <text class="t-sub" x="359" y="188" text-anchor="middle">PG RLS app_user · 人类独批</text>
+
+  <rect class="card-hi" x="476" y="148" width="208" height="52"/>
+  <text class="t-name-hi" x="580" y="169" text-anchor="middle">AI GW &amp; WebSearch/Fetch</text>
+  <text class="t-sub" x="580" y="188" text-anchor="middle">:8081 唯一密钥 · 防 SSRF 抓取</text>
+
+  <rect class="card" x="698" y="148" width="206" height="52"/>
+  <text class="t-name" x="801" y="169" text-anchor="middle">Policy &amp; Needs You</text>
+  <text class="t-sub" x="801" y="188" text-anchor="middle">云/本地双策略 · 5 类收件箱</text>
+
+  <rect class="card" x="918" y="148" width="206" height="52"/>
+  <text class="t-name" x="1021" y="169" text-anchor="middle">WS Mgr &amp; TunnelRelay</text>
+  <text class="t-sub" x="1021" y="188" text-anchor="middle">K8s/Incus/Local · :9091 转发</text>
+
+  <!-- 1 -> 2 -->
+  <line class="line" x1="360" y1="212" x2="360" y2="246" marker-end="url(#arrow)"/>
+  <rect class="pill" x="210" y="219" width="300" height="20"/>
+  <text class="t-edge" x="360" y="233" text-anchor="middle">1. 先写 PG control_inbox（含 BOT_MESSAGE）</text>
+
+  <line class="line" x1="800" y1="212" x2="800" y2="246" marker-end="url(#arrow)"/>
+  <rect class="pill" x="650" y="219" width="300" height="20"/>
+  <text class="t-edge" x="800" y="233" text-anchor="middle">2. 经 Redis 按门铃唤醒 / 秒级取消</text>
+
+  <!-- ② 脑层 -->
+  <rect class="zone" x="20" y="248" width="1120" height="126"/>
+  <text class="t-zone" x="36" y="270">② 脑层 · Pure Brain Center（lyon-core --role=brain · replicas=3 · 100% 无状态 · 零 LLM 密钥）</text>
+  <text class="t-note" x="1124" y="270" text-anchor="end">11 大接缝 + 2 条洋葱中间件 · 16 核心工具平铺前缀吃满缓存</text>
+
+  <rect class="card" x="36" y="282" width="260" height="52"/>
+  <text class="t-name" x="166" y="303" text-anchor="middle">跨机调度 &amp; 防死锁</text>
+  <text class="t-sub" x="166" y="321" text-anchor="middle">Lease+Epoch · AB-BA 序锁</text>
+
+  <rect class="card" x="312" y="282" width="260" height="52"/>
+  <text class="t-name" x="442" y="303" text-anchor="middle">Supervisor &amp; 5 态销毁</text>
+  <text class="t-sub" x="442" y="321" text-anchor="middle">无进展熔断 · 兼容 UNKNOWN</text>
+
+  <rect class="card" x="588" y="282" width="260" height="52"/>
+  <text class="t-name" x="718" y="303" text-anchor="middle">平级 Bot + 后台 Swarm</text>
+  <text class="t-sub" x="718" y="321" text-anchor="middle">防伪来源信封 · 250ms 合并唤醒</text>
+
+  <rect class="card-hi" x="864" y="282" width="260" height="52"/>
+  <text class="t-name-hi" x="994" y="303" text-anchor="middle">goja codemode-worker 子进程</text>
+  <text class="t-sub" x="994" y="321" text-anchor="middle">stdio RPC · 16MB/5s · 限 4 并发</text>
+
+  <rect class="row-card" x="36" y="342" width="1088" height="22"/>
+  <text class="t-sub" x="580" y="357" text-anchor="middle">工具洋葱链：Policy/子工兵Fail-Closed → 校验 → Sandwich(2ms) → 单文件/__git_meta__锁 → ExecHost/MCP/WebSearch → 脱敏 → SpillPolicy → OTel</text>
+
+  <!-- 2 -> Bottom Split -->
+  <line class="line" x1="292" y1="374" x2="292" y2="424" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <rect class="pill" x="150" y="389" width="284" height="20"/>
+  <text class="t-edge" x="292" y="403" text-anchor="middle">PG 账本/编排表 · Redis 广播 · 调 :8081</text>
+
+  <!-- Security Redline -->
+  <line class="redline" x1="596" y1="399" x2="1140" y2="399"/>
+  <rect x="618" y="388" width="278" height="22" rx="4" fill="#ffffff" stroke="#fecaca"/>
+  <text class="t-red" x="757" y="403" text-anchor="middle">红线：Agent / LLM Key / 搜索 Key 禁入工作区</text>
+
+  <line class="line" x1="1018" y1="374" x2="1018" y2="424" marker-end="url(#arrow)"/>
+  <rect class="pill" x="920" y="389" width="196" height="20"/>
+  <text class="t-edge" x="1018" y="403" text-anchor="middle">经 :9091 Relay 走反向 gRPC</text>
+
+  <!-- LEFT: ③ 缓存层 -->
+  <rect class="zone" x="20" y="426" width="544" height="146"/>
+  <text class="t-zone" x="36" y="448">③ 缓存层 · Redis（对讲机 + 便利贴 · 不备份）</text>
+
+  <rect class="card" x="36" y="460" width="250" height="46"/>
+  <text class="t-name" x="161" y="479" text-anchor="middle">L1 节点本地内存</text>
+  <text class="t-sub" x="161" y="496" text-anchor="middle">activeRuns 取消表 · 隧道句柄</text>
+
+  <rect class="card" x="298" y="460" width="250" height="46"/>
+  <text class="t-name" x="423" y="479" text-anchor="middle">L2 路由与跨机取消</text>
+  <text class="t-sub" x="423" y="496" text-anchor="middle">owner路由 · tunnel路由 · PubSub</text>
+
+  <rect class="card" x="36" y="516" width="250" height="46"/>
+  <text class="t-name" x="161" y="535" text-anchor="middle">L2 实时碎流与热目录</text>
+  <text class="t-sub" x="161" y="552" text-anchor="middle">15m SSE 补帧 · rt:tools 延迟发现</text>
+
+  <rect class="card" x="298" y="516" width="250" height="46"/>
+  <text class="t-name" x="423" y="535" text-anchor="middle">L2 预算 + L3/L4 缓存</text>
+  <text class="t-sub" x="423" y="552" text-anchor="middle">user/bot 限流 · 前缀缓存 · 4MB 环</text>
+
+  <line class="line-dash" x1="292" y1="572" x2="292" y2="600" marker-end="url(#arrow)"/>
+  <text class="t-note" x="302" y="590">缓存失效全量回源 PG</text>
+
+  <!-- LEFT: ④ 持久化存储 -->
+  <rect class="zone" x="20" y="602" width="544" height="184"/>
+  <text class="t-zone" x="36" y="624">④ 持久化存储 · 纯 user_id 强隔离（PG 双角色 RLS）</text>
+  <text class="t-note" x="548" y="624" text-anchor="end">内核 0001 与编排 0002 分层迁移</text>
+
+  <rect class="card-hi" x="36" y="636" width="512" height="40"/>
+  <text class="t-name-hi" x="292" y="654" text-anchor="middle">PostgreSQL 0001 内核 (16 表 · PITR + RLS)</text>
+  <text class="t-sub" x="292" y="669" text-anchor="middle">sessions · workspaces · threads · tool_steps(Journal) · interactions · skills · artifacts</text>
+
+  <rect class="card" x="36" y="683" width="512" height="36"/>
+  <text class="t-name" x="292" y="700" text-anchor="middle">PostgreSQL 0002 Grok Bot 编排 (6 表)</text>
+  <text class="t-sub" x="292" y="714" text-anchor="middle">bots · workspace_mounts · swarm_jobs/workers · user_inbox_items · session_feed</text>
+
+  <rect class="card" x="36" y="726" width="250" height="48"/>
+  <text class="t-name" x="161" y="746" text-anchor="middle">AuditSink（脱敏审计）</text>
+  <text class="t-sub" x="161" y="764" text-anchor="middle">V1 落 PG 分区表 · 可切 ClickHouse</text>
+
+  <rect class="card-hi" x="298" y="726" width="250" height="48"/>
+  <text class="t-name-hi" x="423" y="746" text-anchor="middle">S3 / OSS / MinIO (k3d)</text>
+  <text class="t-sub" x="423" y="764" text-anchor="middle">users/{uid}/ · 上传/Skill/云快照</text>
+
+  <!-- RIGHT: ⑤ 手层 -->
+  <rect class="zone" x="596" y="426" width="544" height="146"/>
+  <text class="t-zone" x="612" y="448">⑤ 手层 · ws-daemon（纯 Go · 云端与本地共用一套协议）</text>
+  <text class="t-note" x="1124" y="448" text-anchor="end">零 Bot 感知 · 无平台密钥 · os.Root 牢笼</text>
+
+  <rect class="card" x="612" y="460" width="250" height="46"/>
+  <text class="t-name" x="737" y="479" text-anchor="middle">fs.* (含 patch) + os.Root</text>
+  <text class="t-sub" x="737" y="496" text-anchor="middle">锁死根或 .worktrees/ · fsnotify</text>
+
+  <rect class="card" x="874" y="460" width="250" height="46"/>
+  <text class="t-name" x="999" y="479" text-anchor="middle">exec / keptPty + 精准强杀</text>
+  <text class="t-sub" x="999" y="496" text-anchor="middle">4 MiB 续看 · 按 (tid,step) 杀 PGID</text>
+
+  <rect class="card" x="612" y="516" width="250" height="46"/>
+  <text class="t-name" x="737" y="535" text-anchor="middle">mcp.proxy + WorktreeReq</text>
+  <text class="t-sub" x="737" y="552" text-anchor="middle">忽略子目录 .mcp.json · __git_meta__</text>
+
+  <rect class="card" x="874" y="516" width="250" height="46"/>
+  <text class="t-name" x="999" y="535" text-anchor="middle">QueryStep &amp; 云快照</text>
+  <text class="t-sub" x="999" y="552" text-anchor="middle">支持 UNKNOWN 核账 · 本地拒快照</text>
+
+  <line class="line" x1="868" y1="572" x2="868" y2="600" marker-end="url(#arrow)"/>
+  <text class="t-note" x="878" y="590">按 execution_kind 统一驱动云端容器或本机目录</text>
+
+  <!-- RIGHT: ⑥ 双执行面层 -->
+  <rect class="zone" x="596" y="602" width="544" height="184"/>
+  <text class="t-zone" x="612" y="624">⑥ 工作区 &gt; 双执行沙箱（默认 LOCAL · 按需启动 CLOUD）</text>
+  <text class="t-note" x="1124" y="624" text-anchor="end">自由同步：OSS 直传或 Git 远端分支</text>
+
+  <rect class="card-hi" x="612" y="636" width="512" height="62"/>
+  <text class="t-name-hi" x="626" y="656">默认执行面 · 本地沙箱 (LOCAL)</text>
+  <text class="t-sub" x="626" y="674">lyonex --local 拉起 ws-daemon · os.Root 锁目录 · 读写Allow / exec白名单</text>
+  <text class="t-sub" x="626" y="690">1:N worktree(非Git降只读) · 断连在途写进 UNKNOWN，空闲置 OFFLINE</text>
+
+  <rect class="card" x="612" y="706" width="512" height="66"/>
+  <text class="t-name" x="626" y="726">按需执行面 · 云端沙箱 (CLOUD)</text>
+  <text class="t-sub" x="626" y="744">K8s Pod (双UID + dind + 懒启动 Chromium + /dev/shm 256Mi) 或 Incus</text>
+  <text class="t-sub" x="626" y="760">挂载 BaseImage(ro)+/skills(ro)+/workspace · 休眠前刷 OSS · 休眠读 manifest</text>
+
+  <!-- Bypass Arrow -->
+  <path class="line-accent" d="M868,786 L868,822 L423,822 L423,777" marker-end="url(#arrow-accent)"/>
+  <rect class="pill" x="456" y="811" width="378" height="22" stroke="#93c5fd"/>
+  <text class="t-edge" x="645" y="826" text-anchor="middle" fill="#1d4ed8">上传 / Skill / 大日志溢出 / 云端增量快照凭预签名直传 OSS（绕过脑层）</text>
+</svg></div>
+</section>
+<section class="am-panel am-span-wide" id="panel-B" style="grid-column: span 2" data-span="2">
+<header class="am-panel-head"><span class="am-panel-id">B</span><h2>v4.2 深层运行时硬机制（防死锁 · 防注入 · 防死循环）</h2><span class="am-panel-meta">消除多 Bot、异步 Swarm 与双副本真实故障</span></header>
+<div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
+<thead>
+<tr>
+<th align="center">#</th>
+<th align="left">深层问题</th>
+<th align="left">v4.2 运行时硬机制</th>
+<th align="left">状态</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="center">1</td>
+<td align="left">跨 Bot 互发引发 PG 死锁</td>
+<td align="left">平级 Bot 取消血缘树，<code>BOT_MESSAGE</code> 按 <code>thread_id ASC</code> 序锁，协议帧零 LLM 消化</td>
+<td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
+</tr>
+<tr>
+<td align="center">2</td>
+<td align="left">异步工兵丢失唤醒与空转</td>
+<td align="left">工兵终态同事务唤醒 + 250ms 合并；连续 2 轮无成功工具或 3 次同错直接 <code>stalled</code> 熔断</td>
+<td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
+</tr>
+<tr>
+<td align="center">3</td>
+<td align="left">删 Bot 冲掉 <code>UNKNOWN</code> 与幽灵审批</td>
+<td align="left">5 态销毁 <code>ACTIVE→REMOVING→QUARANTINED_UNKNOWN→ARCHIVING→REMOVED</code></td>
+<td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
+</tr>
+<tr>
+<td align="center">4</td>
+<td align="left">PG 并发跳号漏事件</td>
+<td align="left">双平面 SSE：<code>session_feed</code> 靠 <code>sessions.last_feed_seq</code> 行锁严格保序</td>
+<td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
+</tr>
+<tr>
+<td align="center">5</td>
+<td align="left">双副本控制面隧道丢路由</td>
+<td align="left">新增 Headless <code>:9091 TunnelRelay</code> 跨副本转发，Brain 调 <code>:8081</code> 零密钥</td>
+<td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
+</tr>
+<tr>
+<td align="center">6</td>
+<td align="left">防自越权与 <code>goja</code> 死循环</td>
+<td align="left">防伪造来源信封 + 审批强检 <code>HUMAN_ORIGIN</code>；<code>codemode-worker</code> 子进程 OS 限额</td>
+<td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
+</tr>
+</tbody></table></div>
+</div></div>
+</section>
+<section class="am-panel" id="panel-C">
+<header class="am-panel-head"><span class="am-panel-id">C</span><h2>16 工具平铺前缀 + 动态延迟发现</h2><span class="am-panel-meta">核心吃满缓存 · 无头浏览器零新增内核工具</span></header>
+<div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
+<thead>
+<tr>
+<th align="left">类别</th>
+<th align="left">选入工具 / 能力</th>
+<th align="left">归属层</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left">工作区基础 (6)</td>
+<td align="left"><code>fs_read/tree/search/write</code>、<code>apply_patch</code>、<code>exec</code></td>
+<td align="left"><code>ws-daemon</code></td>
+</tr>
+<tr>
+<td align="left">控制面搜索 (2)</td>
+<td align="left"><strong><code>web_search</code> / <code>web_fetch</code></strong>（防 SSRF）</td>
+<td align="left">控制面 <code>:8081</code></td>
+</tr>
+<tr>
+<td align="left">发现编排 (3)</td>
+<td align="left"><code>tools_search</code>、<code>tools_describe</code>、<code>codemode_exec</code></td>
+<td align="left">Brain + worker</td>
+</tr>
+<tr>
+<td align="left">交互协同 (5)</td>
+<td align="left"><code>ask_question</code>、<code>swarm_spawn/wait/cancel</code>、<code>bot_dispatch</code></td>
+<td align="left">Brain (PG 同事务)</td>
+</tr>
+<tr>
+<td align="left">云无头浏览器</td>
+<td align="left">懒启动 Chromium + Playwright（2–3m 回收）</td>
+<td align="left">云 <code>BaseImage</code></td>
+</tr>
+<tr>
+<td align="left">坚决淘汰</td>
+<td align="left"><code>todo</code>、本地 memory/undo/sandbox/hooks</td>
+<td align="left">改走状态/MCP</td>
+</tr>
+</tbody></table></div>
+</div></div>
+</section>
+<section class="am-panel am-span-wide" id="panel-D" style="grid-column: span 2" data-span="2">
+<header class="am-panel-head"><span class="am-panel-id">D</span><h2>默认本地 vs 按需云端双执行面（D12）</h2><span class="am-panel-meta">工作区 &gt; 执行沙箱 · OSS 与 Git 自由同步</span></header>
+<div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
+<thead>
+<tr>
+<th align="left">维度</th>
+<th align="left">默认本地沙箱 (<code>LOCAL</code>)</th>
+<th align="left">按需云端沙箱 (<code>CLOUD</code>)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left">触发与拉起</td>
+<td align="left"><code>lyonex --local .</code> 拉起 <code>ws-daemon --mode=local</code></td>
+<td align="left">需要 Docker/重编译/后台长跑时按需拉起 K8s Pod</td>
+</tr>
+<tr>
+<td align="left">大脑与密钥</td>
+<td align="left"><strong>仍在云端 Brain + 控制面 <code>:8081</code></strong>（零本地引擎）</td>
+<td align="left">云端 Brain + 控制面 <code>:8081</code> AI Gateway</td>
+</tr>
+<tr>
+<td align="left">安全策略</td>
+<td align="left">根内读写 Allow；<code>exec</code> 白名单（高危/外写 Ask）</td>
+<td align="left">常规构建测试 Allow，高危外写 Ask</td>
+</tr>
+<tr>
+<td align="left">并发与合并</td>
+<td align="left">1:N worktree（非 Git 降只读）；产出 diff 待人工合并</td>
+<td align="left">1:N <code>.worktrees/</code>；产出 diff 待 <code>/swarm merge</code></td>
+</tr>
+<tr>
+<td align="left">断连与同步</td>
+<td align="left">在途写进 <code>UNKNOWN</code>，空闲置 <code>OFFLINE</code>；OSS/Git 自由同步</td>
+<td align="left">休眠前刷 OSS 快照，休眠读 <code>manifest</code>；产物可回传</td>
+</tr>
+</tbody></table></div>
+</div></div>
+</section>
+<section class="am-panel" id="panel-E">
+<header class="am-panel-head"><span class="am-panel-id">E</span><h2>V1 两里程碑交付 vs V2 预留</h2><span class="am-panel-meta">对齐 radar-k3d 10 GiB 内存约束</span></header>
+<div class="am-panel-body"><div class="am-callout am-callout--ok" role="note"><div class="am-callout-title">V1 分 M1 / M2 垂直交付（CLI 形态）</div><div class="am-callout-body am-md"><p>M1：0001 内核 + RLS + 双执行面 + web_search/fetch + goja 子进程 + lyonex（过验收 1–5）
+M2：0002 多 Bot + Swarm Worktree + Needs You 收件箱 + 双平面 SSE（过验收 6）</p>
+</div></div>
+<div class="am-callout am-callout--warn" role="note"><div class="am-callout-title">仅放进设计预留（V1 暂不开发）</div><div class="am-callout-body am-md"><ol>
+<li>Grok Bot 桌面/移动端 UI 与 Slack/飞书 IM 渠道</li>
+<li>云电脑 VNC / Take over 与 Routines 定时调度</li>
+<li>Incus 生产实机部署与 ClickHouse 审计切换</li>
+</ol>
+</div></div></div>
+</section>
+<section class="am-panel am-span-wide" id="panel-F" style="grid-column: span 3" data-span="3">
+<header class="am-panel-head"><span class="am-panel-id">F</span><h2>`radar-k3d`（100.99.32.117）六项硬验收剧本</h2><span class="am-panel-meta">2 副本 Control Plane + 3 副本 Brain + lyonex CLI 实测</span></header>
+<div class="am-panel-body"><ol class="am-timeline am-timeline--h" style="--n: 6"><li class="am-tl-item am-tl-item--hi"><span class="am-tl-when">验收 1</span><span class="am-tl-dot"></span><span class="am-tl-title">跨副本秒取消</span><span class="am-tl-text">CP2 发 CANCEL 经 Relay 跨副本在 200ms 内精准杀单个工兵 PGID</span></li><li class="am-tl-item"><span class="am-tl-when">验收 2</span><span class="am-tl-dot"></span><span class="am-tl-title">杀 Brain 核账</span><span class="am-tl-text">强杀 Brain 触发 UNKNOWN 并入 Needs You 收件箱，管理员核账解锁</span></li><li class="am-tl-item"><span class="am-tl-when">验收 3</span><span class="am-tl-dot"></span><span class="am-tl-title">保活与直传 OSS</span><span class="am-tl-text">重启隧道不断编译按 offset 续看，大日志经 SpillPolicy 直传 MinIO</span></li><li class="am-tl-item"><span class="am-tl-when">验收 4</span><span class="am-tl-dot"></span><span class="am-tl-title">Codemode 重放</span><span class="am-tl-text">强杀 Brain 后新 worker 命中 PG Journal 复原变量，死循环 5s 硬杀</span></li><li class="am-tl-item"><span class="am-tl-when">验收 5</span><span class="am-tl-dot"></span><span class="am-tl-title">本地工作区接入</span><span class="am-tl-text">lyonex --local 拉起本地 daemon，验零 Key、os.Root 拦逃逸与高危审批</span></li><li class="am-tl-item"><span class="am-tl-when">验收 6</span><span class="am-tl-dot"></span><span class="am-tl-title">多 Bot 与销毁</span><span class="am-tl-text">2 工兵同容器 worktree 并行零锁冲突，删含 UNKNOWN 的 Bot 先冻结核账</span></li></ol></div>
+</section>
+</div>
+</div>
+</main>
+<footer class="am-colophon">Generated by Answer me with HTML 0.4.9 · 2026-12-18 00:00</footer>
+<textarea id="am-source" hidden readonly aria-hidden="true">---
+template: sheet
+theme: blueprint
+lang: zh
+cols: 3
+title: 企业级 Workspace Agent Runtime 架构规范（Go 方案 v4.2 定稿）
+subtitle: 平级 Bot + 后台 Swarm · 工作区 &gt; 双沙箱(含懒启动无头浏览器) · M1/M2 交付 lyonex CLI
+source: enterprise-agent-architecture-go-spec.md · 2026-12-17
+---
+结论：Bot 平级协作无子 Bot 套娃，云沙箱预装懒启动无头浏览器，16 核心工具平铺前缀吃满缓存。
+
+## A 六层架构全景图（Go 方案 v4.2 · 工作区 &gt; 双执行沙箱） {span=3 meta=&quot;Session ⊃ 平级 Bot → Thread → Turn → Run → Step · 默认 LOCAL · 按需 CLOUD&quot;}
+```svg
+&lt;svg viewBox=&quot;0 0 1160 850&quot; style=&quot;width:100%;height:auto;display:block;&quot; xmlns=&quot;http://www.w3.org/2000/svg&quot; role=&quot;img&quot; aria-label=&quot;企业级 Workspace Agent Runtime Go 方案 v4.0 六层架构图&quot;&gt;
+  &lt;defs&gt;
+    &lt;marker id=&quot;arrow&quot; viewBox=&quot;0 0 10 10&quot; refX=&quot;9&quot; refY=&quot;5&quot; markerWidth=&quot;6.5&quot; markerHeight=&quot;6.5&quot; orient=&quot;auto-start-reverse&quot;&gt;
+      &lt;path d=&quot;M0,1.5 L8.5,5 L0,8.5 z&quot; fill=&quot;#475569&quot;/&gt;
+    &lt;/marker&gt;
+    &lt;marker id=&quot;arrow-accent&quot; viewBox=&quot;0 0 10 10&quot; refX=&quot;9&quot; refY=&quot;5&quot; markerWidth=&quot;6.5&quot; markerHeight=&quot;6.5&quot; orient=&quot;auto-start-reverse&quot;&gt;
+      &lt;path d=&quot;M0,1.5 L8.5,5 L0,8.5 z&quot; fill=&quot;#2563eb&quot;/&gt;
+    &lt;/marker&gt;
+    &lt;style&gt;
+      .canvas { fill: #ffffff; }
+      .zone { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 8; }
+      .card { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.1; rx: 6; }
+      .card-hi { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.4; rx: 6; }
+      .row-card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 5; }
+      .line { fill: none; stroke: #475569; stroke-width: 1.4; }
+      .line-dash { fill: none; stroke: #475569; stroke-width: 1.4; stroke-dasharray: 5 4; }
+      .line-accent { fill: none; stroke: #2563eb; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .redline { fill: none; stroke: #dc2626; stroke-width: 1.4; stroke-dasharray: 6 4; }
+      .pill { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 10; }
+      .t-zone { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .t-note { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11.5px; fill: #64748b; }
+      .t-name { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 13px; font-weight: 600; fill: #0f172a; }
+      .t-name-hi { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 13px; font-weight: 700; fill: #1d4ed8; }
+      .t-sub { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11px; fill: #475569; }
+      .t-edge { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11px; font-weight: 500; fill: #334155; }
+      .t-red { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11.5px; font-weight: 600; fill: #dc2626; }
+    &lt;/style&gt;
+  &lt;/defs&gt;
+
+  &lt;rect class=&quot;canvas&quot; x=&quot;0&quot; y=&quot;0&quot; width=&quot;1160&quot; height=&quot;850&quot;/&gt;
+
+  &lt;!-- 入口层 --&gt;
+  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;16&quot; width=&quot;1120&quot; height=&quot;66&quot;/&gt;
+  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;36&quot;&gt;入口层 · Channel（V1 纯瘦 lyonex CLI 不留本地引擎 · V2 预留 Grok Bot 多端）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;36&quot; text-anchor=&quot;end&quot;&gt;单仓 github.com/king-ly01/lyonex · Go 1.24&lt;/text&gt;
+
+  &lt;rect class=&quot;card-hi&quot; x=&quot;36&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
+  &lt;text class=&quot;t-name-hi&quot; x=&quot;166&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;lyonex CLI（V1 主入口 · 零本地大脑）&lt;/text&gt;
+  &lt;rect class=&quot;card-hi&quot; x=&quot;312&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
+  &lt;text class=&quot;t-name-hi&quot; x=&quot;442&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;双平面 SSE（看板流 + Thread 详情流）&lt;/text&gt;
+  &lt;rect class=&quot;card&quot; x=&quot;588&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;718&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;lyonex --local（拉起本地 ws-daemon）&lt;/text&gt;
+  &lt;rect class=&quot;card&quot; x=&quot;864&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;994&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;Grok Bot 桌面/IM/VNC/Routine (V2)&lt;/text&gt;
+
+  &lt;!-- 0 -&gt; 1 --&gt;
+  &lt;line class=&quot;line&quot; x1=&quot;580&quot; y1=&quot;82&quot; x2=&quot;580&quot; y2=&quot;112&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
+  &lt;rect class=&quot;pill&quot; x=&quot;378&quot; y=&quot;87&quot; width=&quot;404&quot; height=&quot;20&quot;/&gt;
+  &lt;text class=&quot;t-edge&quot; x=&quot;580&quot; y=&quot;101&quot; text-anchor=&quot;middle&quot;&gt;HTTPS / 双平面 SSE（radar-k3d Ingress :18240 · HUMAN_ORIGIN 鉴权）&lt;/text&gt;
+
+  &lt;!-- ① 控制面 --&gt;
+  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;114&quot; width=&quot;1120&quot; height=&quot;98&quot;/&gt;
+  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;136&quot;&gt;① 控制面 · Control Plane（lyon-core --role=control · replicas=2 · 唯一密钥层）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;136&quot; text-anchor=&quot;end&quot;&gt;端口：:8080 API/SSE · :8081 内网 AI/Search · :9090 Tunnel · :9091 Headless Relay&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;139&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;REST / 双平面 SSE&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;139&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;session_feed 保序 · 双轨文件&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;256&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;359&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;Auth &amp;amp; 防自越权&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;359&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;PG RLS app_user · 人类独批&lt;/text&gt;
+
+  &lt;rect class=&quot;card-hi&quot; x=&quot;476&quot; y=&quot;148&quot; width=&quot;208&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name-hi&quot; x=&quot;580&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;AI GW &amp;amp; WebSearch/Fetch&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;580&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;:8081 唯一密钥 · 防 SSRF 抓取&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;698&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;801&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;Policy &amp;amp; Needs You&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;801&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;云/本地双策略 · 5 类收件箱&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;918&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;1021&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;WS Mgr &amp;amp; TunnelRelay&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;1021&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;K8s/Incus/Local · :9091 转发&lt;/text&gt;
+
+  &lt;!-- 1 -&gt; 2 --&gt;
+  &lt;line class=&quot;line&quot; x1=&quot;360&quot; y1=&quot;212&quot; x2=&quot;360&quot; y2=&quot;246&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
+  &lt;rect class=&quot;pill&quot; x=&quot;210&quot; y=&quot;219&quot; width=&quot;300&quot; height=&quot;20&quot;/&gt;
+  &lt;text class=&quot;t-edge&quot; x=&quot;360&quot; y=&quot;233&quot; text-anchor=&quot;middle&quot;&gt;1. 先写 PG control_inbox（含 BOT_MESSAGE）&lt;/text&gt;
+
+  &lt;line class=&quot;line&quot; x1=&quot;800&quot; y1=&quot;212&quot; x2=&quot;800&quot; y2=&quot;246&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
+  &lt;rect class=&quot;pill&quot; x=&quot;650&quot; y=&quot;219&quot; width=&quot;300&quot; height=&quot;20&quot;/&gt;
+  &lt;text class=&quot;t-edge&quot; x=&quot;800&quot; y=&quot;233&quot; text-anchor=&quot;middle&quot;&gt;2. 经 Redis 按门铃唤醒 / 秒级取消&lt;/text&gt;
+
+  &lt;!-- ② 脑层 --&gt;
+  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;248&quot; width=&quot;1120&quot; height=&quot;126&quot;/&gt;
+  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;270&quot;&gt;② 脑层 · Pure Brain Center（lyon-core --role=brain · replicas=3 · 100% 无状态 · 零 LLM 密钥）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;270&quot; text-anchor=&quot;end&quot;&gt;11 大接缝 + 2 条洋葱中间件 · 16 核心工具平铺前缀吃满缓存&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;166&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;跨机调度 &amp;amp; 防死锁&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;166&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;Lease+Epoch · AB-BA 序锁&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;312&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;442&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;Supervisor &amp;amp; 5 态销毁&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;442&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;无进展熔断 · 兼容 UNKNOWN&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;588&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;718&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;平级 Bot + 后台 Swarm&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;718&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;防伪来源信封 · 250ms 合并唤醒&lt;/text&gt;
+
+  &lt;rect class=&quot;card-hi&quot; x=&quot;864&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
+  &lt;text class=&quot;t-name-hi&quot; x=&quot;994&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;goja codemode-worker 子进程&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;994&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;stdio RPC · 16MB/5s · 限 4 并发&lt;/text&gt;
+
+  &lt;rect class=&quot;row-card&quot; x=&quot;36&quot; y=&quot;342&quot; width=&quot;1088&quot; height=&quot;22&quot;/&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;580&quot; y=&quot;357&quot; text-anchor=&quot;middle&quot;&gt;工具洋葱链：Policy/子工兵Fail-Closed → 校验 → Sandwich(2ms) → 单文件/__git_meta__锁 → ExecHost/MCP/WebSearch → 脱敏 → SpillPolicy → OTel&lt;/text&gt;
+
+  &lt;!-- 2 -&gt; Bottom Split --&gt;
+  &lt;line class=&quot;line&quot; x1=&quot;292&quot; y1=&quot;374&quot; x2=&quot;292&quot; y2=&quot;424&quot; marker-end=&quot;url(#arrow)&quot; marker-start=&quot;url(#arrow)&quot;/&gt;
+  &lt;rect class=&quot;pill&quot; x=&quot;150&quot; y=&quot;389&quot; width=&quot;284&quot; height=&quot;20&quot;/&gt;
+  &lt;text class=&quot;t-edge&quot; x=&quot;292&quot; y=&quot;403&quot; text-anchor=&quot;middle&quot;&gt;PG 账本/编排表 · Redis 广播 · 调 :8081&lt;/text&gt;
+
+  &lt;!-- Security Redline --&gt;
+  &lt;line class=&quot;redline&quot; x1=&quot;596&quot; y1=&quot;399&quot; x2=&quot;1140&quot; y2=&quot;399&quot;/&gt;
+  &lt;rect x=&quot;618&quot; y=&quot;388&quot; width=&quot;278&quot; height=&quot;22&quot; rx=&quot;4&quot; fill=&quot;#ffffff&quot; stroke=&quot;#fecaca&quot;/&gt;
+  &lt;text class=&quot;t-red&quot; x=&quot;757&quot; y=&quot;403&quot; text-anchor=&quot;middle&quot;&gt;红线：Agent / LLM Key / 搜索 Key 禁入工作区&lt;/text&gt;
+
+  &lt;line class=&quot;line&quot; x1=&quot;1018&quot; y1=&quot;374&quot; x2=&quot;1018&quot; y2=&quot;424&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
+  &lt;rect class=&quot;pill&quot; x=&quot;920&quot; y=&quot;389&quot; width=&quot;196&quot; height=&quot;20&quot;/&gt;
+  &lt;text class=&quot;t-edge&quot; x=&quot;1018&quot; y=&quot;403&quot; text-anchor=&quot;middle&quot;&gt;经 :9091 Relay 走反向 gRPC&lt;/text&gt;
+
+  &lt;!-- LEFT: ③ 缓存层 --&gt;
+  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;426&quot; width=&quot;544&quot; height=&quot;146&quot;/&gt;
+  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;448&quot;&gt;③ 缓存层 · Redis（对讲机 + 便利贴 · 不备份）&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;161&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;L1 节点本地内存&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;161&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;activeRuns 取消表 · 隧道句柄&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;298&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;423&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;L2 路由与跨机取消&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;423&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;owner路由 · tunnel路由 · PubSub&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;161&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;L2 实时碎流与热目录&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;161&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;15m SSE 补帧 · rt:tools 延迟发现&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;298&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;423&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;L2 预算 + L3/L4 缓存&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;423&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;user/bot 限流 · 前缀缓存 · 4MB 环&lt;/text&gt;
+
+  &lt;line class=&quot;line-dash&quot; x1=&quot;292&quot; y1=&quot;572&quot; x2=&quot;292&quot; y2=&quot;600&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;302&quot; y=&quot;590&quot;&gt;缓存失效全量回源 PG&lt;/text&gt;
+
+  &lt;!-- LEFT: ④ 持久化存储 --&gt;
+  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;602&quot; width=&quot;544&quot; height=&quot;184&quot;/&gt;
+  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;624&quot;&gt;④ 持久化存储 · 纯 user_id 强隔离（PG 双角色 RLS）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;548&quot; y=&quot;624&quot; text-anchor=&quot;end&quot;&gt;内核 0001 与编排 0002 分层迁移&lt;/text&gt;
+
+  &lt;rect class=&quot;card-hi&quot; x=&quot;36&quot; y=&quot;636&quot; width=&quot;512&quot; height=&quot;40&quot;/&gt;
+  &lt;text class=&quot;t-name-hi&quot; x=&quot;292&quot; y=&quot;654&quot; text-anchor=&quot;middle&quot;&gt;PostgreSQL 0001 内核 (16 表 · PITR + RLS)&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;292&quot; y=&quot;669&quot; text-anchor=&quot;middle&quot;&gt;sessions · workspaces · threads · tool_steps(Journal) · interactions · skills · artifacts&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;683&quot; width=&quot;512&quot; height=&quot;36&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;292&quot; y=&quot;700&quot; text-anchor=&quot;middle&quot;&gt;PostgreSQL 0002 Grok Bot 编排 (6 表)&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;292&quot; y=&quot;714&quot; text-anchor=&quot;middle&quot;&gt;bots · workspace_mounts · swarm_jobs/workers · user_inbox_items · session_feed&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;726&quot; width=&quot;250&quot; height=&quot;48&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;161&quot; y=&quot;746&quot; text-anchor=&quot;middle&quot;&gt;AuditSink（脱敏审计）&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;161&quot; y=&quot;764&quot; text-anchor=&quot;middle&quot;&gt;V1 落 PG 分区表 · 可切 ClickHouse&lt;/text&gt;
+
+  &lt;rect class=&quot;card-hi&quot; x=&quot;298&quot; y=&quot;726&quot; width=&quot;250&quot; height=&quot;48&quot;/&gt;
+  &lt;text class=&quot;t-name-hi&quot; x=&quot;423&quot; y=&quot;746&quot; text-anchor=&quot;middle&quot;&gt;S3 / OSS / MinIO (k3d)&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;423&quot; y=&quot;764&quot; text-anchor=&quot;middle&quot;&gt;users/{uid}/ · 上传/Skill/云快照&lt;/text&gt;
+
+  &lt;!-- RIGHT: ⑤ 手层 --&gt;
+  &lt;rect class=&quot;zone&quot; x=&quot;596&quot; y=&quot;426&quot; width=&quot;544&quot; height=&quot;146&quot;/&gt;
+  &lt;text class=&quot;t-zone&quot; x=&quot;612&quot; y=&quot;448&quot;&gt;⑤ 手层 · ws-daemon（纯 Go · 云端与本地共用一套协议）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;448&quot; text-anchor=&quot;end&quot;&gt;零 Bot 感知 · 无平台密钥 · os.Root 牢笼&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;612&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;737&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;fs.* (含 patch) + os.Root&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;737&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;锁死根或 .worktrees/ · fsnotify&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;874&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;999&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;exec / keptPty + 精准强杀&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;999&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;4 MiB 续看 · 按 (tid,step) 杀 PGID&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;612&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;737&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;mcp.proxy + WorktreeReq&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;737&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;忽略子目录 .mcp.json · __git_meta__&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;874&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;999&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;QueryStep &amp;amp; 云快照&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;999&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;支持 UNKNOWN 核账 · 本地拒快照&lt;/text&gt;
+
+  &lt;line class=&quot;line&quot; x1=&quot;868&quot; y1=&quot;572&quot; x2=&quot;868&quot; y2=&quot;600&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;878&quot; y=&quot;590&quot;&gt;按 execution_kind 统一驱动云端容器或本机目录&lt;/text&gt;
+
+  &lt;!-- RIGHT: ⑥ 双执行面层 --&gt;
+  &lt;rect class=&quot;zone&quot; x=&quot;596&quot; y=&quot;602&quot; width=&quot;544&quot; height=&quot;184&quot;/&gt;
+  &lt;text class=&quot;t-zone&quot; x=&quot;612&quot; y=&quot;624&quot;&gt;⑥ 工作区 &amp;gt; 双执行沙箱（默认 LOCAL · 按需启动 CLOUD）&lt;/text&gt;
+  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;624&quot; text-anchor=&quot;end&quot;&gt;自由同步：OSS 直传或 Git 远端分支&lt;/text&gt;
+
+  &lt;rect class=&quot;card-hi&quot; x=&quot;612&quot; y=&quot;636&quot; width=&quot;512&quot; height=&quot;62&quot;/&gt;
+  &lt;text class=&quot;t-name-hi&quot; x=&quot;626&quot; y=&quot;656&quot;&gt;默认执行面 · 本地沙箱 (LOCAL)&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;674&quot;&gt;lyonex --local 拉起 ws-daemon · os.Root 锁目录 · 读写Allow / exec白名单&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;690&quot;&gt;1:N worktree(非Git降只读) · 断连在途写进 UNKNOWN，空闲置 OFFLINE&lt;/text&gt;
+
+  &lt;rect class=&quot;card&quot; x=&quot;612&quot; y=&quot;706&quot; width=&quot;512&quot; height=&quot;66&quot;/&gt;
+  &lt;text class=&quot;t-name&quot; x=&quot;626&quot; y=&quot;726&quot;&gt;按需执行面 · 云端沙箱 (CLOUD)&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;744&quot;&gt;K8s Pod (双UID + dind + 懒启动 Chromium + /dev/shm 256Mi) 或 Incus&lt;/text&gt;
+  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;760&quot;&gt;挂载 BaseImage(ro)+/skills(ro)+/workspace · 休眠前刷 OSS · 休眠读 manifest&lt;/text&gt;
+
+  &lt;!-- Bypass Arrow --&gt;
+  &lt;path class=&quot;line-accent&quot; d=&quot;M868,786 L868,822 L423,822 L423,777&quot; marker-end=&quot;url(#arrow-accent)&quot;/&gt;
+  &lt;rect class=&quot;pill&quot; x=&quot;456&quot; y=&quot;811&quot; width=&quot;378&quot; height=&quot;22&quot; stroke=&quot;#93c5fd&quot;/&gt;
+  &lt;text class=&quot;t-edge&quot; x=&quot;645&quot; y=&quot;826&quot; text-anchor=&quot;middle&quot; fill=&quot;#1d4ed8&quot;&gt;上传 / Skill / 大日志溢出 / 云端增量快照凭预签名直传 OSS（绕过脑层）&lt;/text&gt;
+&lt;/svg&gt;
+```
+
+## B v4.2 深层运行时硬机制（防死锁 · 防注入 · 防死循环） {span=2 meta=&quot;消除多 Bot、异步 Swarm 与双副本真实故障&quot;}
+| # | 深层问题 | v4.2 运行时硬机制 | 状态 |
+| :-: | :--- | :--- | :--- |
+| 1 | 跨 Bot 互发引发 PG 死锁 | 平级 Bot 取消血缘树，`BOT_MESSAGE` 按 `thread_id ASC` 序锁，协议帧零 LLM 消化 | ok 焊死 |
+| 2 | 异步工兵丢失唤醒与空转 | 工兵终态同事务唤醒 + 250ms 合并；连续 2 轮无成功工具或 3 次同错直接 `stalled` 熔断 | ok 焊死 |
+| 3 | 删 Bot 冲掉 `UNKNOWN` 与幽灵审批 | 5 态销毁 `ACTIVE→REMOVING→QUARANTINED_UNKNOWN→ARCHIVING→REMOVED` | ok 焊死 |
+| 4 | PG 并发跳号漏事件 | 双平面 SSE：`session_feed` 靠 `sessions.last_feed_seq` 行锁严格保序 | ok 焊死 |
+| 5 | 双副本控制面隧道丢路由 | 新增 Headless `:9091 TunnelRelay` 跨副本转发，Brain 调 `:8081` 零密钥 | ok 焊死 |
+| 6 | 防自越权与 `goja` 死循环 | 防伪造来源信封 + 审批强检 `HUMAN_ORIGIN`；`codemode-worker` 子进程 OS 限额 | ok 焊死 |
+
+## C 16 工具平铺前缀 + 动态延迟发现 {meta=&quot;核心吃满缓存 · 无头浏览器零新增内核工具&quot;}
+| 类别 | 选入工具 / 能力 | 归属层 |
+| :--- | :--- | :--- |
+| 工作区基础 (6) | `fs_read/tree/search/write`、`apply_patch`、`exec` | `ws-daemon` |
+| 控制面搜索 (2) | **`web_search` / `web_fetch`**（防 SSRF） | 控制面 `:8081` |
+| 发现编排 (3) | `tools_search`、`tools_describe`、`codemode_exec` | Brain + worker |
+| 交互协同 (5) | `ask_question`、`swarm_spawn/wait/cancel`、`bot_dispatch` | Brain (PG 同事务) |
+| 云无头浏览器 | 懒启动 Chromium + Playwright（2–3m 回收） | 云 `BaseImage` |
+| 坚决淘汰 | `todo`、本地 memory/undo/sandbox/hooks | 改走状态/MCP |
+
+## D 默认本地 vs 按需云端双执行面（D12） {span=2 meta=&quot;工作区 &gt; 执行沙箱 · OSS 与 Git 自由同步&quot;}
+| 维度 | 默认本地沙箱 (`LOCAL`) | 按需云端沙箱 (`CLOUD`) |
+| :--- | :--- | :--- |
+| 触发与拉起 | `lyonex --local .` 拉起 `ws-daemon --mode=local` | 需要 Docker/重编译/后台长跑时按需拉起 K8s Pod |
+| 大脑与密钥 | **仍在云端 Brain + 控制面 `:8081`**（零本地引擎） | 云端 Brain + 控制面 `:8081` AI Gateway |
+| 安全策略 | 根内读写 Allow；`exec` 白名单（高危/外写 Ask） | 常规构建测试 Allow，高危外写 Ask |
+| 并发与合并 | 1:N worktree（非 Git 降只读）；产出 diff 待人工合并 | 1:N `.worktrees/`；产出 diff 待 `/swarm merge` |
+| 断连与同步 | 在途写进 `UNKNOWN`，空闲置 `OFFLINE`；OSS/Git 自由同步 | 休眠前刷 OSS 快照，休眠读 `manifest`；产物可回传 |
+
+## E V1 两里程碑交付 vs V2 预留 {meta=&quot;对齐 radar-k3d 10 GiB 内存约束&quot;}
+```callout ok V1 分 M1 / M2 垂直交付（CLI 形态）
+M1：0001 内核 + RLS + 双执行面 + web_search/fetch + goja 子进程 + lyonex（过验收 1–5）
+M2：0002 多 Bot + Swarm Worktree + Needs You 收件箱 + 双平面 SSE（过验收 6）
+```
+```callout warn 仅放进设计预留（V1 暂不开发）
+1. Grok Bot 桌面/移动端 UI 与 Slack/飞书 IM 渠道
+2. 云电脑 VNC / Take over 与 Routines 定时调度
+3. Incus 生产实机部署与 ClickHouse 审计切换
+```
+
+## F `radar-k3d`（100.99.32.117）六项硬验收剧本 {span=3 meta=&quot;2 副本 Control Plane + 3 副本 Brain + lyonex CLI 实测&quot;}
+```timeline h
+*验收 1 | 跨副本秒取消 | CP2 发 CANCEL 经 Relay 跨副本在 200ms 内精准杀单个工兵 PGID
+验收 2 | 杀 Brain 核账 | 强杀 Brain 触发 UNKNOWN 并入 Needs You 收件箱，管理员核账解锁
+验收 3 | 保活与直传 OSS | 重启隧道不断编译按 offset 续看，大日志经 SpillPolicy 直传 MinIO
+验收 4 | Codemode 重放 | 强杀 Brain 后新 worker 命中 PG Journal 复原变量，死循环 5s 硬杀
+验收 5 | 本地工作区接入 | lyonex --local 拉起本地 daemon，验零 Key、os.Root 拦逃逸与高危审批
+验收 6 | 多 Bot 与销毁 | 2 工兵同容器 worktree 并行零锁冲突，删含 UNKNOWN 的 Bot 先冻结核账
+```
+</textarea>
+<script>
+(() => {
+  const root = document.documentElement;
+  const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
+  const label = (btn, value) => {
+    const map = JSON.parse(btn.dataset.labels || '{}');
+    btn.textContent = map[value] || value;
+  };
+  const bind = (name, attr, values) => {
+    const btn = document.querySelector(`[data-am="${name}"]`);
+    if (!btn) return;
+    label(btn, root.getAttribute(attr));
+    btn.addEventListener('click', () => {
+      const next = cycle(values, root.getAttribute(attr));
+      root.setAttribute(attr, next);
+      label(btn, next);
+    });
+  };
+  bind('theme', 'data-am-theme', ['blueprint', 'shadcn']);
+  bind('mode', 'data-mode', ['auto', 'light', 'dark']);
+
+  const copyBtn = document.querySelector('[data-am="copy"]');
+  copyBtn?.addEventListener('click', async () => {
+    const nodes = document.querySelectorAll('#am-source');
+    const text = nodes[nodes.length - 1]?.value ?? '';
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = Object.assign(document.createElement('textarea'), { value: text });
+      document.body.append(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    const original = copyBtn.textContent;
+    copyBtn.textContent = copyBtn.dataset.done;
+    setTimeout(() => { copyBtn.textContent = original; }, 1400);
+  });
+})();
+(() => {
+// Pure planner for justified ("photo wall") rows on sheet pages. No DOM access.
+//
+// This file must stay inlinable into the page script: top-level declarations only, no imports, and the exports are
+// `planLayout` and the constants the DOM adapter shares (STEP, MAX_SCALE, MIN_SCALE). The page build strips the `export ` keyword,
+// and test/layout-plan.test.js checks that this still works.
+//
+// planLayout({ width, gap, cols, panels }) -> { rows: [{ columns: [{ panels: [index, ...], width }], height }] }
+//
+// Input (all lengths in px):
+//   width   container width
+//   gap     space between columns, and between two panels stacked in one column
+//   cols    most columns in one row (the planner never uses more than MAX_COLUMNS, but spans stay shares of `cols`)
+//   panels  one entry per panel, in reading order:
+//     samples   [{ w, h }] panel height at sampled widths, ascending by w (heights between samples are interpolated)
+//     minWidth  narrowest feasible width (clamped to `width`)
+//     maxWidth  widest useful width; beyond it the panel only gains empty space (default: no limit)
+//     natural   natural diagram width for a diagram-only panel (default: none)
+//     pad       panel width not used by the diagram (padding and border; default 0)
+//     span      the author's width hint in grid columns (default 1); span >= cols keeps the panel alone in its row
+//
+// Output: { rows, maxScale }. Rows are in reading order; a row is a list of columns (at most `cols`); a column holds one panel or two
+// consecutive panels, stacked. For integer inputs the column widths plus the gaps between them equal `width`.
+// Rows are chosen by dynamic programming over break points; widths by a search in STEP px steps. Cost per row:
+//   H = tallest column; waste = sum((H - columnHeight) * columnWidth) + sum over diagrams wider than maxWidth of (w - maxWidth) * h
+//   dev = sum(((w - preferred) / oneColumn)^2) + SCALE_WEIGHT * sum over diagrams of (ln(scale) / ln(MAX_SCALE))^2
+//   cost = waste / 1000 + PREF_WEIGHT * dev * H
+// Scale band: diagrams on one page stay at similar sizes. With the result's `maxScale` as the diagram size limit, a diagram is
+// shown at scale min(maxScale, (width - pad) / natural). The planner tries a few bands [lo, lo * BAND_RATIO] (lo in BAND_LOS) and
+// keeps the cheapest plan in which no diagram is narrower than scale lo and none is shown above the band's top, so the largest and
+// smallest diagram scale on the page differ by at most BAND_RATIO. A panel wider than its diagram's top size keeps the diagram at
+// that size, and the page script must set the diagram's max-width to natural * maxScale. The band starts no higher than the
+// largest scale the page allows the least roomy diagram, so one wide diagram lowers the band for the others.
+// If no band is feasible the plan is made without a band (maxScale = MAX_SCALE); if no plan fits (or the input is unusable) the
+// result is a single column: one panel per row at the full width.
+
+const STEP = 10;
+const MAX_SCALE = 1.25;
+const MIN_SCALE = 0.75; // the narrowest a diagram is shown, as a share of its natural width
+const MAX_COLUMNS = 6; // rows with more columns are unreadable, and the search grows steeply with the column count
+const BAND_RATIO = 1.25; // the largest and smallest diagram scale on a page differ by at most this
+const BAND_LOS = [MIN_SCALE, 0.85, 0.95, 1]; // lower ends tried for the band; lo * BAND_RATIO is the upper end (1.25 means no upper limit)
+const SCALE_WEIGHT = 3;
+const PREF_WEIGHT = 0.15;
+
+function heightAt(samples, w) {
+  const i = samples.findIndex((s) => s.w >= w);
+  if (i === -1) return samples[samples.length - 1].h;
+  if (i === 0) return samples[0].h;
+  const a = samples[i - 1];
+  const b = samples[i];
+  return a.h + ((b.h - a.h) * (w - a.w)) / (b.w - a.w);
+}
+
+// Every way to split `len` consecutive panels into columns of 1 or 2 panels, as lists of column sizes.
+function splits(len) {
+  if (len === 0) return [[]];
+  return [1, 2].filter((k) => k <= len).flatMap((k) => splits(len - k).map((rest) => [k, ...rest]));
+}
+
+function singleColumn(width, panels) {
+  return { rows: panels.map((_, i) => ({ columns: [{ panels: [i], width }], height: 0 })) };
+}
+
+function planLayout({ width, gap = 0, cols = 3, panels }) {
+  const usable = Number.isFinite(width) && width > 0 && panels.every((p) => Array.isArray(p.samples) && p.samples.length > 0);
+  if (!usable) return singleColumn(width, panels);
+
+  // `cols` stays the unit of the author's spans; no row gets more than MAX_COLUMNS columns however large `cols` is.
+  const maxColumns = Math.min(cols, MAX_COLUMNS);
+  const oneColumn = Math.max(1, (width - gap * (cols - 1)) / cols);
+  // Per-panel limits. With a band [lo, lo * BAND_RATIO], a diagram is no narrower than scale lo and shown at most at the top of the
+  // band: a wider panel keeps it at that size and gains empty space, which the cost counts as waste.
+  const prepare = (lo) => panels.map((p) => {
+    const pad = p.pad ?? 0;
+    const diagram = lo > 0 && p.natural > 0;
+    const scaleCap = diagram ? Math.min(MAX_SCALE, lo * BAND_RATIO) : MAX_SCALE;
+    return {
+      ...p,
+      minWidth: Math.min(width, Math.max(Math.ceil(p.minWidth || 0), diagram ? Math.ceil(p.natural * lo + pad) : 0)),
+      maxWidth: Math.min(p.maxWidth ?? Infinity, diagram ? p.natural * scaleCap + pad : Infinity),
+      scaleCap,
+      pad,
+      preferred: Math.min(width, (p.span ?? 1) * oneColumn + ((p.span ?? 1) - 1) * gap),
+      alone: (p.span ?? 1) >= cols,
+    };
+  });
+  let info = prepare(0);
+  // Beyond its maxWidth a panel only gains empty space, so its height stops changing there (matters when a band lowers maxWidth).
+  const heightOf = (p, w) => heightAt(p.samples, Math.min(w, p.maxWidth));
+  const columnHeight = (col, w) => col.reduce((h, k) => h + heightOf(info[k], w), 0) + gap * (col.length - 1);
+
+  function bestColumns(columns) {
+    const avail = width - gap * (columns.length - 1);
+    const mins = columns.map((c) => Math.max(...c.map((k) => info[k].minWidth)));
+    const minsFrom = mins.map((_, n) => mins.slice(n).reduce((s, w) => s + w, 0));
+    if (minsFrom[0] > avail) return null;
+    let best = null;
+    const evaluate = (ws) => {
+      const hs = ws.map((w, n) => columnHeight(columns[n], w));
+      const H = Math.max(...hs);
+      let waste = 0;
+      let dev = 0;
+      ws.forEach((w, n) => {
+        waste += (H - hs[n]) * w;
+        for (const k of columns[n]) {
+          const p = info[k];
+          if (w > p.maxWidth) waste += (w - p.maxWidth) * heightOf(p, w);
+          dev += ((w - p.preferred) / oneColumn) ** 2;
+          if (p.natural > 0) {
+            const scale = Math.min(p.scaleCap, Math.max(w - p.pad, 1) / p.natural);
+            dev += SCALE_WEIGHT * (Math.log(scale) / Math.log(MAX_SCALE)) ** 2;
+          }
+        }
+      });
+      const cost = waste / 1000 + PREF_WEIGHT * dev * H;
+      if (!best || cost < best.cost) best = { cost, ws, height: H, columns };
+    };
+    const choose = (n, used, ws) => {
+      if (n === columns.length - 1) {
+        const w = avail - used;
+        if (w >= mins[n]) evaluate([...ws, w]);
+        return;
+      }
+      for (let w = mins[n]; used + w + minsFrom[n + 1] <= avail; w += STEP) choose(n + 1, used + w, [...ws, w]);
+    };
+    choose(0, 0, []);
+    return best;
+  }
+
+  // Best columns for one row of panels i..j.
+  function bestRow(i, j) {
+    if (j > i && info.slice(i, j + 1).some((p) => p.alone)) return null;
+    let best = null;
+    for (const split of splits(j - i + 1)) {
+      if (split.length > maxColumns) continue;
+      let next = i;
+      const columns = split.map((size) => Array.from({ length: size }, () => next++));
+      const r = bestColumns(columns);
+      if (r && (!best || r.cost < best.cost)) best = r;
+    }
+    return best;
+  }
+
+  // Row breaks in reading order, for the band set up in `info`. A row holds at most 2 * maxColumns panels. Null if nothing fits.
+  function solve() {
+    const n = panels.length;
+    const total = Array(n + 1).fill(Infinity);
+    const from = Array(n + 1).fill(-1);
+    const chosen = Array(n + 1).fill(null);
+    total[0] = 0;
+    for (let j = 1; j <= n; j++) {
+      for (let i = Math.max(0, j - 2 * maxColumns); i < j; i++) {
+        if (total[i] === Infinity) continue;
+        const r = bestRow(i, j - 1);
+        if (r && total[i] + r.cost < total[j]) {
+          total[j] = total[i] + r.cost;
+          from[j] = i;
+          chosen[j] = r;
+        }
+      }
+    }
+    if (total[n] === Infinity) return null;
+    const rows = [];
+    for (let j = n; j > 0; j = from[j]) {
+      const r = chosen[j];
+      rows.unshift({ columns: r.columns.map((panelsInColumn, c) => ({ panels: panelsInColumn, width: r.ws[c] })), height: r.height });
+    }
+    return { rows, cost: total[n] };
+  }
+
+  let best = null;
+  const diagrams = panels.filter((p) => p.natural > 0);
+  if (diagrams.length > 1) {
+    // No diagram can be shown larger than the page allows, so the band cannot start above the smallest of those limits.
+    const reach = Math.min(...diagrams.map((p) => Math.min(MAX_SCALE, Math.max(width - (p.pad ?? 0), 1) / p.natural)));
+    for (const lo of new Set([...BAND_LOS.filter((x) => x < reach), reach])) {
+      info = prepare(lo);
+      const r = solve();
+      if (r && (!best || r.cost < best.cost)) best = { ...r, maxScale: Math.min(MAX_SCALE, lo * BAND_RATIO) };
+    }
+    info = prepare(0);
+  }
+  best ??= solve();
+  return best ? { rows: best.rows, maxScale: best.maxScale ?? MAX_SCALE } : singleColumn(width, panels);
+}
+
+// DOM adapter for the sheet's justified ("photo wall") layout. Not a module: compose.js puts it after src/runtime/layout-plan.js
+// (which defines planLayout and the shared STEP, MAX_SCALE, MIN_SCALE) inside one function scope of the page script.
+//
+// It measures every panel at sampled widths, asks planLayout for rows and column widths, and applies them with flexbox.
+// The rendered HTML keeps the plain CSS grid: with JavaScript off, at the single-column breakpoint, or while printing, the grid is what
+// shows (the planned widths belong to the screen width, so print never gets a mix of the two); after printing the layout comes back.
+
+const grid = document.querySelector('.am-grid');
+const panels = grid ? [...grid.children].filter((el) => el.classList.contains('am-panel')) : [];
+
+if (panels.length > 1) {
+  const SINGLE_COLUMN = '(max-width: 760px)'; // the single-column breakpoint in src/themes/base.css
+  const TWO_COLUMNS = '(max-width: 1100px)'; // below this the CSS grid has two columns
+  const SAMPLE_STEP = 20; // width sampling step, px; the planner interpolates between samples
+  const TEXT_MIN = 260; // text keeps at least about 16 CJK characters per line
+  const TABLE_COL_MIN = 96; // per table column, px
+  const DIAGRAM_MIN = 160;
+  const RESIZE_DELAY = 150;
+  const OVERFLOWING = '.am-table-wrap, .am-diagram, .am-annot-scroll, pre';
+
+  const original = new Map([grid, ...panels, ...grid.querySelectorAll('.am-diagram > svg')].map((el) => [el, el.getAttribute('style')]));
+  const restoreStyle = (el) => (original.get(el) === null ? el.removeAttribute('style') : el.setAttribute('style', original.get(el)));
+
+  // Back to the plain grid markup and styles.
+  const restore = () => {
+    for (const box of grid.querySelectorAll(':scope > .am-col')) box.replaceWith(...box.children);
+    for (const el of original.keys()) restoreStyle(el);
+  };
+
+  // The author's width hint, rendered as data-span only when the author wrote one. The inline grid-column is the no-JavaScript fallback
+  // and may hold spans the server added, so it is never read here.
+  const spanHint = (el) => Number(el.dataset.span) || 1;
+  const diagramOnly = (el) => {
+    const body = el.querySelector(':scope > .am-panel-body');
+    return body && body.children.length === 1 ? body.querySelector(':scope > .am-diagram > svg') : null;
+  };
+  const naturalWidth = (svg) => Number(svg.getAttribute('width')) || 0;
+
+  // Height (and, for panels with tables or code, the narrowest width without sideways scrolling) at sampled widths.
+  // Only one panel is displayed while it is measured, so each width change lays out that panel alone.
+  function measure(width) {
+    grid.style.display = 'block';
+    for (const el of panels) {
+      el.style.display = 'none';
+      el.style.boxSizing = 'border-box';
+      for (const svg of el.querySelectorAll('.am-diagram > svg')) {
+        svg.style.width = '100%';
+        svg.style.maxWidth = `${naturalWidth(svg) * MAX_SCALE}px`;
+      }
+    }
+    const info = panels.map((el) => {
+      const svg = diagramOnly(el);
+      const svgs = [...el.querySelectorAll('.am-diagram > svg')];
+      const scrollers = el.querySelectorAll(OVERFLOWING);
+      const tableCols = Math.max(0, ...[...el.querySelectorAll('table tr:first-child')].map((tr) => tr.children.length));
+      el.style.display = '';
+      el.style.width = `${width}px`;
+      const pad = svg ? el.offsetWidth - svg.parentElement.clientWidth : 0;
+      const natural = svg ? naturalWidth(svg) : 0;
+      const shrunk = Math.max(0, ...svgs.map((s) => naturalWidth(s) * MIN_SCALE)) + (svg ? pad : 34);
+      const floor = svg ? Math.max(DIAGRAM_MIN, natural * MIN_SCALE + pad) : Math.max(TEXT_MIN, shrunk, tableCols * TABLE_COL_MIN + 34);
+      const from = Math.min(width, Math.floor(floor / STEP) * STEP);
+      const samples = [];
+      let fits = null;
+      for (let w = from; ; w += SAMPLE_STEP) {
+        w = Math.min(w, width);
+        el.style.width = `${w}px`;
+        if (fits === null && !svg && scrollers.length && ![...scrollers].some((s) => s.scrollWidth > s.clientWidth + 1)) fits = w;
+        samples.push({ w, h: el.offsetHeight });
+        if (w === width) break;
+      }
+      el.style.display = 'none';
+      return {
+        samples,
+        minWidth: svg ? floor : Math.max(floor, fits ?? (scrollers.length ? width : 0)),
+        maxWidth: svg ? natural * MAX_SCALE + pad : Infinity,
+        natural,
+        pad,
+        span: spanHint(el),
+      };
+    });
+    for (const el of panels) {
+      el.style.display = '';
+      el.style.width = '';
+    }
+    return info;
+  }
+
+  // Each column gets a fixed width. A row adds up to the full width, so flex-wrap breaks rows by itself.
+  // Stacked panels go into a column wrapper whose last panel absorbs the extra height.
+  function apply(plan, gap) {
+    grid.style.display = 'flex';
+    grid.style.flexWrap = 'wrap';
+    grid.style.alignItems = 'stretch';
+    grid.style.gap = `${gap}px`;
+    for (const el of panels) {
+      el.style.gridColumn = '';
+      el.style.gridRow = '';
+      el.style.flex = '0 0 auto';
+    }
+    for (const row of plan.rows) {
+      for (const col of row.columns) {
+        const width = `${col.width}px`;
+        if (col.panels.length === 1) {
+          panels[col.panels[0]].style.width = width;
+          continue;
+        }
+        const box = document.createElement('div');
+        box.className = 'am-col';
+        box.style.cssText = `width:${width};flex:0 0 auto;display:flex;flex-direction:column;gap:${gap}px`;
+        panels[col.panels[0]].before(box);
+        for (const k of col.panels) {
+          panels[k].style.width = '';
+          box.append(panels[k]);
+        }
+        panels[col.panels[col.panels.length - 1]].style.flex = '1 1 auto';
+      }
+    }
+  }
+
+  // Diagram-only panels show their diagram at most at the top of the page's scale band; a wider panel gains empty space instead.
+  function capDiagrams(maxScale) {
+    for (const el of panels) {
+      const svg = diagramOnly(el);
+      if (svg) svg.style.maxWidth = `${naturalWidth(svg) * maxScale}px`;
+    }
+  }
+
+  const containerWidth = () => Math.floor(grid.getBoundingClientRect().width);
+
+  function justify() {
+    if (printing || printQuery.matches) return;
+    try {
+      // A vertical scrollbar can appear or vanish once the rows change height; plan again if the width moved.
+      let planned = -1;
+      for (let pass = 0; pass < 3 && planned !== containerWidth(); pass++) {
+        restore();
+        if (matchMedia(SINGLE_COLUMN).matches) return;
+        planned = containerWidth();
+        const gap = parseFloat(getComputedStyle(grid).columnGap) || 0;
+        const cols = Math.max(1, Number(getComputedStyle(grid).getPropertyValue('--cols')) || 3);
+        const plan = planLayout({ width: planned, gap, cols: matchMedia(TWO_COLUMNS).matches ? Math.min(cols, 2) : cols, panels: measure(planned) });
+        apply(plan, gap);
+        capDiagrams(plan.maxScale);
+      }
+      // The width never settled: columns planned for another width would overflow or leave gaps, so show the plain grid.
+      if (planned !== containerWidth()) restore();
+    } catch {
+      restore();
+    }
+  }
+
+  // Printing: back to the plain grid (spans and all), and the layout again afterwards. Browsers disagree on which of the
+  // `beforeprint` event and the print media query change fires first, or at all, so listen to both; both are idempotent.
+  // While `printing` is set (beforeprint to afterprint) justify() does nothing, so a late resize cannot bring flex widths into the print layout.
+  let printing = false;
+  const printQuery = matchMedia('print');
+  let timer = 0;
+  const later = () => {
+    clearTimeout(timer);
+    timer = setTimeout(justify, RESIZE_DELAY);
+  };
+  const toPrint = () => {
+    clearTimeout(timer);
+    restore();
+  };
+  justify();
+  addEventListener('resize', later);
+  addEventListener('beforeprint', () => {
+    printing = true;
+    toPrint();
+  });
+  addEventListener('afterprint', () => {
+    printing = false;
+    later();
+  });
+  printQuery.addEventListener('change', (e) => (e.matches ? toPrint() : later()));
+  // Late changes to panel heights: web fonts arriving, and images inside the grid finishing their load (load does not bubble, so capture it).
+  document.fonts?.ready.then(later);
+  grid.addEventListener('load', later, true);
+  // Switching theme changes paddings and fonts, hence panel heights.
+  document.querySelector('[data-am="theme"]')?.addEventListener('click', later);
+}
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{{- if .Values.controlPlane.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lyon-control-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  ingressClassName: {{ .Values.controlPlane.ingress.className | quote }}
+  rules:
+    - http:
+        paths:
+          - path: {{ .Values.controlPlane.ingress.pathPrefix }}
+            pathType: Prefix
+            backend:
+              service:
+                name: lyon-control-http
+                port:
+                  number: 8080
+{{- end }}

@@ -1,0 +1,400 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+type presignUploadReq struct {
+	RequestID   string `json:"request_id,omitempty"`
+	Filename    string `json:"filename"`
+	MimeType    string `json:"mime_type,omitempty"`
+	SizeBytes   int64  `json:"size_bytes,omitempty"`
+	ContentSHA  string `json:"content_sha,omitempty"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+}
+
+func (s *PublicServer) handlePresignUpload(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	if s.artifacts == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "artifact store not configured")
+		return
+	}
+
+	var req presignUploadReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	cleanName, err := sanitizeFilename(req.Filename)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	maxBytes := req.SizeBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultUploadMaxBytes
+	}
+	kind := strings.ToUpper(strings.TrimSpace(req.Kind))
+	if kind == "" {
+		kind = "UPLOAD"
+	}
+
+	artifactID := newID("art")
+	ossKey := fmt.Sprintf("users/%s/uploads/%s/%s", p.UserID, artifactID, cleanName)
+	putURL, err := s.artifacts.PresignPut(r.Context(), p.UserID, ossKey, maxBytes, defaultPresignTTL)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	now := time.Now().UTC()
+	exp := now.Add(24 * time.Hour)
+	art := seams.Artifact{
+		ArtifactID:  artifactID,
+		UserID:      p.UserID,
+		WorkspaceID: req.WorkspaceID,
+		SessionID:   req.SessionID,
+		Kind:        kind,
+		Filename:    cleanName,
+		MimeType:    req.MimeType,
+		SizeBytes:   req.SizeBytes,
+		ContentSHA:  req.ContentSHA,
+		OSSKey:      ossKey,
+		ExpiresAt:   &exp,
+		CreatedAt:   now,
+	}
+	if err := s.repo.CreateArtifact(r.Context(), art); err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"artifact_id":        artifactID,
+		"oss_key":            ossKey,
+		"upload_url":         putURL,
+		"method":             http.MethodPut,
+		"expires_in_seconds": int(defaultPresignTTL.Seconds()),
+	})
+}
+
+type artifactObjectReader interface {
+	GetObject(ctx context.Context, userID, key string) ([]byte, error)
+}
+
+func (s *PublicServer) handleDownloadArtifact(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	if s.artifacts == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "artifact store not configured")
+		return
+	}
+	artifactID := r.PathValue("artifact_id")
+	art, err := s.repo.GetArtifact(r.Context(), p.UserID, artifactID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	if r.URL.Query().Get("raw") == "1" {
+		if reader, ok := s.artifacts.(artifactObjectReader); ok {
+			data, err := reader.GetObject(r.Context(), p.UserID, art.OSSKey)
+			if err != nil {
+				mapError(w, r, err)
+				return
+			}
+			ct := art.MimeType
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", art.Filename))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			return
+		}
+	}
+
+	getURL, err := s.artifacts.PresignGet(r.Context(), p.UserID, art.OSSKey, defaultPresignTTL)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"artifact_id":        art.ArtifactID,
+		"filename":           art.Filename,
+		"mime_type":          art.MimeType,
+		"size_bytes":         art.SizeBytes,
+		"download_url":       getURL,
+		"expires_in_seconds": int(defaultPresignTTL.Seconds()),
+	})
+}
+
+func (s *PublicServer) handleListSkills(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	skills, err := s.repo.ListSkills(r.Context(), p.UserID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if skills == nil {
+		skills = []seams.Skill{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skills": skills})
+}
+
+type publishSkillReq struct {
+	RequestID   string `json:"request_id,omitempty"`
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	ContentSHA  string `json:"content_sha"`
+	ArtifactURI string `json:"artifact_uri"`
+	Summary     string `json:"summary,omitempty"`
+	Public      bool   `json:"public,omitempty"`
+}
+
+func (s *PublicServer) handlePublishSkill(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	var req publishSkillReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Version) == "" ||
+		strings.TrimSpace(req.ContentSHA) == "" || strings.TrimSpace(req.ArtifactURI) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "name, version, content_sha, and artifact_uri are required")
+		return
+	}
+
+	owner := p.UserID
+	if req.Public && p.Origin == seams.OriginHuman && p.Role == "admin" {
+		owner = ""
+	}
+	skill := seams.Skill{
+		SkillID:     newID("sk"),
+		OwnerUserID: owner,
+		Name:        strings.TrimSpace(req.Name),
+		Version:     strings.TrimSpace(req.Version),
+		ContentSHA:  strings.TrimSpace(req.ContentSHA),
+		ArtifactURI: strings.TrimSpace(req.ArtifactURI),
+		Summary:     req.Summary,
+		Enabled:     true,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := s.repo.PublishSkill(r.Context(), skill); err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, skill)
+}
+
+type createSnapshotReq struct {
+	RequestID   string `json:"request_id,omitempty"`
+	TriggerKind string `json:"trigger_kind,omitempty"`
+	ParentID    string `json:"parent_id,omitempty"`
+}
+
+func (s *PublicServer) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	wid := r.PathValue("wid")
+
+	ctx := r.Context()
+	ws, err := s.repo.GetWorkspace(ctx, p.UserID, wid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if strings.EqualFold(ws.ExecutionKind, "LOCAL") {
+		writeError(w, r, http.StatusBadRequest, "LOCAL_UNSUPPORTED", "snapshots are unsupported for LOCAL workspaces")
+		return
+	}
+
+	var req createSnapshotReq
+	if err := decodeStrictJSON(r, &req, true); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if s.artifacts == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "artifact store not configured")
+		return
+	}
+	if s.execHost == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "WORKSPACE_OFFLINE", "exec host not configured")
+		return
+	}
+
+	triggerKind := strings.ToUpper(strings.TrimSpace(req.TriggerKind))
+	if triggerKind == "" {
+		triggerKind = "MANUAL"
+	}
+
+	snapID := newID("snap")
+	manifestKey := fmt.Sprintf("users/%s/snapshots/%s/%s/manifest.json", p.UserID, wid, snapID)
+	archiveKey := fmt.Sprintf("users/%s/snapshots/%s/%s/archive.tar.gz", p.UserID, wid, snapID)
+
+	manifestURL, err := s.artifacts.PresignPut(ctx, p.UserID, manifestKey, 16<<20, defaultPresignTTL)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	archiveURL, err := s.artifacts.PresignPut(ctx, p.UserID, archiveKey, 1<<30, defaultPresignTTL)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	res, err := s.execHost.Call(ctx, wid, &handsv1.HostFrame{
+		Priority:    handsv1.PriorityNormal,
+		WorkspaceID: wid,
+		Snapshot: &handsv1.SnapshotReq{
+			Op:                 handsv1.SnapshotOpBackup,
+			SnapshotID:         snapID,
+			ParentSnapshotID:   req.ParentID,
+			ManifestUploadURL:  manifestURL,
+			ArchiveTransferURL: archiveURL,
+		},
+	})
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if mapDaemonResultError(w, r, res) {
+		return
+	}
+
+	var meta struct {
+		FileCount  int   `json:"file_count"`
+		TotalBytes int64 `json:"total_bytes"`
+	}
+	if len(res.PayloadJSON) > 0 {
+		_ = json.Unmarshal(res.PayloadJSON, &meta)
+	}
+
+	snap := seams.WorkspaceSnapshot{
+		SnapshotID:  snapID,
+		UserID:      p.UserID,
+		WorkspaceID: wid,
+		TriggerKind: triggerKind,
+		ParentID:    req.ParentID,
+		ManifestKey: manifestKey,
+		ArchiveKey:  archiveKey,
+		FileCount:   meta.FileCount,
+		SizeBytes:   meta.TotalBytes,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := s.repo.CreateWorkspaceSnapshot(ctx, snap); err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *PublicServer) handleListModels(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	if s.models == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"models": []seams.ModelInfo{}})
+		return
+	}
+	models, err := s.models.ListModels(r.Context(), p.UserID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if models == nil {
+		models = []seams.ModelInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func (s *PublicServer) handleWorkspaceMCPStatus(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	wid := r.PathValue("wid")
+	ws, err := s.repo.GetWorkspace(r.Context(), p.UserID, wid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	cat, found := s.getMcpCatalog(wid)
+	servers := json.RawMessage(`[]`)
+	if found && len(cat.Servers) > 0 {
+		servers = cat.Servers
+	}
+	var bindings []seams.MCPBinding
+	if ws.SessionID != "" {
+		if list, bErr := s.repo.ListMCPBindings(r.Context(), p.UserID, ws.SessionID); bErr == nil {
+			bindings = list
+		}
+	}
+	if bindings == nil {
+		bindings = []seams.MCPBinding{}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id":  wid,
+		"config_sha256": cat.ConfigSHA256,
+		"needs_trust":   cat.NeedsTrust,
+		"servers":       servers,
+		"bindings":      bindings,
+	})
+}
+
+type bindMCPReq struct {
+	Name        string `json:"name"`
+	Transport   string `json:"transport,omitempty"` // HTTP_SSE | STREAMABLE_HTTP
+	EndpointURL string `json:"endpoint_url"`
+	SecretRef   string `json:"secret_ref,omitempty"`
+}
+
+func (s *PublicServer) handleBindSessionMCP(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	sid := r.PathValue("sid")
+	if _, err := s.repo.GetSession(r.Context(), p.UserID, sid); err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	var req bindMCPReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.EndpointURL) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "name and endpoint_url are required")
+		return
+	}
+	transport := strings.ToUpper(strings.TrimSpace(req.Transport))
+	if transport == "" {
+		transport = "STREAMABLE_HTTP"
+	}
+	if transport != "HTTP_SSE" && transport != "STREAMABLE_HTTP" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "transport must be HTTP_SSE or STREAMABLE_HTTP")
+		return
+	}
+
+	binding := seams.MCPBinding{
+		BindingID:   newID("mcp"),
+		ScopeKind:   "SESSION",
+		ScopeID:     sid,
+		UserID:      p.UserID,
+		Name:        strings.TrimSpace(req.Name),
+		Transport:   transport,
+		EndpointURL: strings.TrimSpace(req.EndpointURL),
+		SecretRef:   req.SecretRef,
+		Enabled:     true,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := s.repo.CreateMCPBinding(r.Context(), binding); err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, binding)
+}

@@ -1,0 +1,78 @@
+# Production template values (supply real secrets via external Secret / Vault, never commit plaintext keys)
+namespace: lyon-core
+
+images:
+  core:
+    repository: registry.example.com/lyon-core
+    tag: "4.2.0"
+    pullPolicy: IfNotPresent
+  workspace:
+    repository: registry.example.com/lyon-workspace
+    tag: "4.2.0"
+    pullPolicy: IfNotPresent
+  postgres: postgres:17-alpine
+  redis: redis:7-alpine
+  minio: minio/minio:latest
+
+storageClass: ""
+
+controlPlane:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+  ingress:
+    enabled: true
+    className: nginx
+    pathPrefix: /
+
+brain:
+  replicas: 3
+  terminationGracePeriodSeconds: 45
+  maxCodemodeWorkers: 4
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+
+workspacePod:
+  enableDindSidecar: true
+  dindImage: docker:27-dind-rootless
+  shmSizeLimit: 256Mi
+
+postgres:
+  database: lyon
+  adminUser: postgres
+  appUser: app_user
+  workerUser: brain_worker
+  storageSize: 50Gi
+
+redis:
+  maxmemory: 1gb
+
+minio:
+  bucket: lyon-artifacts
+  storageSize: 100Gi
+
+secrets:
+  pgAdminPassword: "REPLACE_VIA_SECRET_MANAGER"
+  pgAppPassword: "REPLACE_VIA_SECRET_MANAGER"
+  pgWorkerPassword: "REPLACE_VIA_SECRET_MANAGER"
+  minioAccessKey: "REPLACE_VIA_SECRET_MANAGER"
+  minioSecretKey: "REPLACE_VIA_SECRET_MANAGER"
+  jwtSecret: "REPLACE_VIA_SECRET_MANAGER"
+  userApiKey: "REPLACE_VIA_SECRET_MANAGER"
+  adminApiKey: "REPLACE_VIA_SECRET_MANAGER"
+  llmProvider: "openai"
+  llmBaseURL: "https://api.openai.com/v1"
+  llmApiKey: "REPLACE_VIA_SECRET_MANAGER"
+  llmDefaultModel: "gpt-5"
+  webSearchProvider: "tavily"
+  webSearchApiKey: "REPLACE_VIA_SECRET_MANAGER"

@@ -1,0 +1,392 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
+)
+
+func prepareSSE(w http.ResponseWriter) http.Flusher {
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	fl, _ := w.(http.Flusher)
+	if fl != nil {
+		fl.Flush()
+	}
+	return fl
+}
+
+func writeSSEEvent(w http.ResponseWriter, fl http.Flusher, id, event string, data []byte) error {
+	if id != "" {
+		if _, err := fmt.Fprintf(w, "id: %s\n", id); err != nil {
+			return err
+		}
+	}
+	if event != "" {
+		if _, err := fmt.Fprintf(w, "event: %s\n", event); err != nil {
+			return err
+		}
+	}
+	// Sanitize embedded newlines so SSE framing stays valid.
+	line := strings.ReplaceAll(strings.TrimSpace(string(data)), "\n", " ")
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", line); err != nil {
+		return err
+	}
+	if fl != nil {
+		fl.Flush()
+	}
+	return nil
+}
+
+func writeSSEKeepalive(w http.ResponseWriter, fl http.Flusher) error {
+	if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+		return err
+	}
+	if fl != nil {
+		fl.Flush()
+	}
+	return nil
+}
+
+func parseCursorParam(r *http.Request) (cursor int64, provided bool, err error) {
+	raw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("cursor"))
+	}
+	if raw == "" {
+		return 0, false, nil
+	}
+	v, pErr := strconv.ParseInt(raw, 10, 64)
+	if pErr != nil || v < 0 {
+		return 0, true, fmt.Errorf("invalid cursor %q", raw)
+	}
+	return v, true, nil
+}
+
+// Plane 1: account and session feeds have independent sequence spaces.
+func (s *PublicServer) handleFeedSSE(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	sid := r.PathValue("sid")
+	ctx := r.Context()
+
+	if sid != "" {
+		if _, err := s.repo.GetSession(ctx, p.UserID, sid); err != nil {
+			mapError(w, r, err)
+			return
+		}
+	}
+	cursor, _, err := parseCursorParam(r)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+
+	fl := prepareSSE(w)
+
+	sendNew := func() error {
+		if sid == "" {
+			events, err := s.repo.ListUserFeed(ctx, p.UserID, cursor, 200)
+			if err != nil {
+				return err
+			}
+			for _, evt := range events {
+				data, err := json.Marshal(evt)
+				if err != nil {
+					return err
+				}
+				if err := writeSSEEvent(w, fl, strconv.FormatInt(evt.FeedSeq, 10), "user_feed", data); err != nil {
+					return err
+				}
+				cursor = evt.FeedSeq
+			}
+			return nil
+		}
+		events, lErr := s.repo.ListSessionFeed(ctx, p.UserID, sid, cursor, 200)
+		if lErr != nil {
+			return lErr
+		}
+		for _, evt := range events {
+			data, mErr := json.Marshal(evt)
+			if mErr != nil {
+				continue
+			}
+			if wErr := writeSSEEvent(w, fl, strconv.FormatInt(evt.FeedSeq, 10), "session_feed", data); wErr != nil {
+				return wErr
+			}
+			cursor = evt.FeedSeq
+		}
+		return nil
+	}
+
+	if err := sendNew(); err != nil {
+		return
+	}
+
+	pollTicker := time.NewTicker(s.ssePollInterval)
+	defer pollTicker.Stop()
+	keepaliveTicker := time.NewTicker(s.sseKeepaliveInterval)
+	defer keepaliveTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-pollTicker.C:
+			if err := sendNew(); err != nil {
+				return
+			}
+		case <-keepaliveTicker.C:
+			if err := writeSSEKeepalive(w, fl); err != nil {
+				return
+			}
+		}
+	}
+}
+
+type durableSSEFrame struct {
+	Seq        int64           `json:"seq"`
+	ThreadID   string          `json:"thread_id"`
+	TurnID     string          `json:"turn_id,omitempty"`
+	RunID      string          `json:"run_id,omitempty"`
+	StepID     string          `json:"step_id,omitempty"`
+	Kind       string          `json:"kind"`
+	Payload    json.RawMessage `json:"payload"`
+	OccurredAt time.Time       `json:"occurred_at"`
+}
+
+// Plane 2 SSE: GET /v1/threads/{tid}/events?cursor=
+func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	tid := r.PathValue("tid")
+	ctx := r.Context()
+
+	th, err := s.getAuthorizedThread(ctx, p, tid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	cursor, provided, cursorErr := parseCursorParam(r)
+	if cursorErr != nil || (provided && cursor > th.LastEventSeq) {
+		fl := prepareSSE(w)
+		resyncBytes, _ := json.Marshal(map[string]string{
+			"reason":       "CURSOR_EXPIRED",
+			"snapshot_url": fmt.Sprintf("/v1/threads/%s/snapshot", tid),
+		})
+		_ = writeSSEEvent(w, fl, "", "resync", resyncBytes)
+		return
+	}
+
+	fl := prepareSSE(w)
+
+	terminalTurns := map[string]bool{}
+	if turns, tErr := s.repo.ListTurnsByThread(ctx, tid); tErr == nil {
+		for _, tn := range turns {
+			switch strings.ToUpper(tn.Status) {
+			case "SUCCEEDED", "FAILED", "CANCELLED", "CANCELED", "COMPLETED":
+				terminalTurns[tn.TurnID] = true
+			}
+		}
+	}
+
+	sendDurable := func() error {
+		events, lErr := s.repo.ListThreadEvents(ctx, tid, cursor, true, 500)
+		if lErr != nil {
+			return lErr
+		}
+		for _, evt := range events {
+			switch evt.Kind {
+			case "turn.succeeded", "turn.completed", "turn.done", "turn.failed", "turn_failed", "turn.cancelled", "turn.canceled":
+				if evt.TurnID != "" {
+					terminalTurns[evt.TurnID] = true
+				}
+			}
+			payload := evt.Payload
+			if len(payload) == 0 {
+				payload = json.RawMessage(`{}`)
+			}
+			frame := durableSSEFrame{
+				Seq:        evt.Seq,
+				ThreadID:   evt.ThreadID,
+				TurnID:     evt.TurnID,
+				RunID:      evt.RunID,
+				StepID:     evt.StepID,
+				Kind:       evt.Kind,
+				Payload:    payload,
+				OccurredAt: evt.CreatedAt,
+			}
+			data, mErr := json.Marshal(frame)
+			if mErr != nil {
+				continue
+			}
+			if wErr := writeSSEEvent(w, fl, strconv.FormatInt(evt.Seq, 10), "durable", data); wErr != nil {
+				return wErr
+			}
+			cursor = evt.Seq
+		}
+		return nil
+	}
+
+	// Step 1: Immediate durable replay.
+	if err := sendDurable(); err != nil {
+		return
+	}
+
+	// Step 2: Concurrent delta stream reader feeding deltaCh so only this goroutine writes to w.
+	deltaCh := make(chan rediscache.DeltaStreamEntry, 64)
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	if s.cacheExt != nil {
+		deltaCursor := strings.TrimSpace(r.URL.Query().Get("delta_cursor"))
+		if deltaCursor == "" {
+			deltaCursor = "0-0"
+		}
+		go func(lastID string) {
+			defer close(deltaCh)
+			for {
+				if streamCtx.Err() != nil {
+					return
+				}
+				entries, rErr := s.cacheExt.ReadDeltaStream(streamCtx, tid, lastID, 200*time.Millisecond)
+				if rErr != nil {
+					if streamCtx.Err() != nil {
+						return
+					}
+					select {
+					case <-streamCtx.Done():
+						return
+					case <-time.After(100 * time.Millisecond):
+						continue
+					}
+				}
+				for _, entry := range entries {
+					lastID = entry.ID
+					select {
+					case deltaCh <- entry:
+					case <-streamCtx.Done():
+						return
+					}
+				}
+			}
+		}(deltaCursor)
+	} else {
+		close(deltaCh)
+	}
+
+	pollTicker := time.NewTicker(s.ssePollInterval)
+	defer pollTicker.Stop()
+	keepaliveTicker := time.NewTicker(s.sseKeepaliveInterval)
+	defer keepaliveTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case entry, ok := <-deltaCh:
+			if !ok {
+				deltaCh = nil
+				continue
+			}
+			if len(entry.Payload) == 0 {
+				continue
+			}
+			var payload map[string]json.RawMessage
+			if json.Unmarshal(entry.Payload, &payload) != nil || payload == nil {
+				continue
+			}
+			if rawTID, ok := payload["turn_id"]; ok {
+				var dTurnID string
+				if json.Unmarshal(rawTID, &dTurnID) == nil && dTurnID != "" && terminalTurns[dTurnID] {
+					continue
+				}
+			}
+			payload["delta_id"], _ = json.Marshal(entry.ID)
+			data, _ := json.Marshal(payload)
+			if err := writeSSEEvent(w, fl, "", "delta", data); err != nil {
+				return
+			}
+		case <-pollTicker.C:
+			if err := sendDurable(); err != nil {
+				return
+			}
+		case <-keepaliveTicker.C:
+			if err := writeSSEKeepalive(w, fl); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// Unified Inbox SSE: GET /v1/inbox/events
+func (s *PublicServer) handleInboxEventsSSE(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	ctx := r.Context()
+
+	fl := prepareSSE(w)
+	seen := make(map[string]string) // item_id -> status
+
+	sendUpdates := func(initial bool) error {
+		statusFilter := ""
+		if initial {
+			statusFilter = "OPEN"
+		}
+		items, err := s.repo.ListUserInboxItems(ctx, p.UserID, statusFilter)
+		if err != nil {
+			return err
+		}
+		for _, item := range items {
+			prevStatus, exists := seen[item.ItemID]
+			if !exists && !initial && item.Status != "OPEN" {
+				// Ignore historical already-closed items we never sent.
+				seen[item.ItemID] = item.Status
+				continue
+			}
+			if exists && prevStatus == item.Status {
+				continue
+			}
+			seen[item.ItemID] = item.Status
+			data, mErr := json.Marshal(item)
+			if mErr != nil {
+				continue
+			}
+			if wErr := writeSSEEvent(w, fl, item.ItemID, "inbox_item", data); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	}
+
+	if err := sendUpdates(true); err != nil {
+		return
+	}
+
+	pollTicker := time.NewTicker(s.ssePollInterval)
+	defer pollTicker.Stop()
+	keepaliveTicker := time.NewTicker(s.sseKeepaliveInterval)
+	defer keepaliveTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-pollTicker.C:
+			if err := sendUpdates(false); err != nil {
+				return
+			}
+		case <-keepaliveTicker.C:
+			if err := writeSSEKeepalive(w, fl); err != nil {
+				return
+			}
+		}
+	}
+}

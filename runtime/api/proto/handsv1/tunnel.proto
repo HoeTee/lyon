@@ -1,0 +1,207 @@
+syntax = "proto3";
+package agent.hands.v1;
+option go_package = "github.com/king-ly01/lyon-core/api/proto/handsv1;handsv1";
+
+service WorkspaceTunnel {
+  // ws-daemon (CLOUD or LOCAL) connects outbound to Control Plane :9090
+  rpc Connect(stream DaemonFrame) returns (stream HostFrame);
+}
+
+service TunnelRelay {
+  // Cross-replica internal forwarding between Brain/CP and tunnel-owning Control Plane :9091
+  rpc Forward(stream HostFrame) returns (stream DaemonFrame);
+}
+
+message HostFrame {
+  uint64 req_id        = 1;
+  string step_id       = 2; // Global idempotency key (24h dedup in ws-daemon)
+  uint32 priority      = 3; // 0=CONTROL (Cancel/Ping preempt), 1=NORMAL
+  string thread_id     = 4; // Thread-scoped PGID isolation & lease_epoch guard
+  int64  lease_epoch   = 5; // Monotonic Fencing epoch; stale frames rejected with FENCED
+  string worktree_id   = 6; // Non-empty jails os.Root inside .worktrees/<id>
+  bool   read_only     = 7; // TRUE rejects all writes and exec
+  string workspace_id  = 8; // Target workspace_id when traversing TunnelRelay
+  string approval_id   = 9; // Optional hand-side anti-replay approval receipt
+  oneof body {
+    Ping          ping         = 10;
+    FsRequest     fs           = 11;
+    ExecRequest   exec         = 12;
+    McpProxyReq   mcp_proxy    = 13;
+    CancelRequest cancel       = 14;
+    QueryStepReq  query_step   = 15;
+    UploadGrant   upload_grant = 16;
+    SnapshotReq   snapshot     = 17;
+    TrustMcpReq   trust_mcp    = 18;
+    WorktreeReq   worktree     = 19;
+  }
+  string action_sha    = 20;
+}
+
+message DaemonFrame {
+  uint64 req_id = 1;
+  oneof body {
+    Hello              hello       = 10;
+    Pong               pong        = 11;
+    ResultFrame        result      = 12;
+    ErrorFrame         error       = 13;
+    OutputEvent        output      = 14;
+    McpCatalogEvt      mcp_catalog = 15;
+    FsChangedEvt       fs_changed  = 16;
+    RequestUploadGrant upload_req  = 17;
+  }
+}
+
+message Ping { int64 unix_ms = 1; }
+message Pong { int64 unix_ms = 1; }
+
+message Hello {
+  string workspace_id  = 1;
+  string mode          = 2; // "CLOUD" | "LOCAL"
+  string pair_token    = 3;
+  string os_arch       = 4;
+  string root_hint     = 5;
+  repeated string caps = 6;
+}
+
+message FsRequest {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    READ   = 1;
+    TREE   = 2;
+    SEARCH = 3;
+    WRITE  = 4;
+    PATCH  = 5;
+    DELETE = 6;
+  }
+  Op     op             = 1;
+  string rel_path       = 2;
+  bytes  content        = 3;
+  string expected_etag  = 4;
+  string query_pattern  = 5;
+  string glob_filter    = 6;
+  int64  offset         = 7;
+  int32  limit          = 8;
+  bool   respect_ignore = 9;
+  bool   refuse_unread  = 10;
+}
+
+message ExecRequest {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    RUN        = 1;
+    PTY_ATTACH = 2;
+    PTY_WRITE  = 3;
+    PTY_RESIZE = 4;
+  }
+  Op                  op            = 1;
+  repeated string     argv          = 2;
+  string              cwd_rel       = 3;
+  map<string, string> env_extra     = 4;
+  bool                keep_pty      = 5;
+  string              terminal_id   = 6;
+  uint64              output_offset = 7;
+  uint32              timeout_sec   = 8;
+  uint32              cols          = 9;
+  uint32              rows          = 10;
+  bytes               stdin_data    = 11;
+}
+
+message McpProxyReq {
+  string server_name = 1;
+  string method      = 2;
+  bytes  params_json = 3;
+  uint32 timeout_sec = 4;
+}
+
+message CancelRequest {
+  string target_thread_id = 1;
+  string target_step_id   = 2;
+  string reason           = 3;
+}
+
+message QueryStepReq {
+  string target_step_id = 1;
+}
+
+message UploadGrant {
+  string artifact_id    = 1;
+  string presigned_url  = 2;
+  string method         = 3;
+  string local_rel_path = 4;
+  int64  max_bytes      = 5;
+}
+
+message RequestUploadGrant {
+  string step_id      = 1;
+  string filename     = 2;
+  string mime_type    = 3;
+  int64  size_bytes   = 4;
+  string content_sha  = 5;
+}
+
+message SnapshotReq {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    BACKUP  = 1;
+    RESTORE = 2;
+  }
+  Op     op                   = 1;
+  string snapshot_id          = 2;
+  string parent_snapshot_id   = 3;
+  string manifest_upload_url  = 4;
+  string archive_transfer_url = 5;
+}
+
+message TrustMcpReq {
+  string config_sha256 = 1;
+}
+
+message WorktreeReq {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    CREATE      = 1;
+    DIFF        = 2;
+    APPLY_PATCH = 3;
+    REMOVE      = 4;
+  }
+  Op     op          = 1;
+  string worktree_id = 2;
+  string base_ref    = 3;
+  bytes  patch_bytes = 4;
+}
+
+message ResultFrame {
+  int32  exit_code     = 1;
+  string status        = 2; // COMPLETED | RUNNING | FAILED | CANCELLED | NOT_FOUND
+  string remote_handle = 3;
+  uint64 output_offset = 4;
+  string etag          = 5;
+  string artifact_id   = 6;
+  bytes  payload_json  = 7;
+  string cwd_state     = 8; // exists | missing
+}
+
+message ErrorFrame {
+  string code    = 1; // ENOENT|EACCES|ETAG_CONFLICT|FENCED|TIMEOUT|ABORTED|NOT_FOUND|READ_ONLY|LOCAL_UNSUPPORTED|NOT_GIT_REPO
+  string message = 2;
+}
+
+message OutputEvent {
+  string step_id     = 1;
+  string terminal_id = 2;
+  string stream      = 3; // stdout | stderr | pty
+  uint64 abs_offset  = 4;
+  bytes  chunk       = 5;
+  bool   eof         = 6;
+}
+
+message McpCatalogEvt {
+  string config_sha256 = 1;
+  bytes  servers_json  = 2;
+  bool   needs_trust   = 3;
+}
+
+message FsChangedEvt {
+  repeated string rel_paths = 1;
+  int64           unix_ms   = 2;
+}

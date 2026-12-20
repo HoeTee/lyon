@@ -1,0 +1,61 @@
+# Brain Deployment: 100% stateless, ZERO LLM/WebSearch secrets injected!
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lyon-brain
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.brain.replicas }}
+  selector:
+    matchLabels:
+      app: lyon-brain
+  template:
+    metadata:
+      labels:
+        app: lyon-brain
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.brain.terminationGracePeriodSeconds }}
+      containers:
+        - name: brain
+          image: "{{ .Values.images.core.repository }}:{{ .Values.images.core.tag }}"
+          imagePullPolicy: {{ .Values.images.core.pullPolicy }}
+          args: ["--role=brain"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: PG_WORKER_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-infra-secrets
+                  key: PG_WORKER_DSN
+            - name: PG_APP_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-infra-secrets
+                  key: PG_APP_DSN
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-infra-secrets
+                  key: MINIO_ROOT_USER
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-infra-secrets
+                  key: MINIO_ROOT_PASSWORD
+            - name: REDIS_ADDR
+              value: "lyon-redis:6379"
+            - name: MINIO_ENDPOINT
+              value: "http://lyon-minio:9000"
+            - name: MINIO_BUCKET
+              value: {{ .Values.minio.bucket | quote }}
+            - name: CONTROL_INTERNAL_URL
+              value: "http://lyon-control-internal:8081"
+            - name: CONTROL_RELAY_DEFAULT
+              value: "lyon-control-relay:9091"
+            - name: MAX_CODEMODE_WORKERS
+              value: {{ .Values.brain.maxCodemodeWorkers | quote }}
+          resources:
+            {{- toYaml .Values.brain.resources | nindent 12 }}

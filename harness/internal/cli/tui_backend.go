@@ -1,0 +1,267 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+
+	"github.com/king-ly01/lyonex/internal/tui"
+)
+
+// Serialize session mutations, never the two long-lived subscriptions.
+type tuiBackend struct {
+	mu    sync.Mutex
+	r     *REPL
+	out   bytes.Buffer
+	color bool
+}
+
+var _ tui.Backend = (*tuiBackend)(nil)
+
+func newTUIBackend(o REPLOptions) *tuiBackend {
+	b := &tuiBackend{color: o.Term.Color()}
+	// No REPL command may enter raw mode or read the program's stdin.
+	o.Term, o.In, o.Out, o.ErrOut = nil, nil, &b.out, &b.out
+	b.r = NewREPL(o)
+	b.r.term.SetDisplay("/density", "rich")
+	return b
+}
+func (b *tuiBackend) close() { b.mu.Lock(); defer b.mu.Unlock(); b.r.daemon.Stop() }
+func (b *tuiBackend) session() tui.Session {
+	r := b.r
+	v := r.view()
+	density, theme := r.term.Display()
+	return tui.Session{BotID: r.activeBotID, Slug: r.activeBotSlug, ThreadID: r.activeThreadID, Model: r.defaultModel, Theme: theme, Density: density, Lang: r.cfg.Lang, Workspace: tui.WorkspaceSummary{Mode: r.executionMode, ThreadID: r.activeThreadID, Local: v.LocalWorkspace, Cloud: v.CloudWorkspace}}
+}
+func (b *tuiBackend) Session() tui.Session { b.mu.Lock(); defer b.mu.Unlock(); return b.session() }
+func (b *tuiBackend) InitialState(ctx context.Context) (tui.InitSnapshot, error) {
+	r := b.r
+	s := tui.InitSnapshot{Commands: r.slashCommands(), Color: b.color, AutoApprove: r.autoApprove}
+	caps, err := r.client.GetCapabilities(ctx)
+	if err != nil {
+		return s, err
+	}
+	s.Capabilities = caps.Features
+	r.defaultModel = firstNonEmpty(r.defaultModel, caps.Routing["default_model"], "gateway-managed")
+	s.Session = b.Session()
+	if s.Bots, err = b.ListBots(ctx); err != nil {
+		return s, err
+	}
+	if s.Inbox, err = b.ListInbox(ctx); err != nil {
+		return s, err
+	}
+	s.History, err = b.LoadThreadHistory(ctx, s.ThreadID, 100)
+	return s, err
+}
+func (b *tuiBackend) ListBots(ctx context.Context) ([]tui.BotItem, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	bots, err := b.r.roster(ctx)
+	var items []tui.BotItem
+	for _, bot := range bots {
+		if !bot.Hidden || bot.IsPrimary || bot.BotID == b.r.activeBotID {
+			st := "IDLE"
+			summary := ""
+			if len(bot.ProgressJSON) > 0 {
+				var prog struct {
+					Status  string `json:"status"`
+					Summary string `json:"summary"`
+				}
+				if json.Unmarshal(bot.ProgressJSON, &prog) == nil {
+					if strings.TrimSpace(prog.Status) != "" {
+						st = strings.TrimSpace(prog.Status)
+					}
+					summary = strings.TrimSpace(prog.Summary)
+				}
+			}
+			model, instr := "", ""
+			if len(bot.ProfileJSON) > 0 {
+				var prof struct {
+					Model        string `json:"model"`
+					Instructions string `json:"instructions"`
+					RolePrompt   string `json:"role_prompt"`
+				}
+				if json.Unmarshal(bot.ProfileJSON, &prof) == nil {
+					model = strings.TrimSpace(prof.Model)
+					instr = firstNonEmpty(strings.TrimSpace(prof.Instructions), strings.TrimSpace(prof.RolePrompt))
+				}
+			}
+			if model == "" {
+				model = b.r.defaultModel
+			}
+			tid := firstNonEmpty(bot.ThreadID, bot.MainThreadID)
+			items = append(items, tui.BotItem{
+				ID:               bot.BotID,
+				Slug:             bot.Slug,
+				ThreadID:         tid,
+				Status:           st,
+				Model:            model,
+				Instructions:     instr,
+				ProgressSummary:  summary,
+				IsPrimary:        bot.IsPrimary,
+				ActiveSwarmCount: bot.ActiveSwarmCount,
+			})
+		}
+	}
+	return items, err
+}
+
+func (b *tuiBackend) CreateBot(ctx context.Context, slug, instructions string) (tui.BotItem, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	slug = strings.TrimPrefix(strings.TrimSpace(slug), "@")
+	bot, err := b.r.client.CreateBot(ctx, b.r.sessionID, CreateBotReq{
+		Slug:         slug,
+		Instructions: strings.TrimSpace(instructions),
+	})
+	if err != nil {
+		return tui.BotItem{}, err
+	}
+	tid := firstNonEmpty(bot.ThreadID, bot.MainThreadID)
+	b.r.activeBotID = bot.BotID
+	b.r.activeBotSlug = bot.Slug
+	if tid != "" {
+		b.r.activeThreadID = tid
+	}
+	return tui.BotItem{
+		ID:        bot.BotID,
+		Slug:      bot.Slug,
+		ThreadID:  tid,
+		Status:    "IDLE",
+		IsPrimary: bot.IsPrimary,
+	}, nil
+}
+func (b *tuiBackend) ListInbox(ctx context.Context) ([]tui.InboxItem, error) {
+	items, err := b.r.client.ListInbox(ctx, "OPEN")
+	var out []tui.InboxItem
+	for _, it := range items {
+		out = append(out, tui.InboxItem{ItemID: it.ItemID, Kind: it.Kind, Title: it.Title, ThreadID: it.ThreadID, BotID: it.BotID, PayloadJSON: it.PayloadJSON, AutoAllowed: canAutoApprove(it)})
+	}
+	return out, err
+}
+func (b *tuiBackend) LoadThreadHistory(ctx context.Context, id string, limit int) ([]tui.HistoryEntry, error) {
+	msgs, err := b.r.client.GetThreadHistory(ctx, id, 0, limit)
+	if isNotFoundErr(err) {
+		return nil, nil
+	}
+	var out []tui.HistoryEntry
+	for _, m := range msgs {
+		out = append(out, tui.HistoryEntry{Seq: m.Seq, Role: m.Role, Text: firstNonEmpty(m.Text, m.Content)})
+	}
+	return out, err
+}
+func (b *tuiBackend) StartPlane1(ctx context.Context, send func(tui.FeedMsg)) {
+	err := b.r.client.StreamUserEvents(ctx, 0, func(e SessionFeedEvent) error {
+		send(tui.FeedMsg{Kind: e.Kind, ThreadID: e.ThreadID, Payload: e.Payload})
+		return ctx.Err()
+	})
+	if err != nil && ctx.Err() == nil {
+		send(tui.FeedMsg{Err: err})
+	}
+}
+func (b *tuiBackend) StartThreadStream(ctx context.Context, id string, cursor int64, send func(tui.ThreadMsg)) {
+	c := b.r.client
+	err := c.StreamThreadEvents(ctx, id, cursor, func(f ThreadSSEFrame) error {
+		m := tui.ThreadMsg{ThreadID: id}
+		switch {
+		case f.Resync != nil:
+			snap, err := c.GetThreadSnapshot(ctx, id)
+			if err != nil {
+				return err
+			}
+			f.Resync.Snapshot = snap
+			m.Kind, m.Seq, m.TurnID, m.Text = "resync", snap.LastSeq, snap.TurnID, snap.Status
+			m.History, err = b.LoadThreadHistory(ctx, id, 100)
+			if err != nil {
+				return err
+			}
+		case f.Delta != nil:
+			d := f.Delta
+			m.Kind, m.TurnID, m.StepID, m.Text, m.Payload = d.Kind, d.TurnID, d.StepID, d.Text, d.Payload
+			if d.Kind == "turn.usage" {
+				u := d.UsageSnapshot
+				m.Usage = &u
+			}
+		case f.Durable != nil:
+			d := f.Durable
+			m.Kind, m.TurnID, m.StepID, m.Seq, m.Payload, m.Usage = d.Kind, d.TurnID, d.StepID, d.Seq, d.Payload, d.Usage
+		default:
+			return nil
+		}
+		send(m)
+		return ctx.Err()
+	})
+	if err != nil && ctx.Err() == nil {
+		send(tui.ThreadMsg{ThreadID: id, Err: err})
+	}
+}
+func (b *tuiBackend) SubmitTurn(ctx context.Context, id, input, mode string) (tui.TurnStarted, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r := b.r
+	res, err := r.client.SubmitTurn(ctx, id, SubmitTurnReq{Input: input, ExecutionHint: mode, TargetWorkspaceID: turnTarget(mode, r.localWorkspaceID, r.cloudWorkspaceID), AttachmentArtifactIDs: r.attachments})
+	if err != nil {
+		return tui.TurnStarted{}, err
+	}
+	r.attachments = nil
+	return tui.TurnStarted{TurnID: res.TurnID, Cursor: res.Cursor}, nil
+}
+func (b *tuiBackend) SteerTurn(ctx context.Context, id, turn, text string) error {
+	_, err := b.r.client.ControlTurn(ctx, id, turn, ControlTurnReq{Kind: "STEER", Text: text})
+	return err
+}
+func (b *tuiBackend) CancelTurn(ctx context.Context, id, turn string) error {
+	_, err := b.r.client.ControlTurn(ctx, id, turn, ControlTurnReq{Kind: "CANCEL"})
+	return err
+}
+func (b *tuiBackend) ResolveInbox(ctx context.Context, id, decision, comment, sha string) error {
+	req := ResolveInboxReq{Decision: decision, Comment: comment, ConfigSHA256: sha}
+	if decision == "ANSWER" {
+		req = ResolveInboxReq{Answer: comment}
+	}
+	_, err := b.r.client.ResolveInbox(ctx, id, req)
+	return err
+}
+func (b *tuiBackend) ListModels(ctx context.Context) ([]tui.PickerOption, error) {
+	models, err := b.r.client.ListModels(ctx)
+	var opts []tui.PickerOption
+	for _, m := range models {
+		opts = append(opts, tui.PickerOption{Label: strings.TrimSpace(m.ID + "  " + m.Provider), Value: m.ID})
+	}
+	return opts, err
+}
+func (b *tuiBackend) SwitchModel(ctx context.Context, id, model string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, err := b.r.client.PatchBot(ctx, id, PatchBotReq{Model: model})
+	if err == nil {
+		b.r.defaultModel = model
+	}
+	return err
+}
+func (b *tuiBackend) SwitchWorkspaceMode(ctx context.Context, mode string) (tui.WorkspaceSummary, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.out.Reset()
+	err := b.r.workspaceCommand(ctx, strings.ReplaceAll(mode, "_", "-"))
+	return b.session().Workspace, err
+}
+func (b *tuiBackend) RunSlashFallback(ctx context.Context, line string) (string, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.out.Reset()
+	r := b.r
+	if f := strings.Fields(line); len(f) > 0 && strings.EqualFold(f[0], "/review") {
+		prompt := reviewPrompt(f[1:])
+		res, err := r.client.SubmitTurn(ctx, r.activeThreadID, SubmitTurnReq{Input: prompt, ExecutionHint: r.executionMode, TargetWorkspaceID: turnTarget(r.executionMode, r.localWorkspaceID, r.cloudWorkspaceID), AttachmentArtifactIDs: r.attachments})
+		if err != nil {
+			return "", false, err
+		}
+		r.attachments = nil
+		return "Review started: " + res.TurnID, false, nil
+	}
+	quit, err := r.HandleSlashCommand(ctx, line)
+	return b.out.String(), quit, err
+}

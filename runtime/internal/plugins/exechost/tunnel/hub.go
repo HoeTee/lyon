@@ -1,0 +1,873 @@
+package tunnel
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+const (
+	defaultRouteTTL     = 30 * time.Second
+	defaultPairTokenTTL = 120 * time.Second
+	defaultPingInterval = 10 * time.Second
+	defaultHTTPPollWait = 20 * time.Second
+)
+
+// RouteKey returns the Redis routing key for a workspace tunnel.
+func RouteKey(workspaceID string) string {
+	return "rt:ws:tunnel:" + workspaceID
+}
+
+// PairTokenInfo holds server-authoritative identity bound to a short-lived pair token.
+type PairTokenInfo struct {
+	Token       string
+	WorkspaceID string
+	UserID      string
+	SessionID   string
+	ExpiresAt   time.Time
+}
+
+// ConnectedWorkspace summarizes a currently connected ws-daemon.
+type ConnectedWorkspace struct {
+	WorkspaceID string
+	UserID      string
+	SessionID   string
+	Mode        string
+	OSArch      string
+	RootHint    string
+	Caps        []string
+	ConnectedAt time.Time
+}
+
+// Callbacks lets Control Plane subscribe to asynchronous daemon lifecycle & telemetry events.
+type Callbacks struct {
+	OnHello      func(ws ConnectedWorkspace)
+	OnDisconnect func(workspaceID string)
+	OnOutput     func(workspaceID string, evt *handsv1.OutputEvent)
+	OnMcpCatalog func(workspaceID string, evt *handsv1.McpCatalogEvt)
+	OnFsChanged  func(workspaceID string, evt *handsv1.FsChangedEvt)
+	OnUploadReq  func(workspaceID string, req *handsv1.RequestUploadGrant)
+}
+
+type connectedDaemon struct {
+	info      ConnectedWorkspace
+	ctrlCh    chan *handsv1.HostFrame // Priority 0: Cancel / Ping
+	normalCh  chan *handsv1.HostFrame // Priority 1: normal work
+	done      chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	pending   map[uint64]chan *handsv1.DaemonFrame
+	lastSeen  atomic.Int64
+	isHTTP    bool
+}
+
+func newConnectedDaemon(info ConnectedWorkspace, isHTTP bool) *connectedDaemon {
+	d := &connectedDaemon{
+		info:     info,
+		ctrlCh:   make(chan *handsv1.HostFrame, 64),
+		normalCh: make(chan *handsv1.HostFrame, 256),
+		done:     make(chan struct{}),
+		pending:  make(map[uint64]chan *handsv1.DaemonFrame),
+		isHTTP:   isHTTP,
+	}
+	d.lastSeen.Store(time.Now().UnixNano())
+	return d
+}
+
+func (d *connectedDaemon) close() {
+	d.closeOnce.Do(func() {
+		close(d.done)
+		d.mu.Lock()
+		for id, ch := range d.pending {
+			close(ch)
+			delete(d.pending, id)
+		}
+		d.mu.Unlock()
+	})
+}
+
+func (d *connectedDaemon) enqueue(ctx context.Context, frame *handsv1.HostFrame) error {
+	ch := d.normalCh
+	if frame.Priority == handsv1.PriorityControl || frame.Cancel != nil || frame.Ping != nil {
+		ch = d.ctrlCh
+	}
+	select {
+	case <-d.done:
+		return seams.ErrWorkspaceOffline
+	case <-ctx.Done():
+		return ctx.Err()
+	case ch <- frame:
+		return nil
+	}
+}
+
+func (d *connectedDaemon) nextFrame(ctx context.Context) (*handsv1.HostFrame, error) {
+	// Strict Priority 0 preemption: always drain ctrlCh before normalCh.
+	select {
+	case f := <-d.ctrlCh:
+		return f, nil
+	default:
+	}
+	select {
+	case <-d.done:
+		return nil, seams.ErrWorkspaceOffline
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case f := <-d.ctrlCh:
+		return f, nil
+	case f := <-d.normalCh:
+		return f, nil
+	}
+}
+
+func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
+	cp := *frame
+	cp.ReqID = reqID
+	respCh := make(chan *handsv1.DaemonFrame, 1)
+
+	d.mu.Lock()
+	select {
+	case <-d.done:
+		d.mu.Unlock()
+		return nil, seams.ErrWorkspaceOffline
+	default:
+	}
+	d.pending[reqID] = respCh
+	d.mu.Unlock()
+
+	defer func() {
+		d.mu.Lock()
+		delete(d.pending, reqID)
+		d.mu.Unlock()
+	}()
+
+	if err := d.enqueue(ctx, &cp); err != nil {
+		return nil, err
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-d.done:
+		return nil, seams.ErrWorkspaceOffline
+	case resp, ok := <-respCh:
+		if !ok || resp == nil {
+			return nil, seams.ErrWorkspaceOffline
+		}
+		return resp, nil
+	}
+}
+
+func (d *connectedDaemon) deliverResponse(frame *handsv1.DaemonFrame) bool {
+	if frame == nil || frame.ReqID == 0 {
+		return false
+	}
+	d.mu.Lock()
+	ch, ok := d.pending[frame.ReqID]
+	d.mu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- frame:
+	default:
+	}
+	return true
+}
+
+// Config configures a Control Plane Tunnel Hub.
+type Config struct {
+	SelfRelayAddr        string // e.g. "10.42.0.5:9091" or pod DNS:9091
+	Cache                seams.CacheAndSignal
+	RouteTTL             time.Duration
+	PingInterval         time.Duration
+	Callbacks            Callbacks
+	AllowUnpairedForTest bool
+}
+
+// Hub implements handsv1.WorkspaceTunnelServer (:9090), handsv1.TunnelRelayServer (:9091),
+// seams.ExecHost, and HTTP tunnel fallback endpoints for HTTP-only Ingress environments.
+type Hub struct {
+	selfRelayAddr string
+	cache         seams.CacheAndSignal
+	routeTTL      time.Duration
+	pingInterval  time.Duration
+	callbacks     Callbacks
+	allowUnpaired bool
+
+	reqSeq atomic.Uint64
+
+	mu      sync.RWMutex
+	daemons map[string]*connectedDaemon
+
+	tokenMu sync.RWMutex
+	tokens  map[string]PairTokenInfo
+
+	peerMu sync.Mutex
+	peers  map[string]*grpc.ClientConn
+}
+
+var (
+	_ handsv1.WorkspaceTunnelServer = (*Hub)(nil)
+	_ handsv1.TunnelRelayServer     = (*Hub)(nil)
+	_ seams.ExecHost                = (*Hub)(nil)
+)
+
+// NewHub creates a new Tunnel Hub.
+func NewHub(cfg Config) *Hub {
+	if cfg.RouteTTL <= 0 {
+		cfg.RouteTTL = defaultRouteTTL
+	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = defaultPingInterval
+	}
+	return &Hub{
+		selfRelayAddr: strings.TrimSpace(cfg.SelfRelayAddr),
+		cache:         cfg.Cache,
+		routeTTL:      cfg.RouteTTL,
+		pingInterval:  cfg.PingInterval,
+		callbacks:     cfg.Callbacks,
+		allowUnpaired: cfg.AllowUnpairedForTest,
+		daemons:       make(map[string]*connectedDaemon),
+		tokens:        make(map[string]PairTokenInfo),
+		peers:         make(map[string]*grpc.ClientConn),
+	}
+}
+
+// Close disconnects local daemons and closes peer TunnelRelay gRPC connections.
+func (h *Hub) Close() error {
+	h.mu.Lock()
+	for id, d := range h.daemons {
+		d.close()
+		delete(h.daemons, id)
+	}
+	h.mu.Unlock()
+
+	h.peerMu.Lock()
+	for addr, cc := range h.peers {
+		_ = cc.Close()
+		delete(h.peers, addr)
+	}
+	h.peerMu.Unlock()
+	return nil
+}
+
+// IssuePairToken registers a short-lived pair token (default 120s) binding workspace_id, user_id, and session_id.
+func (h *Hub) IssuePairToken(workspaceID, userID, sessionID string, ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = defaultPairTokenTTL
+	}
+	var rnd [24]byte
+	_, _ = rand.Read(rnd[:])
+	tok := "pair_" + hex.EncodeToString(rnd[:])
+	info := PairTokenInfo{
+		Token:       tok,
+		WorkspaceID: workspaceID,
+		UserID:      userID,
+		SessionID:   sessionID,
+		ExpiresAt:   time.Now().Add(ttl),
+	}
+	h.tokenMu.Lock()
+	h.tokens[tok] = info
+	h.tokenMu.Unlock()
+	if h.cache != nil {
+		if raw, err := json.Marshal(info); err == nil {
+			_ = h.cache.SetRoute(context.Background(), "rt:ws:pair:"+tok, string(raw), ttl)
+		}
+	}
+	return tok
+}
+
+// VerifyPairToken validates the pair token and returns server-authoritative PairTokenInfo.
+func (h *Hub) VerifyPairToken(token, workspaceID string) (PairTokenInfo, error) {
+	if token == "" {
+		return PairTokenInfo{}, seams.ErrForbidden
+	}
+	h.tokenMu.RLock()
+	info, ok := h.tokens[token]
+	h.tokenMu.RUnlock()
+	if !ok && h.cache != nil {
+		if raw, err := h.cache.GetRoute(context.Background(), "rt:ws:pair:"+token); err == nil && raw != "" {
+			var remote PairTokenInfo
+			if json.Unmarshal([]byte(raw), &remote) == nil && remote.Token == token {
+				info = remote
+				ok = true
+			}
+		}
+	}
+	if !ok {
+		return PairTokenInfo{}, seams.ErrForbidden
+	}
+	if time.Now().After(info.ExpiresAt) {
+		h.tokenMu.Lock()
+		delete(h.tokens, token)
+		h.tokenMu.Unlock()
+		return PairTokenInfo{}, seams.ErrForbidden
+	}
+	if workspaceID != "" && info.WorkspaceID != "" && info.WorkspaceID != workspaceID {
+		return PairTokenInfo{}, seams.ErrForbidden
+	}
+	return info, nil
+}
+
+// GetConnectedWorkspace returns info for a locally connected workspace daemon if present.
+func (h *Hub) GetConnectedWorkspace(workspaceID string) (ConnectedWorkspace, bool) {
+	h.mu.RLock()
+	d, ok := h.daemons[workspaceID]
+	h.mu.RUnlock()
+	if !ok {
+		return ConnectedWorkspace{}, false
+	}
+	return d.info, true
+}
+
+func (h *Hub) getLocalDaemon(workspaceID string) *connectedDaemon {
+	h.mu.RLock()
+	d := h.daemons[workspaceID]
+	h.mu.RUnlock()
+	return d
+}
+
+func (h *Hub) registerDaemon(d *connectedDaemon) {
+	h.mu.Lock()
+	if prev, ok := h.daemons[d.info.WorkspaceID]; ok && prev != d {
+		prev.close()
+	}
+	h.daemons[d.info.WorkspaceID] = d
+	h.mu.Unlock()
+}
+
+func (h *Hub) unregisterDaemon(d *connectedDaemon) {
+	h.mu.Lock()
+	removed := false
+	if cur, ok := h.daemons[d.info.WorkspaceID]; ok && cur == d {
+		delete(h.daemons, d.info.WorkspaceID)
+		removed = true
+	}
+	h.mu.Unlock()
+	d.close()
+
+	if removed {
+		if h.cache != nil && h.selfRelayAddr != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if cur, err := h.cache.GetRoute(ctx, RouteKey(d.info.WorkspaceID)); err == nil && cur == h.selfRelayAddr {
+				if deleter, ok := h.cache.(interface {
+					DeleteRoute(context.Context, string) error
+				}); ok {
+					_ = deleter.DeleteRoute(ctx, RouteKey(d.info.WorkspaceID))
+				}
+			}
+			cancel()
+		}
+		if h.callbacks.OnDisconnect != nil {
+			h.callbacks.OnDisconnect(d.info.WorkspaceID)
+		}
+	}
+}
+
+func (h *Hub) refreshRoute(ctx context.Context, workspaceID string) {
+	if h.cache == nil || h.selfRelayAddr == "" || workspaceID == "" {
+		return
+	}
+	_ = h.cache.SetRoute(ctx, RouteKey(workspaceID), h.selfRelayAddr, h.routeTTL)
+}
+
+func (h *Hub) handleDaemonFrame(ctx context.Context, d *connectedDaemon, frame *handsv1.DaemonFrame) {
+	d.lastSeen.Store(time.Now().UnixNano())
+	if frame.Pong != nil {
+		h.refreshRoute(ctx, d.info.WorkspaceID)
+	}
+	if frame.Result != nil || frame.Error != nil {
+		d.deliverResponse(frame)
+	}
+	if frame.Output != nil && h.callbacks.OnOutput != nil {
+		h.callbacks.OnOutput(d.info.WorkspaceID, frame.Output)
+	}
+	if frame.McpCatalog != nil && h.callbacks.OnMcpCatalog != nil {
+		h.callbacks.OnMcpCatalog(d.info.WorkspaceID, frame.McpCatalog)
+	}
+	if frame.FsChanged != nil && h.callbacks.OnFsChanged != nil {
+		h.callbacks.OnFsChanged(d.info.WorkspaceID, frame.FsChanged)
+	}
+	if frame.UploadReq != nil && h.callbacks.OnUploadReq != nil {
+		h.callbacks.OnUploadReq(d.info.WorkspaceID, frame.UploadReq)
+	}
+}
+
+func (h *Hub) authenticateHello(hello *handsv1.Hello) (ConnectedWorkspace, error) {
+	if hello == nil {
+		return ConnectedWorkspace{}, seams.ErrForbidden
+	}
+	var wsID, userID, sessID string
+	if info, err := h.VerifyPairToken(hello.PairToken, hello.WorkspaceID); err == nil {
+		// Server-side PairTokenInfo is strictly authoritative (ignores untrusted daemon claims).
+		wsID = info.WorkspaceID
+		if wsID == "" {
+			wsID = hello.WorkspaceID
+		}
+		userID = info.UserID
+		sessID = info.SessionID
+	} else if h.allowUnpaired && hello.WorkspaceID != "" {
+		wsID = hello.WorkspaceID
+	} else {
+		return ConnectedWorkspace{}, seams.ErrForbidden
+	}
+	if wsID == "" {
+		return ConnectedWorkspace{}, seams.ErrForbidden
+	}
+	return ConnectedWorkspace{
+		WorkspaceID: wsID,
+		UserID:      userID,
+		SessionID:   sessID,
+		Mode:        hello.Mode,
+		OSArch:      hello.OSArch,
+		RootHint:    hello.RootHint,
+		Caps:        append([]string(nil), hello.Caps...),
+		ConnectedAt: time.Now().UTC(),
+	}, nil
+}
+
+// --- handsv1.WorkspaceTunnelServer (:9090) ---
+
+// Connect handles reverse gRPC bidirectional streams from cloud & local ws-daemon instances.
+func (h *Hub) Connect(stream handsv1.WorkspaceTunnelConnectServer) error {
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	wsInfo, err := h.authenticateHello(first.Hello)
+	if err != nil {
+		return err
+	}
+
+	d := newConnectedDaemon(wsInfo, false)
+	h.registerDaemon(d)
+	defer h.unregisterDaemon(d)
+
+	ctx := stream.Context()
+	h.refreshRoute(ctx, wsInfo.WorkspaceID)
+	if h.callbacks.OnHello != nil {
+		h.callbacks.OnHello(wsInfo)
+	}
+
+	// Dedicated heartbeat goroutine: keeps Redis rt:ws:tunnel:{wid} alive even when workspace is idle!
+	go func() {
+		ticker := time.NewTicker(h.pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-d.done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.refreshRoute(ctx, wsInfo.WorkspaceID)
+				_ = d.enqueue(ctx, &handsv1.HostFrame{
+					Priority: handsv1.PriorityControl,
+					Ping:     &handsv1.Ping{UnixMs: time.Now().UnixMilli()},
+				})
+			}
+		}
+	}()
+
+	// Dedicated writer goroutine draining Priority-0 control frames before normal frames.
+	writeErrCh := make(chan error, 1)
+	go func() {
+		for {
+			frame, err := d.nextFrame(ctx)
+			if err != nil {
+				writeErrCh <- err
+				return
+			}
+			if err := stream.Send(frame); err != nil {
+				writeErrCh <- err
+				return
+			}
+		}
+	}()
+
+	for {
+		frame, err := stream.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		h.handleDaemonFrame(ctx, d, frame)
+	}
+}
+
+// --- handsv1.TunnelRelayServer (:9091 Cross-Pod Forward) ---
+
+// Forward receives relayed HostFrames from peer Control Plane replicas and dispatches them
+// to the locally connected ws-daemon.
+func (h *Hub) Forward(stream handsv1.TunnelRelayForwardServer) error {
+	ctx := stream.Context()
+	for {
+		frame, err := stream.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		origReqID := frame.ReqID
+		d := h.getLocalDaemon(frame.WorkspaceID)
+		if d == nil {
+			if sendErr := stream.Send(&handsv1.DaemonFrame{
+				ReqID: origReqID,
+				Error: &handsv1.ErrorFrame{
+					Code:    "WORKSPACE_OFFLINE",
+					Message: "workspace not connected to target control plane replica",
+				},
+			}); sendErr != nil {
+				return sendErr
+			}
+			continue
+		}
+
+		localReqID := h.reqSeq.Add(1)
+		resp, err := d.dispatch(ctx, localReqID, frame)
+		if err != nil {
+			errCode := "RELAY_ERROR"
+			if errors.Is(err, seams.ErrWorkspaceOffline) {
+				errCode = "WORKSPACE_OFFLINE"
+			}
+			if sendErr := stream.Send(&handsv1.DaemonFrame{
+				ReqID: origReqID,
+				Error: &handsv1.ErrorFrame{Code: errCode, Message: err.Error()},
+			}); sendErr != nil {
+				return sendErr
+			}
+			continue
+		}
+		out := *resp
+		out.ReqID = origReqID
+		if err := stream.Send(&out); err != nil {
+			return err
+		}
+	}
+}
+
+// --- seams.ExecHost ---
+
+// Call dispatches frame to workspaceID (either locally connected or relayed via :9091 TunnelRelay).
+func (h *Hub) Call(ctx context.Context, workspaceID string, frame *handsv1.HostFrame) (*seams.DaemonResult, error) {
+	if frame == nil {
+		return nil, errors.New("host frame is nil")
+	}
+	cp := *frame
+	cp.WorkspaceID = workspaceID
+
+	var daemonResp *handsv1.DaemonFrame
+	var err error
+	if d := h.getLocalDaemon(workspaceID); d != nil {
+		reqID := h.reqSeq.Add(1)
+		daemonResp, err = d.dispatch(ctx, reqID, &cp)
+	} else {
+		daemonResp, err = h.relayToPeer(ctx, workspaceID, &cp)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return daemonFrameToResult(daemonResp)
+}
+
+// QueryStep probes ws-daemon's 24h local step ledger for UNKNOWN reconciliation (D5).
+func (h *Hub) QueryStep(ctx context.Context, workspaceID, threadID string, leaseEpoch int64, stepID string) (*seams.StepProbeResult, error) {
+	res, err := h.Call(ctx, workspaceID, &handsv1.HostFrame{
+		StepID:      stepID,
+		Priority:    handsv1.PriorityNormal,
+		ThreadID:    threadID,
+		LeaseEpoch:  leaseEpoch,
+		WorkspaceID: workspaceID,
+		QueryStep:   &handsv1.QueryStepReq{TargetStepID: stepID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	status := res.Status
+	if status == "" && res.ErrorCode == "NOT_FOUND" {
+		status = "NOT_FOUND"
+	}
+	return &seams.StepProbeResult{
+		Status:       status,
+		ExitCode:     res.ExitCode,
+		RemoteHandle: res.RemoteHandle,
+		OutputOffset: res.OutputOffset,
+		ArtifactID:   res.ArtifactID,
+		PayloadJSON:  res.PayloadJSON,
+	}, nil
+}
+
+// Cancel sends a Priority-0 CancelRequest to terminate a specific (threadID, stepID) process tree.
+func (h *Hub) Cancel(ctx context.Context, workspaceID, threadID, stepID string) error {
+	_, err := h.Call(ctx, workspaceID, &handsv1.HostFrame{
+		StepID:      stepID,
+		Priority:    handsv1.PriorityControl,
+		ThreadID:    threadID,
+		WorkspaceID: workspaceID,
+		Cancel: &handsv1.CancelRequest{
+			TargetThreadID: threadID,
+			TargetStepID:   stepID,
+			Reason:         "cancelled",
+		},
+	})
+	return err
+}
+
+func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
+	if h.cache == nil {
+		return nil, seams.ErrWorkspaceOffline
+	}
+	peerAddr, err := h.cache.GetRoute(ctx, RouteKey(workspaceID))
+	if err != nil || peerAddr == "" || peerAddr == h.selfRelayAddr {
+		return nil, seams.ErrWorkspaceOffline
+	}
+	cc, err := h.getPeerConn(peerAddr)
+	if err != nil {
+		return nil, fmt.Errorf("dial tunnel relay %s: %w", peerAddr, err)
+	}
+	client := handsv1.NewTunnelRelayClient(cc)
+	stream, err := client.Forward(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("open relay stream to %s: %w", peerAddr, err)
+	}
+	defer func() { _ = stream.CloseSend() }()
+
+	cp := *frame
+	cp.ReqID = h.reqSeq.Add(1)
+	if err := stream.Send(&cp); err != nil {
+		return nil, fmt.Errorf("relay send to %s: %w", peerAddr, err)
+	}
+	resp, err := stream.Recv()
+	if err != nil {
+		return nil, fmt.Errorf("relay recv from %s: %w", peerAddr, err)
+	}
+	return resp, nil
+}
+
+func (h *Hub) getPeerConn(addr string) (*grpc.ClientConn, error) {
+	h.peerMu.Lock()
+	defer h.peerMu.Unlock()
+	if cc, ok := h.peers[addr]; ok {
+		return cc, nil
+	}
+	cc, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(handsv1.CallOptionForceCodec()),
+	)
+	if err != nil {
+		return nil, err
+	}
+	h.peers[addr] = cc
+	return cc, nil
+}
+
+func daemonFrameToResult(frame *handsv1.DaemonFrame) (*seams.DaemonResult, error) {
+	if frame == nil {
+		return nil, seams.ErrWorkspaceOffline
+	}
+	if frame.Error != nil {
+		if frame.Error.Code == "WORKSPACE_OFFLINE" {
+			return nil, seams.ErrWorkspaceOffline
+		}
+		return &seams.DaemonResult{
+			Status:       "FAILED",
+			ErrorCode:    frame.Error.Code,
+			ErrorMessage: frame.Error.Message,
+		}, nil
+	}
+	if frame.Result != nil {
+		return &seams.DaemonResult{
+			ExitCode:     frame.Result.ExitCode,
+			Status:       frame.Result.Status,
+			RemoteHandle: frame.Result.RemoteHandle,
+			OutputOffset: frame.Result.OutputOffset,
+			ETag:         frame.Result.ETag,
+			ArtifactID:   frame.Result.ArtifactID,
+			PayloadJSON:  frame.Result.PayloadJSON,
+			CwdState:     frame.Result.CwdState,
+		}, nil
+	}
+	return &seams.DaemonResult{Status: "COMPLETED"}, nil
+}
+
+// --- HTTP Tunnel Fallback (for HTTP-only Ingress environments such as radar-k3d :18240) ---
+
+func (h *Hub) ensureHTTPDaemon(r *http.Request) (*connectedDaemon, error) {
+	wsID := strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
+	if wsID == "" {
+		wsID = strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	}
+	token := strings.TrimSpace(r.Header.Get("X-Pair-Token"))
+	if token == "" {
+		token = strings.TrimSpace(r.URL.Query().Get("pair_token"))
+	}
+	mode := strings.TrimSpace(r.Header.Get("X-Workspace-Mode"))
+	if mode == "" {
+		mode = "LOCAL"
+	}
+
+	wsInfo, err := h.authenticateHello(&handsv1.Hello{
+		WorkspaceID: wsID,
+		PairToken:   token,
+		Mode:        mode,
+		OSArch:      r.Header.Get("X-OS-Arch"),
+		RootHint:    r.Header.Get("X-Root-Hint"),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	h.mu.Lock()
+	d, ok := h.daemons[wsInfo.WorkspaceID]
+	if !ok || !d.isHTTP {
+		if ok {
+			d.close()
+		}
+		d = newConnectedDaemon(wsInfo, true)
+		h.daemons[wsInfo.WorkspaceID] = d
+		h.mu.Unlock()
+		h.refreshRoute(r.Context(), wsInfo.WorkspaceID)
+		if h.callbacks.OnHello != nil {
+			h.callbacks.OnHello(wsInfo)
+		}
+		return d, nil
+	}
+	h.mu.Unlock()
+	h.refreshRoute(r.Context(), wsInfo.WorkspaceID)
+	return d, nil
+}
+
+// ServeHTTPTunnel serves an NDJSON HostFrame stream (GET) or accepts DaemonFrame replies (POST),
+// enabling ws-daemon to connect cleanly through HTTP-only Ingress.
+func (h *Hub) ServeHTTPTunnel(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		h.ServeHTTPReply(w, r)
+	case http.MethodGet:
+		if r.URL.Query().Get("mode") == "poll" || strings.HasSuffix(r.URL.Path, "/poll") {
+			h.ServeHTTPPoll(w, r)
+			return
+		}
+		d, err := h.ensureHTTPDaemon(r)
+		if err != nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		defer h.unregisterDaemon(d)
+
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		if fl != nil {
+			fl.Flush()
+		}
+
+		ctx := r.Context()
+		enc := json.NewEncoder(w)
+		ticker := time.NewTicker(h.pingInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-d.done:
+				return
+			case <-ticker.C:
+				h.refreshRoute(ctx, d.info.WorkspaceID)
+				if err := enc.Encode(&handsv1.HostFrame{
+					Priority: handsv1.PriorityControl,
+					Ping:     &handsv1.Ping{UnixMs: time.Now().UnixMilli()},
+				}); err != nil {
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			default:
+				waitCtx, cancel := context.WithTimeout(ctx, time.Second)
+				frame, err := d.nextFrame(waitCtx)
+				cancel()
+				if err != nil {
+					if errors.Is(err, context.DeadlineExceeded) {
+						continue
+					}
+					return
+				}
+				if err := enc.Encode(frame); err != nil {
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		}
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// ServeHTTPPoll handles GET /v1/tunnel/poll long-polling for a single HostFrame (204 on idle timeout).
+func (h *Hub) ServeHTTPPoll(w http.ResponseWriter, r *http.Request) {
+	d, err := h.ensureHTTPDaemon(r)
+	if err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	wait := defaultHTTPPollWait
+	if ms := r.URL.Query().Get("wait_ms"); ms != "" {
+		if parsed, pErr := time.ParseDuration(ms + "ms"); pErr == nil && parsed > 0 && parsed <= 30*time.Second {
+			wait = parsed
+		}
+	}
+	pollCtx, cancel := context.WithTimeout(r.Context(), wait)
+	defer cancel()
+
+	frame, err := d.nextFrame(pollCtx)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusGone)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(frame)
+}
+
+// ServeHTTPReply handles POST /v1/tunnel/reply for ws-daemon to return DaemonFrames over HTTP.
+func (h *Hub) ServeHTTPReply(w http.ResponseWriter, r *http.Request) {
+	d, err := h.ensureHTTPDaemon(r)
+	if err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var frame handsv1.DaemonFrame
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&frame); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	h.handleDaemonFrame(r.Context(), d, &frame)
+	w.WriteHeader(http.StatusAccepted)
+}

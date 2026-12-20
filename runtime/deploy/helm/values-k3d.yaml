@@ -1,0 +1,90 @@
+# Values tuned for radar-k3d on 100.99.32.117 (20 CPU / 30 GiB RAM, ~10 GiB free, local-path StorageClass, traefik Ingress on 127.0.0.1:18240)
+namespace: lyon-core
+
+images:
+  core:
+    repository: lyon-core
+    tag: dev
+    pullPolicy: IfNotPresent
+  workspace:
+    repository: lyon-workspace
+    tag: dev
+    pullPolicy: IfNotPresent
+  postgres: postgres:17-bookworm
+  redis: redis:7.4.2-alpine
+  minio: minio/minio:RELEASE.2025-02-07T23-21-09Z
+
+storageClass: local-path
+useEmptyDir: true
+
+controlPlane:
+  replicas: 2
+  httpServiceType: NodePort
+  httpNodePort: 30808
+  tunnelServiceType: NodePort
+  tunnelNodePort: 30909
+  publicTunnelEndpoint: "172.18.0.2:30909"
+  minioPublicEndpoint: "http://172.18.0.2:30900"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+  ingress:
+    enabled: false
+    className: traefik
+    pathPrefix: /
+
+brain:
+  replicas: 3
+  terminationGracePeriodSeconds: 45
+  maxCodemodeWorkers: 4
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+workspacePod:
+  enableDindSidecar: false # toggle true when running Docker builds inside cloud workspaces
+  dindImage: docker:27-dind-rootless
+  shmSizeLimit: 256Mi
+
+postgres:
+  database: lyon
+  adminUser: postgres
+  appUser: app_user
+  workerUser: brain_worker
+  storageSize: 5Gi
+
+redis:
+  maxmemory: 256mb
+
+minio:
+  devBuiltin: true
+  bucket: lyon-artifacts
+  storageSize: 5Gi
+  serviceType: NodePort
+  nodePort: 30900
+
+# Default non-sensitive dev credentials for radar-k3d local testing.
+# Override real upstream LLM / WebSearch secrets ONLY in gitignored values-k3d-local.yaml.
+secrets:
+  pgAdminPassword: "lyon_k3d_admin_pw"
+  pgAppPassword: "lyon_k3d_app_pw"
+  pgWorkerPassword: "lyon_k3d_worker_pw"
+  minioAccessKey: "lyonminio"
+  minioSecretKey: "lyonminiosecret123"
+  jwtSecret: "lyon-k3d-dev-jwt-secret-change-in-prod"
+  userApiKey: "lyon_user_dev_key"
+  adminApiKey: "lyon_admin_dev_key"
+  llmProvider: "openai"
+  llmBaseURL: "" # blank => built-in mock/echo model or override in values-k3d-local.yaml
+  llmApiKey: ""
+  llmDefaultModel: "lyon-mock-1"
+  webSearchProvider: "mock"
+  webSearchApiKey: ""

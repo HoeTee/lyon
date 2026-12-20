@@ -1,0 +1,99 @@
+{{- if not .Values.useEmptyDir }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lyon-minio-pvc
+  namespace: {{ .Release.Namespace }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- if .Values.storageClass }}
+  storageClassName: {{ .Values.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.minio.storageSize }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lyon-minio
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: lyon-minio
+  template:
+    metadata:
+      labels:
+        app: lyon-minio
+    spec:
+      {{- if .Values.minio.devBuiltin }}
+      securityContext:
+        fsGroup: 10001
+      {{- end }}
+      containers:
+        - name: minio
+          {{- if .Values.minio.devBuiltin }}
+          image: "{{ .Values.images.core.repository }}:{{ .Values.images.core.tag }}"
+          imagePullPolicy: {{ .Values.images.core.pullPolicy }}
+          args: ["--role=s3-dev", "--s3-addr=:9000", "--s3-data-dir=/data"]
+          {{- else }}
+          image: {{ .Values.images.minio }}
+          imagePullPolicy: IfNotPresent
+          args: ["server", "/data", "--console-address", ":9001"]
+          {{- end }}
+          ports:
+            - containerPort: 9000
+            - containerPort: 9001
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-infra-secrets
+                  key: MINIO_ROOT_USER
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-infra-secrets
+                  key: MINIO_ROOT_PASSWORD
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: data
+          {{- if .Values.useEmptyDir }}
+          emptyDir: {}
+          {{- else }}
+          persistentVolumeClaim:
+            claimName: lyon-minio-pvc
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lyon-minio
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: {{ .Values.minio.serviceType | default "ClusterIP" }}
+  selector:
+    app: lyon-minio
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: 9000
+      {{- if .Values.minio.nodePort }}
+      nodePort: {{ .Values.minio.nodePort }}
+      {{- end }}
+    - name: console
+      port: 9001
+      targetPort: 9001

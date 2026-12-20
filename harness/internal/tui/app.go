@@ -1,0 +1,770 @@
+package tui
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/cursor"
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/king-ly01/lyonex/internal/store"
+	"github.com/king-ly01/lyonex/internal/ui"
+	"golang.org/x/term"
+)
+
+type Focus int
+
+const (
+	FocusInput Focus = iota
+	FocusSidebar
+)
+
+type thread struct {
+	id, turn, lastFinished, draft, optimistic string
+	cursor                                    int64
+	finishedTurns                             map[string]bool
+	pendingSteers                             []string
+	rows                                      []HistoryEntry
+	liveTools                                 []*ToolCallView
+	cancel                                    context.CancelFunc
+}
+
+type dashTickMsg struct{}
+
+func dashTickCmd() tea.Cmd {
+	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return dashTickMsg{} })
+}
+
+type AppModel struct {
+	InitSnapshot
+	ctx                                    context.Context
+	backend                                Backend
+	send                                   func(tea.Msg)
+	main, peek                             *thread
+	workerRole                             string
+	workers                                []worker
+	width, height, sideIndex               int
+	focus                                  Focus
+	sidebarCollapsed                       bool
+	panelOpen, expanded, turnRunning, busy bool
+	cancelPending                          bool
+	followBottom                           bool
+	vp                                     viewport.Model
+	sideRowMap                             []int
+	panelRowMap                            map[int]int
+	dashRowMap                             map[int]int
+	modelTargetBotID                       string
+	input                                  composer
+	unreadDone                             map[string]bool
+	spin                                   spinner.Model
+	styles                                 Styles
+	history                                []string
+	histIndex, menuIndex                   int
+	savedInput, notice                     string
+	modal                                  string
+	options                                []PickerOption
+	selected                               int
+	answer                                 textinput.Model
+	newBotSlug                             textinput.Model
+	newBotInstr                            textinput.Model
+	newBotField                            int
+	inboxVersion, botsVersion              int
+	resolving                              string
+	turnStarted                            time.Time
+	usage                                  store.UsageSnapshot
+	cursorTarget                           *cursorTarget
+	cursorSync                             func()
+	lastComposerRows                       int
+}
+
+func RunApp(ctx context.Context, b Backend) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s, err := b.InitialState(ctx)
+	if err != nil {
+		return err
+	}
+	m := NewAppModel(ctx, b, s)
+	if tw, th, err := term.GetSize(int(os.Stdout.Fd())); err == nil && tw > 0 && th > 0 {
+		m.resize(tw, th)
+	}
+	cw := newCursorSyncWriter(os.Stdout, m.cursorTarget)
+	m.cursorSync = cw.Sync
+	defer cw.Cleanup()
+	// Grok Bot AltScreen Multi-Bot Workbench:
+	// - Persistent Left Sidebar (width >= 96) with live Bots, Swarm Workers, and [+ 新建 Bot] (Ctrl+N)
+	// - Auto-collapses cleanly on narrow windows (< 96 cols) with Herdr top strip + Ctrl+B drawer
+	// - Mouse click in Left Sidebar switches Bot/Worker; mouse wheel / trackpad scrolls chat smoothly
+	// - Absolute hardware cursor positioning in AltScreen so Windows/macOS CJK IME tracks typing accurately
+	// - Copy via Shift+drag (Windows Terminal / iTerm2) or /copy (OSC-52)
+	p := tea.NewProgram(m, tea.WithContext(ctx), tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(cw))
+	m.send = p.Send
+	_, err = p.Run()
+	return err
+}
+
+func NewAppModel(ctx context.Context, b Backend, s InitSnapshot) *AppModel {
+	in := newComposer("› ", "Message @"+clean(s.Slug)+"  ·  / commands  ·  Shift+Enter 换行")
+
+	ans := textinput.New()
+	ans.Prompt = "› "
+	ans.Cursor.SetMode(cursor.CursorStatic)
+
+	slugIn := textinput.New()
+	slugIn.Prompt = "名称 @ "
+	slugIn.Placeholder = "例如 security、coding、reviewer"
+	slugIn.CharLimit = 32
+	slugIn.Cursor.SetMode(cursor.CursorStatic)
+
+	instrIn := textinput.New()
+	instrIn.Prompt = "人设   "
+	instrIn.Placeholder = "可选：例如 专攻安全审计与风险分析"
+	instrIn.CharLimit = 240
+	instrIn.Cursor.SetMode(cursor.CursorStatic)
+
+	vp := viewport.New(70, 20)
+	vp.MouseWheelEnabled = false // handled explicitly so sidebar & right pane scroll independently
+
+	m := &AppModel{
+		ctx:          ctx,
+		backend:      b,
+		InitSnapshot: s,
+		width:        108,
+		height:       30,
+		followBottom: true,
+		vp:           vp,
+		input:        in,
+		unreadDone:   map[string]bool{},
+		answer:       ans,
+		newBotSlug:   slugIn,
+		newBotInstr:  instrIn,
+		spin:         spinner.New(spinner.WithSpinner(spinner.Dot)),
+		styles:       NewStyles(s.Theme),
+		cursorTarget: &cursorTarget{},
+	}
+	m.main = &thread{id: s.ThreadID}
+	m.main.replace(s.History)
+	m.History = nil
+	m.resize(m.width, m.height)
+	return m
+}
+
+func (m *AppModel) resize(w, h int) {
+	m.width = max(32, w)
+	m.height = max(12, h)
+	m.input.SetWidth(max(10, m.chatWidth()))
+	m.answer.Width = max(10, min(60, m.width-12))
+	m.newBotSlug.Width = max(10, min(52, m.width-16))
+	m.newBotInstr.Width = max(10, min(52, m.width-16))
+	if m.sidebarVisible() {
+		m.panelOpen = false
+	} else if m.focus == FocusSidebar && !m.panelOpen {
+		m.focus = FocusInput
+		m.input.Focus()
+	}
+	m.refreshViewport()
+	m.syncCursorTarget()
+}
+
+func (t *thread) replace(rows []HistoryEntry) {
+	t.rows = rows
+	t.draft = ""
+	t.liveTools = nil
+	t.pendingSteers = nil
+	t.cursor = 0
+	for _, r := range rows {
+		t.cursor = max(t.cursor, r.Seq)
+	}
+}
+
+func (m *AppModel) current() *thread {
+	if m.peek != nil {
+		return m.peek
+	}
+	return m.main
+}
+
+func (m *AppModel) Init() tea.Cmd {
+	send, b, ctx := m.send, m.backend, m.ctx
+	return tea.Batch(
+		m.spin.Tick,
+		m.stream(m.main, false),
+		func() tea.Msg {
+			if send != nil {
+				b.StartPlane1(ctx, func(e FeedMsg) { send(e) })
+			}
+			return nil
+		},
+	)
+}
+
+type incoming struct {
+	target *thread
+	event  ThreadMsg
+}
+type loaded struct {
+	target *thread
+	rows   []HistoryEntry
+	err    error
+}
+
+func (m *AppModel) stream(t *thread, load bool) tea.Cmd {
+	ctx, cancel := context.WithCancel(m.ctx)
+	t.cancel = cancel
+	b, id, send, cursor := m.backend, t.id, m.send, t.cursor
+	return func() tea.Msg {
+		if load {
+			rows, err := b.LoadThreadHistory(ctx, id, 100)
+			return loaded{t, rows, err}
+		}
+		if send == nil {
+			return nil
+		}
+		b.StartThreadStream(ctx, id, cursor, func(e ThreadMsg) {
+			if ctx.Err() == nil {
+				send(incoming{t, e})
+			}
+		})
+		return nil
+	}
+}
+
+func (m *AppModel) leavePeek() {
+	if m.peek != nil {
+		if m.peek.cancel != nil {
+			m.peek.cancel()
+		}
+		m.peek = nil
+		m.workerRole = ""
+		m.followBottom = true
+	}
+}
+
+func (m *AppModel) openWorker(w worker) tea.Cmd {
+	if w.thread == "" {
+		m.notice = "工兵线程尚未就绪"
+		return nil
+	}
+	m.leavePeek()
+	m.panelOpen = false
+	delete(m.unreadDone, w.id)
+	m.peek = &thread{id: w.thread}
+	m.workerRole = w.role
+	m.followBottom = true
+	m.setFocus(FocusInput)
+	m.refreshViewport()
+	return m.stream(m.peek, true)
+}
+
+func (m *AppModel) setFocus(f Focus) tea.Cmd {
+	m.focus = f
+	if f == FocusInput && m.modal == "" && m.peek == nil {
+		m.input.Focus()
+		return nil
+	}
+	m.input.Blur()
+	return nil
+}
+
+func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	switch x := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(x.Width, x.Height)
+	case spinner.TickMsg:
+		m.spin, cmd = m.spin.Update(x)
+		if m.turnRunning || m.peek != nil || m.hasActiveWorkers() || m.hasWorkingBots() {
+			m.refreshViewport()
+		}
+	case dashTickMsg:
+		if m.modal == "bots_dashboard" {
+			cmd = tea.Batch(m.fetchBots(), dashTickCmd())
+		}
+	case tea.MouseMsg:
+		cmd = m.mouse(x)
+	case tea.KeyMsg:
+		cmd = m.key(x)
+		m.refreshViewport()
+	case loaded:
+		if x.target != m.main && x.target != m.peek {
+			return m, nil
+		}
+		x.target.cancel()
+		x.target.replace(x.rows)
+		if x.err != nil {
+			m.notice = x.err.Error()
+		}
+		m.followBottom = true
+		m.refreshViewport()
+		cmd = m.stream(x.target, false)
+	case incoming:
+		if x.target == m.main || x.target == m.peek {
+			cmd = m.threadEvent(x.target, x.event)
+			m.refreshViewport()
+		}
+	case ThreadMsg:
+		if x.ThreadID == m.current().id || x.ThreadID == "" {
+			cmd = m.threadEvent(m.current(), x)
+		} else if x.ThreadID == m.main.id {
+			cmd = m.threadEvent(m.main, x)
+		}
+		m.refreshViewport()
+	case FeedMsg:
+		cmd = m.feed(x)
+		m.refreshViewport()
+	case result:
+		cmd = x(m)
+		m.refreshViewport()
+	default:
+		if seq, ok := msg.(fmt.Stringer); ok && seq.String() == "?CSI[49 48 53 59 53 117]?" {
+			cmd = m.drawer()
+		} else if m.modal == "answer" {
+			m.answer, cmd = m.answer.Update(msg)
+		} else if m.modal == "new_bot" {
+			if m.newBotField == 0 {
+				m.newBotSlug, cmd = m.newBotSlug.Update(msg)
+			} else {
+				m.newBotInstr, cmd = m.newBotInstr.Update(msg)
+			}
+		}
+	}
+	m.syncCursorTarget()
+	return m, cmd
+}
+
+type result func(*AppModel) tea.Cmd
+
+func (m *AppModel) mouse(ev tea.MouseMsg) tea.Cmd {
+	if m.modal == "bots_dashboard" {
+		items := m.targets()
+		switch ev.Button {
+		case tea.MouseButtonWheelUp:
+			if len(items) > 0 {
+				m.sideIndex = max(0, m.sideIndex-1)
+			}
+		case tea.MouseButtonWheelDown:
+			if len(items) > 0 {
+				m.sideIndex = min(len(items)-1, m.sideIndex+1)
+			}
+		case tea.MouseButtonLeft:
+			if ev.Action == tea.MouseActionPress {
+				if idx, ok := m.dashRowMap[ev.Y]; ok && idx >= 0 && idx < len(items) {
+					m.sideIndex = idx
+					return m.activateDashboardItem()
+				}
+				// Clicking outside dashboard items does NOT dismiss the dashboard (use Esc or Ctrl+B).
+			}
+		}
+		return nil
+	}
+	if m.modal != "" {
+		return nil
+	}
+	sw := m.sidebarWidth()
+	inSidebar := sw > 0 && ev.X < sw
+	switch ev.Button {
+	case tea.MouseButtonWheelUp:
+		if inSidebar {
+			items := m.targets()
+			if len(items) > 0 {
+				m.sideIndex = max(0, m.sideIndex-1)
+			}
+			return nil
+		}
+		m.vp.LineUp(3)
+		m.followBottom = m.vp.AtBottom()
+		return nil
+	case tea.MouseButtonWheelDown:
+		if inSidebar {
+			items := m.targets()
+			if len(items) > 0 {
+				m.sideIndex = min(len(items)-1, m.sideIndex+1)
+			}
+			return nil
+		}
+		m.vp.LineDown(3)
+		m.followBottom = m.vp.AtBottom()
+		return nil
+	case tea.MouseButtonLeft:
+		if ev.Action != tea.MouseActionPress {
+			return nil
+		}
+		if inSidebar {
+			if ev.Y == 0 {
+				return m.openBotsDashboard()
+			}
+			if idx := m.sideRowTarget(ev.Y); idx >= 0 {
+				m.sideIndex = idx
+				return m.selectSide()
+			}
+			return m.setFocus(FocusSidebar)
+		}
+		return m.setFocus(FocusInput)
+	}
+	return nil
+}
+
+func (m *AppModel) copyLastReply() {
+	t := m.current()
+	var text string
+	for i := len(t.rows) - 1; i >= 0; i-- {
+		if t.rows[i].Tool == nil && t.rows[i].Role != "user" && t.rows[i].Role != "steer" && strings.TrimSpace(t.rows[i].Text) != "" {
+			text = t.rows[i].Text
+			break
+		}
+	}
+	if text == "" {
+		text = strings.TrimSpace(t.draft)
+	}
+	if text == "" {
+		m.notice = "暂无可复制的回复"
+		return
+	}
+	seq := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
+	if tty, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0); err == nil {
+		_, _ = tty.WriteString(seq)
+		_ = tty.Close()
+	} else {
+		_, _ = os.Stdout.WriteString(seq)
+	}
+	m.notice = fmt.Sprintf("已复制最新回复到剪贴板 (%d 字)", len([]rune(text)))
+}
+
+func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
+	key := k.String()
+	switch key {
+	case "ctrl+y", "ctrl+i", "alt+i":
+		m.panelOpen = false
+		return m.drawer()
+	case "ctrl+n":
+		m.panelOpen = false
+		return m.openNewBotModal()
+	case "ctrl+b":
+		m.panelOpen = false
+		return m.openBotsDashboard()
+	case "ctrl+o":
+		m.expanded = !m.expanded
+		if m.expanded {
+			m.notice = "工具详情已展开"
+		} else {
+			m.notice = "工具详情已折叠"
+		}
+		return nil
+	case "ctrl+c":
+		if m.turnRunning {
+			return m.cancelTurn()
+		}
+		if m.modal != "" {
+			m.modal = ""
+			return m.setFocus(FocusInput)
+		}
+		if m.panelOpen {
+			m.panelOpen = false
+			return m.setFocus(FocusInput)
+		}
+		if m.input.Value() != "" {
+			m.input.Reset()
+			return nil
+		}
+		return tea.Quit
+	}
+	if m.modal != "" {
+		return m.modalKey(k)
+	}
+	// Chat viewport scrolling keys (available anytime outside modals)
+	switch key {
+	case "pgup":
+		m.vp.ViewUp()
+		m.followBottom = m.vp.AtBottom()
+		return nil
+	case "pgdown":
+		m.vp.ViewDown()
+		m.followBottom = m.vp.AtBottom()
+		return nil
+	case "alt+up":
+		m.vp.LineUp(3)
+		m.followBottom = m.vp.AtBottom()
+		return nil
+	case "alt+down":
+		m.vp.LineDown(3)
+		m.followBottom = m.vp.AtBottom()
+		return nil
+	case "end":
+		if m.focus == FocusSidebar || m.input.Value() == "" {
+			m.vp.GotoBottom()
+			m.followBottom = true
+			return nil
+		}
+	}
+	if key == "esc" {
+		if m.panelOpen {
+			m.panelOpen = false
+			return m.setFocus(FocusInput)
+		}
+		if m.focus == FocusSidebar {
+			return m.setFocus(FocusInput)
+		}
+		if m.peek != nil {
+			role := m.workerRole
+			m.leavePeek()
+			m.notice = "已退出围观 " + clean(role) + "，回到 @" + clean(m.Slug)
+			return m.setFocus(FocusInput)
+		}
+		if len(m.menu()) > 0 {
+			m.input.Reset()
+		}
+		return nil
+	}
+	if key == "tab" {
+		if menu := m.menu(); len(menu) > 0 && m.focus == FocusInput {
+			choice := menu[m.menuIndex]
+			suffix := ""
+			if choice.TakesArg {
+				suffix = " "
+			}
+			m.input.SetValue(choice.Name + suffix)
+			m.input.CursorEnd()
+			return nil
+		}
+		if m.sidebarVisible() {
+			if m.focus == FocusSidebar {
+				return m.setFocus(FocusInput)
+			}
+			m.sideIndex = min(m.sideIndex, max(0, len(m.targets())-1))
+			return m.setFocus(FocusSidebar)
+		}
+		if m.panelOpen {
+			if m.focus == FocusSidebar {
+				return m.setFocus(FocusInput)
+			}
+			return m.setFocus(FocusSidebar)
+		}
+		if strings.TrimSpace(m.input.Value()) == "" {
+			m.panelOpen = true
+			m.sideIndex = min(m.sideIndex, max(0, len(m.targets())-1))
+			return m.setFocus(FocusSidebar)
+		}
+		return nil
+	}
+	if m.panelOpen || (m.focus == FocusSidebar && m.sidebarVisible()) {
+		items := m.targets()
+		switch key {
+		case "up", "k":
+			if len(items) > 0 {
+				m.sideIndex = (m.sideIndex - 1 + len(items)) % len(items)
+			}
+		case "down", "j":
+			if len(items) > 0 {
+				m.sideIndex = (m.sideIndex + 1) % len(items)
+			}
+		case "n":
+			m.panelOpen = false
+			return m.openNewBotModal()
+		case "enter":
+			return m.selectSide()
+		}
+		return nil
+	}
+	if m.peek != nil {
+		return nil
+	}
+	menu := m.menu()
+	switch key {
+	case "up", "down":
+		step := 1
+		if key == "up" {
+			step = -1
+		}
+		if len(menu) > 0 {
+			m.menuIndex = (m.menuIndex + step + len(menu)) % len(menu)
+			return nil
+		}
+		if m.input.MoveVertical(step) {
+			return nil
+		}
+		if len(m.history) == 0 {
+			return nil
+		}
+		if m.histIndex == len(m.history) {
+			m.savedInput = m.input.Value()
+		}
+		m.histIndex = max(0, min(len(m.history), m.histIndex+step))
+		s := m.savedInput
+		if m.histIndex < len(m.history) {
+			s = m.history[m.histIndex]
+		}
+		m.input.SetValue(s)
+		m.input.CursorEnd()
+		return nil
+	case "enter":
+		if m.busy {
+			return nil
+		}
+		line := strings.TrimSpace(m.input.Value())
+		if line == "" {
+			return nil
+		}
+		if len(menu) > 0 {
+			choice := menu[m.menuIndex]
+			line = choice.Name
+			if choice.TakesArg {
+				m.input.SetValue(line + " ")
+				m.input.CursorEnd()
+				return nil
+			}
+		}
+		if line == "/" {
+			line = "/help"
+		}
+		if m.turnRunning && !strings.HasPrefix(line, "/") {
+			if m.main.turn == "" {
+				m.notice = "当前 Turn 尚未分配 ID · Ctrl+C 可取消"
+				return nil
+			}
+			m.history = append(m.history, line)
+			m.histIndex = len(m.history)
+			m.menuIndex = 0
+			m.input.Reset()
+			m.notice = ""
+			m.followBottom = true
+			return m.steer(line)
+		}
+		m.history = append(m.history, line)
+		m.histIndex = len(m.history)
+		m.menuIndex = 0
+		m.input.Reset()
+		m.notice = ""
+		m.followBottom = true
+		if strings.HasPrefix(line, "/") {
+			return m.slash(line)
+		}
+		return m.submit(line)
+	}
+	m.menuIndex = 0
+	m.input.Update(k)
+	return nil
+}
+
+func (m *AppModel) menu() []ui.SlashCommand {
+	s := m.input.Value()
+	if m.focus != FocusInput || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \t\n") {
+		return nil
+	}
+	var opts []ui.SlashCommand
+	for _, c := range m.Commands {
+		if strings.HasPrefix(c.Name, s) {
+			opts = append(opts, c)
+		}
+	}
+	return opts
+}
+
+func (m *AppModel) submit(line string) tea.Cmd {
+	m.busy = true
+	m.turnRunning = true
+	m.turnStarted = time.Now()
+	t := m.main
+	t.optimistic = line
+	t.liveTools = nil
+	ctx, b, id, mode := m.ctx, m.backend, t.id, m.Workspace.Mode
+	return func() tea.Msg {
+		v, err := b.SubmitTurn(ctx, id, line, mode)
+		return result(func(m *AppModel) tea.Cmd {
+			m.busy = false
+			if t != m.main {
+				return nil
+			}
+			if err != nil {
+				m.notice = err.Error()
+				m.turnRunning = false
+				m.turnStarted = time.Time{}
+				t.optimistic = ""
+				m.cancelPending = false
+				if m.input.Value() == "" {
+					m.input.SetValue(line)
+				}
+				return nil
+			}
+			if t.lastFinished != v.TurnID {
+				t.turn = v.TurnID
+				m.turnRunning = true
+				if m.cancelPending {
+					return m.cancelTurn()
+				}
+			}
+			return nil
+		})
+	}
+}
+
+func (t *thread) dropPendingSteer(line string) {
+	for i, s := range t.pendingSteers {
+		if s == line {
+			t.pendingSteers = append(t.pendingSteers[:i], t.pendingSteers[i+1:]...)
+			return
+		}
+	}
+}
+
+func (m *AppModel) steer(line string) tea.Cmd {
+	ctx, b, id, turn := m.ctx, m.backend, m.main.id, m.main.turn
+	t := m.main
+	t.pendingSteers = append(t.pendingSteers, line)
+	m.notice = "正在发送 Steer…"
+	return func() tea.Msg {
+		err := b.SteerTurn(ctx, id, turn, line)
+		return result(func(m *AppModel) tea.Cmd {
+			if err != nil {
+				t.dropPendingSteer(line)
+				// If the turn already finished right as the user pressed Enter, seamlessly submit as a new Turn!
+				if strings.Contains(err.Error(), "TURN_ALREADY_TERMINAL") || strings.Contains(err.Error(), "409") || strings.Contains(err.Error(), "already finished") {
+					if t == m.main {
+						m.turnRunning = false
+						m.turnStarted = time.Time{}
+						t.turn = ""
+						if t.finishedTurns == nil {
+							t.finishedTurns = map[string]bool{}
+						}
+						if turn != "" {
+							t.finishedTurns[turn] = true
+						}
+						m.notice = ""
+						return m.submit(line)
+					}
+				}
+				m.notice = "Steer 失败: " + err.Error()
+			} else {
+				m.notice = "Steer 已入队，将在本步完成后切入"
+			}
+			return nil
+		})
+	}
+}
+
+func (m *AppModel) cancelTurn() tea.Cmd {
+	ctx, b, id, turn := m.ctx, m.backend, m.main.id, m.main.turn
+	if turn == "" {
+		m.cancelPending = true
+		m.notice = "等待取消…"
+		return nil
+	}
+	m.cancelPending = false
+	m.notice = "正在取消…"
+	return func() tea.Msg {
+		err := b.CancelTurn(ctx, id, turn)
+		return result(func(m *AppModel) tea.Cmd {
+			if err != nil {
+				m.notice = err.Error()
+			} else {
+				m.notice = "已请求取消"
+			}
+			return nil
+		})
+	}
+}
