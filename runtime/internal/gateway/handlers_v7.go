@@ -1,0 +1,499 @@
+package gateway
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+// ResolveMCPPlacement applies M6 auto-placement rules:
+//   - STDIO -> LOCAL_DAEMON (unless explicitly CLOUD_WORKSPACE)
+//   - STREAMABLE_HTTP / HTTP_SSE pointing to localhost/loopback -> LOCAL_DAEMON
+//   - STREAMABLE_HTTP / HTTP_SSE pointing to remote host -> CLOUD_GATEWAY
+func ResolveMCPPlacement(transport, placement, endpointURL string) string {
+	t := strings.ToUpper(strings.TrimSpace(transport))
+	p := strings.ToUpper(strings.TrimSpace(placement))
+	if t == "STDIO" {
+		if p == "CLOUD_WORKSPACE" {
+			return "CLOUD_WORKSPACE"
+		}
+		return "LOCAL_DAEMON"
+	}
+	if mcpclient.IsLocalhostURL(endpointURL) {
+		if p == "CLOUD_WORKSPACE" {
+			return "CLOUD_WORKSPACE"
+		}
+		return "LOCAL_DAEMON"
+	}
+	if p != "" && p != "AUTO" {
+		return p
+	}
+	return "CLOUD_GATEWAY"
+}
+
+// --- M5: Skills v2 REST Handlers ---
+
+type createSkillV2Req struct {
+	SkillID                string   `json:"skill_id,omitempty"`
+	Name                   string   `json:"name"`
+	Slug                   string   `json:"slug,omitempty"`
+	Version                string   `json:"version,omitempty"`
+	Description            string   `json:"description,omitempty"`
+	Summary                string   `json:"summary,omitempty"`
+	BodyMD                 string   `json:"body_md"`
+	DefaultGlobal          bool     `json:"default_global,omitempty"`
+	Environments           []string `json:"environments,omitempty"`
+	DisableModelInvocation bool     `json:"disable_model_invocation,omitempty"`
+	Source                 string   `json:"source,omitempty"`
+	Status                 string   `json:"status,omitempty"`
+	Public                 bool     `json:"public,omitempty"`
+}
+
+func (s *PublicServer) handleCreateSkillV2(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	var req createSkillV2Req
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "name is required")
+		return
+	}
+	if strings.TrimSpace(req.BodyMD) == "" && strings.TrimSpace(req.Description) == "" && strings.TrimSpace(req.Summary) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "body_md or description is required")
+		return
+	}
+	owner := p.UserID
+	if req.Public && p.Origin == seams.OriginHuman && p.Role == "admin" {
+		owner = ""
+	}
+	desc := cmp.Or(strings.TrimSpace(req.Description), strings.TrimSpace(req.Summary))
+	envs := req.Environments
+	if len(envs) == 0 {
+		envs = []string{"CLOUD", "LOCAL"}
+	}
+	sk := seams.Skill{
+		SkillID:                strings.TrimSpace(req.SkillID),
+		OwnerUserID:            owner,
+		Name:                   name,
+		Slug:                   strings.TrimSpace(req.Slug),
+		Version:                cmp.Or(strings.TrimSpace(req.Version), "1.0.0"),
+		Summary:                desc,
+		Description:            desc,
+		BodyMD:                 req.BodyMD,
+		DefaultGlobal:          req.DefaultGlobal,
+		Environments:           envs,
+		DisableModelInvocation: req.DisableModelInvocation,
+		Source:                 cmp.Or(strings.ToUpper(strings.TrimSpace(req.Source)), "USER"),
+		Status:                 cmp.Or(strings.ToUpper(strings.TrimSpace(req.Status)), "ACTIVE"),
+		Enabled:                true,
+		CreatedAt:              time.Now().UTC(),
+	}
+	authorKind := "PERSON"
+	if p.Origin != seams.OriginHuman {
+		authorKind = "BOT"
+	}
+	saved, rev, err := s.repo.UpsertSkill(r.Context(), sk, authorKind, p.UserID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"skill":    saved,
+		"skill_id": saved.SkillID,
+		"slug":     saved.Slug,
+		"revision": rev,
+	})
+}
+
+func (s *PublicServer) handleListSkillRevisions(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	sid := r.PathValue("sid")
+	revs, err := s.repo.ListSkillRevisions(r.Context(), p.UserID, sid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if revs == nil {
+		revs = []seams.SkillRevision{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skill_id": sid, "revisions": revs})
+}
+
+type revertSkillReq struct {
+	Revision int `json:"revision"`
+}
+
+func (s *PublicServer) handleRevertSkill(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	if p.Origin != seams.OriginHuman {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "HUMAN_ORIGIN required to revert skills")
+		return
+	}
+	sid := r.PathValue("sid")
+	var req revertSkillReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if req.Revision <= 0 {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "revision must be > 0")
+		return
+	}
+	saved, err := s.repo.RevertSkill(r.Context(), p.UserID, sid, req.Revision, p.UserID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+type botSkillBindingReq struct {
+	Mode      string `json:"mode"` // ATTACHED | PINNED_ALWAYS | DISABLED
+	PinnedRev *int   `json:"pinned_rev,omitempty"`
+}
+
+func (s *PublicServer) handleUpsertBotSkillBinding(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	bid := r.PathValue("bid")
+	sid := r.PathValue("sid")
+	var req botSkillBindingReq
+	if err := decodeStrictJSON(r, &req, true); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	mode := strings.ToUpper(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "ATTACHED"
+	}
+	switch mode {
+	case "ATTACHED", "PINNED_ALWAYS", "DISABLED":
+	default:
+		writeError(w, r, http.StatusBadRequest, "INVALID", "mode must be ATTACHED, PINNED_ALWAYS, or DISABLED")
+		return
+	}
+	// Resolve skill by ID or slug so callers can pass either.
+	if sk, err := s.repo.GetSkill(r.Context(), p.UserID, sid); err == nil && sk != nil {
+		sid = sk.SkillID
+	}
+	binding, err := s.repo.UpsertBotSkillBinding(r.Context(), seams.BotSkillBinding{
+		UserID:    p.UserID,
+		BotID:     bid,
+		SkillID:   sid,
+		Mode:      mode,
+		PinnedRev: req.PinnedRev,
+	})
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, binding)
+}
+
+// --- M6: MCP v2 REST Handlers ---
+
+func (s *PublicServer) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	ctx := r.Context()
+	servers, err := s.repo.ListMCPServers(ctx, p.UserID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	cachedTools, _ := s.repo.ListMCPToolCache(ctx, p.UserID, "")
+	toolsByServer := map[string][]seams.MCPToolCacheEntry{}
+	for _, t := range cachedTools {
+		toolsByServer[t.ServerID] = append(toolsByServer[t.ServerID], t)
+	}
+	type serverView struct {
+		seams.MCPServer
+		EffectivePlacement string                    `json:"effective_placement"`
+		Tools              []seams.MCPToolCacheEntry `json:"tools"`
+	}
+	views := make([]serverView, 0, len(servers))
+	for _, srv := range servers {
+		tools := toolsByServer[srv.ServerID]
+		if tools == nil {
+			tools = []seams.MCPToolCacheEntry{}
+		}
+		views = append(views, serverView{
+			MCPServer:          srv,
+			EffectivePlacement: ResolveMCPPlacement(srv.Transport, srv.Placement, srv.EndpointURL),
+			Tools:              tools,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": views})
+}
+
+type upsertMCPServerReq struct {
+	ServerID           string          `json:"server_id,omitempty"`
+	Name               string          `json:"name"`
+	ScopeDefault       string          `json:"scope_default,omitempty"` // GLOBAL | OPT_IN
+	Transport          string          `json:"transport"`               // STDIO | STREAMABLE_HTTP | HTTP_SSE
+	Placement          string          `json:"placement,omitempty"`     // AUTO | CLOUD_GATEWAY | CLOUD_WORKSPACE | LOCAL_DAEMON
+	EndpointURL        string          `json:"endpoint_url,omitempty"`
+	CommandJSON        json.RawMessage `json:"command_json,omitempty"`
+	HeadersJSON        json.RawMessage `json:"headers_json,omitempty"`
+	SecretRef          string          `json:"secret_ref,omitempty"`
+	CustomInstructions string          `json:"custom_instructions,omitempty"`
+	ConfigSHA256       string          `json:"config_sha256,omitempty"`
+	Enabled            *bool           `json:"enabled,omitempty"`
+	SkipProbe          bool            `json:"skip_probe,omitempty"`
+}
+
+func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	var req upsertMCPServerReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	transport := strings.ToUpper(strings.TrimSpace(req.Transport))
+	if name == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "name is required")
+		return
+	}
+	switch transport {
+	case "STDIO", "STREAMABLE_HTTP", "HTTP_SSE":
+	default:
+		writeError(w, r, http.StatusBadRequest, "INVALID", "transport must be STDIO, STREAMABLE_HTTP, or HTTP_SSE")
+		return
+	}
+	if transport != "STDIO" && strings.TrimSpace(req.EndpointURL) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "endpoint_url is required for HTTP transports")
+		return
+	}
+	scopeDefault := strings.ToUpper(strings.TrimSpace(req.ScopeDefault))
+	if scopeDefault == "" {
+		scopeDefault = "GLOBAL"
+	}
+	if scopeDefault != "GLOBAL" && scopeDefault != "OPT_IN" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "scope_default must be GLOBAL or OPT_IN")
+		return
+	}
+	placement := strings.ToUpper(strings.TrimSpace(req.Placement))
+	if placement == "" {
+		placement = "AUTO"
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	saved, err := s.repo.UpsertMCPServer(r.Context(), seams.MCPServer{
+		ServerID:           strings.TrimSpace(req.ServerID),
+		UserID:             p.UserID,
+		Name:               name,
+		ScopeDefault:       scopeDefault,
+		Transport:          transport,
+		Placement:          placement,
+		EndpointURL:        strings.TrimSpace(req.EndpointURL),
+		CommandJSON:        req.CommandJSON,
+		HeadersJSON:        req.HeadersJSON,
+		SecretRef:          strings.TrimSpace(req.SecretRef),
+		CustomInstructions: req.CustomInstructions,
+		ConfigSHA256:       strings.TrimSpace(req.ConfigSHA256),
+		Enabled:            enabled,
+	})
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	effPlacement := ResolveMCPPlacement(saved.Transport, saved.Placement, saved.EndpointURL)
+	var probeErrStr string
+	var probedTools []seams.MCPToolCacheEntry
+	if enabled && !req.SkipProbe && effPlacement == "CLOUD_GATEWAY" && saved.EndpointURL != "" {
+		probedTools, probeErrStr = s.probeRemoteMCPTools(r.Context(), p.UserID, *saved)
+	}
+	if probedTools == nil {
+		probedTools = []seams.MCPToolCacheEntry{}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"server":              saved,
+		"effective_placement": effPlacement,
+		"tools":               probedTools,
+		"probe_error":         probeErrStr,
+	})
+}
+
+func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
+	headers := map[string]string{}
+	if len(srv.HeadersJSON) > 0 {
+		_ = json.Unmarshal(srv.HeadersJSON, &headers)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cl := mcpclient.NewClient(mcpclient.ServerConfig{
+		EndpointURL: srv.EndpointURL,
+		Transport:   srv.Transport,
+		Headers:     headers,
+		Timeout:     10 * time.Second,
+	})
+	defer func() { _ = cl.Close() }()
+	specs, err := cl.ListTools(probeCtx)
+	if err != nil {
+		return nil, err.Error()
+	}
+	entries := make([]seams.MCPToolCacheEntry, 0, len(specs))
+	now := time.Now().UTC()
+	for _, sp := range specs {
+		ann := sp.Annotations
+		if len(ann) == 0 {
+			ann, _ = json.Marshal(map[string]any{
+				"readOnlyHint":    sp.ReadOnlyHint,
+				"destructiveHint": sp.DestructiveHint,
+			})
+		}
+		entries = append(entries, seams.MCPToolCacheEntry{
+			ServerID:        srv.ServerID,
+			ToolName:        sp.Name,
+			Description:     sp.Description,
+			InputSchemaJSON: sp.InputSchema,
+			AnnotationsJSON: ann,
+			FetchedAt:       now,
+		})
+	}
+	_ = s.repo.ReplaceMCPToolCache(ctx, userID, srv.ServerID, entries)
+	return entries, ""
+}
+
+type patchMCPServerReq struct {
+	ScopeDefault       *string         `json:"scope_default,omitempty"`
+	Placement          *string         `json:"placement,omitempty"`
+	EndpointURL        *string         `json:"endpoint_url,omitempty"`
+	CommandJSON        json.RawMessage `json:"command_json,omitempty"`
+	HeadersJSON        json.RawMessage `json:"headers_json,omitempty"`
+	SecretRef          *string         `json:"secret_ref,omitempty"`
+	CustomInstructions *string         `json:"custom_instructions,omitempty"`
+	Enabled            *bool           `json:"enabled,omitempty"`
+	RefreshTools       bool            `json:"refresh_tools,omitempty"`
+}
+
+func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	sid := r.PathValue("sid")
+	srv, err := s.repo.GetMCPServer(r.Context(), p.UserID, sid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	var req patchMCPServerReq
+	if err := decodeStrictJSON(r, &req, true); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if req.ScopeDefault != nil {
+		srv.ScopeDefault = strings.ToUpper(strings.TrimSpace(*req.ScopeDefault))
+	}
+	if req.Placement != nil {
+		srv.Placement = strings.ToUpper(strings.TrimSpace(*req.Placement))
+	}
+	if req.EndpointURL != nil {
+		srv.EndpointURL = strings.TrimSpace(*req.EndpointURL)
+	}
+	if len(req.CommandJSON) > 0 {
+		srv.CommandJSON = req.CommandJSON
+	}
+	if len(req.HeadersJSON) > 0 {
+		srv.HeadersJSON = req.HeadersJSON
+	}
+	if req.SecretRef != nil {
+		srv.SecretRef = strings.TrimSpace(*req.SecretRef)
+	}
+	if req.CustomInstructions != nil {
+		srv.CustomInstructions = *req.CustomInstructions
+	}
+	if req.Enabled != nil {
+		srv.Enabled = *req.Enabled
+	}
+	saved, err := s.repo.UpsertMCPServer(r.Context(), *srv)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	effPlacement := ResolveMCPPlacement(saved.Transport, saved.Placement, saved.EndpointURL)
+	var probeErrStr string
+	if req.RefreshTools && saved.Enabled && effPlacement == "CLOUD_GATEWAY" {
+		_, probeErrStr = s.probeRemoteMCPTools(r.Context(), p.UserID, *saved)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server":              saved,
+		"effective_placement": effPlacement,
+		"probe_error":         probeErrStr,
+	})
+}
+
+func (s *PublicServer) handleDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	sid := r.PathValue("sid")
+	if err := s.repo.DeleteMCPServer(r.Context(), p.UserID, sid); err != nil {
+		mapError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type botMCPBindingReq struct {
+	Enabled             *bool             `json:"enabled,omitempty"`
+	PlacementOverride   string            `json:"placement_override,omitempty"`
+	DisabledTools       []string          `json:"disabled_tools,omitempty"`
+	ToolPermissions     map[string]string `json:"tool_permissions,omitempty"`
+	ToolPermissionsJSON json.RawMessage   `json:"tool_permissions_json,omitempty"`
+}
+
+func (s *PublicServer) handleUpsertBotMCPBinding(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	bid := r.PathValue("bid")
+	sid := r.PathValue("sid")
+	if srv, err := s.repo.GetMCPServer(r.Context(), p.UserID, sid); err == nil && srv != nil {
+		sid = srv.ServerID
+	}
+	var req botMCPBindingReq
+	if err := decodeStrictJSON(r, &req, true); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	permsJSON := req.ToolPermissionsJSON
+	if len(req.ToolPermissions) > 0 {
+		clean := make(map[string]string, len(req.ToolPermissions))
+		for k, v := range req.ToolPermissions {
+			uv := strings.ToUpper(strings.TrimSpace(v))
+			switch uv {
+			case "ALLOW", "ASK", "DENY":
+				clean[k] = uv
+			default:
+				writeError(w, r, http.StatusBadRequest, "INVALID", "tool_permissions values must be ALLOW, ASK, or DENY")
+				return
+			}
+		}
+		permsJSON, _ = json.Marshal(clean)
+	}
+	saved, err := s.repo.UpsertBotMCPBinding(r.Context(), seams.BotMCPBinding{
+		UserID:              p.UserID,
+		BotID:               bid,
+		ServerID:            sid,
+		Enabled:             enabled,
+		PlacementOverride:   strings.ToUpper(strings.TrimSpace(req.PlacementOverride)),
+		DisabledTools:       req.DisabledTools,
+		ToolPermissionsJSON: permsJSON,
+	})
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}

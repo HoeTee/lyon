@@ -126,6 +126,36 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// For SKILL_CREATE_PROPOSAL approval, activate the DRAFT skill and record a PERSON revision.
+	if item.Kind == "SKILL_CREATE_PROPOSAL" && approved {
+		var sp struct {
+			SkillID string `json:"skill_id"`
+			BotID   string `json:"bot_id"`
+			Scope   string `json:"scope"`
+		}
+		if len(item.PayloadJSON) > 0 {
+			_ = json.Unmarshal(item.PayloadJSON, &sp)
+		}
+		if sp.SkillID != "" {
+			if sk, sErr := s.repo.GetSkill(ctx, p.UserID, sp.SkillID); sErr == nil && sk != nil {
+				sk.Status = "ACTIVE"
+				sk.Enabled = true
+				if strings.EqualFold(sp.Scope, "GLOBAL") {
+					sk.DefaultGlobal = true
+				}
+				_, _, _ = s.repo.UpsertSkill(ctx, *sk, "PERSON", p.UserID)
+				if sp.BotID != "" && !sk.DefaultGlobal {
+					_, _ = s.repo.UpsertBotSkillBinding(ctx, seams.BotSkillBinding{
+						UserID:  p.UserID,
+						BotID:   sp.BotID,
+						SkillID: sk.SkillID,
+						Mode:    "ATTACHED",
+					})
+				}
+			}
+		}
+	}
+
 	// For MCP_TRUST approval, forward TrustMcpReq to ws-daemon if connected.
 	if item.Kind == "MCP_TRUST" && strings.EqualFold(strings.TrimSpace(req.Decision), "TRUST") {
 		cfgSHA := itemPayload.ConfigSHA256

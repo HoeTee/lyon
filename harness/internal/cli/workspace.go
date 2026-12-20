@@ -112,7 +112,7 @@ func startSession(ctx context.Context, c *Client, cfg Config, gf globalFlags, no
 			return o, fmt.Errorf("could not resolve thread_id for session %s", o.SessionID)
 		}
 		if attach {
-			local := LocalDaemonOptions{SessionID: o.SessionID, RootDir: dir, FlagBinPath: o.WSBinary, CfgBinPath: cfg.WSDaemonBin, NoDaemon: o.WSManual}
+			local := LocalDaemonOptions{SessionID: o.SessionID, RootDir: dir, FlagBinPath: o.WSBinary, CfgBinPath: cfg.WSDaemonBin, NoDaemon: o.WSManual, Persistent: !gf.ephemeralDaemon}
 			d, wid, tid, err := c.attachLocal(ctx, local, o.BotID, o.ThreadID)
 			if cached && isNotFoundErr(err) {
 				fmt.Fprintf(notices, "[continue] cached session %s expired; starting a fresh session\n", o.SessionID)

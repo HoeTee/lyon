@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -67,7 +68,7 @@ func (c *BrainConfig) applyDefaults() {
 		c.ShutdownGrace = 15 * time.Second
 	}
 	if c.MaxStepsPerTurn <= 0 {
-		c.MaxStepsPerTurn = 25
+		c.MaxStepsPerTurn = 40
 	}
 	if c.ContextWindowTokens <= 0 {
 		c.ContextWindowTokens = defaultContextWindowTokens
@@ -639,7 +640,16 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		return
 	}
 	forceCompact := plan.forceCompact
-	for stepIter := 0; stepIter < b.cfg.MaxStepsPerTurn; stepIter++ {
+	maxSteps := b.cfg.MaxStepsPerTurn
+	if bot != nil {
+		if prof := ParseBotProfile(bot.ProfileJSON); prof.MaxStepsPerTurn > 0 {
+			maxSteps = prof.MaxStepsPerTurn
+		}
+	}
+	if maxSteps <= 0 {
+		maxSteps = 40
+	}
+	for stepIter := 0; stepIter < maxSteps; stepIter++ {
 		if fenced.Load() {
 			return
 		}
@@ -666,7 +676,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		}
 
 		// Stage 2: Reconstruct clean context from PG + 85% auto-compaction.
-		promptReq, _, err := b.buildContextAndCompact(runCtx, guard, lt, th, bot, forceCompact)
+		promptReq, _, err := b.buildContextAndCompactForTurn(runCtx, guard, lt, th, bot, turn.TurnID, forceCompact)
 		forceCompact = false
 		if err != nil {
 			if errors.Is(err, seams.ErrFenced) || fenced.Load() {
@@ -678,12 +688,23 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			return
 		}
 
+		// Soft-landing wrap-up reminder when 2 steps remain so the model concludes cleanly instead of hitting turn_limit.
+		if maxSteps > 2 && stepIter >= maxSteps-2 {
+			remaining := maxSteps - stepIter
+			promptReq.Messages = append(promptReq.Messages, seams.ChatMessage{
+				Role: "user",
+				Content: fmt.Sprintf("[Runtime Soft-Landing Notice] Only %d step(s) remain in this turn. "+
+					"Stop calling new tools and immediately produce your complete, structured final conclusion from all gathered evidence "+
+					"(preserving primary URLs, dates, versions, metrics, and clearly marking any unverified or unreachable items).", remaining),
+			})
+		}
+
 		if meter.Steered && meter.Calls == 0 {
-			promptReq.Messages = append(promptReq.Messages, seams.ChatMessage{Role: "system", Content: "No command has run. Use exec for the requested command or explicitly report that execution is blocked. Never invent output."})
+			promptReq.Messages = append(promptReq.Messages, seams.ChatMessage{Role: "user", Content: "No command has run. Use exec for the requested command or explicitly report that execution is blocked. Never invent output."})
 		}
 		if bot != nil && bot.BudgetMicros != nil && *bot.BudgetMicros > 0 && meter.Cost >= *bot.BudgetMicros {
 			runFinalStatus = "FAILED"
-			b.failTurnTerminal(runCtx, guard, lt, th, turn, "bot budget exhausted")
+			b.failTurnTerminalWithSettlement(runCtx, guard, lt, th, turn, "bot budget exhausted", SettlementTurnLimit)
 			return
 		}
 		var streamed seams.ModelUsage
@@ -810,7 +831,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 
 			if repeated || meter.Steered && meter.Calls == 0 && !steer {
 				runFinalStatus = "FAILED"
-				b.failTurnTerminal(runCtx, guard, lt, th, turn, "UNVERIFIED: no command execution evidence")
+				b.failTurnTerminalWithSettlement(runCtx, guard, lt, th, turn, "UNVERIFIED: no command execution evidence", SettlementReviewDenied)
 				return
 			}
 			if steer {
@@ -860,7 +881,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		}
 
 		// Stage 6: Stalled guard (Invariant I9):
-		// 2 consecutive rounds with zero successful tool calls OR 3 consecutive identical error digests.
+		// 5 consecutive non-transient no-progress rounds OR 3 consecutive identical error digests.
 		stalled, reason := updateStalledCounters(turn, outcomes)
 		_ = b.Repo.UpdateTurn(runCtx, guard, *turn)
 		if stalled {
@@ -871,7 +892,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 	}
 
 	runFinalStatus = "FAILED"
-	b.failTurnTerminal(runCtx, guard, lt, th, turn, "max steps per turn exceeded")
+	b.failTurnTerminalWithSettlement(runCtx, guard, lt, th, turn, "max steps per turn exceeded", SettlementTurnLimit)
 }
 
 func (b *Brain) runLeaseWatchdog(
@@ -1402,12 +1423,117 @@ func (b *Brain) hasPendingSteer(ctx context.Context, threadID string) bool {
 	return false
 }
 
+// ConcurrencyClass defines the 3-tier execution scheduling model for tool batches.
+type ConcurrencyClass string
+
+const (
+	ClassReadParallel ConcurrencyClass = "CLASS_READ_PARALLEL"
+	ClassScopedWrite  ConcurrencyClass = "CLASS_SCOPED_WRITE"
+	ClassExclusive    ConcurrencyClass = "CLASS_EXCLUSIVE"
+
+	readParallelMaxConcurrency = 8
+	maxNoProgressStreak        = 5
+	maxSameErrorStreak         = 3
+)
+
+// ClassifyToolConcurrency assigns each tool to its concurrency scheduling class:
+//   - CLASS_READ_PARALLEL: read-only tools executed concurrently up to semaphore cap 8.
+//   - CLASS_SCOPED_WRITE: file-mutation tools serialized per path via FileMutationQueue.
+//   - CLASS_EXCLUSIVE: shell, orchestration, interactive, and stateful tools serialized in call order.
+func ClassifyToolConcurrency(toolName string) ConcurrencyClass {
+	switch strings.TrimSpace(toolName) {
+	case "fs_read", "fs_tree", "fs_search", "artifact_read",
+		"web_search", "web_fetch",
+		"tools_search", "tools_describe",
+		"brain.load_skill", "skill_load",
+		"brain.recall_memory", "memory_recall",
+		"brain.bot_read_history", "bot_read_history":
+		return ClassReadParallel
+	case "fs_write", "apply_patch":
+		return ClassScopedWrite
+	default:
+		return ClassExclusive
+	}
+}
+
+// ToolErrorClass distinguishes external transient failures from repeating logic errors.
+type ToolErrorClass string
+
+const (
+	ToolErrorNone              ToolErrorClass = ""
+	ToolErrorExternalTransient ToolErrorClass = "EXTERNAL_TRANSIENT"
+	ToolErrorLogicRepeat       ToolErrorClass = "LOGIC_REPEAT"
+)
+
+var transientHTTPStatusRe = regexp.MustCompile(`\b(?:403|404|429|500|502|503|504)\b`)
+
+// classifyToolError classifies a tool error into EXTERNAL_TRANSIENT vs LOGIC_REPEAT.
+func classifyToolError(toolName, errorCode, output string) ToolErrorClass {
+	code := strings.ToUpper(strings.TrimSpace(errorCode))
+	switch code {
+	case "INVALID_ARGS", "POLICY_DENIED", "FORBIDDEN", "SCHEMA_VALIDATION_ERROR", "APPROVAL_REJECTED":
+		return ToolErrorLogicRepeat
+	case "WEBFETCH_ERROR", "WEBSEARCH_ERROR", "WORKSPACE_OFFLINE",
+		"WEBFETCH_UNAVAILABLE", "WEBSEARCH_UNAVAILABLE",
+		"RATE_LIMITED", "UPSTREAM_TIMEOUT", "TIMEOUT":
+		return ToolErrorExternalTransient
+	}
+
+	lower := strings.ToLower(output)
+	for _, needle := range []string{
+		"webfetch_error",
+		"websearch_error",
+		"workspace_offline",
+		"workspace offline",
+		"connection reset",
+		"connection refused",
+		"timeout",
+		"timed out",
+		"deadline exceeded",
+		"too many requests",
+		"service unavailable",
+		"bad gateway",
+		"gateway timeout",
+		"tls handshake",
+		"no such host",
+		"temporary failure",
+		"http 403",
+		"http 404",
+		"http 429",
+		"http 500",
+		"http 502",
+		"http 503",
+		"http 504",
+		"status 403",
+		"status 404",
+		"status 429",
+		"status 500",
+		"status 502",
+		"status 503",
+		"status 504",
+		"403 forbidden",
+		"404 not found",
+	} {
+		if strings.Contains(lower, needle) {
+			return ToolErrorExternalTransient
+		}
+	}
+
+	// For web tools, any HTTP 403/404/429/5xx status code in the error output is transient external noise.
+	if (toolName == "web_fetch" || toolName == "web_search") && transientHTTPStatusRe.MatchString(lower) {
+		return ToolErrorExternalTransient
+	}
+	return ToolErrorLogicRepeat
+}
+
 type toolCallOutcome struct {
 	stepID     string
 	toolCallID string
 	toolName   string
 	output     string
 	isError    bool
+	errorCode  string
+	errorClass ToolErrorClass
 	errDigest  string
 }
 
@@ -1425,6 +1551,7 @@ func (b *Brain) executeToolBatch(
 		stepID := deterministicStepID(tc.turn.TurnID, stepIter, idx, call.ID)
 		callTC := *tc
 		callTC.toolCallID = call.ID
+		argsDigest := middleware.CanonicalArgsDigest(call.Arguments)
 		resp, err := b.dispatchToolCall(ctx, guard, &callTC, stepID, "", idx+1, call.Name, call.Arguments)
 		if err != nil {
 			if errors.Is(err, seams.ErrFenced) {
@@ -1436,23 +1563,29 @@ func (b *Brain) executeToolBatch(
 			if isUnknownOutcomeErr(err) {
 				return toolCallOutcome{}, false, true, err
 			}
+			errMsg := err.Error()
 			return toolCallOutcome{
 				stepID:     stepID,
 				toolCallID: call.ID,
 				toolName:   call.Name,
-				output:     err.Error(),
+				output:     errMsg,
 				isError:    true,
-				errDigest:  hashDigest(call.Name + ":" + strings.TrimSpace(err.Error())),
+				errorClass: classifyToolError(call.Name, "", errMsg),
+				errDigest:  hashDigest(call.Name + ":" + argsDigest + ":" + strings.TrimSpace(errMsg)),
 			}, false, false, nil
 		}
 		out := ""
 		isErr := false
+		errCode := ""
+		errClass := ToolErrorNone
 		errDig := ""
 		if resp != nil {
 			out = resp.Output
 			isErr = resp.IsError
+			errCode = resp.ErrorCode
 			if isErr {
-				errDig = hashDigest(call.Name + ":" + strings.TrimSpace(resp.ErrorCode) + ":" + strings.TrimSpace(resp.Output))
+				errClass = classifyToolError(call.Name, errCode, out)
+				errDig = hashDigest(call.Name + ":" + argsDigest + ":" + strings.TrimSpace(errCode) + ":" + strings.TrimSpace(out))
 			}
 		}
 		return toolCallOutcome{
@@ -1461,6 +1594,8 @@ func (b *Brain) executeToolBatch(
 			toolName:   call.Name,
 			output:     out,
 			isError:    isErr,
+			errorCode:  errCode,
+			errorClass: errClass,
 			errDigest:  errDig,
 		}, false, false, nil
 	}
@@ -1471,19 +1606,16 @@ func (b *Brain) executeToolBatch(
 		return outcomes, pk, unk, err
 	}
 
-	// Execute independent calls concurrently while FileMutationQueue serializes same-path/__git_meta__ writes.
-	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		firstErr error
-	)
-	for i, call := range calls {
-		wg.Add(1)
-		go func(idx int, c seams.ModelToolCall) {
-			defer wg.Done()
-			oc, pk, unk, err := runOne(idx, c)
-			mu.Lock()
-			outcomes[idx] = oc
+	// Execute calls in contiguous concurrency segments preserving exact tool_calls ordering:
+	//  - CLASS_READ_PARALLEL: concurrent up to readParallelMaxConcurrency (8).
+	//  - CLASS_SCOPED_WRITE: concurrent across distinct paths (FileMutationQueue serializes same-path writes).
+	//  - CLASS_EXCLUSIVE: strictly serial in call order, acting as an ordering barrier.
+	var firstErr error
+	for start := 0; start < len(calls); {
+		class := ClassifyToolConcurrency(calls[start].Name)
+		if class == ClassExclusive {
+			oc, pk, unk, err := runOne(start, calls[start])
+			outcomes[start] = oc
 			if pk {
 				parked = true
 			}
@@ -1493,10 +1625,56 @@ func (b *Brain) executeToolBatch(
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
-			mu.Unlock()
-		}(i, call)
+			if parked || hitUnknown || firstErr != nil {
+				break
+			}
+			start++
+			continue
+		}
+
+		end := start + 1
+		for end < len(calls) && ClassifyToolConcurrency(calls[end].Name) == class {
+			end++
+		}
+
+		var (
+			wg  sync.WaitGroup
+			mu  sync.Mutex
+			sem chan struct{}
+		)
+		if class == ClassReadParallel {
+			sem = make(chan struct{}, readParallelMaxConcurrency)
+		}
+
+		for i := start; i < end; i++ {
+			wg.Add(1)
+			go func(idx int, c seams.ModelToolCall) {
+				defer wg.Done()
+				if sem != nil {
+					sem <- struct{}{}
+					defer func() { <-sem }()
+				}
+				oc, pk, unk, err := runOne(idx, c)
+				mu.Lock()
+				outcomes[idx] = oc
+				if pk {
+					parked = true
+				}
+				if unk {
+					hitUnknown = true
+				}
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+			}(i, calls[i])
+		}
+		wg.Wait()
+		if parked || hitUnknown || firstErr != nil {
+			break
+		}
+		start = end
 	}
-	wg.Wait()
 	return outcomes, parked, hitUnknown, firstErr
 }
 
@@ -1507,23 +1685,37 @@ func deterministicStepID(turnID string, stepIter, idx int, callID string) string
 	return fmt.Sprintf("st_%s_%d_%d", turnID, stepIter, idx)
 }
 
-// updateStalledCounters evaluates Invariant I9:
-// - 2 consecutive turns with no successful tool call => stalled
-// - 3 consecutive identical error digests => stalled
+// updateStalledCounters evaluates Invariant I9 with transient external error resilience:
+// - EXTERNAL_TRANSIENT errors (WEBFETCH_ERROR, WEBSEARCH_ERROR, WORKSPACE_OFFLINE, HTTP 403/404/429/5xx,
+//   timeouts/connection resets) do NOT increment NoProgressStreak.
+// - 5 consecutive rounds with non-transient failures and zero successful tool calls => stalled.
+// - 3 consecutive identical tool+args+error digests => stalled (catches true identical loops).
 func updateStalledCounters(turn *seams.Turn, outcomes []toolCallOutcome) (stalled bool, reason string) {
 	successCount := 0
+	nonTransientErrCount := 0
 	var errDigests []string
 	for _, oc := range outcomes {
 		if !oc.isError {
 			successCount++
-		} else if oc.errDigest != "" {
-			errDigests = append(errDigests, oc.errDigest)
+			continue
 		}
+		errClass := oc.errorClass
+		if errClass == ToolErrorNone {
+			errClass = classifyToolError(oc.toolName, oc.errorCode, oc.output)
+		}
+		if errClass != ToolErrorExternalTransient {
+			nonTransientErrCount++
+		}
+		dig := oc.errDigest
+		if dig == "" {
+			dig = hashDigest(oc.toolName + ":" + strings.TrimSpace(oc.errorCode) + ":" + strings.TrimSpace(oc.output))
+		}
+		errDigests = append(errDigests, dig)
 	}
 
 	if successCount > 0 {
 		turn.NoProgressStreak = 0
-	} else if len(outcomes) > 0 {
+	} else if nonTransientErrCount > 0 {
 		turn.NoProgressStreak++
 	}
 
@@ -1541,11 +1733,11 @@ func updateStalledCounters(turn *seams.Turn, outcomes []toolCallOutcome) (stalle
 		turn.LastErrorDigest = ""
 	}
 
-	if turn.NoProgressStreak >= 2 {
-		return true, "stalled: 2 consecutive rounds with no successful tool calls"
+	if turn.NoProgressStreak >= maxNoProgressStreak {
+		return true, fmt.Sprintf("stalled: %d consecutive rounds with no successful tool calls", maxNoProgressStreak)
 	}
-	if turn.SameErrorStreak >= 3 {
-		return true, "stalled: 3 consecutive identical tool error digests"
+	if turn.SameErrorStreak >= maxSameErrorStreak {
+		return true, fmt.Sprintf("stalled: %d consecutive identical tool error digests", maxSameErrorStreak)
 	}
 	return false, ""
 }
@@ -1621,9 +1813,10 @@ func (b *Brain) finishTurnSucceeded(
 
 	b.progress(ctx, turn, "IDLE", resp.Text)
 	donePayload, _ := json.Marshal(map[string]any{
-		"usage":    usage,
-		"revision": turn.Revision,
-		"content":  resp.Text,
+		"usage":           usage,
+		"revision":        turn.Revision,
+		"content":         resp.Text,
+		"settlement_code": string(SettlementTerminateSuccess),
 	})
 	_, _ = b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
 		ThreadID: lt.ThreadID,
@@ -1722,13 +1915,40 @@ func (b *Brain) markTurnUnknown(ctx context.Context, guard *seams.LeaseGuard, lt
 	_ = b.Repo.ReleaseLease(ctx, lt.ThreadID, b.cfg.NodeID, lt.LeaseEpoch, nil)
 }
 
+func (b *Brain) recordFailureWithSettlement(ctx context.Context, guard *seams.LeaseGuard, turn *seams.Turn, reason, code string, settlement SettlementCode) {
+	meter, _ := b.loadMeter(ctx, turn)
+	if settlement == "" {
+		settlement = ClassifySettlementCode(reason, code)
+	}
+	fields := map[string]any{
+		"revision":        turn.Revision,
+		"reason":          reason,
+		"usage":           meter.Usage,
+		"settlement_code": string(settlement),
+	}
+	if code != "" {
+		fields["code"] = code
+	}
+	data, _ := json.Marshal(fields)
+	if _, err := b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
+		ThreadID: turn.ThreadID,
+		UserID:   turn.UserID,
+		TurnID:   turn.TurnID,
+		Kind:     "turn.failed",
+		Status:   "COMMITTED",
+		Payload:  data,
+	}); err == nil {
+		b.progress(ctx, turn, "FAILED", reason)
+	}
+}
+
 func (b *Brain) failTurnStalled(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, th *seams.Thread, turn *seams.Turn, reason string) {
 	if nextSt, _, err := Transition(turnToFSMState(turn, th, false), TurnCmd{Kind: CmdStalled, Reason: reason}); err == nil {
 		turn.Status = string(nextSt)
 		turn.Revision++
 		_ = b.Repo.UpdateTurn(ctx, guard, *turn)
 	}
-	b.recordFailure(ctx, guard, turn, reason, "stalled")
+	b.recordFailureWithSettlement(ctx, guard, turn, reason, "stalled", SettlementStalled)
 	_ = b.Repo.CancelPendingInteractionsForThread(ctx, lt.ThreadID)
 	_ = b.Repo.CancelOpenInboxItemsForThread(ctx, lt.ThreadID)
 	if th.Kind == "SWARM_WORKER" {
@@ -1740,12 +1960,16 @@ func (b *Brain) failTurnStalled(ctx context.Context, guard *seams.LeaseGuard, lt
 }
 
 func (b *Brain) failTurnTerminal(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, th *seams.Thread, turn *seams.Turn, reason string) {
+	b.failTurnTerminalWithSettlement(ctx, guard, lt, th, turn, reason, ClassifySettlementCode(reason, ""))
+}
+
+func (b *Brain) failTurnTerminalWithSettlement(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, th *seams.Thread, turn *seams.Turn, reason string, settlement SettlementCode) {
 	if nextSt, _, err := Transition(turnToFSMState(turn, th, false), TurnCmd{Kind: CmdFail, Reason: reason}); err == nil {
 		turn.Status = string(nextSt)
 		turn.Revision++
 		_ = b.Repo.UpdateTurn(ctx, guard, *turn)
 	}
-	b.recordFailure(ctx, guard, turn, reason, "")
+	b.recordFailureWithSettlement(ctx, guard, turn, reason, "", settlement)
 	_ = b.Repo.CancelPendingInteractionsForThread(ctx, lt.ThreadID)
 	_ = b.Repo.CancelOpenInboxItemsForThread(ctx, lt.ThreadID)
 	if th.Kind == "SWARM_WORKER" {
@@ -1772,7 +1996,13 @@ func (b *Brain) handleTransientFailure(ctx context.Context, guard *seams.LeaseGu
 		if err := b.Repo.UpdateTurn(ctx, guard, *turn); err != nil {
 			return
 		}
-		b.recordFailure(ctx, guard, turn, cause.Error(), "")
+		settlement := ClassifySettlementCode(cause.Error(), "")
+		if errors.Is(cause, context.DeadlineExceeded) {
+			settlement = SettlementEpisodeTimeout
+		} else if errors.Is(cause, context.Canceled) {
+			settlement = SettlementCancelled
+		}
+		b.recordFailureWithSettlement(ctx, guard, turn, cause.Error(), "", settlement)
 		_ = b.Repo.CancelPendingInteractionsForThread(ctx, lt.ThreadID)
 		_ = b.Repo.CancelOpenInboxItemsForThread(ctx, lt.ThreadID)
 		if th != nil && th.Kind == "SWARM_WORKER" {
@@ -1844,6 +2074,14 @@ func (b *Brain) finalizeSwarmWorker(ctx context.Context, lt seams.LeasedThread, 
 		}
 	}
 
+	fullRedacted := redact.Text(strings.TrimSpace(summary))
+	reportArtID := b.persistReportArtifact(ctx, th.UserID, th.SessionID, "swarm-"+worker.WorkerID, fullRedacted)
+	cleanSummary := trimRunesHeadTail(fullRedacted, maxDispatchSummaryRunes)
+	if reportArtID != "" && len([]rune(fullRedacted)) > maxDispatchSummaryRunes {
+		cleanSummary += fmt.Sprintf("\n\n[Full swarm report (%d bytes) saved as artifact_id=%s; call artifact_read(artifact_id=%q)]", len(fullRedacted), reportArtID, reportArtID)
+	}
+	outcomeCode := dispatchOutcomeCode(status)
+
 	job, err := b.Repo.GetSwarmJob(ctx, worker.JobID)
 	if err == nil && job != nil {
 		// Write deterministic swarm_done:<workerID> BEFORE marking worker terminal so any
@@ -1853,14 +2091,16 @@ func (b *Brain) finalizeSwarmWorker(ctx context.Context, lt seams.LeasedThread, 
 			WorkerID:       worker.WorkerID,
 			RoleDesc:       worker.RoleDesc,
 			Status:         status,
-			SummaryText:    summary,
+			SummaryText:    cleanSummary,
 			DiffArtifactID: diffArtifactID,
 		})
 		_ = b.Repo.NotifySwarmWorkerDone(ctx, th.UserID, job.ParentThreadID, worker.WorkerID, donePayload)
 	}
 
 	worker.Status = status
-	worker.SummaryText = summary
+	worker.SummaryText = cleanSummary
+	worker.ReportArtifactID = reportArtID
+	worker.OutcomeCode = outcomeCode
 	if diffArtifactID != "" {
 		worker.DiffArtifactID = diffArtifactID
 	}
@@ -1941,10 +2181,11 @@ func (b *Brain) appendAssistantEvent(ctx context.Context, guard *seams.LeaseGuar
 
 func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) (int64, error) {
 	payload, _ := json.Marshal(ThreadEventPayload{
-		Role:      "assistant",
-		Content:   resp.Text,
-		Thinking:  resp.Thinking,
-		ToolCalls: resp.ToolCalls,
+		Role:            "assistant",
+		Content:         resp.Text,
+		Thinking:        resp.Thinking,
+		ReasoningSource: resp.ReasoningSource,
+		ToolCalls:       resp.ToolCalls,
 	})
 	return b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
 		ThreadID: lt.ThreadID,

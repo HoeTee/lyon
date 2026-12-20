@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -591,6 +592,121 @@ func TestSecretRedactionAndSpillPolicy(t *testing.T) {
 	if artRow.OSSKey != wantKey || artRow.Kind != "SPILL_LOG" || artRow.SizeBytes != int64(len(uploaded)) {
 		t.Fatalf("unexpected artifact row: %+v", artRow)
 	}
+}
+
+func TestSpillPolicyPreview12KiBHead4KiBTailAndHint(t *testing.T) {
+	// Build a >70 KiB multi-line payload with distinct markers at ~10 KiB (inside 12 KiB head)
+	// and ~3 KiB from end (inside 4 KiB tail) plus a middle section that should be omitted.
+	var sb strings.Builder
+	for i := 1; i <= 1500; i++ {
+		fmt.Fprintf(&sb, "line-%04d: %s\n", i, strings.Repeat("x", 45))
+	}
+	payload := sb.String()
+	if len(payload) <= middleware.DefaultMaxInlineBytes {
+		t.Fatalf("fixture must exceed DefaultMaxInlineBytes, got %d", len(payload))
+	}
+	// Each line is 57 bytes:
+	//   line-0180 starts around byte 10,203 (inside 12288-byte head, beyond old 2048-byte head!)
+	//   line-0750 is in the middle (~byte 42,700, must be omitted)
+	//   line-1445 starts ~3,192 bytes before end (inside 4096-byte tail, beyond old 2048-byte tail!)
+
+	t.Run("default 64 KiB cap yields 12 KiB head + 4 KiB tail with total_lines and artifact_read hint", func(t *testing.T) {
+		repo := newFakeRepo()
+		artStore := newHTTPArtifactStore(t)
+
+		h := middleware.ChainTool(
+			func(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
+				return &middleware.ToolResp{Output: payload}, nil
+			},
+			middleware.SpillPolicy(repo, artStore, middleware.DefaultMaxInlineBytes),
+		)
+
+		resp, err := h(context.Background(), &middleware.ToolReq{
+			UserID:      "u1",
+			WorkspaceID: "ws1",
+			StepID:      "st_12_4",
+			ToolName:    "exec",
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !resp.Truncated || resp.ArtifactID == "" {
+			t.Fatalf("expected spilled response, got truncated=%v art=%q", resp.Truncated, resp.ArtifactID)
+		}
+		if len(resp.Output) > middleware.DefaultMaxInlineBytes {
+			t.Fatalf("preview exceeded DefaultMaxInlineBytes: %d", len(resp.Output))
+		}
+
+		wantMarkerPrefix := fmt.Sprintf("[spilled to artifact_id=%s total_bytes=%d total_lines=%d.", resp.ArtifactID, len(payload), 1500)
+		wantHint := fmt.Sprintf(`Use artifact_read(artifact_id=%q, offset_line=..., limit_lines=...) or query="..." to inspect spilled content.`, resp.ArtifactID)
+		if !strings.Contains(resp.Output, wantMarkerPrefix) {
+			t.Fatalf("missing total_bytes/total_lines marker %q in:\n%s", wantMarkerPrefix, resp.Output)
+		}
+		if !strings.Contains(resp.Output, wantHint) {
+			t.Fatalf("missing artifact_read hint %q in:\n%s", wantHint, resp.Output)
+		}
+
+		// Verify 12 KiB head & 4 KiB tail boundaries.
+		if !strings.Contains(resp.Output, "line-0001:") || !strings.Contains(resp.Output, "line-0180:") {
+			t.Fatalf("expected 12 KiB head preview to retain line-0001 and line-0180")
+		}
+		if strings.Contains(resp.Output, "line-0750:") {
+			t.Fatalf("expected middle line-0750 to be omitted from spill preview")
+		}
+		if !strings.Contains(resp.Output, "line-1445:") || !strings.Contains(resp.Output, "line-1500:") {
+			t.Fatalf("expected 4 KiB tail preview to retain line-1445 and line-1500")
+		}
+
+		// Split on marker to verify exact head (~12 KiB) and tail (~4 KiB) byte lengths.
+		idx := strings.Index(resp.Output, "\n... [spilled to artifact_id=")
+		endIdx := strings.Index(resp.Output, "] ...\n")
+		if idx < 0 || endIdx < 0 {
+			t.Fatalf("could not locate spill marker boundaries")
+		}
+		headPart := resp.Output[:idx]
+		tailPart := resp.Output[endIdx+len("] ...\n"):]
+		if len(headPart) != middleware.DefaultSpillPreviewHeadBytes {
+			t.Errorf("head preview len = %d, want %d", len(headPart), middleware.DefaultSpillPreviewHeadBytes)
+		}
+		if len(tailPart) != middleware.DefaultSpillPreviewTailBytes {
+			t.Errorf("tail preview len = %d, want %d", len(tailPart), middleware.DefaultSpillPreviewTailBytes)
+		}
+	})
+
+	t.Run("custom smaller maxInlineBytes is strictly respected", func(t *testing.T) {
+		const smallCap = 2048
+		repo := newFakeRepo()
+		artStore := newHTTPArtifactStore(t)
+
+		h := middleware.ChainTool(
+			func(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
+				return &middleware.ToolResp{Output: payload}, nil
+			},
+			middleware.SpillPolicy(repo, artStore, smallCap),
+		)
+
+		resp, err := h(context.Background(), &middleware.ToolReq{
+			UserID:      "u1",
+			WorkspaceID: "ws1",
+			StepID:      "st_small_cap",
+			ToolName:    "exec",
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !resp.Truncated {
+			t.Fatalf("expected Truncated=true")
+		}
+		if len(resp.Output) > smallCap {
+			t.Fatalf("preview exceeded custom smallCap=%d: got %d", smallCap, len(resp.Output))
+		}
+		if !strings.Contains(resp.Output, "line-0001:") || !strings.Contains(resp.Output, "line-1500:") {
+			t.Fatalf("expected smallCap preview to keep both head start and tail end")
+		}
+		if !strings.Contains(resp.Output, "Use artifact_read(artifact_id=") {
+			t.Fatalf("expected smallCap preview to include artifact_read hint")
+		}
+	})
 }
 
 func TestFileMutationQueueSerializationAndParallelism(t *testing.T) {

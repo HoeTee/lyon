@@ -38,11 +38,13 @@ func startGRPCReplica(t *testing.T, cache seams.CacheAndSignal) (*Hub, string, s
 		PingInterval:  5 * time.Second,
 	})
 
-	tunnelSrv := grpc.NewServer(handsv1.ServerOptionForceCodec())
+	tunnelOpts := append([]grpc.ServerOption{handsv1.ServerOptionForceCodec()}, KeepaliveServerOptions()...)
+	tunnelSrv := grpc.NewServer(tunnelOpts...)
 	handsv1.RegisterWorkspaceTunnelServer(tunnelSrv, hub)
 	go func() { _ = tunnelSrv.Serve(tunnelLis) }()
 
-	relaySrv := grpc.NewServer(handsv1.ServerOptionForceCodec())
+	relayOpts := append([]grpc.ServerOption{handsv1.ServerOptionForceCodec()}, KeepaliveServerOptions()...)
+	relaySrv := grpc.NewServer(relayOpts...)
 	handsv1.RegisterTunnelRelayServer(relaySrv, hub)
 	go func() { _ = relaySrv.Serve(relayLis) }()
 
@@ -266,4 +268,144 @@ func TestPairTokenValidationAndHTTPFallback(t *testing.T) {
 		t.Fatalf("unexpected HTTP tunnel result: %+v", res)
 	}
 	<-pollDone
+}
+
+func TestWithdrawPresenceAndRetireApproval(t *testing.T) {
+	sharedCache := rediscache.NewMemoryCache()
+	withdrawnCh := make(chan *handsv1.WithdrawPresenceEvt, 1)
+	disconnectedCh := make(chan string, 1)
+
+	tunnelLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(Config{
+		SelfRelayAddr: "cp-withdraw:9091",
+		Cache:         sharedCache,
+		RouteTTL:      30 * time.Second,
+		PingInterval:  5 * time.Second,
+		Callbacks: Callbacks{
+			OnWithdrawPresence: func(wsID string, evt *handsv1.WithdrawPresenceEvt) {
+				withdrawnCh <- evt
+			},
+			OnDisconnect: func(wsID string) {
+				disconnectedCh <- wsID
+			},
+		},
+	})
+	defer hub.Close()
+
+	srvOpts := append([]grpc.ServerOption{handsv1.ServerOptionForceCodec()}, KeepaliveServerOptions()...)
+	gs := grpc.NewServer(srvOpts...)
+	handsv1.RegisterWorkspaceTunnelServer(gs, hub)
+	go func() { _ = gs.Serve(tunnelLis) }()
+	defer gs.Stop()
+
+	tok := hub.IssuePairToken("ws-graceful", "u1", "s1", time.Minute)
+	cc, err := grpc.NewClient(tunnelLis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(handsv1.CallOptionForceCodec()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+
+	streamCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := handsv1.NewWorkspaceTunnelClient(cc).Connect(streamCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&handsv1.DaemonFrame{
+		Hello: &handsv1.Hello{
+			WorkspaceID:      "ws-graceful",
+			Mode:             "LOCAL",
+			PairToken:        tok,
+			OSArch:           "linux/amd64",
+			PresenceToken:    "pres-abc",
+			LastAckedStepIDs: []string{"step-1", "step-2"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for registration and verify Hello metadata.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ws, ok := hub.GetConnectedWorkspace("ws-graceful"); ok {
+			if ws.PresenceToken != "pres-abc" || len(ws.LastAckedStepIDs) != 2 {
+				t.Fatalf("unexpected Hello metadata: %+v", ws)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Respond to RetireApprovalReq.
+	retireGot := make(chan *handsv1.RetireApprovalReq, 1)
+	go func() {
+		for {
+			hf, rerr := stream.Recv()
+			if rerr != nil {
+				return
+			}
+			if hf.RetireApproval != nil {
+				retireGot <- hf.RetireApproval
+				_ = stream.Send(&handsv1.DaemonFrame{
+					ReqID:  hf.ReqID,
+					Result: &handsv1.ResultFrame{Status: "COMPLETED"},
+				})
+			}
+		}
+	}()
+
+	callCtx, callCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer callCancel()
+	if err := hub.RetireApproval(callCtx, "ws-graceful", "appr-99", "revoked by user"); err != nil {
+		t.Fatalf("RetireApproval failed: %v", err)
+	}
+	select {
+	case req := <-retireGot:
+		if req.ApprovalID != "appr-99" || req.Reason != "revoked by user" {
+			t.Fatalf("unexpected retire request: %+v", req)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RetireApprovalReq")
+	}
+
+	// Send WithdrawPresence -> must immediately mark workspace OFFLINE!
+	if err := stream.Send(&handsv1.DaemonFrame{
+		WithdrawPresence: &handsv1.WithdrawPresenceEvt{
+			WorkspaceID:   "ws-graceful",
+			PresenceToken: "pres-abc",
+			Reason:        "shutdown",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case evt := <-withdrawnCh:
+		if evt.PresenceToken != "pres-abc" || evt.Reason != "shutdown" {
+			t.Fatalf("unexpected withdraw evt: %+v", evt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnWithdrawPresence")
+	}
+	select {
+	case wsID := <-disconnectedCh:
+		if wsID != "ws-graceful" {
+			t.Fatalf("unexpected disconnected ws: %q", wsID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnDisconnect")
+	}
+
+	if _, ok := hub.GetConnectedWorkspace("ws-graceful"); ok {
+		t.Fatal("expected workspace to be immediately OFFLINE after WithdrawPresence")
+	}
+	if _, err := hub.Call(callCtx, "ws-graceful", &handsv1.HostFrame{}); !errors.Is(err, seams.ErrWorkspaceOffline) {
+		t.Fatalf("expected ErrWorkspaceOffline after WithdrawPresence, got %v", err)
+	}
 }

@@ -16,6 +16,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -42,26 +43,44 @@ type PairTokenInfo struct {
 	ExpiresAt   time.Time
 }
 
+// KeepaliveServerOptions returns gRPC server keepalive options matching ws-daemon's
+// client keepalive parameters (15s ping / 5s timeout, PermitWithoutStream: true).
+func KeepaliveServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    30 * time.Second,
+			Timeout: 10 * time.Second,
+		}),
+	}
+}
+
 // ConnectedWorkspace summarizes a currently connected ws-daemon.
 type ConnectedWorkspace struct {
-	WorkspaceID string
-	UserID      string
-	SessionID   string
-	Mode        string
-	OSArch      string
-	RootHint    string
-	Caps        []string
-	ConnectedAt time.Time
+	WorkspaceID      string
+	UserID           string
+	SessionID        string
+	Mode             string
+	OSArch           string
+	RootHint         string
+	Caps             []string
+	PresenceToken    string
+	LastAckedStepIDs []string
+	ConnectedAt      time.Time
 }
 
 // Callbacks lets Control Plane subscribe to asynchronous daemon lifecycle & telemetry events.
 type Callbacks struct {
-	OnHello      func(ws ConnectedWorkspace)
-	OnDisconnect func(workspaceID string)
-	OnOutput     func(workspaceID string, evt *handsv1.OutputEvent)
-	OnMcpCatalog func(workspaceID string, evt *handsv1.McpCatalogEvt)
-	OnFsChanged  func(workspaceID string, evt *handsv1.FsChangedEvt)
-	OnUploadReq  func(workspaceID string, req *handsv1.RequestUploadGrant)
+	OnHello            func(ws ConnectedWorkspace)
+	OnDisconnect       func(workspaceID string)
+	OnWithdrawPresence func(workspaceID string, evt *handsv1.WithdrawPresenceEvt)
+	OnOutput           func(workspaceID string, evt *handsv1.OutputEvent)
+	OnMcpCatalog       func(workspaceID string, evt *handsv1.McpCatalogEvt)
+	OnFsChanged        func(workspaceID string, evt *handsv1.FsChangedEvt)
+	OnUploadReq        func(workspaceID string, req *handsv1.RequestUploadGrant)
 }
 
 type connectedDaemon struct {
@@ -103,7 +122,7 @@ func (d *connectedDaemon) close() {
 
 func (d *connectedDaemon) enqueue(ctx context.Context, frame *handsv1.HostFrame) error {
 	ch := d.normalCh
-	if frame.Priority == handsv1.PriorityControl || frame.Cancel != nil || frame.Ping != nil {
+	if frame.Priority == handsv1.PriorityControl || frame.Cancel != nil || frame.Ping != nil || frame.RetireApproval != nil {
 		ch = d.ctrlCh
 	}
 	select {
@@ -387,8 +406,20 @@ func (h *Hub) refreshRoute(ctx context.Context, workspaceID string) {
 	_ = h.cache.SetRoute(ctx, RouteKey(workspaceID), h.selfRelayAddr, h.routeTTL)
 }
 
-func (h *Hub) handleDaemonFrame(ctx context.Context, d *connectedDaemon, frame *handsv1.DaemonFrame) {
+func (h *Hub) handleDaemonFrame(ctx context.Context, d *connectedDaemon, frame *handsv1.DaemonFrame) bool {
 	d.lastSeen.Store(time.Now().UnixNano())
+	if frame.WithdrawPresence != nil {
+		evt := frame.WithdrawPresence
+		// Ignore stale withdrawals from an older presence token if both sides supplied tokens.
+		if d.info.PresenceToken != "" && evt.PresenceToken != "" && d.info.PresenceToken != evt.PresenceToken {
+			return false
+		}
+		if h.callbacks.OnWithdrawPresence != nil {
+			h.callbacks.OnWithdrawPresence(d.info.WorkspaceID, evt)
+		}
+		h.unregisterDaemon(d)
+		return true
+	}
 	if frame.Pong != nil {
 		h.refreshRoute(ctx, d.info.WorkspaceID)
 	}
@@ -407,6 +438,7 @@ func (h *Hub) handleDaemonFrame(ctx context.Context, d *connectedDaemon, frame *
 	if frame.UploadReq != nil && h.callbacks.OnUploadReq != nil {
 		h.callbacks.OnUploadReq(d.info.WorkspaceID, frame.UploadReq)
 	}
+	return false
 }
 
 func (h *Hub) authenticateHello(hello *handsv1.Hello) (ConnectedWorkspace, error) {
@@ -431,14 +463,16 @@ func (h *Hub) authenticateHello(hello *handsv1.Hello) (ConnectedWorkspace, error
 		return ConnectedWorkspace{}, seams.ErrForbidden
 	}
 	return ConnectedWorkspace{
-		WorkspaceID: wsID,
-		UserID:      userID,
-		SessionID:   sessID,
-		Mode:        hello.Mode,
-		OSArch:      hello.OSArch,
-		RootHint:    hello.RootHint,
-		Caps:        append([]string(nil), hello.Caps...),
-		ConnectedAt: time.Now().UTC(),
+		WorkspaceID:      wsID,
+		UserID:           userID,
+		SessionID:        sessID,
+		Mode:             hello.Mode,
+		OSArch:           hello.OSArch,
+		RootHint:         hello.RootHint,
+		Caps:             append([]string(nil), hello.Caps...),
+		PresenceToken:    hello.PresenceToken,
+		LastAckedStepIDs: append([]string(nil), hello.LastAckedStepIDs...),
+		ConnectedAt:      time.Now().UTC(),
 	}, nil
 }
 
@@ -509,7 +543,9 @@ func (h *Hub) Connect(stream handsv1.WorkspaceTunnelConnectServer) error {
 			}
 			return err
 		}
-		h.handleDaemonFrame(ctx, d, frame)
+		if withdrawn := h.handleDaemonFrame(ctx, d, frame); withdrawn {
+			return nil
+		}
 	}
 }
 
@@ -632,6 +668,19 @@ func (h *Hub) Cancel(ctx context.Context, workspaceID, threadID, stepID string) 
 	return err
 }
 
+// RetireApproval sends a Priority-0 RetireApprovalReq to revoke an approval_id or standing rule on the daemon.
+func (h *Hub) RetireApproval(ctx context.Context, workspaceID, approvalID, reason string) error {
+	_, err := h.Call(ctx, workspaceID, &handsv1.HostFrame{
+		Priority:    handsv1.PriorityControl,
+		WorkspaceID: workspaceID,
+		RetireApproval: &handsv1.RetireApprovalReq{
+			ApprovalID: approvalID,
+			Reason:     reason,
+		},
+	})
+	return err
+}
+
 func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
 	if h.cache == nil {
 		return nil, seams.ErrWorkspaceOffline
@@ -672,6 +721,11 @@ func (h *Hub) getPeerConn(addr string) (*grpc.ClientConn, error) {
 	cc, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(handsv1.CallOptionForceCodec()),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                15 * time.Second,
+			Timeout:             5 * time.Second,
+			PermitWithoutStream: true,
+		}),
 	)
 	if err != nil {
 		return nil, err

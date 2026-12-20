@@ -145,8 +145,8 @@ func TestProvenanceAntiSpoofI10(t *testing.T) {
 
 func TestFixedBuiltinToolCount(t *testing.T) {
 	defs := FixedBuiltinToolDefs()
-	if len(defs) != 16 || len(FixedBuiltinToolNames) != 16 {
-		t.Fatalf("expected exactly 16 fixed builtin tools, got defs=%d names=%d", len(defs), len(FixedBuiltinToolNames))
+	if len(defs) != 23 || len(FixedBuiltinToolNames) != 23 {
+		t.Fatalf("expected exactly 23 fixed builtin tools, got defs=%d names=%d", len(defs), len(FixedBuiltinToolNames))
 	}
 	for i, d := range defs {
 		if d.Name != FixedBuiltinToolNames[i] {

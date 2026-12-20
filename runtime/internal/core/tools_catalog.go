@@ -6,8 +6,8 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
-// FixedBuiltinToolNames returns the exact 16 immutable prefix built-in tools
-// in canonical order so L3 prompt KV cache hits remain stable across turns (spec/06 §1).
+// FixedBuiltinToolNames returns the immutable prefix built-in tools
+// in canonical order so L3 prompt KV cache hits remain stable across turns.
 var FixedBuiltinToolNames = []string{
 	"fs_read",
 	"fs_tree",
@@ -15,6 +15,8 @@ var FixedBuiltinToolNames = []string{
 	"fs_write",
 	"apply_patch",
 	"exec",
+	"exec_pty",
+	"artifact_read",
 	"web_search",
 	"web_fetch",
 	"tools_search",
@@ -25,9 +27,14 @@ var FixedBuiltinToolNames = []string{
 	"swarm_wait",
 	"swarm_cancel",
 	"bot_dispatch",
+	"bot_read_history",
+	"memory_save",
+	"memory_recall",
+	"skill_load",
+	"skill_propose",
 }
 
-// FixedBuiltinToolDefs returns the 16 immutable built-in tool schemas placed in the prompt prefix.
+// FixedBuiltinToolDefs returns the immutable built-in tool schemas placed in the prompt prefix.
 func FixedBuiltinToolDefs() []seams.ModelToolDef {
 	return []seams.ModelToolDef{
 		{
@@ -57,22 +64,32 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 		},
 		{
 			Name:        "exec",
-			Description: "Execute a command in the workspace sandbox (supports keptPty for long-running processes).",
+			Description: "Execute a command in the workspace sandbox (supports keep_pty for long-running processes; inspect output via exec_pty).",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"keep_pty":{"type":"boolean"},"timeout_sec":{"type":"integer"},"workspace":{"type":"string","enum":["AUTO","LOCAL","CLOUD"]}}}`),
 		},
 		{
+			Name:        "exec_pty",
+			Description: "Interact with a background PTY started by exec(keep_pty=true): poll incremental output, write stdin, resize, or kill.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"op":{"type":"string","enum":["poll","write","resize","kill"]},"handle":{"type":"string"},"input":{"type":"string"},"output_offset":{"type":"integer"},"cols":{"type":"integer"},"rows":{"type":"integer"},"workspace":{"type":"string","enum":["AUTO","LOCAL","CLOUD"]}},"required":["op","handle"]}`),
+		},
+		{
+			Name:        "artifact_read",
+			Description: "Read spilled tool outputs, peer Bot REPORT artifacts, or uploaded text artifacts by artifact_id with line range or keyword search.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"artifact_id":{"type":"string"},"offset_line":{"type":"integer"},"limit_lines":{"type":"integer"},"query":{"type":"string"}},"required":["artifact_id"]}`),
+		},
+		{
 			Name:        "web_search",
-			Description: "Search the web via the Control Plane AI Gateway (no API keys inside workspace).",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer"}},"required":["query"]}`),
+			Description: "Search the web via the Control Plane AI Gateway (parallel multi-provider aggregation with time_range and topic filters).",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer"},"time_range":{"type":"string","enum":["day","week","month","year"]},"topic":{"type":"string","enum":["general","news"]}},"required":["query"]}`),
 		},
 		{
 			Name:        "web_fetch",
-			Description: "Fetch and clean an HTTP/HTTPS web page via the SSRF-protected Control Plane gateway.",
+			Description: "Fetch and extract clean Readability Markdown plus page metadata (title, published_at, author, links, tables) via SSRF-protected gateway.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"},"max_bytes":{"type":"integer"}},"required":["url"]}`),
 		},
 		{
 			Name:        "tools_search",
-			Description: "Search dynamic workspace .mcp.json and remote MCP tools cached for this session.",
+			Description: "Search dynamic workspace .mcp.json and remote MCP tools cached for this Bot/session.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}`),
 		},
 		{
@@ -107,8 +124,33 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 		},
 		{
 			Name:        "bot_dispatch",
-			Description: "Manage and collaborate with persistent peer Bots visible in the user's sidebar: 'spawn' creates one or more named peer Bots and optionally dispatches tasks to them in parallel immediately; 'send' sends a message to an existing Bot; 'progress' cold-reads progress_json; 'list' lists all Bots; 'create' proposes a single Bot for explicit confirmation (deleting bots is forbidden).",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["spawn","send","progress","list","create"]},"target_slug":{"type":"string"},"message":{"type":"string"},"task":{"type":"string"},"instructions":{"type":"string"},"role_prompt":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"},"bots":{"type":"array","items":{"type":"object","properties":{"slug":{"type":"string"},"instructions":{"type":"string"},"role_prompt":{"type":"string"},"task":{"type":"string"},"message":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"}},"required":["slug"]}}},"required":["action"]}`),
+			Description: "Manage and collaborate with persistent peer Bots visible in the user's sidebar: 'spawn' creates one or more named peer Bots and optionally dispatches tasks in parallel immediately; 'send' sends a message to an existing Bot; 'progress' cold-reads progress_json; 'list' lists all Bots; 'create' proposes a single Bot for explicit confirmation (deleting bots is forbidden).",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["spawn","send","progress","list","create"]},"target_slug":{"type":"string"},"message":{"type":"string"},"task":{"type":"string"},"instructions":{"type":"string"},"role_prompt":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"},"timeout_sec":{"type":"integer"},"bots":{"type":"array","items":{"type":"object","properties":{"slug":{"type":"string"},"instructions":{"type":"string"},"role_prompt":{"type":"string"},"task":{"type":"string"},"message":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"}},"required":["slug"]}}},"required":["action"]}`),
+		},
+		{
+			Name:        "bot_read_history",
+			Description: "Read recent conversation history from another Bot or thread owned by the same user.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"target_slug":{"type":"string"},"bot_id":{"type":"string"},"thread_id":{"type":"string"},"limit":{"type":"integer"}}}`),
+		},
+		{
+			Name:        "memory_save",
+			Description: "Persist a durable USER (global cross-bot) or BOT (private to this Bot) memory entry.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"key":{"type":"string"},"content":{"type":"string"},"scope":{"type":"string","enum":["USER","BOT"]}},"required":["key","content"]}`),
+		},
+		{
+			Name:        "memory_recall",
+			Description: "Search durable USER or BOT memories by keyword.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string","enum":["USER","BOT"]},"limit":{"type":"integer"}}}`),
+		},
+		{
+			Name:        "skill_load",
+			Description: "Load the full Markdown instructions of an active Skill available to this Bot by slug, name, or skill_id.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"slug_or_name":{"type":"string"},"skill_id":{"type":"string"}},"required":["slug_or_name"]}`),
+		},
+		{
+			Name:        "skill_propose",
+			Description: "Propose a reusable Skill draft (saved as DRAFT) for human review and approval in the Needs You inbox.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body_md":{"type":"string"},"scope":{"type":"string","enum":["BOT","GLOBAL"]}},"required":["name","body_md"]}`),
 		},
 	}
 }
@@ -116,8 +158,9 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 // IsIdempotentTool reports whether a built-in tool has no irreversible external write side effects.
 func IsIdempotentTool(name string) bool {
 	switch name {
-	case "fs_read", "fs_tree", "fs_search", "web_search", "web_fetch",
-		"tools_search", "tools_describe", "ask_question", "swarm_wait":
+	case "fs_read", "fs_tree", "fs_search", "artifact_read", "web_search", "web_fetch",
+		"tools_search", "tools_describe", "ask_question", "swarm_wait",
+		"bot_read_history", "memory_recall", "skill_load":
 		return true
 	default:
 		return false

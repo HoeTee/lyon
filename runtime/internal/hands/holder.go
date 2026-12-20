@@ -7,16 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -139,52 +133,7 @@ func (rb *RingBuffer) ReadFrom(offset uint64) (chunk []byte, actualStart, nextOf
 	return out, offset, rb.absEnd, rb.closed, rb.exitCode, rb.notify
 }
 
-// --- Linux PTY Helpers ---
-
-func openPTY(cols, rows uint16) (master *os.File, slave *os.File, err error) {
-	master, err = os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Unlock slave PTY.
-	if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("unlock ptmx: %w", err)
-	}
-	ptyNum, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
-	if err != nil {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("get ptn: %w", err)
-	}
-	slaveName := fmt.Sprintf("/dev/pts/%d", ptyNum)
-	slave, err = os.OpenFile(slaveName, os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("open %s: %w", slaveName, err)
-	}
-	if cols > 0 && rows > 0 {
-		_ = resizePTY(master, cols, rows)
-	}
-	return master, slave, nil
-}
-
-func resizePTY(master *os.File, cols, rows uint16) error {
-	if master == nil {
-		return nil
-	}
-	if cols == 0 {
-		cols = defaultHolderCols
-	}
-	if rows == 0 {
-		rows = defaultHolderRows
-	}
-	return unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
-		Row: rows,
-		Col: cols,
-	})
-}
-
-// --- Holder Socket Protocol ---
+// --- Holder IPC Protocol ---
 
 type HolderOptions struct {
 	SocketPath string
@@ -245,86 +194,17 @@ func RunHolder(ctx context.Context, opts HolderOptions) error {
 		opts.Grace = defaultGraceDur
 	}
 
-	if err := os.MkdirAll(filepath.Dir(opts.SocketPath), 0o700); err != nil {
-		return fmt.Errorf("mkdir socket dir: %w", err)
-	}
-	_ = os.Remove(opts.SocketPath)
-
-	ln, err := net.Listen("unix", opts.SocketPath)
+	ln, cleanupLn, err := listenHolder(opts.SocketPath)
 	if err != nil {
-		return fmt.Errorf("listen unix %s: %w", opts.SocketPath, err)
+		return err
 	}
-	_ = os.Chmod(opts.SocketPath, 0o600)
-	defer func() {
-		_ = ln.Close()
-		_ = os.Remove(opts.SocketPath)
-	}()
+	defer cleanupLn()
 
-	cmd := exec.Command(opts.Argv[0], opts.Argv[1:]...)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
-	if len(opts.Env) > 0 {
-		cmd.Env = opts.Env
+	child, err := startHolderChild(opts)
+	if err != nil {
+		return err
 	}
 
-	var (
-		ptyMaster *os.File
-		stdinW    io.WriteCloser
-		outputR   io.ReadCloser
-	)
-
-	master, slave, ptyErr := openPTY(opts.Cols, opts.Rows)
-	if ptyErr == nil {
-		ptyMaster = master
-		stdinW = master
-		outputR = master
-		cmd.Stdin = slave
-		cmd.Stdout = slave
-		cmd.Stderr = slave
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Setsid:  true,
-			Setctty: true,
-			Ctty:    0,
-		}
-	} else {
-		// Pipe fallback if PTY device is unavailable.
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			return fmt.Errorf("pipe fallback: %w", err)
-		}
-		inR, inW, err := os.Pipe()
-		if err != nil {
-			_ = pr.Close()
-			_ = pw.Close()
-			return fmt.Errorf("stdin pipe fallback: %w", err)
-		}
-		stdinW = inW
-		outputR = pr
-		cmd.Stdin = inR
-		cmd.Stdout = pw
-		cmd.Stderr = pw
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		defer func() {
-			_ = pw.Close()
-			_ = inR.Close()
-		}()
-	}
-
-	if err := cmd.Start(); err != nil {
-		if slave != nil {
-			_ = slave.Close()
-		}
-		if ptyMaster != nil {
-			_ = ptyMaster.Close()
-		}
-		return fmt.Errorf("start child: %w", err)
-	}
-	if slave != nil {
-		_ = slave.Close()
-	}
-
-	childPID := cmd.Process.Pid
 	rb := NewRingBuffer(HolderRingBytes)
 
 	var (
@@ -336,7 +216,7 @@ func RunHolder(ctx context.Context, opts HolderOptions) error {
 	go func() {
 		buf := make([]byte, 16*1024)
 		for {
-			n, rerr := outputR.Read(buf)
+			n, rerr := child.outputR.Read(buf)
 			if n > 0 {
 				rb.Write(buf[:n])
 			}
@@ -344,8 +224,8 @@ func RunHolder(ctx context.Context, opts HolderOptions) error {
 				break
 			}
 		}
-		_ = outputR.Close()
-		waitErr := cmd.Wait()
+		_ = child.outputR.Close()
+		waitErr := child.Wait()
 		var exitCode int32
 		if waitErr != nil {
 			var ee *exec.ExitError
@@ -388,7 +268,7 @@ func RunHolder(ctx context.Context, opts HolderOptions) error {
 			}
 			return aerr
 		}
-		go handleHolderConn(holderCtx, conn, rb, ptyMaster, stdinW, &writeMu, childPID)
+		go handleHolderConn(holderCtx, conn, rb, child, &writeMu)
 	}
 }
 
@@ -396,10 +276,8 @@ func handleHolderConn(
 	ctx context.Context,
 	conn net.Conn,
 	rb *RingBuffer,
-	ptyMaster *os.File,
-	stdinW io.WriteCloser,
+	child *holderChild,
 	writeMu *sync.Mutex,
-	childPID int,
 ) {
 	defer conn.Close()
 
@@ -420,8 +298,8 @@ func handleHolderConn(
 			Running:   !closed,
 			Exited:    closed,
 			ExitCode:  exitCode,
-			PID:       childPID,
-			PGID:      childPID,
+			PID:       child.PID,
+			PGID:      child.PGID,
 		})
 
 	case "write":
@@ -431,7 +309,7 @@ func handleHolderConn(
 			return
 		}
 		writeMu.Lock()
-		_, werr := stdinW.Write(data)
+		_, werr := child.stdinW.Write(data)
 		writeMu.Unlock()
 		if werr != nil {
 			_ = enc.Encode(holderResponse{Type: "error", Error: werr.Error()})
@@ -440,16 +318,14 @@ func handleHolderConn(
 		_ = enc.Encode(holderResponse{Type: "ok"})
 
 	case "resize":
-		if ptyMaster != nil {
-			if err := resizePTY(ptyMaster, req.Cols, req.Rows); err != nil {
-				_ = enc.Encode(holderResponse{Type: "error", Error: err.Error()})
-				return
-			}
+		if err := child.Resize(req.Cols, req.Rows); err != nil {
+			_ = enc.Encode(holderResponse{Type: "error", Error: err.Error()})
+			return
 		}
 		_ = enc.Encode(holderResponse{Type: "ok"})
 
 	case "kill":
-		_ = syscall.Kill(-childPID, syscall.SIGKILL)
+		_ = child.Kill()
 		_ = enc.Encode(holderResponse{Type: "ok"})
 
 	case "attach":
@@ -489,11 +365,6 @@ func handleHolderConn(
 }
 
 // --- Holder Client ---
-
-func dialHolder(ctx context.Context, socketPath string) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, "unix", socketPath)
-}
 
 func holderStatus(ctx context.Context, socketPath string) (*HolderStatus, error) {
 	conn, err := dialHolder(ctx, socketPath)

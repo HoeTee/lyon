@@ -118,9 +118,11 @@ func (a *Adapter) StreamChat(ctx context.Context, req seams.ModelReq, onChunk fu
 	msgs := make([]model.Message, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		mm := model.Message{
-			Role:       m.Role,
-			Content:    m.Content,
-			ToolCallID: m.ToolCallID,
+			Role:             m.Role,
+			Content:          m.Content,
+			ReasoningContent: m.ReasoningContent,
+			ReasoningSource:  m.ReasoningSource,
+			ToolCallID:       m.ToolCallID,
 			// Omit Name: modern OpenAI Chat / Codex Chat gateways reject messages[i].name
 			// and identify tool results strictly via role="tool" + tool_call_id.
 		}
@@ -214,8 +216,9 @@ func (a *Adapter) StreamChat(ctx context.Context, req seams.ModelReq, onChunk fu
 	}
 
 	out := &seams.ModelResp{
-		Text:     resp.Content,
-		Thinking: resp.ReasoningContent,
+		Text:            resp.Content,
+		Thinking:        resp.ReasoningContent,
+		ReasoningSource: resp.ReasoningSource,
 	}
 	applyUsage(out, usage.counts(resp.Usage))
 	if entry != nil && (entry.InputMicrosPer1K > 0 || entry.OutputMicrosPer1K > 0) {

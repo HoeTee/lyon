@@ -411,15 +411,44 @@ paths:
 
   /v1/skills:
     get:
-      summary: List available public and personal skills
+      summary: List available public and personal skills (supports ?bot_id=&env= for effective skills)
       responses:
         "200": { description: Skills list }
+    post:
+      summary: Create or update a skill directly with markdown body_md, default_global, and environments
+      responses:
+        "201": { description: Created skill }
 
   /v1/skills/publish:
     post:
       summary: Publish content-addressed skill package
       responses:
         "201": { description: Published skill }
+
+  /v1/skills/{sid}/revisions:
+    get:
+      summary: List skill revision history
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Skill revisions }
+
+  /v1/skills/{sid}/revert:
+    post:
+      summary: Revert a skill to a specified revision (HUMAN_ORIGIN only)
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Reverted skill }
+
+  /v1/bots/{bid}/skills/{sid}:
+    put:
+      summary: Bind or override a skill on a Bot (ATTACHED | PINNED_ALWAYS | DISABLED)
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Saved bot skill binding }
 
   /v1/workspaces/{wid}/snapshots:
     post:
@@ -445,11 +474,44 @@ paths:
 
   /v1/sessions/{sid}/mcps:
     post:
-      summary: Bind remote MCP server to session
+      summary: Bind remote MCP server to session (legacy compat alias)
       parameters:
         - { name: sid, in: path, required: true, schema: { type: string } }
       responses:
         "201": { description: Bound MCP }
+
+  /v1/mcp/servers:
+    get:
+      summary: List user MCP servers with placement, status, and cached tools
+      responses:
+        "200": { description: MCP servers list }
+    post:
+      summary: Register or update a user MCP server (auto-resolves placement and probes tools/list)
+      responses:
+        "201": { description: Registered MCP server }
+
+  /v1/mcp/servers/{sid}:
+    patch:
+      summary: Update an MCP server configuration or enabled state
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Updated MCP server }
+    delete:
+      summary: Delete an MCP server
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /v1/bots/{bid}/mcp/{sid}:
+    put:
+      summary: Configure Bot-level MCP server binding, placement override, disabled_tools, and per-tool permissions
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Saved bot MCP binding }
 
   /admin/threads/{tid}/steps/{step_id}/reconcile:
     post:

@@ -5,21 +5,28 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 )
@@ -40,6 +47,10 @@ type DaemonConfig struct {
 	PairToken   string
 	StateDir    string
 	SelfBin     string // Path to ws-daemon binary for spawning `hold` (defaults to os.Executable)
+	TLS         bool   // Force TLS for gRPC tunnel connections
+	CACertPath  string // Optional custom root CA PEM path for TLS verification
+	InsecureDev bool   // Explicitly allow plaintext gRPC/HTTP for dev/loopback
+	SandboxCmd  string // Optional sandbox wrapper (e.g. "bwrap" or "sandbox-exec")
 }
 
 // StepRecord is stored in the 24h local step_id index.
@@ -148,6 +159,43 @@ func (s *StepIndex) Get(stepID string) (StepRecord, bool) {
 	s.pruneLocked()
 	rec, ok := s.records[stepID]
 	return rec, ok
+}
+
+// AckedStepIDs returns up to limit recently completed/terminal step IDs for reconnect handshake sync.
+func (s *StepIndex) AckedStepIDs(limit int) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked()
+	if len(s.records) == 0 {
+		return nil
+	}
+	type item struct {
+		id string
+		at time.Time
+	}
+	list := make([]item, 0, len(s.records))
+	for _, rec := range s.records {
+		if rec.Status == "COMPLETED" || rec.Status == "FAILED" || rec.Status == "CANCELLED" {
+			list = append(list, item{id: rec.StepID, at: rec.UpdatedAt})
+		}
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].at.Equal(list[j].at) {
+			return list[i].at.After(list[j].at)
+		}
+		return list[i].id < list[j].id
+	})
+	if limit > 0 && len(list) > limit {
+		list = list[:limit]
+	}
+	out := make([]string, len(list))
+	for i, it := range list {
+		out[i] = it.id
+	}
+	return out
 }
 
 // --- Priority-0 Preemption SendQueue with 4 MiB Backpressure ---
@@ -298,17 +346,18 @@ func (q *SendQueue) signalSpaceLocked() {
 // --- Daemon Core ---
 
 type Daemon struct {
-	cfg       DaemonConfig
-	mode      string
-	rootDir   string
-	stateDir  string
-	selfBin   string
-	mutQueue  *FileMutationQueue
-	views     *AgentViewTracker
-	approvals *ApprovalLedger
-	procs     *ProcessRegistry
-	steps     *StepIndex
-	mcp       *McpManager
+	cfg           DaemonConfig
+	mode          string
+	rootDir       string
+	stateDir      string
+	selfBin       string
+	presenceToken string
+	mutQueue      *FileMutationQueue
+	views         *AgentViewTracker
+	approvals     *ApprovalLedger
+	procs         *ProcessRegistry
+	steps         *StepIndex
+	mcp           *McpManager
 
 	epochMu     sync.Mutex
 	leaseEpochs map[string]int64
@@ -342,21 +391,32 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		_ = os.MkdirAll(stateDir, 0o700)
 	}
 	return &Daemon{
-		cfg:          cfg,
-		mode:         mode,
-		rootDir:      absRoot,
-		stateDir:     stateDir,
-		selfBin:      cfg.SelfBin,
-		mutQueue:     NewFileMutationQueue(),
-		views:        NewAgentViewTracker(),
-		approvals:    NewApprovalLedger(),
-		procs:        NewProcessRegistry(stateDir),
-		steps:        NewStepIndex(stateDir),
-		mcp:          NewMcpManager(absRoot),
-		leaseEpochs:  make(map[string]int64),
-		uploadGrants: make(map[string]*handsv1.UploadGrant),
-		grantWaiters: make(map[string]chan *handsv1.UploadGrant),
+		cfg:           cfg,
+		mode:          mode,
+		rootDir:       absRoot,
+		stateDir:      stateDir,
+		selfBin:       cfg.SelfBin,
+		presenceToken: "pres_" + randomHex(12),
+		mutQueue:      NewFileMutationQueue(),
+		views:         NewAgentViewTracker(),
+		approvals:     NewPersistentApprovalLedger(stateDir),
+		procs:         NewProcessRegistry(stateDir),
+		steps:         NewStepIndex(stateDir),
+		mcp:           NewMcpManager(absRoot),
+		leaseEpochs:   make(map[string]int64),
+		uploadGrants:  make(map[string]*handsv1.UploadGrant),
+		grantWaiters:  make(map[string]chan *handsv1.UploadGrant),
 	}, nil
+}
+
+// PresenceToken returns the daemon instance's unique presence token.
+func (d *Daemon) PresenceToken() string { return d.presenceToken }
+
+func (d *Daemon) effectiveSandboxCmd() string {
+	if s := strings.TrimSpace(d.cfg.SandboxCmd); s != "" {
+		return s
+	}
+	return strings.TrimSpace(os.Getenv("LYON_SANDBOX_WRAPPER"))
 }
 
 // Mcp returns the daemon's root-only .mcp.json manager.
@@ -474,18 +534,20 @@ func (d *Daemon) requestAndAwaitUploadGrant(
 }
 
 func (d *Daemon) helloFrame() *handsv1.DaemonFrame {
-	caps := []string{"kept_pty", "git_worktree", "mcp_watch"}
+	caps := []string{"kept_pty", "git_worktree", "mcp_watch", "retire_approval", "withdraw_presence"}
 	if d.mode == ModeCloud {
 		caps = append(caps, "oss_snapshot")
 	}
 	return &handsv1.DaemonFrame{
 		Hello: &handsv1.Hello{
-			WorkspaceID: d.cfg.WorkspaceID,
-			Mode:        d.mode,
-			PairToken:   d.cfg.PairToken,
-			OSArch:      runtime.GOOS + "/" + runtime.GOARCH,
-			RootHint:    d.rootDir,
-			Caps:        caps,
+			WorkspaceID:      d.cfg.WorkspaceID,
+			Mode:             d.mode,
+			PairToken:        d.cfg.PairToken,
+			OSArch:           runtime.GOOS + "/" + runtime.GOARCH,
+			RootHint:         d.rootDir,
+			Caps:             caps,
+			PresenceToken:    d.presenceToken,
+			LastAckedStepIDs: d.steps.AckedStepIDs(64),
 		},
 	}
 }
@@ -591,6 +653,25 @@ func (d *Daemon) HandleFrame(
 				PayloadJSON: payload,
 			},
 		}, handsv1.PriorityNormal)
+		return
+
+	case frame.RetireApproval != nil:
+		if err := d.approvals.RetireWithReason(frame.RetireApproval.ApprovalID, frame.RetireApproval.Reason); err != nil {
+			replyErr(err, handsv1.PriorityControl)
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"retired":     true,
+			"approval_id": frame.RetireApproval.ApprovalID,
+			"reason":      frame.RetireApproval.Reason,
+		})
+		emit(&handsv1.DaemonFrame{
+			ReqID: frame.ReqID,
+			Result: &handsv1.ResultFrame{
+				Status:      "COMPLETED",
+				PayloadJSON: payload,
+			},
+		}, handsv1.PriorityControl)
 		return
 
 	case frame.UploadGrant != nil && frame.Exec == nil:
@@ -758,7 +839,11 @@ func (d *Daemon) handleUploadGrant(ctx context.Context, frame *handsv1.HostFrame
 		if err != nil {
 			return nil, newHandsError(CodeInvalidArg, "invalid presigned_url", err)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		httpClient, err := buildHTTPClient(d.cfg)
+		if err != nil {
+			return nil, newHandsError(CodeInternal, "configure HTTP client", err)
+		}
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return nil, newHandsError(CodeInternal, "upload PUT failed", err)
 		}
@@ -778,7 +863,11 @@ func (d *Daemon) handleUploadGrant(ctx context.Context, frame *handsv1.HostFrame
 		if err != nil {
 			return nil, newHandsError(CodeInvalidArg, "invalid presigned_url", err)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		httpClient, err := buildHTTPClient(d.cfg)
+		if err != nil {
+			return nil, newHandsError(CodeInternal, "configure HTTP client", err)
+		}
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return nil, newHandsError(CodeInternal, "download GET failed", err)
 		}
@@ -880,23 +969,147 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 }
 
+func isEnvTruthy(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
+func extractEndpointHost(endpoint string) string {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return ""
+	}
+	if strings.Contains(ep, "://") {
+		if u, err := url.Parse(ep); err == nil && u.Hostname() != "" {
+			return strings.ToLower(u.Hostname())
+		}
+	}
+	// Strip any path segment if present.
+	if idx := strings.IndexByte(ep, '/'); idx >= 0 {
+		ep = ep[:idx]
+	}
+	if h, _, err := net.SplitHostPort(ep); err == nil {
+		return strings.ToLower(strings.Trim(h, "[]"))
+	}
+	return strings.ToLower(strings.Trim(ep, "[]"))
+}
+
+// isLoopbackOrPrivateDevEndpoint reports whether endpoint targets loopback (127.0.0.1/localhost/::1)
+// or a known local cluster dev address (k3d 172.18.x.x / *.svc / *.svc.cluster.local / host.docker.internal).
+func isLoopbackOrPrivateDevEndpoint(endpoint string) bool {
+	host := extractEndpointHost(endpoint)
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "host.docker.internal" {
+		return true
+	}
+	if strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local") || strings.HasSuffix(host, ".local") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return true
+		}
+		if strings.HasPrefix(host, "172.18.") {
+			return true
+		}
+	}
+	return false
+}
+
+func loadTLSConfig(caCertPath string) (*tls.Config, error) {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if strings.TrimSpace(caCertPath) == "" {
+		return cfg, nil
+	}
+	pemBytes, err := os.ReadFile(caCertPath)
+	if err != nil {
+		return nil, fmt.Errorf("read ca cert %q: %w", caCertPath, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("parse ca cert PEM %q: no valid certificates found", caCertPath)
+	}
+	cfg.RootCAs = pool
+	return cfg, nil
+}
+
+// buildDialCredentials selects gRPC transport credentials with TLS as the default for remote endpoints,
+// custom CA support via CACertPath, and plaintext fallback only for loopback/dev or explicit InsecureDev.
+func buildDialCredentials(endpoint string, cfg DaemonConfig) (credentials.TransportCredentials, error) {
+	if strings.TrimSpace(cfg.CACertPath) != "" {
+		tlsCfg, err := loadTLSConfig(cfg.CACertPath)
+		if err != nil {
+			return nil, err
+		}
+		return credentials.NewTLS(tlsCfg), nil
+	}
+	lower := strings.ToLower(strings.TrimSpace(endpoint))
+	if cfg.TLS || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "grpcs://") {
+		return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}), nil
+	}
+	allowPlaintext := cfg.InsecureDev || isEnvTruthy("LYON_TUNNEL_INSECURE") || isLoopbackOrPrivateDevEndpoint(endpoint)
+	if !allowPlaintext && NormalizeMode(cfg.Mode) == ModeCloud {
+		if ip := net.ParseIP(extractEndpointHost(endpoint)); ip != nil && ip.IsPrivate() {
+			allowPlaintext = true
+		}
+	}
+	if !allowPlaintext {
+		return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}), nil
+	}
+	return insecure.NewCredentials(), nil
+}
+
+func buildHTTPClient(cfg DaemonConfig) (*http.Client, error) {
+	if strings.TrimSpace(cfg.CACertPath) == "" {
+		return http.DefaultClient, nil
+	}
+	tlsCfg, err := loadTLSConfig(cfg.CACertPath)
+	if err != nil {
+		return nil, err
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
+	return &http.Client{Transport: tr}, nil
+}
+
 func (d *Daemon) connectGRPC(ctx context.Context) error {
-	addr := strings.TrimPrefix(d.cfg.TunnelAddr, "grpc://")
+	addr := strings.TrimPrefix(d.cfg.TunnelAddr, "grpcs://")
+	addr = strings.TrimPrefix(addr, "grpc://")
+	creds, err := buildDialCredentials(d.cfg.TunnelAddr, d.cfg)
+	if err != nil {
+		return err
+	}
 	conn, err := grpc.NewClient(
 		addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(handsv1.CallOptionForceCodec()),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                15 * time.Second,
+			Timeout:             5 * time.Second,
+			PermitWithoutStream: true,
+		}),
 	)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	connCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// Decouple streamCtx from ctx so graceful ctx cancellation can flush WithdrawPresence before closing.
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	workCtx, workCancel := context.WithCancel(ctx)
+	defer workCancel()
 
 	client := handsv1.NewWorkspaceTunnelClient(conn)
-	stream, err := client.Connect(connCtx)
+	stream, err := client.Connect(streamCtx)
 	if err != nil {
 		return err
 	}
@@ -909,26 +1122,32 @@ func (d *Daemon) connectGRPC(ctx context.Context) error {
 	}()
 
 	// Enqueue Hello at priority 0.
-	if err := q.Enqueue(connCtx, d.helloFrame(), handsv1.PriorityControl); err != nil {
+	if err := q.Enqueue(workCtx, d.helloFrame(), handsv1.PriorityControl); err != nil {
 		return err
 	}
 	// If root .mcp.json already exists, advertise catalog on connect.
 	if evt := d.mcp.CurrentCatalog(); evt != nil {
-		_ = q.Enqueue(connCtx, &handsv1.DaemonFrame{McpCatalog: evt}, handsv1.PriorityNormal)
+		_ = q.Enqueue(workCtx, &handsv1.DaemonFrame{McpCatalog: evt}, handsv1.PriorityNormal)
 	}
 
-	errCh := make(chan error, 2)
+	senderDone := make(chan error, 1)
+	recvDone := make(chan error, 1)
 
 	// Sender goroutine draining Priority-0 before Priority-1.
 	go func() {
 		for {
-			df, derr := q.Dequeue(connCtx)
+			df, derr := q.Dequeue(streamCtx)
 			if derr != nil {
-				errCh <- derr
+				senderDone <- derr
 				return
 			}
 			if serr := stream.Send(df); serr != nil {
-				errCh <- serr
+				senderDone <- serr
+				return
+			}
+			if df.WithdrawPresence != nil {
+				_ = stream.CloseSend()
+				senderDone <- nil
 				return
 			}
 		}
@@ -939,20 +1158,45 @@ func (d *Daemon) connectGRPC(ctx context.Context) error {
 		for {
 			hf, rerr := stream.Recv()
 			if rerr != nil {
-				errCh <- rerr
+				recvDone <- rerr
 				return
 			}
 			frameCopy := hf
-			go d.HandleFrame(connCtx, frameCopy, func(df *handsv1.DaemonFrame, prio uint32) {
-				_ = q.Enqueue(connCtx, df, prio)
+			go d.HandleFrame(workCtx, frameCopy, func(df *handsv1.DaemonFrame, prio uint32) {
+				_ = q.Enqueue(workCtx, df, prio)
 			})
 		}
 	}()
 
-	err = <-errCh
-	cancel()
+	var retErr error
+	select {
+	case <-ctx.Done():
+		// Graceful shutdown: notify Control Plane to mark workspace OFFLINE immediately.
+		wCtx, wCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_ = q.Enqueue(wCtx, &handsv1.DaemonFrame{
+			WithdrawPresence: &handsv1.WithdrawPresenceEvt{
+				WorkspaceID:   d.cfg.WorkspaceID,
+				PresenceToken: d.presenceToken,
+				Reason:        "shutdown",
+			},
+		}, handsv1.PriorityControl)
+		wCancel()
+		q.Close()
+		select {
+		case <-senderDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+		retErr = ctx.Err()
+	case serr := <-senderDone:
+		retErr = serr
+	case rerr := <-recvDone:
+		retErr = rerr
+	}
+
+	workCancel()
+	streamCancel()
 	q.Close()
-	return err
+	return retErr
 }
 
 func (d *Daemon) connectHTTP(ctx context.Context) error {
@@ -1003,7 +1247,13 @@ func (d *Daemon) connectHTTP(ctx context.Context) error {
 		}
 	}()
 
-	resp, err := http.DefaultClient.Do(req)
+	httpClient, err := buildHTTPClient(d.cfg)
+	if err != nil {
+		cancel()
+		q.Close()
+		return err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		cancel()
 		q.Close()

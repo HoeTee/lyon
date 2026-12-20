@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -11,25 +12,27 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
-// LocalDaemonOptions configures pairing and launching the local ws-daemon child process.
+// LocalDaemonOptions configures pairing and launching the local ws-daemon process.
 type LocalDaemonOptions struct {
 	SessionID   string
 	RootDir     string
 	FlagBinPath string
 	CfgBinPath  string
 	NoDaemon    bool
+	Persistent  bool // M7: reuse or spawn detached background ws-daemon (do not kill on CLI exit)
 	LogWriter   io.Writer
 }
 
-// LocalDaemon manages a spawned local ws-daemon process bound to a paired local workspace.
+// LocalDaemon manages a local ws-daemon process bound to a paired local workspace.
 type LocalDaemon struct {
 	WorkspaceID string
 	RootDir     string
 	BinPath     string
+	Persistent  bool
+	PID         int
 	cmd         *exec.Cmd
 	done        chan struct{}
 	stopOnce    sync.Once
@@ -38,9 +41,88 @@ type LocalDaemon struct {
 	errBuf      *bytes.Buffer
 }
 
+// SupervisorState is persisted atomically at ~/.lyon/daemon/supervisor.json (M7).
+type SupervisorState struct {
+	PID            int       `json:"pid"`
+	WorkspaceID    string    `json:"workspace_id"`
+	SessionID      string    `json:"session_id,omitempty"`
+	RootDir        string    `json:"root_dir"`
+	TunnelEndpoint string    `json:"tunnel_endpoint"`
+	BinPath        string    `json:"bin_path,omitempty"`
+	LogPath        string    `json:"log_path,omitempty"`
+	Version        string    `json:"version"`
+	StartedAt      time.Time `json:"started_at"`
+}
+
+// DaemonDir returns ~/.lyon/daemon (creating it on demand when saving state).
+func DaemonDir() string {
+	if override := strings.TrimSpace(os.Getenv("LYON_DAEMON_DIR")); override != "" {
+		return override
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(os.TempDir(), "lyon-daemon")
+	}
+	return filepath.Join(home, ".lyon", "daemon")
+}
+
+func supervisorFilePath() string {
+	return filepath.Join(DaemonDir(), "supervisor.json")
+}
+
+func daemonLogPath() string {
+	return filepath.Join(DaemonDir(), "ws-daemon.log")
+}
+
+// LoadSupervisorState reads ~/.lyon/daemon/supervisor.json if present.
+func LoadSupervisorState() (*SupervisorState, error) {
+	raw, err := os.ReadFile(supervisorFilePath())
+	if err != nil {
+		return nil, err
+	}
+	var st SupervisorState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// SaveSupervisorState atomically writes ~/.lyon/daemon/supervisor.json.
+func SaveSupervisorState(st SupervisorState) error {
+	dir := DaemonDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := supervisorFilePath() + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, supervisorFilePath())
+}
+
+// ClearSupervisorState removes ~/.lyon/daemon/supervisor.json.
+func ClearSupervisorState() {
+	_ = os.Remove(supervisorFilePath())
+}
+
 // ResolveWSDaemonBinary locates the ws-daemon executable in priority order:
 // 1) --ws-daemon flag, 2) LYON_WS_DAEMON env, 3) config ws_daemon_bin,
-// 4) sibling of current lyonex executable, 5) PATH lookup.
+// 4) sibling of current lyon executable, 5) PATH lookup.
 func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 	check := func(p string) (string, bool) {
 		p = strings.TrimSpace(p)
@@ -67,26 +149,30 @@ func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 	if p, ok := check(cfgPath); ok {
 		return p, nil
 	}
+	names := daemonBinaryNames()
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		sibling := filepath.Join(filepath.Dir(exe), "ws-daemon")
-		if p, ok := check(sibling); ok {
-			return p, nil
+		for _, name := range names {
+			if p, ok := check(filepath.Join(filepath.Dir(exe), name)); ok {
+				return p, nil
+			}
 		}
 	}
 	if len(os.Args) > 0 && os.Args[0] != "" {
-		sibling := filepath.Join(filepath.Dir(os.Args[0]), "ws-daemon")
-		if p, ok := check(sibling); ok {
+		for _, name := range names {
+			if p, ok := check(filepath.Join(filepath.Dir(os.Args[0]), name)); ok {
+				return p, nil
+			}
+		}
+	}
+	for _, name := range names {
+		if p, err := exec.LookPath(name); err == nil {
 			return p, nil
 		}
 	}
-	if p, err := exec.LookPath("ws-daemon"); err == nil {
-		return p, nil
-	}
-	return "", fmt.Errorf("ws-daemon binary not found (set --ws-daemon, LYON_WS_DAEMON, or place ws-daemon alongside lyonex)")
+	return "", fmt.Errorf("ws-daemon binary not found (set --ws-daemon, LYON_WS_DAEMON, or place ws-daemon alongside lyon)")
 }
 
-// PairAndStartLocalDaemon calls POST /v1/workspaces/local/pair and, unless opts.NoDaemon is set,
-// spawns `ws-daemon --mode=local --root <absDir> --tunnel <endpoint> --workspace-id <wid> --pair-token <tok>`.
+// PairAndStartLocalDaemon pairs a local workspace and starts (or reuses, when Persistent=true) ws-daemon.
 func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaemonOptions) (*LocalDaemon, *PairLocalResp, error) {
 	rootDir := strings.TrimSpace(opts.RootDir)
 	if rootDir == "" {
@@ -96,6 +182,32 @@ func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaem
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve local workspace dir: %w", err)
 	}
+
+	// M7: If persistent mode is enabled, check whether an existing background ws-daemon
+	// is already alive for this directory and reachable from the Control Plane.
+	if opts.Persistent && !opts.NoDaemon && client != nil {
+		if st, loadErr := LoadSupervisorState(); loadErr == nil && st != nil && st.PID > 0 && st.WorkspaceID != "" {
+			if filepath.Clean(st.RootDir) == filepath.Clean(absDir) && isProcessAlive(st.PID) {
+				probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				pingErr := client.PingWorkspace(probeCtx, st.WorkspaceID)
+				cancel()
+				if pingErr == nil {
+					return &LocalDaemon{
+						WorkspaceID: st.WorkspaceID,
+						RootDir:     st.RootDir,
+						BinPath:     st.BinPath,
+						Persistent:  true,
+						PID:         st.PID,
+						done:        make(chan struct{}),
+					}, &PairLocalResp{
+						WorkspaceID:    st.WorkspaceID,
+						TunnelEndpoint: st.TunnelEndpoint,
+					}, nil
+				}
+			}
+		}
+	}
+
 	pairResp, err := client.PairLocalWorkspace(ctx, PairLocalReq{
 		SessionID: opts.SessionID,
 		RootHint:  absDir,
@@ -125,26 +237,62 @@ func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaem
 		"--pair-token", pairResp.PairToken,
 	}
 	cmd := exec.Command(binPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureDaemonProc(cmd, opts.Persistent)
+
 	var errBuf bytes.Buffer
-	if opts.LogWriter != nil {
-		cmd.Stdout = opts.LogWriter
-		cmd.Stderr = opts.LogWriter
-	} else {
-		cmd.Stdout = io.Discard
-		cmd.Stderr = &errBuf
+	var logFile *os.File
+	logPath := ""
+	if opts.Persistent && opts.LogWriter == nil {
+		if mkErr := os.MkdirAll(DaemonDir(), 0o700); mkErr == nil {
+			logPath = daemonLogPath()
+			if lf, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); openErr == nil {
+				logFile = lf
+				cmd.Stdout = lf
+				cmd.Stderr = lf
+			}
+		}
+	}
+	if logFile == nil {
+		if opts.LogWriter != nil {
+			cmd.Stdout = opts.LogWriter
+			cmd.Stderr = opts.LogWriter
+		} else {
+			cmd.Stdout = io.Discard
+			cmd.Stderr = &errBuf
+		}
 	}
 	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		return nil, pairResp, fmt.Errorf("start ws-daemon: %w", err)
+	}
+	if logFile != nil {
+		_ = logFile.Close()
 	}
 
 	d := &LocalDaemon{
 		WorkspaceID: pairResp.WorkspaceID,
 		RootDir:     absDir,
 		BinPath:     binPath,
+		Persistent:  opts.Persistent,
+		PID:         cmd.Process.Pid,
 		cmd:         cmd,
 		done:        make(chan struct{}),
 		errBuf:      &errBuf,
+	}
+	if opts.Persistent {
+		_ = SaveSupervisorState(SupervisorState{
+			PID:            cmd.Process.Pid,
+			WorkspaceID:    pairResp.WorkspaceID,
+			SessionID:      opts.SessionID,
+			RootDir:        absDir,
+			TunnelEndpoint: tunnelEndpoint,
+			BinPath:        binPath,
+			LogPath:        logPath,
+			Version:        Version,
+			StartedAt:      time.Now().UTC(),
+		})
 	}
 	go func() {
 		werr := cmd.Wait()
@@ -237,28 +385,29 @@ func (d *LocalDaemon) WaitStartup(ctx context.Context, grace time.Duration) erro
 	}
 }
 
-// Stop gracefully terminates the local ws-daemon process group (SIGTERM then SIGKILL after 2s).
+// Stop terminates ephemeral local daemons. Persistent background daemons stay online
+// across CLI exits (use `lyon daemon stop` to stop them explicitly).
 func (d *LocalDaemon) Stop() {
+	if d == nil || d.Persistent {
+		return
+	}
+	d.ForceStop()
+}
+
+// ForceStop terminates the daemon process regardless of Persistent mode.
+func (d *LocalDaemon) ForceStop() {
 	if d == nil {
 		return
 	}
 	d.stopOnce.Do(func() {
-		if d.cmd == nil || d.cmd.Process == nil {
+		pid := d.PID
+		if pid <= 0 && d.cmd != nil && d.cmd.Process != nil {
+			pid = d.cmd.Process.Pid
+		}
+		if pid <= 0 {
 			return
 		}
-		pid := d.cmd.Process.Pid
-		// Terminate the whole process group cleanly.
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		select {
-		case <-d.done:
-			return
-		case <-time.After(2 * time.Second):
-		}
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		select {
-		case <-d.done:
-		case <-time.After(500 * time.Millisecond):
-		}
+		terminateDaemonProcess(pid, d.done)
 	})
 }
 

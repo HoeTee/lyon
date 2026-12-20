@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // TurnStatus enumerates the 7 states of the centralized Turn FSM.
@@ -21,6 +22,44 @@ const (
 // IsTerminal reports whether the turn status is final.
 func (s TurnStatus) IsTerminal() bool {
 	return s == TurnSucceeded || s == TurnFailed || s == TurnCancelled
+}
+
+// SettlementCode enumerates structured turn terminal outcomes for honest client rendering.
+type SettlementCode string
+
+const (
+	SettlementTerminateSuccess    SettlementCode = "terminate_success"
+	SettlementTurnLimit           SettlementCode = "turn_limit"
+	SettlementEpisodeTimeout      SettlementCode = "episode_timeout"
+	SettlementModelTransportError SettlementCode = "model_transport_error"
+	SettlementReviewDenied        SettlementCode = "review_denied"
+	SettlementUserDenied          SettlementCode = "user_denied"
+	SettlementCancelled           SettlementCode = "cancelled"
+	SettlementStalled             SettlementCode = "stalled"
+)
+
+// ClassifySettlementCode maps a terminal failure reason and optional legacy code to a structured SettlementCode.
+func ClassifySettlementCode(reason, code string) SettlementCode {
+	if strings.EqualFold(strings.TrimSpace(code), "stalled") {
+		return SettlementStalled
+	}
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case strings.Contains(lower, "stalled"):
+		return SettlementStalled
+	case strings.Contains(lower, "max steps"), strings.Contains(lower, "turn_limit"), strings.Contains(lower, "budget"):
+		return SettlementTurnLimit
+	case strings.Contains(lower, "timeout"), strings.Contains(lower, "deadline exceeded"):
+		return SettlementEpisodeTimeout
+	case strings.Contains(lower, "user_denied"), strings.Contains(lower, "approval_rejected"), strings.Contains(lower, "rejected by user"):
+		return SettlementUserDenied
+	case strings.Contains(lower, "unverified"), strings.Contains(lower, "review_denied"), strings.Contains(lower, "policy_denied"):
+		return SettlementReviewDenied
+	case strings.Contains(lower, "cancel"):
+		return SettlementCancelled
+	default:
+		return SettlementModelTransportError
+	}
 }
 
 // TurnCmdKind enumerates commands/events that drive Turn transitions.

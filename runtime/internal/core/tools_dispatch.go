@@ -322,10 +322,14 @@ func (b *Brain) executeToolFinal(ctx context.Context, req *middleware.ToolReq) (
 	switch req.ToolName {
 	case "fs_read", "fs_tree", "fs_search", "fs_write", "apply_patch", "exec":
 		return b.execWorkspaceTool(ctx, req)
+	case "exec_pty":
+		return b.execPtyTool(ctx, req)
+	case "artifact_read":
+		return b.execArtifactRead(ctx, req)
 	case "web_search":
-		return b.execWebSearch(ctx, req)
+		return b.execWebSearchV7(ctx, req)
 	case "web_fetch":
-		return b.execWebFetch(ctx, req)
+		return b.execWebFetchV7(ctx, req)
 	case "tools_search":
 		return b.execToolsSearch(ctx, req)
 	case "tools_describe":
@@ -340,7 +344,23 @@ func (b *Brain) executeToolFinal(ctx context.Context, req *middleware.ToolReq) (
 		return b.execSwarmWait(ctx, req)
 	case "swarm_cancel":
 		return b.execSwarmCancel(ctx, req)
-	case "brain.bot_read_history", "brain.remember", "brain.recall_memory", "brain.load_skill", "brain.schedule":
+	case "skill_load", "brain.load_skill":
+		return b.execSkillLoad(ctx, req)
+	case "skill_propose":
+		return b.execSkillPropose(ctx, req)
+	case "memory_save":
+		cp := *req
+		cp.ToolName = "brain.remember"
+		return b.execBrainTool(ctx, &cp)
+	case "memory_recall":
+		cp := *req
+		cp.ToolName = "brain.recall_memory"
+		return b.execBrainTool(ctx, &cp)
+	case "bot_read_history":
+		cp := *req
+		cp.ToolName = "brain.bot_read_history"
+		return b.execBrainTool(ctx, &cp)
+	case "brain.bot_read_history", "brain.remember", "brain.recall_memory", "brain.schedule":
 		return b.execBrainTool(ctx, req)
 	case "bot_dispatch":
 		return b.execBotDispatch(ctx, req)
@@ -686,6 +706,28 @@ type toolCatalogReader interface {
 func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID string) []dynamicToolEntry {
 	entries := brainTools()
 	seen := make(map[string]struct{})
+	botID := getToolExecCtx(ctx).botID()
+
+	// M6: Load Effective MCP Servers + real mcp_tool_cache entries (normalized as mcp.<server>.<tool>).
+	for _, eff := range b.EffectiveMCPServers(ctx, userID, botID) {
+		for _, t := range eff.Tools {
+			fullName := "mcp." + eff.Server.Name + "." + t.ToolName
+			if _, ok := seen[fullName]; ok {
+				continue
+			}
+			seen[fullName] = struct{}{}
+			schema := t.InputSchemaJSON
+			if len(schema) == 0 {
+				schema = json.RawMessage(`{"type":"object"}`)
+			}
+			entries = append(entries, dynamicToolEntry{
+				Name:        fullName,
+				Server:      eff.Server.Name,
+				Description: t.Description,
+				Parameters:  schema,
+			})
+		}
+	}
 
 	if cr, ok := b.Cache.(toolCatalogReader); ok && cr != nil {
 		if raw, err := cr.GetToolCatalog(ctx, sessionID); err == nil && len(raw) > 0 {
@@ -693,8 +735,10 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 			if json.Unmarshal(raw, &list) == nil {
 				for _, e := range list {
 					if e.Name != "" && !strings.HasPrefix(e.Name, "brain.") {
-						seen[e.Name] = struct{}{}
-						entries = append(entries, e)
+						if _, dup := seen[e.Name]; !dup {
+							seen[e.Name] = struct{}{}
+							entries = append(entries, e)
+						}
 					}
 				}
 			} else {
@@ -704,8 +748,10 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 				if json.Unmarshal(raw, &wrapped) == nil {
 					for _, e := range wrapped.Tools {
 						if e.Name != "" && !strings.HasPrefix(e.Name, "brain.") {
-							seen[e.Name] = struct{}{}
-							entries = append(entries, e)
+							if _, dup := seen[e.Name]; !dup {
+								seen[e.Name] = struct{}{}
+								entries = append(entries, e)
+							}
 						}
 					}
 				}
@@ -1480,6 +1526,7 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 		Task            string         `json:"task"`
 		RolePrompt      string         `json:"role_prompt"`
 		Model           string         `json:"model"`
+		TimeoutSec      int            `json:"timeout_sec"`
 		Bots            []spawnBotSpec `json:"bots"`
 	}
 	_ = json.Unmarshal(req.ArgsJSON, &a)
@@ -1684,7 +1731,7 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 			dispatched := false
 			if taskText != "" {
 				reqID := fmt.Sprintf("botspawn:%s:%d", req.StepID, idx)
-				b.recordBotDispatch(ctx, req.UserID, senderBotID, req.TurnID, target.BotID, reqID)
+				b.recordBotDispatch(ctx, req.UserID, senderBotID, req.TurnID, target.BotID, reqID, a.TimeoutSec)
 				wrapped := WrapProvenance("bot:"+senderSlug, "bot_message", "INFORMATION_ONLY", taskText)
 				msgPayload, _ := json.Marshal(map[string]any{
 					"content":        wrapped,
@@ -1780,7 +1827,7 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 		}
 
 		reqID := "botmsg:" + req.StepID
-		b.recordBotDispatch(ctx, req.UserID, senderBotID, req.TurnID, target.BotID, reqID)
+		b.recordBotDispatch(ctx, req.UserID, senderBotID, req.TurnID, target.BotID, reqID, a.TimeoutSec)
 
 		// Wrap body with anti-spoof provenance envelope (Invariant I10).
 		wrapped := WrapProvenance("bot:"+senderSlug, "bot_message", "INFORMATION_ONLY", a.Message)
@@ -1825,18 +1872,82 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 }
 
 func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
+	serverName, toolName := parseMCPToolName(req.ToolName)
+	botID := getToolExecCtx(ctx).botID()
+
+	// M6: Resolve via three-dimensional EffectiveMCPServers (Scope x Placement x Per-Tool Permissions).
+	for _, eff := range b.EffectiveMCPServers(ctx, req.UserID, botID) {
+		if !strings.EqualFold(eff.Server.Name, serverName) {
+			continue
+		}
+		if eff.DisabledTools[toolName] {
+			return &middleware.ToolResp{
+				IsError:   true,
+				ErrorCode: "MCP_TOOL_DISABLED",
+				Output:    fmt.Sprintf("MCP tool %s.%s is disabled for this bot", eff.Server.Name, toolName),
+			}, nil
+		}
+		if eff.EffectivePlacement == "CLOUD_GATEWAY" {
+			return b.execRemoteMCPViaGateway(ctx, eff.Server, toolName, req.ArgsJSON)
+		}
+		// Route to LOCAL_DAEMON or CLOUD_WORKSPACE via ws-daemon persistent McpSessionPool.
+		targetHint := "LOCAL"
+		if eff.EffectivePlacement == "CLOUD_WORKSPACE" {
+			targetHint = "CLOUD"
+		}
+		wsID := req.WorkspaceID
+		if ws, wErr := b.resolveWorkspaceForArgs(ctx, req.UserID, req.SessionID, json.RawMessage(fmt.Sprintf(`{"workspace":%q}`, targetHint))); wErr == nil && ws != nil {
+			wsID = ws.WorkspaceID
+		}
+		if b.ExecHost == nil || wsID == "" {
+			return &middleware.ToolResp{
+				IsError:   true,
+				ErrorCode: "MCP_UNAVAILABLE",
+				Output:    fmt.Sprintf("MCP server %q requires %s workspace which is offline", eff.Server.Name, eff.EffectivePlacement),
+			}, nil
+		}
+		var epoch int64
+		if req.LeaseGuard != nil {
+			epoch = req.LeaseGuard.LeaseEpoch
+		}
+		callParams, _ := json.Marshal(map[string]any{
+			"name":      toolName,
+			"arguments": json.RawMessage(req.ArgsJSON),
+		})
+		res, err := b.ExecHost.Call(ctx, wsID, &handsv1.HostFrame{
+			StepID:      req.StepID,
+			ThreadID:    req.ThreadID,
+			LeaseEpoch:  epoch,
+			WorkspaceID: wsID,
+			McpProxy: &handsv1.McpProxyReq{
+				ServerName: eff.Server.Name,
+				Method:     "tools/call",
+				ParamsJSON: callParams,
+			},
+		})
+		if err != nil {
+			if !req.Idempotent && ambiguousHostFailure(ctx, err) {
+				return nil, fmt.Errorf("%w: %v", middleware.ErrStepOutcomeUnknown, err)
+			}
+			return nil, err
+		}
+		if res == nil {
+			return &middleware.ToolResp{Output: "ok"}, nil
+		}
+		out := formatDaemonResult(res)
+		if res.ErrorCode != "" || res.Status == "FAILED" {
+			return &middleware.ToolResp{IsError: true, ErrorCode: res.ErrorCode, Output: out, Data: res.PayloadJSON}, nil
+		}
+		return &middleware.ToolResp{Output: out, Data: res.PayloadJSON, ArtifactID: res.ArtifactID}, nil
+	}
+
+	// Legacy fallback: workspace .mcp.json stdio server or session binding
 	if b.ExecHost == nil || req.WorkspaceID == "" {
 		return &middleware.ToolResp{
 			IsError:   true,
 			ErrorCode: "MCP_UNAVAILABLE",
 			Output:    fmt.Sprintf("MCP tool %q unavailable: no active workspace exec host", req.ToolName),
 		}, nil
-	}
-	serverName := "default"
-	method := req.ToolName
-	if idx := strings.IndexAny(req.ToolName, ".:/"); idx > 0 {
-		serverName = req.ToolName[:idx]
-		method = req.ToolName[idx+1:]
 	}
 	var epoch int64
 	if req.LeaseGuard != nil {
@@ -1849,7 +1960,7 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 		WorkspaceID: req.WorkspaceID,
 		McpProxy: &handsv1.McpProxyReq{
 			ServerName: serverName,
-			Method:     method,
+			Method:     toolName,
 			ParamsJSON: req.ArgsJSON,
 		},
 	})

@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,6 +32,7 @@ type activeProcess struct {
 	ThreadID   string
 	StepID     string
 	PGID       int
+	Tree       *procTreeHandle
 	HolderSock string
 	Cancel     context.CancelFunc
 }
@@ -144,8 +144,11 @@ func (r *ProcessRegistry) CancelPrecise(targetThreadID, targetStepID string) int
 			_ = holderKill(ctx, p.HolderSock)
 			cancel()
 			killed++
+		} else if p.Tree != nil {
+			_ = p.Tree.Kill()
+			killed++
 		} else if p.PGID > 0 {
-			_ = syscall.Kill(-p.PGID, syscall.SIGKILL)
+			_ = killProcessGroup(p.PGID)
 			killed++
 		}
 	}
@@ -193,8 +196,17 @@ func (d *Daemon) handleExecRun(
 		return nil, newHandsError(CodeEACCES, fmt.Sprintf("command denied by shell precheck: %s", check.Reason), nil)
 	case RiskAsk:
 		expectedSHA := ComputeActionSHA(req.Argv, req.CwdRel)
-		if err := d.approvals.VerifyAndConsume(frame.ApprovalID, frame.ActionSHA, expectedSHA); err != nil {
-			return nil, err
+		authorized := false
+		if strings.TrimSpace(frame.ApprovalID) == "" {
+			cmdStr := commandStringForStanding(req.Argv)
+			if authKind, ok := d.approvals.AuthorizeStanding(cmdStr, req.CwdRel); ok && authKind == AuthByStanding {
+				authorized = true
+			}
+		}
+		if !authorized {
+			if err := d.approvals.VerifyAndConsume(frame.ApprovalID, frame.ActionSHA, expectedSHA); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -233,17 +245,127 @@ func (d *Daemon) handleExecRun(
 	return d.runDirectExec(ctx, frame, req, cwdAbs, env, emit)
 }
 
-func buildExecEnv(extra map[string]string) []string {
-	env := os.Environ()
-	if len(extra) == 0 {
-		return env
+var allowedExecEnvKeys = map[string]bool{
+	"PATH":         true,
+	"HOME":         true,
+	"USER":         true,
+	"LOGNAME":      true,
+	"SHELL":        true,
+	"LANG":         true,
+	"LC_ALL":       true,
+	"LC_CTYPE":     true,
+	"TERM":         true,
+	"TMPDIR":       true,
+	"TEMP":         true,
+	"TMP":          true,
+	"GOPATH":       true,
+	"GOROOT":       true,
+	"GOMODCACHE":   true,
+	"GOCACHE":      true,
+	"CARGO_HOME":   true,
+	"RUSTUP_HOME":  true,
+	"NODE_ENV":     true,
+	"VIRTUAL_ENV":  true,
+	"SYSTEMROOT":   true,
+	"COMSPEC":      true,
+	"USERPROFILE":  true,
+	"APPDATA":      true,
+	"LOCALAPPDATA": true,
+	"PROGRAMFILES": true,
+	"WINDIR":       true,
+	"PATHEXT":      true,
+	"NO_COLOR":     true,
+	"COLORTERM":    true,
+	"TZ":           true,
+}
+
+func isSensitiveEnvKey(key string) bool {
+	k := strings.ToUpper(strings.TrimSpace(key))
+	if k == "" {
+		return false
 	}
-	out := make([]string, 0, len(env)+len(extra))
-	out = append(out, env...)
+	switch k {
+	case "GH_TOKEN", "GITHUB_TOKEN", "LYON_API_KEY", "DATABASE_URL":
+		return true
+	}
+	for _, suf := range []string{"_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD"} {
+		if strings.HasSuffix(k, suf) {
+			return true
+		}
+	}
+	for _, pre := range []string{"AWS_", "OPENAI_", "ANTHROPIC_", "GEMINI_"} {
+		if strings.HasPrefix(k, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildExecEnv constructs a minimal allowlisted child environment from os.Environ(),
+// explicitly stripping sensitive host secrets before applying caller-specified extra vars.
+func buildExecEnv(extra map[string]string) []string {
+	return filterExecEnv(os.Environ(), extra)
+}
+
+func filterExecEnv(hostEnv []string, extra map[string]string) []string {
+	out := make([]string, 0, len(allowedExecEnvKeys)+len(extra))
+	idxByUpper := make(map[string]int, len(allowedExecEnvKeys)+len(extra))
+
+	for _, kv := range hostEnv {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if isSensitiveEnvKey(k) {
+			continue
+		}
+		up := strings.ToUpper(k)
+		if !allowedExecEnvKeys[up] {
+			continue
+		}
+		if idx, exists := idxByUpper[up]; exists {
+			out[idx] = kv
+		} else {
+			idxByUpper[up] = len(out)
+			out = append(out, kv)
+		}
+	}
+
 	for k, v := range extra {
-		out = append(out, k+"="+v)
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		if isSensitiveEnvKey(k) {
+			continue
+		}
+		up := strings.ToUpper(k)
+		entry := k + "=" + v
+		if idx, exists := idxByUpper[up]; exists {
+			out[idx] = entry
+		} else {
+			idxByUpper[up] = len(out)
+			out = append(out, entry)
+		}
 	}
 	return out
+}
+
+// ResolveWindowsShell picks the preferred available Windows shell in order:
+// pwsh -> powershell.exe -> cmd.exe.
+func ResolveWindowsShell(lookPath func(string) (string, error)) (exe string, argsPrefix []string) {
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if p, err := lookPath("pwsh"); err == nil && p != "" {
+		return p, []string{"-NoProfile", "-NonInteractive", "-Command"}
+	}
+	if p, err := lookPath("powershell.exe"); err == nil && p != "" {
+		return p, []string{"-NoProfile", "-NonInteractive", "-Command"}
+	}
+	if p, err := lookPath("cmd.exe"); err == nil && p != "" {
+		return p, []string{"/C"}
+	}
+	return "cmd.exe", []string{"/C"}
 }
 
 func (d *Daemon) startKeptPty(
@@ -284,13 +406,11 @@ func (d *Daemon) startKeptPty(
 	}
 	args = append(args, req.Argv...)
 
-	// Detached independent holder process: Setsid=true so it survives tunnel/daemon disconnect!
+	// Detached independent holder process so it survives tunnel/daemon disconnect.
 	cmd := exec.Command(selfBin, args...)
 	cmd.Dir = cwdAbs
 	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid: true,
-	}
+	configureDetachedHolderProc(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, newHandsError(CodeInternal, "start keptPty holder process", err)
 	}
@@ -300,7 +420,7 @@ func (d *Daemon) startKeptPty(
 		_ = cmd.Wait()
 	}()
 
-	// Wait until holder Unix socket is listening.
+	// Wait until holder IPC endpoint (Unix socket or Windows named pipe) is listening.
 	deadline := time.Now().Add(5 * time.Second)
 	var ready bool
 	for time.Now().Before(deadline) {
@@ -317,7 +437,7 @@ func (d *Daemon) startKeptPty(
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !ready {
-		_ = syscall.Kill(-holderPID, syscall.SIGKILL)
+		_ = killProcessGroup(holderPID)
 		return nil, newHandsError(CodeInternal, "keptPty holder did not become ready in time", nil)
 	}
 
@@ -356,14 +476,7 @@ func (d *Daemon) startKeptPty(
 }
 
 func (d *Daemon) chooseHolderSocketPath(termID string) string {
-	if d.stateDir != "" {
-		candidate := filepath.Join(d.stateDir, "pty", termID+".sock")
-		// Linux sun_path limit is 108 bytes.
-		if len(candidate) < 95 {
-			return candidate
-		}
-	}
-	return filepath.Join(os.TempDir(), "lyon-"+termID+".sock")
+	return chooseHolderEndpoint(d.stateDir, termID)
 }
 
 func (d *Daemon) runDirectExec(
@@ -384,12 +497,20 @@ func (d *Daemon) runDirectExec(
 		defer tCancel()
 	}
 
-	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
+	execArgv := resolveExecArgv(req.Argv)
+	sandboxCmd := d.effectiveSandboxCmd()
+	if sandboxCmd != "" {
+		var sErr error
+		execArgv, sErr = applySandboxWrapper(sandboxCmd, cwdAbs, execArgv)
+		if sErr != nil {
+			return nil, sErr
+		}
+	}
+
+	cmd := exec.Command(execArgv[0], execArgv[1:]...)
 	cmd.Dir = cwdAbs
 	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
-	}
+	configureExecProc(cmd)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -404,14 +525,17 @@ func (d *Daemon) runDirectExec(
 	}
 
 	if err := cmd.Start(); err != nil {
-		return nil, newHandsError(CodeInternal, fmt.Sprintf("start %q", req.Argv[0]), err)
+		return nil, newHandsError(CodeInternal, fmt.Sprintf("start %q", execArgv[0]), err)
 	}
 	pgid := cmd.Process.Pid
+	tree, _ := attachProcessTree(cmd)
+	defer tree.Close()
 
 	proc := &activeProcess{
 		ThreadID: frame.ThreadID,
 		StepID:   frame.StepID,
 		PGID:     pgid,
+		Tree:     tree,
 		Cancel:   cancel,
 	}
 	d.procs.RegisterProc(proc)
@@ -426,7 +550,7 @@ func (d *Daemon) runDirectExec(
 		})
 	}
 
-	// Kill the process group if runCtx is cancelled or times out.
+	// Kill the process tree if runCtx is cancelled or times out.
 	killDone := make(chan struct{})
 	var canceledByUser bool
 	var cancelMu sync.Mutex
@@ -440,7 +564,7 @@ func (d *Daemon) runDirectExec(
 				canceledByUser = true
 			}
 			cancelMu.Unlock()
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			_ = tree.Kill()
 		case <-killDone:
 		}
 	}()

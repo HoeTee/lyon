@@ -27,6 +27,12 @@ const (
 	// DefaultMaxInlineBytes is the default SpillPolicy inline cap (64 KiB).
 	DefaultMaxInlineBytes = 64 * 1024
 
+	// DefaultSpillPreviewHeadBytes is the default head preview cap (12 KiB) for spilled tool outputs.
+	DefaultSpillPreviewHeadBytes = 12 * 1024
+
+	// DefaultSpillPreviewTailBytes is the default tail preview cap (4 KiB) for spilled tool outputs.
+	DefaultSpillPreviewTailBytes = 4 * 1024
+
 	// GitMetaLockKey is the virtual mutex key used by FileMutationQueue for git/worktree operations.
 	GitMetaLockKey = "__git_meta__"
 )
@@ -695,19 +701,36 @@ func uploadSpillArtifact(ctx context.Context, artifacts seams.ArtifactStore, use
 }
 
 func buildSpillPreview(full string, artifactID string, maxInlineBytes int) string {
-	marker := fmt.Sprintf("\n... [spilled to artifact_id=%s total_bytes=%d] ...\n", artifactID, len(full))
+	totalLines := countLines(full)
+	marker := fmt.Sprintf(
+		"\n... [spilled to artifact_id=%s total_bytes=%d total_lines=%d. Use artifact_read(artifact_id=%q, offset_line=..., limit_lines=...) or query=\"...\" to inspect spilled content.] ...\n",
+		artifactID, len(full), totalLines, artifactID,
+	)
 	if maxInlineBytes <= len(marker) {
 		return marker
 	}
 	budget := maxInlineBytes - len(marker)
-	// Keep preview concise (at most 4 KiB head + 4 KiB tail, and always within maxInlineBytes).
-	half := budget / 2
-	if half > 2048 {
-		half = 2048
+	// Keep preview rich yet bounded (default 12 KiB head + 4 KiB tail, always within maxInlineBytes).
+	headBytes := DefaultSpillPreviewHeadBytes
+	tailBytes := DefaultSpillPreviewTailBytes
+	if headBytes+tailBytes > budget {
+		headBytes = (budget * 3) / 4
+		tailBytes = budget - headBytes
 	}
-	head := safeUTF8Prefix(full, half)
-	tail := safeUTF8Suffix(full, half)
+	head := safeUTF8Prefix(full, headBytes)
+	tail := safeUTF8Suffix(full, tailBytes)
 	return head + marker + tail
+}
+
+func countLines(s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	n := strings.Count(s, "\n")
+	if s[len(s)-1] != '\n' {
+		n++
+	}
+	return n
 }
 
 func safeUTF8Prefix(s string, maxBytes int) string {

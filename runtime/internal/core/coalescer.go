@@ -200,8 +200,14 @@ func FormatSwarmBatchSummary(jobID string, workers []seams.SwarmWorker) string {
 	fmt.Fprintf(&b, "Swarm job %s report (%d worker(s)):\n", jobID, len(workers))
 	for _, w := range workers {
 		line := fmt.Sprintf("- worker=%s role=%s status=%s", w.WorkerID, w.RoleDesc, w.Status)
+		if w.OutcomeCode != "" {
+			line += fmt.Sprintf(" outcome=%s", w.OutcomeCode)
+		}
 		if w.DiffArtifactID != "" {
 			line += fmt.Sprintf(" diff_artifact_id=%s", w.DiffArtifactID)
+		}
+		if w.ReportArtifactID != "" {
+			line += fmt.Sprintf(" report_artifact_id=%s", w.ReportArtifactID)
 		}
 		if strings.TrimSpace(w.SummaryText) != "" {
 			line += fmt.Sprintf("\n  summary: %s", strings.TrimSpace(w.SummaryText))
@@ -249,5 +255,5 @@ func CheckJobTerminal(ctx context.Context, repo seams.Repository, jobID string) 
 }
 
 func isWorkerTerminal(status string) bool {
-	return status == "SUCCEEDED" || status == "FAILED" || status == "CANCELLED"
+	return status == "SUCCEEDED" || status == "FAILED" || status == "CANCELLED" || status == "TIMED_OUT"
 }

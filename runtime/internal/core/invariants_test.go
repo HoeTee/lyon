@@ -945,17 +945,17 @@ func TestInvariant_I9_StalledGuardAbortsAfter2NoProgressOr3SameErrors(t *testing
 
 		enqueueSubmit(t, env.repo, env.userID, env.threadID, "req_i9_a", "keep failing")
 
-		waitUntil(t, 3*time.Second, "turn FAILED(stalled) after 2 no-progress rounds", func() bool {
+		waitUntil(t, 3*time.Second, "turn FAILED(stalled) after 5 no-progress rounds", func() bool {
 			turns, _ := env.repo.ListTurnsByThread(ctx, env.threadID)
 			return len(turns) == 1 && turns[0].Status == string(TurnFailed)
 		})
 
 		turns, _ := env.repo.ListTurnsByThread(ctx, env.threadID)
-		if turns[0].NoProgressStreak != 2 {
-			t.Fatalf("I9 violated: expected NoProgressStreak == 2, got %d", turns[0].NoProgressStreak)
+		if turns[0].NoProgressStreak != 5 {
+			t.Fatalf("I9 violated: expected NoProgressStreak == 5, got %d", turns[0].NoProgressStreak)
 		}
-		if got := env.model.CallCount(); got != 2 {
-			t.Fatalf("I9 violated: expected exactly 2 model calls before stalled abort, got %d", got)
+		if got := env.model.CallCount(); got != 5 {
+			t.Fatalf("I9 violated: expected exactly 5 model calls before stalled abort, got %d", got)
 		}
 	})
 
@@ -1572,22 +1572,35 @@ func TestBrain_ContextPrefixAndAutoCompaction85Percent(t *testing.T) {
 		t.Fatalf("expected 85%% auto-compaction to trigger")
 	}
 
-	// Verify immutable 16 built-in tools in exact canonical order.
-	if len(req.Tools) != 16 {
-		t.Fatalf("expected exactly 16 fixed tools, got %d", len(req.Tools))
+	// Verify immutable built-in tools in exact canonical order.
+	if len(req.Tools) != len(FixedBuiltinToolNames) {
+		t.Fatalf("expected exactly %d fixed tools, got %d", len(FixedBuiltinToolNames), len(req.Tools))
 	}
 	for i, name := range FixedBuiltinToolNames {
 		if req.Tools[i].Name != name {
 			t.Fatalf("tool[%d] mismatch: %s != %s", i, req.Tools[i].Name, name)
 		}
 	}
-	// Verify dynamic MCP discovery hint is at tail, NOT in system prompt index 0.
-	if strings.Contains(req.Messages[0].Content, "tools_search") {
-		t.Fatalf("dynamic MCP hint polluted immutable system prompt prefix")
+	// Verify no trailing role:system messages appear after user/assistant turns (M1: context merged into <runtime_context> on user message).
+	seenNonSystem := false
+	for i := 1; i < len(req.Messages); i++ {
+		if req.Messages[i].Role != "system" {
+			seenNonSystem = true
+			continue
+		}
+		if seenNonSystem {
+			t.Fatalf("trailing role:system at msg[%d] pollutes KV cache: %s", i, req.Messages[i].Content)
+		}
 	}
-	tail := req.Messages[len(req.Messages)-1]
-	if !strings.Contains(tail.Content, "tools_search") {
-		t.Fatalf("expected dynamic MCP hint at tail, got: %s", tail.Content)
+	var lastUser string
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" {
+			lastUser = req.Messages[i].Content
+			break
+		}
+	}
+	if !strings.Contains(lastUser, "<runtime_context>") {
+		t.Fatalf("expected <runtime_context> on active user message, got: %s", lastUser)
 	}
 	// Verify ABORTED event was excluded.
 	for _, m := range req.Messages {

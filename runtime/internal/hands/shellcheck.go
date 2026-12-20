@@ -5,7 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +21,9 @@ const (
 	RiskAllow = "ALLOW"
 	RiskAsk   = "ASK"
 	RiskDeny  = "DENY"
+
+	AuthByApproval = "authorized_by_approval"
+	AuthByStanding = "authorized_by_standing"
 )
 
 // ShellCheckResult is the AST risk classification for an exec command.
@@ -46,10 +53,23 @@ func CheckCommand(mode string, argv []string) ShellCheckResult {
 		return ShellCheckResult{Decision: RiskDeny, Reason: "empty argv"}
 	}
 
+	if script, isWinShell := extractWindowsShellScript(argv); isWinShell {
+		return checkWindowsScript(mode, script)
+	}
+
 	script, isShell := extractShellScript(argv)
 	if !isShell {
-		// Direct argv execution: evaluate directly and also inspect via AST if shell-like.
+		// Direct argv execution: evaluate directly and also inspect Windows/PowerShell patterns.
+		if winRes := checkWindowsDirectArgv(mode, argv); winRes.Decision != RiskAllow {
+			return winRes
+		}
 		return classifyDirectArgv(mode, argv)
+	}
+
+	// Also check for Windows/PowerShell dangerous patterns embedded in a shell script.
+	winRes := checkWindowsScript(mode, script)
+	if winRes.Decision == RiskDeny {
+		return winRes
 	}
 
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
@@ -140,7 +160,264 @@ func CheckCommand(mode string, argv []string) ShellCheckResult {
 		return true
 	})
 
+	if winRes.Decision == RiskAsk && res.Decision == RiskAllow {
+		res.Decision = RiskAsk
+		res.Reason = winRes.Reason
+		res.Commands = append(res.Commands, winRes.Commands...)
+	}
+
 	return res
+}
+
+func extractWindowsShellScript(argv []string) (string, bool) {
+	if len(argv) < 2 {
+		return "", false
+	}
+	base := strings.ToLower(path.Base(strings.ReplaceAll(argv[0], "\\", "/")))
+	switch base {
+	case "pwsh", "pwsh.exe", "powershell", "powershell.exe":
+		for i := 1; i < len(argv)-1; i++ {
+			f := strings.ToLower(strings.TrimSpace(argv[i]))
+			if f == "-c" || f == "-command" || f == "/c" || f == "/command" ||
+				f == "-enc" || f == "-encodedcommand" {
+				if f == "-enc" || f == "-encodedcommand" {
+					// Encoded PowerShell commands cannot be inspected cleanly -> always ASK.
+					return "Invoke-Expression " + argv[i+1], true
+				}
+				return strings.Join(argv[i+1:], " "), true
+			}
+		}
+	case "cmd", "cmd.exe":
+		for i := 1; i < len(argv)-1; i++ {
+			f := strings.ToLower(strings.TrimSpace(argv[i]))
+			if f == "/c" || f == "/k" {
+				return strings.Join(argv[i+1:], " "), true
+			}
+		}
+	}
+	return "", false
+}
+
+var (
+	reWinFormatVolume = regexp.MustCompile(`(?i)(^|[;&|\s(])format-volume(\s|$|[;&|)])`)
+	reWinClearDisk    = regexp.MustCompile(`(?i)(^|[;&|\s(])clear-disk(\s|$|[;&|)])`)
+	reWinPipeIEX      = regexp.MustCompile(`(?i)(invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget)[^;&\n]*\|\s*(invoke-expression|iex)(\s|$|[;&|)])`)
+	reWinIEX          = regexp.MustCompile(`(?i)(^|[;&|\s(])(invoke-expression|iex)(\s|$|[;&|()\"'])`)
+)
+
+func checkWindowsDirectArgv(mode string, argv []string) ShellCheckResult {
+	if len(argv) == 0 {
+		return ShellCheckResult{Decision: RiskAllow}
+	}
+	joined := strings.Join(argv, " ")
+	return checkWindowsScript(mode, joined)
+}
+
+func checkWindowsScript(mode, script string) ShellCheckResult {
+	res := ShellCheckResult{Decision: RiskAllow}
+	elevate := func(dec, reason, cmd string) {
+		if cmd != "" {
+			res.Commands = append(res.Commands, cmd)
+		}
+		if dec == RiskDeny {
+			res.Decision = RiskDeny
+			res.Reason = reason
+			return
+		}
+		if dec == RiskAsk && res.Decision != RiskDeny {
+			res.Decision = RiskAsk
+			if res.Reason == "" {
+				res.Reason = reason
+			}
+		}
+	}
+
+	if reWinFormatVolume.MatchString(script) {
+		elevate(RiskDeny, "disk destructive PowerShell command Format-Volume", "Format-Volume")
+		return res
+	}
+	if reWinClearDisk.MatchString(script) {
+		elevate(RiskDeny, "disk destructive PowerShell command Clear-Disk", "Clear-Disk")
+		return res
+	}
+	if reWinPipeIEX.MatchString(script) {
+		elevate(RiskAsk, "piping remote download directly into PowerShell Invoke-Expression", "iex")
+	} else if reWinIEX.MatchString(script) {
+		elevate(RiskAsk, "dynamic PowerShell execution via Invoke-Expression/iex", "iex")
+	}
+
+	// Split chained statements on ';', '&&', '||', '|', newline for token-level inspection.
+	segments := splitWindowsStatements(script)
+	for _, seg := range segments {
+		toks := tokenizeWindowsCommand(seg)
+		if len(toks) == 0 {
+			continue
+		}
+		cmdLower := strings.ToLower(path.Base(strings.ReplaceAll(toks[0], "\\", "/")))
+		args := toks[1:]
+
+		switch cmdLower {
+		case "format-volume":
+			elevate(RiskDeny, "disk destructive PowerShell command Format-Volume", "Format-Volume")
+			return res
+		case "clear-disk":
+			elevate(RiskDeny, "disk destructive PowerShell command Clear-Disk", "Clear-Disk")
+			return res
+		case "remove-item", "ri":
+			if hasPSFlag(args, "-recurse", "-r") && hasPSFlag(args, "-force", "-fo") {
+				if hasWindowsCriticalPath(args) {
+					elevate(RiskDeny, "catastrophic Remove-Item -Recurse -Force targeting critical path", "Remove-Item")
+					return res
+				}
+				elevate(RiskAsk, "destructive PowerShell Remove-Item -Recurse -Force", "Remove-Item")
+			}
+		case "del", "erase":
+			if hasCmdFlags(args, "/f", "/s", "/q") {
+				if hasWindowsCriticalPath(args) {
+					elevate(RiskDeny, "catastrophic del /f /s /q targeting critical path", "del")
+					return res
+				}
+				elevate(RiskAsk, "destructive Windows del /f /s /q", "del")
+			}
+		case "rd", "rmdir":
+			if hasCmdFlags(args, "/s", "/q") {
+				if hasWindowsCriticalPath(args) {
+					elevate(RiskDeny, "catastrophic rd /s /q targeting critical path", "rd")
+					return res
+				}
+				elevate(RiskAsk, "destructive Windows rd /s /q", "rd")
+			}
+		case "invoke-expression", "iex":
+			elevate(RiskAsk, "dynamic PowerShell execution via Invoke-Expression/iex", cmdLower)
+		default:
+			// Also apply Unix-level checks when cmd/pwsh invokes common commands like git push, rm -rf, etc.
+			sub := classifySingleCommand(mode, cmdLower, args)
+			if sub.Decision != RiskAllow {
+				elevate(sub.Decision, sub.Reason, cmdLower)
+			}
+		}
+	}
+
+	return res
+}
+
+func splitWindowsStatements(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if quote != 0 {
+			cur.WriteRune(r)
+			if r == quote {
+				quote = 0
+			}
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			cur.WriteRune(r)
+			continue
+		}
+		if r == ';' || r == '\n' || r == '\r' || r == '|' {
+			out = append(out, cur.String())
+			cur.Reset()
+			continue
+		}
+		if r == '&' {
+			out = append(out, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func tokenizeWindowsCommand(seg string) []string {
+	var toks []string
+	var cur strings.Builder
+	var quote rune
+	for _, r := range seg {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			continue
+		}
+		if r == ' ' || r == '\t' {
+			if cur.Len() > 0 {
+				toks = append(toks, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		toks = append(toks, cur.String())
+	}
+	return toks
+}
+
+func hasPSFlag(args []string, names ...string) bool {
+	for _, a := range args {
+		low := strings.ToLower(strings.TrimSpace(a))
+		for _, n := range names {
+			if low == n || strings.HasPrefix(low, n+":") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasCmdFlags(args []string, required ...string) bool {
+	found := make(map[string]bool, len(required))
+	for _, a := range args {
+		low := strings.ToLower(strings.TrimSpace(a))
+		for _, req := range required {
+			if low == req {
+				found[req] = true
+			}
+		}
+	}
+	for _, req := range required {
+		if !found[req] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasWindowsCriticalPath(args []string) bool {
+	for _, a := range args {
+		trimmed := strings.Trim(strings.TrimSpace(a), `"'`)
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") || (strings.HasPrefix(trimmed, "/") && len(trimmed) == 2) {
+			continue
+		}
+		low := strings.ToLower(strings.ReplaceAll(trimmed, "/", `\`))
+		switch low {
+		case `\`, `\*`, `*`, `*.*`, `c:`, `c:\`, `c:\*`, `c:\windows`, `c:\windows\*`,
+			`c:\users`, `c:\program files`, `c:\program files (x86)`,
+			`~`, `~\`, `$home`, `${home}`, `$env:userprofile`, `%userprofile%`, `%systemroot%`, `..`, `..\`:
+			return true
+		}
+		if strings.HasPrefix(low, `c:\windows\`) || strings.HasPrefix(low, `c:\program files\`) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractShellScript(argv []string) (string, bool) {
@@ -158,6 +435,17 @@ func extractShellScript(argv []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// commandStringForStanding extracts the canonical command string for StandingRule prefix matching.
+func commandStringForStanding(argv []string) string {
+	if s, ok := extractWindowsShellScript(argv); ok {
+		return strings.TrimSpace(s)
+	}
+	if s, ok := extractShellScript(argv); ok {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(strings.Join(argv, " "))
 }
 
 func classifyDirectArgv(mode string, argv []string) ShellCheckResult {
@@ -460,41 +748,289 @@ func wordString(w *syntax.Word) string {
 	return b.String()
 }
 
-// ApprovalLedger enforces one-shot approval_id consumption bound to action_sha.
-// Rejects replay of an already consumed approval_id and rejects reuse with a different action_sha.
+// ApprovalLedger enforces one-shot approval_id consumption bound to action_sha,
+// supports persistent atomic storage, approval retirement, and standing authorization rules.
 type ApprovalLedger struct {
-	mu      sync.Mutex
-	entries map[string]approvalRecord
+	mu            sync.Mutex
+	entries       map[string]approvalRecord
+	retired       map[string]retiredRecord
+	standingRules map[string]StandingRule
+	stateFile     string
+	now           func() time.Time
 }
 
 type approvalRecord struct {
-	ActionSHA string
-	Consumed  bool
-	UpdatedAt time.Time
+	ActionSHA string    `json:"action_sha"`
+	Consumed  bool      `json:"consumed"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type retiredRecord struct {
+	ApprovalID string    `json:"approval_id"`
+	Reason     string    `json:"reason,omitempty"`
+	RetiredAt  time.Time `json:"retired_at"`
+}
+
+// StandingRule grants scoped, time-bounded authorization for a command prefix (and optional cwd prefix).
+type StandingRule struct {
+	ID            string    `json:"id"`
+	CommandPrefix string    `json:"command_prefix"`
+	PathPrefix    string    `json:"path_prefix,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+}
+
+type approvalLedgerSnapshot struct {
+	Entries       map[string]approvalRecord `json:"entries"`
+	Retired       map[string]retiredRecord  `json:"retired"`
+	StandingRules map[string]StandingRule   `json:"standing_rules"`
+}
+
+// NewApprovalLedger creates an in-memory ApprovalLedger (preserved for backward compatibility).
 func NewApprovalLedger() *ApprovalLedger {
-	return &ApprovalLedger{
-		entries: make(map[string]approvalRecord),
+	return NewPersistentApprovalLedger("")
+}
+
+// NewPersistentApprovalLedger creates an ApprovalLedger backed by filepath.Join(stateDir, "approvals.json")
+// when stateDir is non-empty, reloading any previously persisted approvals, retirements, and standing rules.
+func NewPersistentApprovalLedger(stateDir string) *ApprovalLedger {
+	l := &ApprovalLedger{
+		entries:       make(map[string]approvalRecord),
+		retired:       make(map[string]retiredRecord),
+		standingRules: make(map[string]StandingRule),
+		now:           func() time.Time { return time.Now().UTC() },
 	}
+	if strings.TrimSpace(stateDir) != "" {
+		l.stateFile = filepath.Join(stateDir, "approvals.json")
+		l.load()
+	}
+	return l
+}
+
+func (l *ApprovalLedger) load() {
+	if l.stateFile == "" {
+		return
+	}
+	data, err := os.ReadFile(l.stateFile)
+	if err != nil {
+		return
+	}
+	var snap approvalLedgerSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return
+	}
+	if snap.Entries != nil {
+		l.entries = snap.Entries
+	}
+	if snap.Retired != nil {
+		l.retired = snap.Retired
+	}
+	if snap.StandingRules != nil {
+		l.standingRules = snap.StandingRules
+	}
+}
+
+// persistLocked atomically persists ledger state to approvals.json via temp-file + Sync() + Rename().
+func (l *ApprovalLedger) persistLocked() error {
+	if l.stateFile == "" {
+		return nil
+	}
+	dir := filepath.Dir(l.stateFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	snap := approvalLedgerSnapshot{
+		Entries:       l.entries,
+		Retired:       l.retired,
+		StandingRules: l.standingRules,
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%s", l.stateFile, randomHex(6))
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, l.stateFile); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Register optionally pre-binds an approval_id to a specific action_sha before execution.
 func (l *ApprovalLedger) Register(approvalID, actionSHA string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if _, isRetired := l.retired[approvalID]; isRetired {
+		return
+	}
 	if _, exists := l.entries[approvalID]; exists {
 		return
 	}
 	l.entries[approvalID] = approvalRecord{
 		ActionSHA: actionSHA,
 		Consumed:  false,
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: l.now(),
 	}
+	_ = l.persistLocked()
+}
+
+// Retire permanently revokes an approval_id or standing rule ID and persists the retirement.
+func (l *ApprovalLedger) Retire(approvalID string) error {
+	return l.RetireWithReason(approvalID, "")
+}
+
+// RetireWithReason revokes an approval_id or standing rule ID with an optional audit reason.
+func (l *ApprovalLedger) RetireWithReason(approvalID, reason string) error {
+	id := strings.TrimSpace(approvalID)
+	if id == "" {
+		return newHandsError(CodeInvalidArg, "approval_id is required for retirement", nil)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.retired[id] = retiredRecord{
+		ApprovalID: id,
+		Reason:     reason,
+		RetiredAt:  l.now(),
+	}
+	delete(l.standingRules, id)
+	return l.persistLocked()
+}
+
+// IsRetired reports whether approvalID has been retired.
+func (l *ApprovalLedger) IsRetired(approvalID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.retired[approvalID]
+	return ok
+}
+
+// AddStandingRule persists a scoped standing authorization rule.
+func (l *ApprovalLedger) AddStandingRule(rule StandingRule) error {
+	rule.ID = strings.TrimSpace(rule.ID)
+	rule.CommandPrefix = strings.TrimSpace(rule.CommandPrefix)
+	rule.PathPrefix = strings.TrimSpace(rule.PathPrefix)
+	if rule.ID == "" {
+		return newHandsError(CodeInvalidArg, "standing rule id is required", nil)
+	}
+	if rule.CommandPrefix == "" {
+		return newHandsError(CodeInvalidArg, "standing rule command_prefix is required", nil)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, isRetired := l.retired[rule.ID]; isRetired {
+		return newHandsError(CodeEACCES, fmt.Sprintf("standing rule %q has been retired", rule.ID), nil)
+	}
+	l.standingRules[rule.ID] = rule
+	return l.persistLocked()
+}
+
+// ListStandingRules returns currently active (non-expired, non-retired) standing rules.
+func (l *ApprovalLedger) ListStandingRules() []StandingRule {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	out := make([]StandingRule, 0, len(l.standingRules))
+	for _, r := range l.standingRules {
+		if _, isRetired := l.retired[r.ID]; isRetired {
+			continue
+		}
+		if !r.ExpiresAt.IsZero() && now.After(r.ExpiresAt) {
+			continue
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// AuthorizeStanding checks whether (cmd, cwd) is authorized by an active StandingRule.
+// Returns (AuthByStanding, true) when matched, or ("", false) otherwise.
+func (l *ApprovalLedger) AuthorizeStanding(cmd, cwd string) (string, bool) {
+	cmdTrim := strings.TrimSpace(cmd)
+	if cmdTrim == "" {
+		return "", false
+	}
+	cwdNorm := normalizeStandingPath(cwd)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	for _, rule := range l.standingRules {
+		if _, isRetired := l.retired[rule.ID]; isRetired {
+			continue
+		}
+		if !rule.ExpiresAt.IsZero() && now.After(rule.ExpiresAt) {
+			continue
+		}
+		if !matchesCommandPrefix(cmdTrim, rule.CommandPrefix) {
+			continue
+		}
+		if !matchesPathPrefix(cwdNorm, rule.PathPrefix) {
+			continue
+		}
+		return AuthByStanding, true
+	}
+	return "", false
+}
+
+func matchesCommandPrefix(cmd, prefix string) bool {
+	pref := strings.TrimSpace(prefix)
+	if pref == "" {
+		return false
+	}
+	if cmd == pref {
+		return true
+	}
+	if strings.HasPrefix(cmd, pref) {
+		next := cmd[len(pref)]
+		if next == ' ' || next == '\t' {
+			return true
+		}
+		if (next == '/' || next == '\\') && strings.ContainsAny(pref, "/\\") {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeStandingPath(p string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if s == "" {
+		return "."
+	}
+	return path.Clean(s)
+}
+
+func matchesPathPrefix(cwdNorm, pathPrefix string) bool {
+	if strings.TrimSpace(pathPrefix) == "" {
+		return true
+	}
+	prefNorm := normalizeStandingPath(pathPrefix)
+	if prefNorm == "." {
+		return true
+	}
+	return cwdNorm == prefNorm || strings.HasPrefix(cwdNorm, prefNorm+"/")
 }
 
 // VerifyAndConsume verifies approval_id and action_sha, consuming the one-shot approval atomically.
-// Returns HandsError{Code: CodeEACCES} on missing approval, action_sha mismatch, or replay.
+// Returns HandsError{Code: CodeEACCES} on missing approval, retirement, action_sha mismatch, or replay.
 func (l *ApprovalLedger) VerifyAndConsume(approvalID, providedActionSHA, expectedActionSHA string) error {
 	if strings.TrimSpace(approvalID) == "" {
 		return newHandsError(CodeEACCES, "command requires approval_id", nil)
@@ -505,6 +1041,10 @@ func (l *ApprovalLedger) VerifyAndConsume(approvalID, providedActionSHA, expecte
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if _, isRetired := l.retired[approvalID]; isRetired {
+		return newHandsError(CodeEACCES, fmt.Sprintf("approval_id %q has been retired", approvalID), nil)
+	}
 
 	if rec, exists := l.entries[approvalID]; exists {
 		if rec.Consumed {
@@ -521,7 +1061,8 @@ func (l *ApprovalLedger) VerifyAndConsume(approvalID, providedActionSHA, expecte
 	l.entries[approvalID] = approvalRecord{
 		ActionSHA: expectedActionSHA,
 		Consumed:  true,
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: l.now(),
 	}
+	_ = l.persistLocked()
 	return nil
 }

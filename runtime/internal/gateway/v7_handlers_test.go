@@ -1,0 +1,132 @@
+package gateway_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"testing"
+)
+
+func TestV7SkillsAndMCPRESTRoutes(t *testing.T) {
+	env := newTestEnv(t)
+
+	doReq := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			var buf bytes.Buffer
+			_ = json.NewEncoder(&buf).Encode(body)
+			rdr = &buf
+		}
+		req, err := http.NewRequest(method, env.pubURL+path, rdr)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+env.humanToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do request %s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	// Create session -> get primary bot_id
+	code, raw := doReq(http.MethodPost, "/v1/sessions", map[string]any{"execution_mode": "CLOUD"})
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("create session: %d %s", code, string(raw))
+	}
+	var sessResp struct {
+		BotID string `json:"bot_id"`
+	}
+	_ = json.Unmarshal(raw, &sessResp)
+	if sessResp.BotID == "" {
+		t.Fatalf("missing bot_id in session resp: %s", string(raw))
+	}
+
+	// 1. POST /v1/skills (direct markdown body_md, rev 1)
+	code, raw = doReq(http.MethodPost, "/v1/skills", map[string]any{
+		"name":           "Code Audit",
+		"description":    "First version",
+		"body_md":        "# V1\nCheck inputs.",
+		"default_global": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /v1/skills v1: %d %s", code, string(raw))
+	}
+	var sk1 struct {
+		SkillID  string `json:"skill_id"`
+		Slug     string `json:"slug"`
+		Revision int    `json:"revision"`
+	}
+	_ = json.Unmarshal(raw, &sk1)
+	if sk1.SkillID == "" || sk1.Slug != "code-audit" || sk1.Revision != 1 {
+		t.Fatalf("unexpected skill v1 resp: %+v", sk1)
+	}
+
+	// 2. Update skill (rev 2) then revert to rev 1
+	code, raw = doReq(http.MethodPost, "/v1/skills", map[string]any{
+		"skill_id":       sk1.SkillID,
+		"name":           "Code Audit",
+		"description":    "Second version",
+		"body_md":        "# V2\nBroken edit.",
+		"default_global": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /v1/skills v2: %d %s", code, string(raw))
+	}
+	code, raw = doReq(http.MethodGet, "/v1/skills/"+sk1.SkillID+"/revisions", nil)
+	if code != http.StatusOK || !bytes.Contains(raw, []byte("Broken edit")) {
+		t.Fatalf("GET revisions: %d %s", code, string(raw))
+	}
+	code, raw = doReq(http.MethodPost, "/v1/skills/"+sk1.SkillID+"/revert", map[string]any{"revision": 1})
+	if code != http.StatusOK || !bytes.Contains(raw, []byte("Check inputs.")) {
+		t.Fatalf("POST revert: %d %s", code, string(raw))
+	}
+
+	// 3. PUT /v1/bots/{bid}/skills/{sid} -> DISABLED
+	code, raw = doReq(http.MethodPut, "/v1/bots/"+sessResp.BotID+"/skills/"+sk1.SkillID, map[string]any{"mode": "DISABLED"})
+	if code != http.StatusOK || !bytes.Contains(raw, []byte("DISABLED")) {
+		t.Fatalf("PUT bot skill binding: %d %s", code, string(raw))
+	}
+
+	// 4. POST /v1/mcp/servers (localhost -> auto LOCAL_DAEMON)
+	code, raw = doReq(http.MethodPost, "/v1/mcp/servers", map[string]any{
+		"name":         "local-db",
+		"transport":    "STREAMABLE_HTTP",
+		"endpoint_url": "http://127.0.0.1:9091/mcp",
+		"skip_probe":   true,
+	})
+	if code != http.StatusCreated || !bytes.Contains(raw, []byte("LOCAL_DAEMON")) {
+		t.Fatalf("POST /v1/mcp/servers localhost: %d %s", code, string(raw))
+	}
+	var mcpResp struct {
+		Server struct {
+			ServerID string `json:"server_id"`
+		} `json:"server"`
+	}
+	_ = json.Unmarshal(raw, &mcpResp)
+
+	// 5. PUT /v1/bots/{bid}/mcp/{sid} -> per-tool permissions
+	code, raw = doReq(http.MethodPut, "/v1/bots/"+sessResp.BotID+"/mcp/"+mcpResp.Server.ServerID, map[string]any{
+		"enabled":          true,
+		"disabled_tools":   []string{"drop_table"},
+		"tool_permissions": map[string]string{"query": "ALLOW", "migrate": "ASK"},
+	})
+	if code != http.StatusOK || !bytes.Contains(raw, []byte("drop_table")) {
+		t.Fatalf("PUT bot mcp binding: %d %s", code, string(raw))
+	}
+
+	// 6. GET /v1/mcp/servers & DELETE /v1/mcp/servers/{sid}
+	code, raw = doReq(http.MethodGet, "/v1/mcp/servers", nil)
+	if code != http.StatusOK || !bytes.Contains(raw, []byte("local-db")) {
+		t.Fatalf("GET /v1/mcp/servers: %d %s", code, string(raw))
+	}
+	code, raw = doReq(http.MethodDelete, "/v1/mcp/servers/"+mcpResp.Server.ServerID, nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/mcp/servers: %d %s", code, string(raw))
+	}
+}

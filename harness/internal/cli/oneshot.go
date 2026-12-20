@@ -543,7 +543,7 @@ func cmdExec(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 // runDoctorCmd diagnoses local CLI config, Runtime connectivity, available models,
 // ws-daemon binary, git repository, and verifies zero LLM keys exist locally (parity with `codex doctor`).
 func runDoctorCmd(ctx context.Context, client *Client, cfg Config, gf globalFlags, out io.Writer) error {
-	_, _ = fmt.Fprintf(out, "lyonex doctor (v%s · %s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+	_, _ = fmt.Fprintf(out, "lyon doctor (v%s · %s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 	_, _ = fmt.Fprintf(out, "  runtime_url : %s\n", cfg.RuntimeURL)
 
 	// 1. Control Plane /healthz

@@ -134,12 +134,14 @@ type ModelInfo struct {
 }
 
 type ChatMessage struct {
-	ImageDataURLs []string        `json:"image_data_urls,omitempty"`
-	Role          string          `json:"role"`
-	Content       string          `json:"content,omitempty"`
-	ToolCallID    string          `json:"tool_call_id,omitempty"`
-	Name          string          `json:"name,omitempty"`
-	ToolCalls     []ModelToolCall `json:"tool_calls,omitempty"`
+	ImageDataURLs    []string        `json:"image_data_urls,omitempty"`
+	Role             string          `json:"role"`
+	Content          string          `json:"content,omitempty"`
+	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	ReasoningSource  string          `json:"reasoning_source,omitempty"`
+	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Name             string          `json:"name,omitempty"`
+	ToolCalls        []ModelToolCall `json:"tool_calls,omitempty"`
 }
 
 type ModelToolDef struct {
@@ -187,13 +189,14 @@ type ModelResp struct {
 	ReasoningTokens int `json:"reasoning_tokens"`
 	TotalTokens     int `json:"total_tokens"`
 
-	Text         string          `json:"text"`
-	Thinking     string          `json:"thinking,omitempty"`
-	ToolCalls    []ModelToolCall `json:"tool_calls,omitempty"`
-	TokensIn     int             `json:"tokens_in"`
-	TokensOut    int             `json:"tokens_out"`
-	CachedTokens int             `json:"cached_tokens"`
-	CostMicros   int64           `json:"cost_micros"`
+	Text            string          `json:"text"`
+	Thinking        string          `json:"thinking,omitempty"`
+	ReasoningSource string          `json:"reasoning_source,omitempty"`
+	ToolCalls       []ModelToolCall `json:"tool_calls,omitempty"`
+	TokensIn        int             `json:"tokens_in"`
+	TokensOut       int             `json:"tokens_out"`
+	CachedTokens    int             `json:"cached_tokens"`
+	CostMicros      int64           `json:"cost_micros"`
 }
 
 // 5. ModelProvider: Brain calls Control Plane :8081 AI Gateway (zero LLM key in Brain).

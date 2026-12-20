@@ -212,6 +212,18 @@ func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch) erro
 		return seams.ErrNotFound
 	}
 	prev.Status, prev.ResultSummary, prev.TargetTurnID, prev.UpdatedAt = d.Status, d.ResultSummary, d.TargetTurnID, s.currentTime()
+	if d.ReportArtifactID != "" {
+		prev.ReportArtifactID = d.ReportArtifactID
+	}
+	if d.SharedPath != "" {
+		prev.SharedPath = d.SharedPath
+	}
+	if d.DeadlineAt != nil {
+		prev.DeadlineAt = cloneTimePtr(d.DeadlineAt)
+	}
+	if d.OutcomeCode != "" {
+		prev.OutcomeCode = d.OutcomeCode
+	}
 	s.dispatches[d.DispatchID] = prev
 	return nil
 }

@@ -31,8 +31,9 @@ message HostFrame {
     QueryStepReq  query_step   = 15;
     UploadGrant   upload_grant = 16;
     SnapshotReq   snapshot     = 17;
-    TrustMcpReq   trust_mcp    = 18;
-    WorktreeReq   worktree     = 19;
+    TrustMcpReq       trust_mcp       = 18;
+    WorktreeReq       worktree        = 19;
+    RetireApprovalReq retire_approval = 21;
   }
   string action_sha    = 20;
 }
@@ -40,14 +41,15 @@ message HostFrame {
 message DaemonFrame {
   uint64 req_id = 1;
   oneof body {
-    Hello              hello       = 10;
-    Pong               pong        = 11;
-    ResultFrame        result      = 12;
-    ErrorFrame         error       = 13;
-    OutputEvent        output      = 14;
-    McpCatalogEvt      mcp_catalog = 15;
-    FsChangedEvt       fs_changed  = 16;
-    RequestUploadGrant upload_req  = 17;
+    Hello               hello             = 10;
+    Pong                pong              = 11;
+    ResultFrame         result            = 12;
+    ErrorFrame          error             = 13;
+    OutputEvent         output            = 14;
+    McpCatalogEvt       mcp_catalog       = 15;
+    FsChangedEvt        fs_changed        = 16;
+    RequestUploadGrant  upload_req        = 17;
+    WithdrawPresenceEvt withdraw_presence = 18;
   }
 }
 
@@ -55,12 +57,14 @@ message Ping { int64 unix_ms = 1; }
 message Pong { int64 unix_ms = 1; }
 
 message Hello {
-  string workspace_id  = 1;
-  string mode          = 2; // "CLOUD" | "LOCAL"
-  string pair_token    = 3;
-  string os_arch       = 4;
-  string root_hint     = 5;
-  repeated string caps = 6;
+  string workspace_id              = 1;
+  string mode                      = 2; // "CLOUD" | "LOCAL"
+  string pair_token                = 3;
+  string os_arch                   = 4;
+  string root_hint                 = 5;
+  repeated string caps             = 6;
+  string presence_token            = 7;
+  repeated string last_acked_step_ids = 8;
 }
 
 message FsRequest {
@@ -204,4 +208,15 @@ message McpCatalogEvt {
 message FsChangedEvt {
   repeated string rel_paths = 1;
   int64           unix_ms   = 2;
+}
+
+message RetireApprovalReq {
+  string approval_id = 1;
+  string reason      = 2;
+}
+
+message WithdrawPresenceEvt {
+  string workspace_id   = 1;
+  string presence_token = 2;
+  string reason         = 3;
 }

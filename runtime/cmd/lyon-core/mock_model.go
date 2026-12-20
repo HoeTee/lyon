@@ -55,6 +55,11 @@ func (m *builtInMockModel) StreamChat(_ context.Context, req seams.ModelReq, onC
 					lastUser = strings.TrimSpace(lastUser[idx+1:])
 				}
 			}
+			if strings.HasPrefix(lastUser, "<runtime_context>") {
+				if end := strings.Index(lastUser, "</runtime_context>"); end >= 0 {
+					lastUser = strings.TrimSpace(lastUser[end+len("</runtime_context>"):])
+				}
+			}
 			break
 		}
 	}

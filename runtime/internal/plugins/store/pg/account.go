@@ -132,16 +132,18 @@ func (s *Store) UpsertUserComputer(ctx context.Context, c seams.UserComputer) er
 }
 
 const dispatchColumns = `dispatch_id,user_id,sender_bot_id,source_turn_id,target_bot_id,COALESCE(target_turn_id,'') AS target_turn_id,
- request_id,status,COALESCE(result_summary,'') AS result_summary,created_at,updated_at`
+ request_id,status,COALESCE(result_summary,'') AS result_summary,COALESCE(report_artifact_id,'') AS report_artifact_id,
+ COALESCE(shared_path,'') AS shared_path,deadline_at,COALESCE(outcome_code,'') AS outcome_code,created_at,updated_at`
 
 func (s *Store) CreateBotDispatch(ctx context.Context, d seams.BotDispatch) (*seams.BotDispatch, error) {
 	if d.DispatchID == "" {
 		d.DispatchID = uuid.NewString()
 	}
-	return one[seams.BotDispatch](ctx, s.account(d.UserID), `INSERT INTO bot_dispatches(dispatch_id,user_id,sender_bot_id,source_turn_id,target_bot_id,target_turn_id,request_id,status,result_summary)
- SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9 WHERE EXISTS(SELECT 1 FROM bots WHERE bot_id=$3 AND user_id=$2)
+	return one[seams.BotDispatch](ctx, s.account(d.UserID), `INSERT INTO bot_dispatches(dispatch_id,user_id,sender_bot_id,source_turn_id,target_bot_id,target_turn_id,request_id,status,result_summary,report_artifact_id,shared_path,deadline_at,outcome_code)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13 WHERE EXISTS(SELECT 1 FROM bots WHERE bot_id=$3 AND user_id=$2)
  AND EXISTS(SELECT 1 FROM bots WHERE bot_id=$5 AND user_id=$2)
- ON CONFLICT(sender_bot_id,request_id) DO UPDATE SET request_id=EXCLUDED.request_id RETURNING `+dispatchColumns, d.DispatchID, d.UserID, d.SenderBotID, d.SourceTurnID, d.TargetBotID, nullStr(d.TargetTurnID), d.RequestID, cmp.Or(d.Status, "QUEUED"), nullStr(d.ResultSummary))
+ ON CONFLICT(sender_bot_id,request_id) DO UPDATE SET request_id=EXCLUDED.request_id RETURNING `+dispatchColumns,
+		d.DispatchID, d.UserID, d.SenderBotID, d.SourceTurnID, d.TargetBotID, nullStr(d.TargetTurnID), d.RequestID, cmp.Or(d.Status, "QUEUED"), nullStr(d.ResultSummary), nullStr(d.ReportArtifactID), d.SharedPath, d.DeadlineAt, d.OutcomeCode)
 }
 
 func (s *Store) GetBotDispatch(ctx context.Context, id string) (*seams.BotDispatch, error) {
@@ -149,7 +151,8 @@ func (s *Store) GetBotDispatch(ctx context.Context, id string) (*seams.BotDispat
 }
 
 func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch) error {
-	return execOne(ctx, s.account(d.UserID), `UPDATE bot_dispatches SET target_turn_id=$3,status=$4,result_summary=$5,updated_at=now() WHERE user_id=$1 AND dispatch_id=$2`, d.UserID, d.DispatchID, nullStr(d.TargetTurnID), d.Status, nullStr(d.ResultSummary))
+	return execOne(ctx, s.account(d.UserID), `UPDATE bot_dispatches SET target_turn_id=$3,status=$4,result_summary=$5,report_artifact_id=COALESCE($6,report_artifact_id),shared_path=CASE WHEN $7<>'' THEN $7 ELSE shared_path END,deadline_at=COALESCE($8,deadline_at),outcome_code=CASE WHEN $9<>'' THEN $9 ELSE outcome_code END,updated_at=now() WHERE user_id=$1 AND dispatch_id=$2`,
+		d.UserID, d.DispatchID, nullStr(d.TargetTurnID), d.Status, nullStr(d.ResultSummary), nullStr(d.ReportArtifactID), d.SharedPath, d.DeadlineAt, d.OutcomeCode)
 }
 
 func (s *Store) ListBotDispatchesByTarget(ctx context.Context, userID, targetBotID string) ([]seams.BotDispatch, error) {

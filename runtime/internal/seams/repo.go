@@ -85,17 +85,21 @@ type UserComputer struct {
 }
 
 type BotDispatch struct {
-	DispatchID    string    `json:"dispatch_id" db:"dispatch_id"`
-	UserID        string    `json:"user_id" db:"user_id"`
-	SenderBotID   string    `json:"sender_bot_id" db:"sender_bot_id"`
-	SourceTurnID  string    `json:"source_turn_id" db:"source_turn_id"`
-	TargetBotID   string    `json:"target_bot_id" db:"target_bot_id"`
-	TargetTurnID  string    `json:"target_turn_id,omitempty" db:"target_turn_id"`
-	RequestID     string    `json:"request_id" db:"request_id"`
-	Status        string    `json:"status" db:"status"`
-	ResultSummary string    `json:"result_summary,omitempty" db:"result_summary"`
-	CreatedAt     time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at" db:"updated_at"`
+	DispatchID       string     `json:"dispatch_id" db:"dispatch_id"`
+	UserID           string     `json:"user_id" db:"user_id"`
+	SenderBotID      string     `json:"sender_bot_id" db:"sender_bot_id"`
+	SourceTurnID     string     `json:"source_turn_id" db:"source_turn_id"`
+	TargetBotID      string     `json:"target_bot_id" db:"target_bot_id"`
+	TargetTurnID     string     `json:"target_turn_id,omitempty" db:"target_turn_id"`
+	RequestID        string     `json:"request_id" db:"request_id"`
+	Status           string     `json:"status" db:"status"`
+	ResultSummary    string     `json:"result_summary,omitempty" db:"result_summary"`
+	ReportArtifactID string     `json:"report_artifact_id,omitempty" db:"report_artifact_id"`
+	SharedPath       string     `json:"shared_path,omitempty" db:"shared_path"`
+	DeadlineAt       *time.Time `json:"deadline_at,omitempty" db:"deadline_at"`
+	OutcomeCode      string     `json:"outcome_code,omitempty" db:"outcome_code"`
+	CreatedAt        time.Time  `json:"created_at" db:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at" db:"updated_at"`
 }
 
 type UserMemory struct {
@@ -306,17 +310,21 @@ type SwarmJob struct {
 }
 
 type SwarmWorker struct {
-	WorkerID       string          `json:"worker_id"`
-	JobID          string          `json:"job_id"`
-	UserID         string          `json:"user_id"`
-	ThreadID       string          `json:"thread_id"`
-	MountID        string          `json:"mount_id,omitempty"`
-	RoleDesc       string          `json:"role_desc"`
-	Status         string          `json:"status"` // QUEUED | RUNNING | SUCCEEDED | FAILED | CANCELLED
-	TelemetryJSON  json.RawMessage `json:"telemetry_json"`
-	SummaryText    string          `json:"summary_text,omitempty"`
-	DiffArtifactID string          `json:"diff_artifact_id,omitempty"`
-	UpdatedAt      time.Time       `json:"updated_at"`
+	WorkerID         string          `json:"worker_id"`
+	JobID            string          `json:"job_id"`
+	UserID           string          `json:"user_id"`
+	ThreadID         string          `json:"thread_id"`
+	MountID          string          `json:"mount_id,omitempty"`
+	RoleDesc         string          `json:"role_desc"`
+	Status           string          `json:"status"` // QUEUED | RUNNING | SUCCEEDED | FAILED | CANCELLED | TIMED_OUT
+	TelemetryJSON    json.RawMessage `json:"telemetry_json"`
+	SummaryText      string          `json:"summary_text,omitempty"`
+	DiffArtifactID   string          `json:"diff_artifact_id,omitempty"`
+	ReportArtifactID string          `json:"report_artifact_id,omitempty"`
+	SharedPath       string          `json:"shared_path,omitempty"`
+	DeadlineAt       *time.Time      `json:"deadline_at,omitempty"`
+	OutcomeCode      string          `json:"outcome_code,omitempty"`
+	UpdatedAt        time.Time       `json:"updated_at"`
 }
 
 type UserInboxItem struct {
@@ -353,15 +361,82 @@ type Artifact struct {
 }
 
 type Skill struct {
-	SkillID     string    `json:"skill_id"`
-	OwnerUserID string    `json:"owner_user_id,omitempty"`
-	Name        string    `json:"name"`
-	Version     string    `json:"version"`
-	ContentSHA  string    `json:"content_sha"`
-	ArtifactURI string    `json:"artifact_uri"`
-	Summary     string    `json:"summary"`
-	Enabled     bool      `json:"enabled"`
-	CreatedAt   time.Time `json:"created_at"`
+	SkillID                string    `json:"skill_id" db:"skill_id"`
+	OwnerUserID            string    `json:"owner_user_id,omitempty" db:"owner_user_id"`
+	Name                   string    `json:"name" db:"name"`
+	Slug                   string    `json:"slug,omitempty" db:"slug"`
+	Version                string    `json:"version" db:"version"`
+	ContentSHA             string    `json:"content_sha" db:"content_sha"`
+	ArtifactURI            string    `json:"artifact_uri" db:"artifact_uri"`
+	Summary                string    `json:"summary" db:"summary"`
+	Description            string    `json:"description,omitempty" db:"description"`
+	BodyMD                 string    `json:"body_md,omitempty" db:"body_md"`
+	DefaultGlobal          bool      `json:"default_global" db:"default_global"`
+	Environments           []string  `json:"environments,omitempty" db:"environments"`
+	DisableModelInvocation bool      `json:"disable_model_invocation" db:"disable_model_invocation"`
+	Source                 string    `json:"source,omitempty" db:"source"` // SYSTEM | USER | BOT_DRAFT | GIT
+	Status                 string    `json:"status,omitempty" db:"status"` // ACTIVE | DRAFT | ARCHIVED
+	Enabled                bool      `json:"enabled" db:"enabled"`
+	CreatedAt              time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt              time.Time `json:"updated_at,omitempty" db:"updated_at"`
+}
+
+type SkillRevision struct {
+	SkillID     string    `json:"skill_id" db:"skill_id"`
+	Revision    int       `json:"revision" db:"revision"`
+	AuthorKind  string    `json:"author_kind" db:"author_kind"` // PERSON | BOT
+	AuthorID    string    `json:"author_id,omitempty" db:"author_id"`
+	Description string    `json:"description,omitempty" db:"description"`
+	BodyMD      string    `json:"body_md" db:"body_md"`
+	ContentSHA  string    `json:"content_sha" db:"content_sha"`
+	CreatedAt   time.Time `json:"created_at" db:"created_at"`
+}
+
+type BotSkillBinding struct {
+	UserID    string    `json:"user_id" db:"user_id"`
+	BotID     string    `json:"bot_id" db:"bot_id"`
+	SkillID   string    `json:"skill_id" db:"skill_id"`
+	Mode      string    `json:"mode" db:"mode"` // ATTACHED | PINNED_ALWAYS | DISABLED
+	PinnedRev *int      `json:"pinned_rev,omitempty" db:"pinned_rev"`
+	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+}
+
+type MCPServer struct {
+	ServerID           string          `json:"server_id" db:"server_id"`
+	UserID             string          `json:"user_id" db:"user_id"`
+	Name               string          `json:"name" db:"name"`
+	ScopeDefault       string          `json:"scope_default" db:"scope_default"` // GLOBAL | OPT_IN
+	Transport          string          `json:"transport" db:"transport"`         // STDIO | STREAMABLE_HTTP | HTTP_SSE
+	Placement          string          `json:"placement" db:"placement"`         // AUTO | CLOUD_GATEWAY | CLOUD_WORKSPACE | LOCAL_DAEMON
+	EndpointURL        string          `json:"endpoint_url,omitempty" db:"endpoint_url"`
+	CommandJSON        json.RawMessage `json:"command_json,omitempty" db:"command_json"`
+	HeadersJSON        json.RawMessage `json:"headers_json,omitempty" db:"headers_json"`
+	SecretRef          string          `json:"secret_ref,omitempty" db:"secret_ref"`
+	CustomInstructions string          `json:"custom_instructions,omitempty" db:"custom_instructions"`
+	ConfigSHA256       string          `json:"config_sha256,omitempty" db:"config_sha256"`
+	Enabled            bool            `json:"enabled" db:"enabled"`
+	CreatedAt          time.Time       `json:"created_at" db:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at" db:"updated_at"`
+}
+
+type BotMCPBinding struct {
+	UserID              string          `json:"user_id" db:"user_id"`
+	BotID               string          `json:"bot_id" db:"bot_id"`
+	ServerID            string          `json:"server_id" db:"server_id"`
+	Enabled             bool            `json:"enabled" db:"enabled"`
+	PlacementOverride   string          `json:"placement_override,omitempty" db:"placement_override"`
+	DisabledTools       []string        `json:"disabled_tools,omitempty" db:"disabled_tools"`
+	ToolPermissionsJSON json.RawMessage `json:"tool_permissions_json,omitempty" db:"tool_permissions_json"`
+	UpdatedAt           time.Time       `json:"updated_at" db:"updated_at"`
+}
+
+type MCPToolCacheEntry struct {
+	ServerID        string          `json:"server_id" db:"server_id"`
+	ToolName        string          `json:"tool_name" db:"tool_name"`
+	Description     string          `json:"description,omitempty" db:"description"`
+	InputSchemaJSON json.RawMessage `json:"input_schema_json,omitempty" db:"input_schema_json"`
+	AnnotationsJSON json.RawMessage `json:"annotations_json,omitempty" db:"annotations_json"`
+	FetchedAt       time.Time       `json:"fetched_at" db:"fetched_at"`
 }
 
 type MCPBinding struct {
@@ -412,6 +487,7 @@ type Repository interface {
 	UpdateBotDispatch(ctx context.Context, d BotDispatch) error
 	ListBotDispatchesByTarget(ctx context.Context, userID, targetBotID string) ([]BotDispatch, error)
 	ListBotDispatchesBySourceTurn(ctx context.Context, userID, sourceTurnID string) ([]BotDispatch, error)
+	ListExpiredBotDispatches(ctx context.Context, now time.Time, limit int) ([]BotDispatch, error)
 	ListUserMemories(ctx context.Context, userID, scope, botID, query string, limit int) ([]UserMemory, error)
 	UpsertUserMemory(ctx context.Context, m UserMemory) (*UserMemory, error)
 	DeleteUserMemory(ctx context.Context, userID, memoryID string) error
@@ -533,9 +609,24 @@ type Repository interface {
 	CreateArtifact(ctx context.Context, art Artifact) error
 	GetArtifact(ctx context.Context, userID, artifactID string) (*Artifact, error)
 	ListSkills(ctx context.Context, userID string) ([]Skill, error)
+	GetSkill(ctx context.Context, userID, idOrSlug string) (*Skill, error)
 	PublishSkill(ctx context.Context, skill Skill) error
+	UpsertSkill(ctx context.Context, skill Skill, authorKind, authorID string) (*Skill, int, error)
+	ListSkillRevisions(ctx context.Context, userID, skillID string) ([]SkillRevision, error)
+	RevertSkill(ctx context.Context, userID, skillID string, revision int, authorID string) (*Skill, error)
+	UpsertBotSkillBinding(ctx context.Context, b BotSkillBinding) (*BotSkillBinding, error)
+	ListBotSkillBindings(ctx context.Context, userID, botID string) ([]BotSkillBinding, error)
+
 	ListMCPBindings(ctx context.Context, userID, sessionID string) ([]MCPBinding, error)
 	CreateMCPBinding(ctx context.Context, b MCPBinding) error
+	ListMCPServers(ctx context.Context, userID string) ([]MCPServer, error)
+	GetMCPServer(ctx context.Context, userID, serverID string) (*MCPServer, error)
+	UpsertMCPServer(ctx context.Context, srv MCPServer) (*MCPServer, error)
+	DeleteMCPServer(ctx context.Context, userID, serverID string) error
+	UpsertBotMCPBinding(ctx context.Context, b BotMCPBinding) (*BotMCPBinding, error)
+	ListBotMCPBindings(ctx context.Context, userID, botID string) ([]BotMCPBinding, error)
+	ReplaceMCPToolCache(ctx context.Context, userID, serverID string, tools []MCPToolCacheEntry) error
+	ListMCPToolCache(ctx context.Context, userID, serverID string) ([]MCPToolCacheEntry, error)
 	CreateWorkspaceSnapshot(ctx context.Context, snap WorkspaceSnapshot) error
 	ListWorkspaceSnapshots(ctx context.Context, userID, workspaceID string) ([]WorkspaceSnapshot, error)
 }

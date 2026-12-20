@@ -1577,10 +1577,11 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 			status = "QUEUED"
 		}
 		_, err := tx.Exec(ctx, `
-INSERT INTO swarm_workers (worker_id, job_id, user_id, thread_id, mount_id, role_desc, status, telemetry_json, summary_text, diff_artifact_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+INSERT INTO swarm_workers (worker_id, job_id, user_id, thread_id, mount_id, role_desc, status, telemetry_json, summary_text, diff_artifact_id, report_artifact_id, shared_path, deadline_at, outcome_code)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 			worker.WorkerID, worker.JobID, worker.UserID, thread.ThreadID, nullStr(worker.MountID),
 			worker.RoleDesc, status, jsonOrEmptyObj(worker.TelemetryJSON), nullStr(worker.SummaryText), nullStr(worker.DiffArtifactID),
+			nullStr(worker.ReportArtifactID), worker.SharedPath, worker.DeadlineAt, worker.OutcomeCode,
 		)
 		return mapPGErr(err)
 	})
@@ -1591,10 +1592,12 @@ func (s *Store) GetSwarmWorker(ctx context.Context, workerID string) (*seams.Swa
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 SELECT worker_id, job_id, user_id, thread_id, COALESCE(mount_id,''), role_desc, status,
-       telemetry_json, COALESCE(summary_text,''), COALESCE(diff_artifact_id,''), updated_at
+       telemetry_json, COALESCE(summary_text,''), COALESCE(diff_artifact_id,''),
+       COALESCE(report_artifact_id,''), COALESCE(shared_path,''), deadline_at, COALESCE(outcome_code,''), updated_at
   FROM swarm_workers WHERE worker_id = $1`, workerID).Scan(
 			&w.WorkerID, &w.JobID, &w.UserID, &w.ThreadID, &w.MountID, &w.RoleDesc, &w.Status,
-			&w.TelemetryJSON, &w.SummaryText, &w.DiffArtifactID, &w.UpdatedAt,
+			&w.TelemetryJSON, &w.SummaryText, &w.DiffArtifactID,
+			&w.ReportArtifactID, &w.SharedPath, &w.DeadlineAt, &w.OutcomeCode, &w.UpdatedAt,
 		))
 	})
 	if err != nil {
@@ -1608,10 +1611,12 @@ func (s *Store) GetSwarmWorkerByThread(ctx context.Context, threadID string) (*s
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 SELECT worker_id, job_id, user_id, thread_id, COALESCE(mount_id,''), role_desc, status,
-       telemetry_json, COALESCE(summary_text,''), COALESCE(diff_artifact_id,''), updated_at
+       telemetry_json, COALESCE(summary_text,''), COALESCE(diff_artifact_id,''),
+       COALESCE(report_artifact_id,''), COALESCE(shared_path,''), deadline_at, COALESCE(outcome_code,''), updated_at
   FROM swarm_workers WHERE thread_id = $1`, threadID).Scan(
 			&w.WorkerID, &w.JobID, &w.UserID, &w.ThreadID, &w.MountID, &w.RoleDesc, &w.Status,
-			&w.TelemetryJSON, &w.SummaryText, &w.DiffArtifactID, &w.UpdatedAt,
+			&w.TelemetryJSON, &w.SummaryText, &w.DiffArtifactID,
+			&w.ReportArtifactID, &w.SharedPath, &w.DeadlineAt, &w.OutcomeCode, &w.UpdatedAt,
 		))
 	})
 	if err != nil {
@@ -1625,7 +1630,8 @@ func (s *Store) ListSwarmWorkersByJob(ctx context.Context, jobID string) ([]seam
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 SELECT worker_id, job_id, user_id, thread_id, COALESCE(mount_id,''), role_desc, status,
-       telemetry_json, COALESCE(summary_text,''), COALESCE(diff_artifact_id,''), updated_at
+       telemetry_json, COALESCE(summary_text,''), COALESCE(diff_artifact_id,''),
+       COALESCE(report_artifact_id,''), COALESCE(shared_path,''), deadline_at, COALESCE(outcome_code,''), updated_at
   FROM swarm_workers WHERE job_id = $1 ORDER BY worker_id ASC`, jobID)
 		if err != nil {
 			return mapPGErr(err)
@@ -1635,7 +1641,8 @@ SELECT worker_id, job_id, user_id, thread_id, COALESCE(mount_id,''), role_desc, 
 			var w seams.SwarmWorker
 			if err := rows.Scan(
 				&w.WorkerID, &w.JobID, &w.UserID, &w.ThreadID, &w.MountID, &w.RoleDesc, &w.Status,
-				&w.TelemetryJSON, &w.SummaryText, &w.DiffArtifactID, &w.UpdatedAt,
+				&w.TelemetryJSON, &w.SummaryText, &w.DiffArtifactID,
+				&w.ReportArtifactID, &w.SharedPath, &w.DeadlineAt, &w.OutcomeCode, &w.UpdatedAt,
 			); err != nil {
 				return mapPGErr(err)
 			}
@@ -1663,10 +1670,16 @@ func (s *Store) UpdateSwarmWorker(ctx context.Context, worker seams.SwarmWorker)
 		tag, err := tx.Exec(ctx, `
 UPDATE swarm_workers
    SET status = $2, telemetry_json = $3, summary_text = $4, diff_artifact_id = $5,
-       mount_id = COALESCE($6, mount_id), updated_at = now()
+       mount_id = COALESCE($6, mount_id),
+       report_artifact_id = COALESCE($7, report_artifact_id),
+       shared_path = CASE WHEN $8 <> '' THEN $8 ELSE shared_path END,
+       deadline_at = COALESCE($9, deadline_at),
+       outcome_code = CASE WHEN $10 <> '' THEN $10 ELSE outcome_code END,
+       updated_at = now()
  WHERE worker_id = $1`,
 			worker.WorkerID, worker.Status, jsonOrEmptyObj(worker.TelemetryJSON),
 			nullStr(worker.SummaryText), nullStr(worker.DiffArtifactID), nullStr(worker.MountID),
+			nullStr(worker.ReportArtifactID), worker.SharedPath, worker.DeadlineAt, worker.OutcomeCode,
 		)
 		if err != nil {
 			return mapPGErr(err)
@@ -1710,43 +1723,24 @@ SELECT artifact_id, user_id, COALESCE(workspace_id,''), COALESCE(session_id,''),
 }
 
 func (s *Store) ListSkills(ctx context.Context, userID string) ([]seams.Skill, error) {
-	var out []seams.Skill
-	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-SELECT skill_id, COALESCE(owner_user_id,''), name, version, content_sha, artifact_uri, summary, enabled, created_at
+	return list[seams.Skill](ctx, s.withWorkerPGX, `
+SELECT skill_id, COALESCE(owner_user_id,'') AS owner_user_id, name,
+       COALESCE(slug, lower(regexp_replace(name, '[^a-zA-Z0-9_-]+', '-', 'g'))) AS slug,
+       version, content_sha, artifact_uri, summary,
+       COALESCE(description, summary) AS description,
+       COALESCE(body_md,'') AS body_md,
+       default_global, environments, disable_model_invocation,
+       COALESCE(source,'USER') AS source, COALESCE(status,'ACTIVE') AS status,
+       enabled, created_at, updated_at
   FROM skills
- WHERE enabled = TRUE AND (owner_user_id IS NULL OR owner_user_id = $1)
+ WHERE enabled = TRUE AND status <> 'ARCHIVED' AND (owner_user_id IS NULL OR owner_user_id = $1)
  ORDER BY name ASC, version ASC`, userID)
-		if err != nil {
-			return mapPGErr(err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var sk seams.Skill
-			if err := rows.Scan(&sk.SkillID, &sk.OwnerUserID, &sk.Name, &sk.Version, &sk.ContentSHA,
-				&sk.ArtifactURI, &sk.Summary, &sk.Enabled, &sk.CreatedAt); err != nil {
-				return mapPGErr(err)
-			}
-			out = append(out, sk)
-		}
-		return mapPGErr(rows.Err())
-	})
-	return out, err
 }
 
 func (s *Store) PublishSkill(ctx context.Context, skill seams.Skill) error {
-	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-INSERT INTO skills (skill_id, owner_user_id, name, version, content_sha, artifact_uri, summary, enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-ON CONFLICT (skill_id) DO UPDATE
-   SET content_sha = EXCLUDED.content_sha, artifact_uri = EXCLUDED.artifact_uri,
-       summary = EXCLUDED.summary, enabled = EXCLUDED.enabled`,
-			skill.SkillID, nullStr(skill.OwnerUserID), skill.Name, skill.Version,
-			skill.ContentSHA, skill.ArtifactURI, skill.Summary, skill.Enabled,
-		)
-		return mapPGErr(err)
-	})
+	skill.DefaultGlobal = true
+	_, _, err := s.UpsertSkill(ctx, skill, "PERSON", skill.OwnerUserID)
+	return err
 }
 
 func (s *Store) ListMCPBindings(ctx context.Context, userID, sessionID string) ([]seams.MCPBinding, error) {

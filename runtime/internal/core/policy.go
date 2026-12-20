@@ -74,18 +74,19 @@ func (p *PolicyEngine) Evaluate(ctx context.Context, req seams.PolicyEvalReq) (s
 
 	// Read-only & internal orchestration tools are allowed by default
 	switch req.ToolName {
-	case "fs_read", "fs_tree", "fs_search", "web_search", "web_fetch",
+	case "fs_read", "fs_tree", "fs_search", "artifact_read", "web_search", "web_fetch",
 		"tools_search", "tools_describe", "codemode_exec",
 		"swarm_spawn", "swarm_wait", "swarm_cancel":
 		return seams.PolicyAllow, nil
-	case "brain.bot_read_history", "brain.recall_memory", "brain.load_skill":
+	case "brain.bot_read_history", "brain.recall_memory", "brain.load_skill",
+		"bot_read_history", "memory_recall", "skill_load":
 		return seams.PolicyAllow, nil
-	case "ask_question", "brain.schedule", "brain.remember":
+	case "ask_question", "brain.schedule", "brain.remember", "memory_save", "skill_propose":
 		if req.ThreadKind == "SWARM_WORKER" {
 			return seams.PolicyFailClosedWorker, nil
 		}
 		return seams.PolicyAllow, nil
-	case "fs_write", "apply_patch":
+	case "fs_write", "apply_patch", "exec_pty":
 		return seams.PolicyAllow, nil
 	case "exec":
 		dec := p.evalExec(req)
@@ -94,6 +95,16 @@ func (p *PolicyEngine) Evaluate(ctx context.Context, req seams.PolicyEvalReq) (s
 		}
 		return dec, nil
 	default:
+		// M6: Check bot_mcp_bindings.tool_permissions_json + MCP annotations (readOnlyHint / destructiveHint).
+		if dec, matched := p.evalMCPToolPolicy(ctx, req); matched {
+			if dec == seams.PolicyAsk && req.ThreadKind == "SWARM_WORKER" {
+				return seams.PolicyFailClosedWorker, nil
+			}
+			if dec == seams.PolicyAsk && p.hasSessionAlwaysAllow(ctx, req.UserID, req.SessionID, req.ToolName) {
+				return seams.PolicyAllow, nil
+			}
+			return dec, nil
+		}
 		// Dynamic MCP tools default to Allow in CLOUD, Ask in LOCAL unless safe
 		if req.ExecutionKind == "LOCAL" {
 			if req.ThreadKind == "SWARM_WORKER" {
@@ -253,6 +264,69 @@ func isSafeLocalCompoundCommand(lower string) bool {
 		}
 	}
 	return seen > 0
+}
+
+func (p *PolicyEngine) evalMCPToolPolicy(ctx context.Context, req seams.PolicyEvalReq) (seams.PolicyDecision, bool) {
+	if p == nil || p.Repo == nil || req.UserID == "" {
+		return seams.PolicyAllow, false
+	}
+	serverName, toolName := parseMCPToolName(req.ToolName)
+	srv, err := p.Repo.GetMCPServer(ctx, req.UserID, serverName)
+	if err != nil || srv == nil {
+		return seams.PolicyAllow, false
+	}
+	if botID := getToolExecCtx(ctx).botID(); botID != "" {
+		if binds, bErr := p.Repo.ListBotMCPBindings(ctx, req.UserID, botID); bErr == nil {
+			for _, bind := range binds {
+				if bind.ServerID != srv.ServerID {
+					continue
+				}
+				if !bind.Enabled {
+					return seams.PolicyDeny, true
+				}
+				for _, dt := range bind.DisabledTools {
+					if dt == toolName {
+						return seams.PolicyDeny, true
+					}
+				}
+				if len(bind.ToolPermissionsJSON) > 0 {
+					var perms map[string]string
+					if json.Unmarshal(bind.ToolPermissionsJSON, &perms) == nil {
+						if perm, ok := perms[toolName]; ok {
+							switch strings.ToUpper(strings.TrimSpace(perm)) {
+							case "DENY":
+								return seams.PolicyDeny, true
+							case "ASK":
+								return seams.PolicyAsk, true
+							case "ALLOW":
+								return seams.PolicyAllow, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if cached, cErr := p.Repo.ListMCPToolCache(ctx, req.UserID, srv.ServerID); cErr == nil {
+		for _, t := range cached {
+			if t.ToolName != toolName {
+				continue
+			}
+			var ann struct {
+				ReadOnlyHint    bool `json:"readOnlyHint"`
+				DestructiveHint bool `json:"destructiveHint"`
+			}
+			if len(t.AnnotationsJSON) > 0 && json.Unmarshal(t.AnnotationsJSON, &ann) == nil {
+				if ann.DestructiveHint {
+					return seams.PolicyAsk, true
+				}
+				if ann.ReadOnlyHint {
+					return seams.PolicyAllow, true
+				}
+			}
+		}
+	}
+	return seams.PolicyAllow, false
 }
 
 func (p *PolicyEngine) OpenInboxItem(ctx context.Context, spec seams.InboxItemSpec) (string, error) {

@@ -53,6 +53,7 @@ func (b *Brain) ReconcileOnce(ctx context.Context) error {
 				"step_id", st.StepID, "thread_id", st.ThreadID, "error", err.Error())
 		}
 	}
+	b.sweepExpiredBotDispatches(ctx, now)
 	return nil
 }
 

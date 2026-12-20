@@ -56,22 +56,24 @@ type HostFrame struct {
 	Cancel      *CancelRequest `json:"cancel,omitempty"`
 	QueryStep   *QueryStepReq  `json:"query_step,omitempty"`
 	UploadGrant *UploadGrant   `json:"upload_grant,omitempty"`
-	Snapshot    *SnapshotReq   `json:"snapshot,omitempty"`
-	TrustMcp    *TrustMcpReq   `json:"trust_mcp,omitempty"`
-	Worktree    *WorktreeReq   `json:"worktree,omitempty"`
+	Snapshot       *SnapshotReq       `json:"snapshot,omitempty"`
+	TrustMcp       *TrustMcpReq       `json:"trust_mcp,omitempty"`
+	Worktree       *WorktreeReq       `json:"worktree,omitempty"`
+	RetireApproval *RetireApprovalReq `json:"retire_approval,omitempty"`
 }
 
 // DaemonFrame is sent from ws-daemon to Control Plane / Brain.
 type DaemonFrame struct {
-	ReqID      uint64              `json:"req_id,omitempty"`
-	Hello      *Hello              `json:"hello,omitempty"`
-	Pong       *Pong               `json:"pong,omitempty"`
-	Result     *ResultFrame        `json:"result,omitempty"`
-	Error      *ErrorFrame         `json:"error,omitempty"`
-	Output     *OutputEvent        `json:"output,omitempty"`
-	McpCatalog *McpCatalogEvt      `json:"mcp_catalog,omitempty"`
-	FsChanged  *FsChangedEvt       `json:"fs_changed,omitempty"`
-	UploadReq  *RequestUploadGrant `json:"upload_req,omitempty"`
+	ReqID            uint64               `json:"req_id,omitempty"`
+	Hello            *Hello               `json:"hello,omitempty"`
+	Pong             *Pong                `json:"pong,omitempty"`
+	Result           *ResultFrame         `json:"result,omitempty"`
+	Error            *ErrorFrame          `json:"error,omitempty"`
+	Output           *OutputEvent         `json:"output,omitempty"`
+	McpCatalog       *McpCatalogEvt       `json:"mcp_catalog,omitempty"`
+	FsChanged        *FsChangedEvt        `json:"fs_changed,omitempty"`
+	UploadReq        *RequestUploadGrant  `json:"upload_req,omitempty"`
+	WithdrawPresence *WithdrawPresenceEvt `json:"withdraw_presence,omitempty"`
 }
 
 type Ping struct {
@@ -83,12 +85,25 @@ type Pong struct {
 }
 
 type Hello struct {
-	WorkspaceID string   `json:"workspace_id,omitempty"`
-	Mode        string   `json:"mode,omitempty"` // CLOUD | LOCAL
-	PairToken   string   `json:"pair_token,omitempty"`
-	OSArch      string   `json:"os_arch,omitempty"`
-	RootHint    string   `json:"root_hint,omitempty"`
-	Caps        []string `json:"caps,omitempty"`
+	WorkspaceID      string   `json:"workspace_id,omitempty"`
+	Mode             string   `json:"mode,omitempty"` // CLOUD | LOCAL
+	PairToken        string   `json:"pair_token,omitempty"`
+	OSArch           string   `json:"os_arch,omitempty"`
+	RootHint         string   `json:"root_hint,omitempty"`
+	Caps             []string `json:"caps,omitempty"`
+	PresenceToken    string   `json:"presence_token,omitempty"`
+	LastAckedStepIDs []string `json:"last_acked_step_ids,omitempty"`
+}
+
+type RetireApprovalReq struct {
+	ApprovalID string `json:"approval_id,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+type WithdrawPresenceEvt struct {
+	WorkspaceID   string `json:"workspace_id,omitempty"`
+	PresenceToken string `json:"presence_token,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 type FsOp string

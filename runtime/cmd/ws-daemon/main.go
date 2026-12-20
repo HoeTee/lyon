@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,7 +45,7 @@ func runHoldCmd(args []string) error {
 		return fmt.Errorf("missing command argv after --")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	return hands.RunHolder(ctx, hands.HolderOptions{
@@ -65,6 +66,11 @@ func envOr(k, def string) string {
 	return def
 }
 
+func envBool(k string) bool {
+	v := strings.TrimSpace(os.Getenv(k))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
 func runDaemonCmd(args []string) error {
 	fs := flag.NewFlagSet("ws-daemon", flag.ContinueOnError)
 	mode := fs.String("mode", envOr("MODE", "local"), "Execution mode: cloud | local")
@@ -72,7 +78,11 @@ func runDaemonCmd(args []string) error {
 	tunnel := fs.String("tunnel", envOr("TUNNEL_ADDR", ""), "Control plane tunnel address (gRPC host:port or http(s)://...)")
 	workspaceID := fs.String("workspace-id", envOr("WORKSPACE_ID", ""), "Workspace ID")
 	pairToken := fs.String("pair-token", envOr("PAIR_TOKEN", ""), "Short-lived pairing token")
-	stateDir := fs.String("state-dir", envOr("WS_STATE_DIR", ""), "State directory for 24h step index and keptPty metadata")
+	stateDir := fs.String("state-dir", envOr("WS_STATE_DIR", ""), "State directory for 24h step index, approvals, and keptPty metadata")
+	useTLS := fs.Bool("tls", envBool("LYON_TUNNEL_TLS"), "Force TLS for gRPC tunnel connection")
+	caCert := fs.String("ca-cert", envOr("LYON_CA_CERT", ""), "Path to custom root CA PEM file for TLS verification")
+	insecureDev := fs.Bool("insecure-dev", envBool("LYON_TUNNEL_INSECURE"), "Allow plaintext gRPC/HTTP connections for development")
+	sandboxCmd := fs.String("sandbox", envOr("LYON_SANDBOX_WRAPPER", ""), "Optional exec sandbox wrapper (e.g. bwrap, sandbox-exec)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -85,12 +95,16 @@ func runDaemonCmd(args []string) error {
 		WorkspaceID: *workspaceID,
 		PairToken:   *pairToken,
 		StateDir:    *stateDir,
+		TLS:         *useTLS,
+		CACertPath:  *caCert,
+		InsecureDev: *insecureDev,
+		SandboxCmd:  *sandboxCmd,
 	})
 	if err != nil {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	err = d.Run(ctx)

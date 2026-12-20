@@ -15,8 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 )
 
@@ -473,7 +471,7 @@ func rootAtomicWrite(r *os.Root, relPath string, data []byte, perm os.FileMode) 
 	}
 	defer dirFile.Close()
 
-	if err := unix.Renameat(int(dirFile.Fd()), tmpName, int(dirFile.Fd()), baseName); err != nil {
+	if err := renameInRoot(parentRoot, dirFile, tmpName, parentRoot, dirFile, baseName); err != nil {
 		_ = parentRoot.Remove(tmpName)
 		return newHandsError(CodeInternal, fmt.Sprintf("atomic rename %q", relPath), err)
 	}
@@ -533,7 +531,7 @@ func SoftDelete(r *os.Root, relPath string) (string, error) {
 
 	escaped := strings.ReplaceAll(cleaned, "/", "__")
 	trashName := fmt.Sprintf("%d-%s-%s", time.Now().UTC().UnixNano(), randomHex(4), escaped)
-	if err := unix.Renameat(int(srcDirFile.Fd()), baseName, int(trashDirFile.Fd()), trashName); err != nil {
+	if err := renameInRoot(srcRoot, srcDirFile, baseName, trashRoot, trashDirFile, trashName); err != nil {
 		return "", newHandsError(CodeInternal, fmt.Sprintf("soft-delete %q", cleaned), err)
 	}
 	return path.Join(TrashDirName, trashName), nil

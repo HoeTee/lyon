@@ -141,7 +141,7 @@ func TestV43DynamicToolsAndMemoryTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, last := req.Messages[0].Content, req.Messages[len(req.Messages)-1].Content
-	if len(req.Tools) != 16 || !strings.Contains(first, "be concise") || strings.Contains(first, "Portuguese") || !strings.Contains(last, "[Global User Memories]") || !strings.Contains(last, "Portuguese") {
+	if len(req.Tools) != len(FixedBuiltinToolNames) || !strings.Contains(first, "be concise") || strings.Contains(first, "Portuguese") || !strings.Contains(last, "<runtime_context>") || !strings.Contains(last, "Portuguese") {
 		t.Fatal(first, last)
 	}
 	_, err = e.brain.dispatchToolCall(ctx, nil, tc, "routine", "", 1, "brain.schedule", json.RawMessage(`{"cron_expr":"0 9 * * *","prompt":"report"}`))

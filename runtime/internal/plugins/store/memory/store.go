@@ -53,11 +53,16 @@ type Store struct {
 	swarmJobs    map[string]*seams.SwarmJob
 	swarmWorkers map[string]*seams.SwarmWorker
 
-	artifacts   map[string]*seams.Artifact
-	skills      map[string]*seams.Skill
-	mcpBindings map[string]*seams.MCPBinding
-	snapshots   map[string]*seams.WorkspaceSnapshot
-	audits      []seams.AuditRecord
+	artifacts      map[string]*seams.Artifact
+	skills         map[string]*seams.Skill
+	skillRevisions map[string][]seams.SkillRevision
+	botSkills      map[string]seams.BotSkillBinding
+	mcpBindings    map[string]*seams.MCPBinding
+	mcpServers     map[string]*seams.MCPServer
+	botMCPs        map[string]seams.BotMCPBinding
+	mcpToolCache   map[string][]seams.MCPToolCacheEntry
+	snapshots      map[string]*seams.WorkspaceSnapshot
+	audits         []seams.AuditRecord
 }
 
 var _ seams.Repository = (*Store)(nil)
@@ -93,10 +98,15 @@ func New() *Store {
 		userInbox:    make(map[string]*seams.UserInboxItem),
 		swarmJobs:    make(map[string]*seams.SwarmJob),
 		swarmWorkers: make(map[string]*seams.SwarmWorker),
-		artifacts:    make(map[string]*seams.Artifact),
-		skills:       make(map[string]*seams.Skill),
-		mcpBindings:  make(map[string]*seams.MCPBinding),
-		snapshots:    make(map[string]*seams.WorkspaceSnapshot),
+		artifacts:      make(map[string]*seams.Artifact),
+		skills:         make(map[string]*seams.Skill),
+		skillRevisions: make(map[string][]seams.SkillRevision),
+		botSkills:      make(map[string]seams.BotSkillBinding),
+		mcpBindings:    make(map[string]*seams.MCPBinding),
+		mcpServers:     make(map[string]*seams.MCPServer),
+		botMCPs:        make(map[string]seams.BotMCPBinding),
+		mcpToolCache:   make(map[string][]seams.MCPToolCacheEntry),
+		snapshots:      make(map[string]*seams.WorkspaceSnapshot),
 	}
 }
 
@@ -2021,11 +2031,24 @@ func (s *Store) ListSkills(ctx context.Context, userID string) ([]seams.Skill, e
 	defer s.mu.RUnlock()
 	var out []seams.Skill
 	for _, sk := range s.skills {
-		if !sk.Enabled {
+		if !sk.Enabled || sk.Status == "ARCHIVED" {
 			continue
 		}
 		if sk.OwnerUserID == "" || sk.OwnerUserID == userID {
-			out = append(out, *sk)
+			cp := cloneSkill(*sk)
+			if cp.Slug == "" {
+				cp.Slug = normalizeSkillSlug("", cp.Name)
+			}
+			if cp.Description == "" {
+				cp.Description = cp.Summary
+			}
+			if len(cp.Environments) == 0 {
+				cp.Environments = []string{"CLOUD", "LOCAL"}
+			}
+			if cp.Status == "" {
+				cp.Status = "ACTIVE"
+			}
+			out = append(out, cp)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -2038,22 +2061,9 @@ func (s *Store) ListSkills(ctx context.Context, userID string) ([]seams.Skill, e
 }
 
 func (s *Store) PublishSkill(ctx context.Context, skill seams.Skill) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, ex := range s.skills {
-		if ex.SkillID != skill.SkillID && ex.OwnerUserID == skill.OwnerUserID && ex.Name == skill.Name && ex.Version == skill.Version {
-			return seams.ErrConflict
-		}
-	}
-	cp := skill
-	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = s.currentTime()
-	}
-	s.skills[cp.SkillID] = &cp
-	return nil
+	skill.DefaultGlobal = true
+	_, _, err := s.UpsertSkill(ctx, skill, "PERSON", skill.OwnerUserID)
+	return err
 }
 
 func (s *Store) ListMCPBindings(ctx context.Context, userID, sessionID string) ([]seams.MCPBinding, error) {
@@ -2237,5 +2247,6 @@ func cloneUserInboxItem(v seams.UserInboxItem) seams.UserInboxItem {
 
 func cloneSwarmWorker(v seams.SwarmWorker) seams.SwarmWorker {
 	v.TelemetryJSON = cloneBytes(v.TelemetryJSON)
+	v.DeadlineAt = cloneTimePtr(v.DeadlineAt)
 	return v
 }
