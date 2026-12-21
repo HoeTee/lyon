@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -35,6 +36,112 @@ func (m *AppModel) hasWorkingBots() bool {
 		}
 	}
 	return false
+}
+
+func (m *AppModel) hasWorkingPeerBots() bool {
+	for _, b := range m.Bots {
+		if b.ID == m.BotID {
+			continue
+		}
+		st := strings.ToUpper(clean(b.Status))
+		if st == "RUNNING" || st == "WORKING" || st == "QUEUED" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *AppModel) hasActiveDispatchedBots() bool {
+	if len(m.dispatchedBots) == 0 {
+		return false
+	}
+	for _, d := range m.dispatchedBots {
+		if b := m.findDispatchedBot(d); b != nil {
+			st := strings.ToUpper(clean(b.Status))
+			if st == "RUNNING" || st == "WORKING" || st == "QUEUED" {
+				return true
+			}
+		} else {
+			// Newly spawned bot not yet reflected in m.Bots -> still active
+			return true
+		}
+	}
+	return false
+}
+
+func (m *AppModel) findDispatchedBot(d dispatchedBotInfo) *BotItem {
+	for i := range m.Bots {
+		if (d.BotID != "" && m.Bots[i].ID == d.BotID) || (d.Slug != "" && strings.EqualFold(m.Bots[i].Slug, d.Slug)) {
+			return &m.Bots[i]
+		}
+	}
+	return nil
+}
+
+func parseDispatchedBots(argsRaw, outRaw string) []dispatchedBotInfo {
+	ap := parse([]byte(argsRaw))
+	act := strings.ToLower(strings.TrimSpace(ap.str("action")))
+	if act != "spawn" && act != "send" {
+		return nil
+	}
+	taskBySlug := map[string]string{}
+	if act == "spawn" {
+		for _, item := range ap.list("bots") {
+			if mm, ok := item.(map[string]any); ok {
+				obj := object(mm)
+				sl := strings.TrimPrefix(strings.TrimSpace(obj.str("slug")), "@")
+				if sl != "" {
+					taskBySlug[strings.ToLower(sl)] = cmp.Or(obj.str("task", "message", "instructions", "role_prompt"))
+				}
+			}
+		}
+		if sl := strings.TrimPrefix(strings.TrimSpace(ap.str("target_slug")), "@"); sl != "" {
+			taskBySlug[strings.ToLower(sl)] = cmp.Or(ap.str("task", "message", "instructions", "role_prompt"))
+		}
+	} else if act == "send" {
+		if sl := strings.TrimPrefix(strings.TrimSpace(ap.str("target_slug", "slug")), "@"); sl != "" {
+			taskBySlug[strings.ToLower(sl)] = cmp.Or(ap.str("message", "task"))
+		}
+	}
+
+	var list []dispatchedBotInfo
+	op := parse([]byte(outRaw))
+	for _, item := range op.list("bots") {
+		if mm, ok := item.(map[string]any); ok {
+			obj := object(mm)
+			sl := strings.TrimPrefix(strings.TrimSpace(obj.str("slug")), "@")
+			if sl == "" {
+				continue
+			}
+			created, _ := obj["created"].(bool)
+			list = append(list, dispatchedBotInfo{
+				BotID:   obj.str("bot_id"),
+				Slug:    sl,
+				Task:    taskBySlug[strings.ToLower(sl)],
+				Created: created,
+			})
+		}
+	}
+	if len(list) == 0 && act == "send" {
+		if sl := strings.TrimPrefix(strings.TrimSpace(cmp.Or(op.str("target"), ap.str("target_slug"))), "@"); sl != "" {
+			list = append(list, dispatchedBotInfo{
+				Slug: sl,
+				Task: taskBySlug[strings.ToLower(sl)],
+			})
+		}
+	}
+	return list
+}
+
+func encodeDispatchCard(items []dispatchedBotInfo) string {
+	raw, _ := json.Marshal(items)
+	return string(raw)
+}
+
+func decodeDispatchCard(s string) []dispatchedBotInfo {
+	var items []dispatchedBotInfo
+	_ = json.Unmarshal([]byte(s), &items)
+	return items
 }
 
 func (m *AppModel) updateWorkers(p object, parent string) {
@@ -303,8 +410,8 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 	text := cmp.Or(e.Text, p.str("content", "text"))
 
 	switch e.Kind {
-	case "user_message", "user.message", "turn.started", "turn.running", "assistant.text.delta", "assistant_message", "assistant.message", "turn.waiting", "tool.started", "step.started":
-		if e.TurnID != "" {
+	case "user_message", "user.message", "bot_message", "bot.message", "turn.started", "turn.running", "assistant.text.delta", "assistant_message", "assistant.message", "turn.waiting", "tool.started", "step.started":
+		if e.TurnID != "" && !t.finishedTurns[e.TurnID] {
 			t.turn = e.TurnID
 			if main {
 				if !m.turnRunning {
@@ -317,6 +424,8 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 
 	var cmds []tea.Cmd
 	switch e.Kind {
+	case "draft.reset":
+		t.draft = ""
 	case "user_message", "user.message":
 		t.optimistic = ""
 		isSteer := strings.Contains(text, "· steer ·")
@@ -328,8 +437,19 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 			t.append("user", cleanUser)
 		}
 	case "bot_message", "bot.message":
+		if main && strings.Contains(text, "bot_batch_report") {
+			m.synthesizing = true
+			m.synthStarted = time.Now()
+			if !m.turnRunning {
+				m.turnRunning = true
+				m.turnStarted = time.Now()
+			}
+		}
 		t.append("bot", text)
 	case "assistant.text.delta":
+		if e.TurnID != "" && t.finishedTurns[e.TurnID] {
+			return nil
+		}
 		t.draft += text
 	case "assistant_message", "assistant.message":
 		body := cmp.Or(text, t.draft)
@@ -350,6 +470,15 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 			m.updateWorkers(parse([]byte(tc.Output)), t.id)
 		}
 		if tc.Name == "bot_dispatch" {
+			if !tc.IsError {
+				if spawned := parseDispatchedBots(tc.Args, tc.Output); len(spawned) > 0 {
+					t.turnDispatches = append(t.turnDispatches, spawned...)
+					if main {
+						m.dispatchedBots = append(m.dispatchedBots, spawned...)
+					}
+					cmds = append(cmds, dashTickCmd())
+				}
+			}
 			cmds = append(cmds, m.fetchBots())
 		}
 	case "swarm.worker.updated", "worker.progress", "swarm.updated", "swarm_spawn":
@@ -384,6 +513,10 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 		}
 		t.liveTools = nil
 		t.pendingSteers = nil
+		if len(t.turnDispatches) > 0 {
+			t.append("dispatch_card", encodeDispatchCard(t.turnDispatches))
+			t.turnDispatches = nil
+		}
 		if footer := m.renderTurnFooter(e.Kind, p); footer != "" && main {
 			t.append("footer", footer)
 		}
@@ -396,9 +529,15 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 		}
 		t.turn = ""
 		if main {
+			wasSynth := m.synthesizing
 			m.turnRunning = false
+			m.synthesizing = false
+			m.synthStarted = time.Time{}
 			m.turnStarted = time.Time{}
 			m.cancelPending = false
+			if wasSynth {
+				m.dispatchedBots = nil
+			}
 			if msg := p.str("error", "reason", "message"); msg != "" {
 				m.notice = msg
 			} else if !failedTurn {

@@ -1014,6 +1014,10 @@ func isLoopbackOrPrivateDevEndpoint(endpoint string) bool {
 		if strings.HasPrefix(host, "172.18.") {
 			return true
 		}
+		// Tailscale CGNAT overlay (100.64.0.0/10) is already WireGuard-encrypted end-to-end.
+		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
 	}
 	return false
 }

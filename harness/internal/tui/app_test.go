@@ -124,18 +124,18 @@ func TestHerdrStripAndNarrowCtrlBAndCtrlO(t *testing.T) {
 		t.Fatalf("missing Herdr strip or Ctrl+O state on narrow window:\n%s", view)
 	}
 
-	// Ctrl+B MUST open rich Bot Dashboard even at 72 cols!
+	// Ctrl+B opens compact Bot/Swarm/Workspace panel on narrow 72-col window!
 	press(m, tea.KeyCtrlB)
 	view = m.View()
-	if m.modal != "bots_dashboard" || !strings.Contains(view, "BOT 指挥台") || !strings.Contains(view, "语言设计") {
-		t.Fatalf("Ctrl+B failed to open Bot Dashboard on 72-col window:\n%s", view)
+	if !m.panelOpen || !strings.Contains(view, "BOTS · SWARM · WORKSPACES") || !strings.Contains(view, "语言设计") {
+		t.Fatalf("Ctrl+B failed to open narrow panel on 72-col window:\n%s", view)
 	}
 
-	// Select worker in Ctrl+B Dashboard -> enters read-only peek mode!
+	// Select worker in Ctrl+B panel -> enters read-only peek mode!
 	press(m, tea.KeyDown)
 	cmd := press(m, tea.KeyEnter)
 	if m.peek == nil || m.workerRole != "语言设计" || cmd == nil {
-		t.Fatalf("failed to peek worker from Ctrl+B Dashboard: peek=%v role=%q", m.peek, m.workerRole)
+		t.Fatalf("failed to peek worker from Ctrl+B panel: peek=%v role=%q", m.peek, m.workerRole)
 	}
 
 	// Esc exits peek cleanly
@@ -394,15 +394,17 @@ func TestCursorSyncWriterImplementsTermFileAndResizeNoOverflow(t *testing.T) {
 
 	m, _ := app(t)
 	m.Bots = append(m.Bots, BotItem{ID: "bot_sec", Slug: "security", ThreadID: "th_sec", Status: "RUNNING"})
-
+	// Expand left pane via Ctrl+B on wide screen, then verify resize across widths with zero overflow
+	m.Update(tea.WindowSizeMsg{Width: 130, Height: 24})
+	press(m, tea.KeyCtrlB)
 	for _, width := range []int{130, 100, 96, 95, 72, 60} {
 		m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
 		v := m.View()
 		if width >= 96 && !strings.Contains(v, "BOTS (2)") {
-			t.Fatalf("expected persistent left sidebar at width=%d:\n%s", width, v)
+			t.Fatalf("expected detailed left pane at width=%d:\n%s", width, v)
 		}
 		if width < 96 && m.sidebarVisible() {
-			t.Fatalf("expected left sidebar auto-collapsed at width=%d", width)
+			t.Fatalf("expected left pane auto-collapsed at width=%d", width)
 		}
 		for idx, ln := range strings.Split(v, "\n") {
 			if sw := ansi.StringWidth(ln); sw > width {
@@ -415,9 +417,11 @@ func TestCursorSyncWriterImplementsTermFileAndResizeNoOverflow(t *testing.T) {
 func TestPersistentSidebarMouseClickAndCtrlNNewBot(t *testing.T) {
 	m, fb := app(t)
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 28})
+	// Toggle left pane open with Ctrl+B first
+	press(m, tea.KeyCtrlB)
 	v := m.View()
 	if !strings.Contains(v, "BOTS (1)") || !strings.Contains(v, "+ 新建 Bot") {
-		t.Fatalf("persistent sidebar missing BOTS header or + 新建 Bot:\n%s", v)
+		t.Fatalf("left pane missing BOTS header or + 新建 Bot:\n%s", v)
 	}
 
 	// Find row of "+ 新建 Bot" in sideRowMap and click it with mouse!
@@ -501,57 +505,104 @@ func TestComposerReadlineAndWindowsShortcuts(t *testing.T) {
 	}
 }
 
-func TestBotsDashboardRichActionsAndNoAccidentalDismiss(t *testing.T) {
+func TestWideScreenCtrlBTogglesDetailedLeftPane(t *testing.T) {
 	m, fb := app(t)
 	m.Bots = []BotItem{
 		{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE", Model: "business-gpt-6.3-astra", ProgressSummary: "主控待命"},
 		{ID: "bot_sec", Slug: "security", ThreadID: "th_sec", Status: "RUNNING", Model: "business-gpt-6.3-astra", Instructions: "专攻安全审计", ProgressSummary: "正在分析 Anthropic 沙箱机制"},
 	}
-	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 
-	// Ctrl+B opens rich Bot Dashboard showing model + progress summary
+	// Starts collapsed on wide screen
+	if m.sidebarVisible() {
+		t.Fatal("expected left pane collapsed by default")
+	}
+
+	// 1st Ctrl+B expands detailed left pane with 2-line progress summary (NO modal overlay)
 	press(m, tea.KeyCtrlB)
 	view := m.View()
-	if m.modal != "bots_dashboard" || !strings.Contains(view, "BOT 指挥台") || !strings.Contains(view, "正在分析 Anthropic 沙箱机制") {
-		t.Fatalf("Bot Dashboard missing rich details:\n%s", view)
+	if !m.sidebarVisible() || m.modal != "" || !strings.Contains(view, "正在分析 Anthropic 沙箱机制") {
+		t.Fatalf("1st Ctrl+B did not open detailed left pane:\n%s", view)
 	}
 
-	// Clicking OUTSIDE dashboard rows (e.g., X=0, Y=0) MUST NOT accidentally close it!
-	m.Update(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if m.modal != "bots_dashboard" {
-		t.Fatal("clicking outside accidentally dismissed Bot Dashboard")
-	}
-
-	// Priority 1 puts @security (RUNNING) at index 0 -> 'd' removes @security via /bot rm security
-	run(m, press(m, tea.KeyRunes, 'd'))
-	if len(fb.slashLines) == 0 || fb.slashLines[len(fb.slashLines)-1] != "/bot rm security" {
-		t.Fatalf("expected /bot rm security on 'd', got %#v", fb.slashLines)
-	}
-
-	// Move to @main (primary) -> 'd' MUST refuse to delete primary bot
-	press(m, tea.KeyDown)
-	press(m, tea.KeyRunes, 'd')
-	if !strings.Contains(m.notice, "不能删除") {
-		t.Fatalf("expected refusal when deleting primary bot, notice=%q", m.notice)
-	}
-
-	// Clicking CLOUD workspace row inside dashRowMap switches workspace immediately!
-	_ = m.View()
+	// Clicking CLOUD workspace row in left pane switches workspace
 	cloudRow := -1
 	items := m.targets()
-	for y, idx := range m.dashRowMap {
+	for y, idx := range m.sideRowMap {
 		if idx >= 0 && idx < len(items) && items[idx].mode == "CLOUD" {
 			cloudRow = y
 			break
 		}
 	}
 	if cloudRow < 0 {
-		t.Fatalf("CLOUD row missing in dashRowMap: %v", m.dashRowMap)
+		t.Fatalf("CLOUD row missing in sideRowMap: %v", m.sideRowMap)
 	}
-	_, cmd := m.Update(tea.MouseMsg{X: 30, Y: cloudRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, cmd := m.Update(tea.MouseMsg{X: 5, Y: cloudRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	run(m, cmd)
-	if m.Workspace.Mode != "CLOUD" || m.modal != "" {
-		t.Fatalf("clicking CLOUD in dashboard failed: mode=%q modal=%q", m.Workspace.Mode, m.modal)
+	if m.Workspace.Mode != "CLOUD" {
+		t.Fatalf("clicking CLOUD in left pane failed: mode=%q", m.Workspace.Mode)
+	}
+
+	// 2nd Ctrl+B hides the left pane completely
+	press(m, tea.KeyCtrlB)
+	if m.sidebarVisible() {
+		t.Fatal("2nd Ctrl+B did not hide left pane")
+	}
+	_ = fb
+}
+
+func TestCtrlCInstantOptimisticCancelAndDraftReset(t *testing.T) {
+	m, fb := app(t)
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_long", Seq: 1, Kind: "turn.running"})
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_long", Seq: 0, Kind: "assistant.text.delta", Text: "first partial"})
+	// draft.reset clears stale partial text before retry
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_long", Seq: 0, Kind: "draft.reset"})
+	if m.main.draft != "" {
+		t.Fatalf("draft.reset did not clear draft: %q", m.main.draft)
+	}
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_long", Seq: 0, Kind: "assistant.text.delta", Text: "second stream"})
+
+	// Pressing Ctrl+C MUST immediately stop streaming, freeze draft with [已中断], and drop subsequent deltas!
+	cmd := press(m, tea.KeyCtrlC)
+	if m.turnRunning {
+		t.Fatal("Ctrl+C did not optimistically stop turnRunning")
+	}
+	run(m, cmd)
+	if len(fb.cancelled) != 1 || fb.cancelled[0] != "tn_long" {
+		t.Fatalf("expected backend CancelTurn(tn_long), got %v", fb.cancelled)
+	}
+	// Trailing buffered delta for tn_long MUST be ignored!
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_long", Seq: 0, Kind: "assistant.text.delta", Text: "SHOULD_BE_DROPPED"})
+	if m.turnRunning || m.main.draft != "" {
+		t.Fatalf("trailing delta leaked after Ctrl+C! running=%v draft=%q", m.turnRunning, m.main.draft)
+	}
+	v := m.View()
+	if !strings.Contains(v, "second stream") || !strings.Contains(v, "已中断") {
+		t.Fatalf("expected frozen draft with [已中断]:\n%s", v)
+	}
+}
+
+func TestDispatchCardAndGrokBotSynthesisLoader(t *testing.T) {
+	m, _ := app(t)
+	m.Bots = []BotItem{
+		{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE"},
+		{ID: "bot_sec", Slug: "security", ThreadID: "th_sec", Status: "RUNNING", ProgressSummary: "检索安全公告"},
+	}
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_spawn", Seq: 1, Kind: "tool.started", StepID: "s1", Payload: json.RawMessage(`{"name":"bot_dispatch","arguments":{"action":"spawn","bots":[{"slug":"security","task":"调查 Anthropic 安全更新"}]}}`)})
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_spawn", Seq: 2, Kind: "tool.completed", StepID: "s1", Payload: json.RawMessage(`{"name":"bot_dispatch","output":"{\"bots\":[{\"bot_id\":\"bot_sec\",\"slug\":\"security\",\"created\":true,\"dispatched\":true}]}"}`)})
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_spawn", Seq: 3, Kind: "turn.succeeded"})
+
+	v := m.View()
+	if !strings.Contains(v, "已派发 1 个协作 Bot") || !strings.Contains(v, "调查 Anthropic 安全更新") || !strings.Contains(v, "协作执行中") {
+		t.Fatalf("missing dispatch summary card or live collab loader:\n%s", v)
+	}
+
+	// Now peer finishes and bot_batch_report arrives -> synthesizing loader must appear!
+	m.Bots[1].Status = "IDLE"
+	m.Update(ThreadMsg{ThreadID: "th_main", TurnID: "tn_synth", Seq: 4, Kind: "bot_message", Text: "[From bot:dispatch · bot_batch_report · INFORMATION_ONLY]\nreport"})
+	v2 := m.View()
+	if !m.synthesizing || !m.turnRunning || !strings.Contains(v2, "正在交叉核对并汇总最终报告") || !strings.Contains(v2, "汇总报告") {
+		t.Fatalf("missing synthesis loader after bot_batch_report:\n%s", v2)
 	}
 }
 

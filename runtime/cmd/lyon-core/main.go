@@ -347,19 +347,30 @@ func initCache(ctx context.Context, logger *slog.Logger) (rediscache.CacheExt, f
 }
 
 func initArtifacts(ctx context.Context, logger *slog.Logger) (seams.ArtifactStore, error) {
-	ep := strings.TrimSpace(os.Getenv("MINIO_ENDPOINT"))
+	ep := strings.TrimSpace(envOr("MINIO_ENDPOINT", os.Getenv("OSS_ENDPOINT")))
 	if ep == "" {
 		logger.Info("MINIO_ENDPOINT not set; using in-memory artifact store")
 		return s3.NewMemoryArtifactStore("http://127.0.0.1:8080/artifacts"), nil
 	}
-	bucket := envOr("MINIO_BUCKET", "lyon-artifacts")
+	bucket := envOr("MINIO_BUCKET", envOr("OSS_BUCKET", "lyon-artifacts"))
+	pubURL := envOr("MINIO_PUBLIC_ENDPOINT", os.Getenv("OSS_PUBLIC_ENDPOINT"))
+	region := strings.TrimSpace(envOr("MINIO_REGION", os.Getenv("OSS_REGION")))
+	if region == "" {
+		region = s3.InferRegionFromEndpoint(ep)
+	}
+	if region == "" {
+		region = s3.InferRegionFromEndpoint(pubURL)
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
 	store, err := s3.New(s3.Config{
 		Endpoint:  ep,
-		PublicURL: os.Getenv("MINIO_PUBLIC_ENDPOINT"),
-		Region:    envOr("MINIO_REGION", "us-east-1"),
+		PublicURL: pubURL,
+		Region:    region,
 		Bucket:    bucket,
-		AccessKey: envOr("MINIO_ROOT_USER", "lyonminio"),
-		SecretKey: envOr("MINIO_ROOT_PASSWORD", "lyonminiosecret123"),
+		AccessKey: envOr("MINIO_ROOT_USER", envOr("OSS_ACCESS_KEY_ID", "lyonminio")),
+		SecretKey: envOr("MINIO_ROOT_PASSWORD", envOr("OSS_ACCESS_KEY_SECRET", "lyonminiosecret123")),
 	})
 	if err != nil {
 		return nil, err

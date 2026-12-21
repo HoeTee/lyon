@@ -156,6 +156,9 @@ func (s *PublicServer) Handler() http.Handler {
 
 	// Public unauthenticated endpoints
 	root.HandleFunc("GET /healthz", s.handleHealthz)
+	root.HandleFunc("GET /install.sh", s.handleInstallSh)
+	root.HandleFunc("GET /install.ps1", s.handleInstallPS1)
+	root.HandleFunc("GET /downloads/{platform}/{file}", s.handleDownloadBinary)
 	root.HandleFunc("POST /v1/tunnel/connect", s.handleTunnelConnect)
 	root.HandleFunc("GET /v1/tunnel/connect", s.handleTunnelConnect)
 	root.HandleFunc("GET /v1/tunnel/poll", s.handleTunnelPoll)

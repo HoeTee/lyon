@@ -2015,6 +2015,14 @@ func (b *Brain) handleTransientFailure(ctx context.Context, guard *seams.LeaseGu
 	}
 
 	// Exponential backoff: 1s -> 4s -> 16s (base * 4^(failures-1)).
+	// Reset client draft buffer so partial text from the aborted upstream attempt is never glued onto the retry.
+	if b.Cache != nil {
+		resetBytes, _ := json.Marshal(map[string]any{
+			"turn_id": turn.TurnID,
+			"kind":    "draft.reset",
+		})
+		_, _ = b.Cache.AppendDeltaStream(ctx, lt.ThreadID, resetBytes)
+	}
 	delay := b.retryDelay(turn.Failures)
 	retryAt := time.Now().UTC().Add(delay)
 	turn.RetryAt = &retryAt

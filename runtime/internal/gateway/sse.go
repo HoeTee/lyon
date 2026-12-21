@@ -287,11 +287,24 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 	defer pollTicker.Stop()
 	keepaliveTicker := time.NewTicker(s.sseKeepaliveInterval)
 	defer keepaliveTicker.Stop()
+	lastDurableCheck := time.Now()
 
 	for {
+		// Prioritize durable terminal events (e.g. turn.cancelled / turn.succeeded) over a full deltaCh burst.
+		if time.Since(lastDurableCheck) >= 120*time.Millisecond {
+			if err := sendDurable(); err != nil {
+				return
+			}
+			lastDurableCheck = time.Now()
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-pollTicker.C:
+			if err := sendDurable(); err != nil {
+				return
+			}
+			lastDurableCheck = time.Now()
 		case entry, ok := <-deltaCh:
 			if !ok {
 				deltaCh = nil
@@ -313,10 +326,6 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 			payload["delta_id"], _ = json.Marshal(entry.ID)
 			data, _ := json.Marshal(payload)
 			if err := writeSSEEvent(w, fl, "", "delta", data); err != nil {
-				return
-			}
-		case <-pollTicker.C:
-			if err := sendDurable(); err != nil {
 				return
 			}
 		case <-keepaliveTicker.C:

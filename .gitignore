@@ -19,3 +19,5 @@ runtime/deploy/helm/values-k3d-local.yaml
 *.local.yaml
 /docs.tar.gz
 .shipwright/
+runtime/dist/*
+!runtime/dist/.keep

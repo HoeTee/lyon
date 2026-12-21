@@ -25,11 +25,19 @@ const (
 	FocusSidebar
 )
 
+type dispatchedBotInfo struct {
+	BotID   string `json:"bot_id,omitempty"`
+	Slug    string `json:"slug"`
+	Task    string `json:"task,omitempty"`
+	Created bool   `json:"created,omitempty"`
+}
+
 type thread struct {
 	id, turn, lastFinished, draft, optimistic string
 	cursor                                    int64
 	finishedTurns                             map[string]bool
 	pendingSteers                             []string
+	turnDispatches                            []dispatchedBotInfo
 	rows                                      []HistoryEntry
 	liveTools                                 []*ToolCallView
 	cancel                                    context.CancelFunc
@@ -39,6 +47,12 @@ type dashTickMsg struct{}
 
 func dashTickCmd() tea.Cmd {
 	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return dashTickMsg{} })
+}
+
+type deltaFlushMsg struct{}
+
+func deltaFlushCmd() tea.Cmd {
+	return tea.Tick(50*time.Millisecond, func(time.Time) tea.Msg { return deltaFlushMsg{} })
 }
 
 type AppModel struct {
@@ -54,6 +68,10 @@ type AppModel struct {
 	sidebarCollapsed                       bool
 	panelOpen, expanded, turnRunning, busy bool
 	cancelPending                          bool
+	synthesizing                           bool
+	synthStarted                           time.Time
+	dispatchedBots                         []dispatchedBotInfo
+	deltaDirty, deltaFlushScheduled        bool
 	followBottom                           bool
 	vp                                     viewport.Model
 	sideRowMap                             []int
@@ -132,21 +150,22 @@ func NewAppModel(ctx context.Context, b Backend, s InitSnapshot) *AppModel {
 	vp.MouseWheelEnabled = false // handled explicitly so sidebar & right pane scroll independently
 
 	m := &AppModel{
-		ctx:          ctx,
-		backend:      b,
-		InitSnapshot: s,
-		width:        108,
-		height:       30,
-		followBottom: true,
-		vp:           vp,
-		input:        in,
-		unreadDone:   map[string]bool{},
-		answer:       ans,
-		newBotSlug:   slugIn,
-		newBotInstr:  instrIn,
-		spin:         spinner.New(spinner.WithSpinner(spinner.Dot)),
-		styles:       NewStyles(s.Theme),
-		cursorTarget: &cursorTarget{},
+		ctx:              ctx,
+		backend:          b,
+		InitSnapshot:     s,
+		width:            108,
+		height:           30,
+		sidebarCollapsed: true, // Wide screen starts clean; Ctrl+B toggles detailed left pane open/closed
+		followBottom:     true,
+		vp:               vp,
+		input:            in,
+		unreadDone:       map[string]bool{},
+		answer:           ans,
+		newBotSlug:       slugIn,
+		newBotInstr:      instrIn,
+		spin:             spinner.New(spinner.WithSpinner(spinner.Dot)),
+		styles:           NewStyles(s.Theme),
+		cursorTarget:     &cursorTarget{},
 	}
 	m.main = &thread{id: s.ThreadID}
 	m.main.replace(s.History)
@@ -279,16 +298,23 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resize(x.Width, x.Height)
 	case spinner.TickMsg:
 		m.spin, cmd = m.spin.Update(x)
-		if m.turnRunning || m.peek != nil || m.hasActiveWorkers() || m.hasWorkingBots() {
+		if m.turnRunning || m.synthesizing || m.peek != nil || m.hasActiveWorkers() || m.hasWorkingBots() || m.hasActiveDispatchedBots() {
+			m.refreshViewport()
+		}
+	case deltaFlushMsg:
+		m.deltaFlushScheduled = false
+		if m.deltaDirty {
+			m.deltaDirty = false
 			m.refreshViewport()
 		}
 	case dashTickMsg:
-		if m.modal == "bots_dashboard" {
+		if m.sidebarVisible() || m.modal == "bots_dashboard" || m.hasActiveDispatchedBots() || m.hasWorkingBots() {
 			cmd = tea.Batch(m.fetchBots(), dashTickCmd())
 		}
 	case tea.MouseMsg:
 		cmd = m.mouse(x)
 	case tea.KeyMsg:
+		m.deltaDirty = false
 		cmd = m.key(x)
 		m.refreshViewport()
 	case loaded:
@@ -306,7 +332,16 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case incoming:
 		if x.target == m.main || x.target == m.peek {
 			cmd = m.threadEvent(x.target, x.event)
-			m.refreshViewport()
+			if x.event.Kind == "assistant.text.delta" {
+				m.deltaDirty = true
+				if !m.deltaFlushScheduled {
+					m.deltaFlushScheduled = true
+					cmd = tea.Batch(cmd, deltaFlushCmd())
+				}
+			} else {
+				m.deltaDirty = false
+				m.refreshViewport()
+			}
 		}
 	case ThreadMsg:
 		if x.ThreadID == m.current().id || x.ThreadID == "" {
@@ -314,7 +349,16 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if x.ThreadID == m.main.id {
 			cmd = m.threadEvent(m.main, x)
 		}
-		m.refreshViewport()
+		if x.Kind == "assistant.text.delta" {
+			m.deltaDirty = true
+			if !m.deltaFlushScheduled {
+				m.deltaFlushScheduled = true
+				cmd = tea.Batch(cmd, deltaFlushCmd())
+			}
+		} else {
+			m.deltaDirty = false
+			m.refreshViewport()
+		}
 	case FeedMsg:
 		cmd = m.feed(x)
 		m.refreshViewport()
@@ -446,8 +490,31 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		m.panelOpen = false
 		return m.openNewBotModal()
 	case "ctrl+b":
-		m.panelOpen = false
-		return m.openBotsDashboard()
+		if m.modal == "bots_dashboard" {
+			m.modal = ""
+			return m.setFocus(FocusInput)
+		}
+		if m.width >= 96 {
+			m.panelOpen = false
+			m.sidebarCollapsed = !m.sidebarCollapsed
+			if m.sidebarCollapsed {
+				if m.focus == FocusSidebar {
+					m.setFocus(FocusInput)
+				}
+				m.resize(m.width, m.height)
+				return nil
+			}
+			m.sideIndex = min(m.sideIndex, max(0, len(m.targets())-1))
+			m.resize(m.width, m.height)
+			return tea.Batch(m.fetchBots(), dashTickCmd())
+		}
+		m.panelOpen = !m.panelOpen
+		if m.panelOpen {
+			m.sideIndex = min(m.sideIndex, max(0, len(m.targets())-1))
+			m.setFocus(FocusSidebar)
+			return m.fetchBots()
+		}
+		return m.setFocus(FocusInput)
 	case "ctrl+o":
 		m.expanded = !m.expanded
 		if m.expanded {
@@ -692,11 +759,20 @@ func (m *AppModel) submit(line string) tea.Cmd {
 				return nil
 			}
 			if t.lastFinished != v.TurnID {
+				if m.cancelPending {
+					m.cancelPending = false
+					if t.finishedTurns == nil {
+						t.finishedTurns = map[string]bool{}
+					}
+					t.finishedTurns[v.TurnID] = true
+					t.lastFinished = v.TurnID
+					return func() tea.Msg {
+						_ = b.CancelTurn(ctx, id, v.TurnID)
+						return nil
+					}
+				}
 				t.turn = v.TurnID
 				m.turnRunning = true
-				if m.cancelPending {
-					return m.cancelTurn()
-				}
 			}
 			return nil
 		})
@@ -748,21 +824,60 @@ func (m *AppModel) steer(line string) tea.Cmd {
 }
 
 func (m *AppModel) cancelTurn() tea.Cmd {
-	ctx, b, id, turn := m.ctx, m.backend, m.main.id, m.main.turn
+	ctx, b, t := m.ctx, m.backend, m.main
+	id, turn := t.id, t.turn
+
+	// Optimistically freeze the UI immediately so Ctrl+C stops streaming in <1ms
+	// without waiting for buffered SSE deltas to drain.
+	if t.optimistic != "" {
+		t.append("user", t.optimistic)
+		t.optimistic = ""
+	}
+	if strings.TrimSpace(t.draft) != "" {
+		t.append("assistant", t.draft+"\n\n_[已中断]_")
+		t.draft = ""
+	} else {
+		t.append("notice", "── × 已中断当前回复")
+	}
+	for _, tc := range t.liveTools {
+		tc.Done = true
+		tc.IsError = true
+		if tc.Output == "" {
+			tc.Output = "cancelled"
+		}
+		tc.Elapsed = time.Since(tc.Started)
+		t.rows = append(t.rows, HistoryEntry{Tool: tc})
+	}
+	t.liveTools = nil
+	t.pendingSteers = nil
+	t.turnDispatches = nil
+	if turn != "" {
+		if t.finishedTurns == nil {
+			t.finishedTurns = map[string]bool{}
+		}
+		t.finishedTurns[turn] = true
+		t.lastFinished = turn
+	}
+	t.turn = ""
+	m.turnRunning = false
+	m.synthesizing = false
+	m.synthStarted = time.Time{}
+	m.turnStarted = time.Time{}
+	m.busy = false
+	m.deltaDirty = false
+
 	if turn == "" {
 		m.cancelPending = true
-		m.notice = "等待取消…"
+		m.notice = "已中断（正在通知后端取消）"
 		return nil
 	}
 	m.cancelPending = false
-	m.notice = "正在取消…"
+	m.notice = "已中断当前回复"
 	return func() tea.Msg {
 		err := b.CancelTurn(ctx, id, turn)
 		return result(func(m *AppModel) tea.Cmd {
-			if err != nil {
-				m.notice = err.Error()
-			} else {
-				m.notice = "已请求取消"
+			if err != nil && !strings.Contains(err.Error(), "TURN_ALREADY_TERMINAL") && !strings.Contains(err.Error(), "409") {
+				m.notice = "取消请求失败: " + err.Error()
 			}
 			return nil
 		})

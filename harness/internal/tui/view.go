@@ -28,7 +28,7 @@ func (m *AppModel) sidebarWidth() int {
 	if !m.sidebarVisible() {
 		return 0
 	}
-	return min(28, max(24, m.width/4))
+	return min(38, max(32, m.width/3))
 }
 
 func (m *AppModel) rightColOffset() int {
@@ -154,6 +154,8 @@ func (m *AppModel) renderChatBody() string {
 			blocks = append(blocks, s.Heading.Render(label)+"\n"+m.renderAssistantBlock(body))
 		case e.Role == "steer":
 			blocks = append(blocks, s.Wait.Render("↳ [Steer] "+clean(e.Text)))
+		case e.Role == "dispatch_card":
+			blocks = append(blocks, m.renderDispatchCard(decodeDispatchCard(e.Text)))
 		case e.Role == "footer":
 			blocks = append(blocks, e.Text)
 		case e.Role == "notice":
@@ -170,6 +172,9 @@ func (m *AppModel) renderChatBody() string {
 	}
 	if strings.TrimSpace(t.draft) != "" {
 		blocks = append(blocks, m.renderAssistantBlock(t.draft))
+	}
+	if banner := m.renderCollabLoader(); banner != "" && m.peek == nil {
+		blocks = append(blocks, banner)
 	}
 	for _, st := range t.pendingSteers {
 		blocks = append(blocks, s.Wait.Render("↳ [Steer · 等待本步结束切入] "+clean(st)))
@@ -378,7 +383,120 @@ func (m *AppModel) sideRowTarget(y int) int {
 	return m.sideRowMap[y]
 }
 
-// renderLeftSidebar renders the persistent Grok Bot + Herdr left sidebar (exact height = m.height rows, width = sw cols).
+// renderDispatchCard renders a persistent summary card at the end of a Bot-dispatch turn
+// listing every spawned/dispatched Bot, its assigned task, and its live status.
+func (m *AppModel) renderDispatchCard(items []dispatchedBotInfo) string {
+	if len(items) == 0 {
+		return ""
+	}
+	s := m.styles
+	w := max(24, m.contentWidth()-2)
+	var lines []string
+	lines = append(lines, s.Heading.Render(fmt.Sprintf("⚡ 已派发 %d 个协作 Bot（按 Ctrl+B 查看侧栏详情）", len(items))))
+	for _, it := range items {
+		icon := m.spin.View()
+		stLabel := "执行中"
+		stStyle := s.Wait
+		summaryText := ""
+		if b := m.findDispatchedBot(it); b != nil {
+			st := strings.ToUpper(clean(b.Status))
+			switch st {
+			case "RUNNING", "WORKING", "QUEUED":
+				icon = m.spin.View()
+				stLabel = "执行中"
+				stStyle = s.Wait
+			case "FAILED", "CANCELLED", "CANCELED", "TIMED_OUT":
+				icon = "×"
+				stLabel = strings.ToLower(st)
+				stStyle = s.Bad
+			default:
+				icon = "✓"
+				stLabel = "已完成"
+				stStyle = s.Good
+			}
+			summaryText = strings.TrimSpace(clean(b.ProgressSummary))
+		}
+		tag := "派发"
+		if it.Created {
+			tag = "新建"
+		}
+		head := fmt.Sprintf("  %s @%s [%s · %s]", stStyle.Render(icon), clean(it.Slug), tag, stLabel)
+		lines = append(lines, clip(head, w))
+		taskLine := strings.TrimSpace(clean(it.Task))
+		if taskLine != "" {
+			lines = append(lines, s.Muted.Render("     任务: "+clip(taskLine, max(12, w-10))))
+		}
+		if summaryText != "" && !strings.EqualFold(summaryText, "idle") {
+			lines = append(lines, s.Muted.Render("     进度: "+clip(summaryText, max(12, w-10))))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// renderCollabLoader renders a Grok-Bot-style live activity bar at the bottom of the chat
+// while peer Bots are executing in parallel or while @main is synthesizing their final report.
+func (m *AppModel) renderCollabLoader() string {
+	s := m.styles
+	w := max(24, m.contentWidth())
+	if m.synthesizing && m.turnRunning {
+		elapsed := ""
+		if !m.synthStarted.IsZero() {
+			elapsed = fmt.Sprintf(" %.0fs", time.Since(m.synthStarted).Seconds())
+		}
+		var pills []string
+		for _, d := range m.dispatchedBots {
+			pills = append(pills, "@"+clean(d.Slug)+" ✓")
+		}
+		line := fmt.Sprintf("%s 协作 Bot 已全部完成 · 正在交叉核对并汇总最终报告%s…", m.spin.View(), elapsed)
+		if len(pills) > 0 {
+			line += "  (" + strings.Join(pills, " · ") + ")"
+		}
+		return s.Heading.Render(clip(line, w))
+	}
+	if len(m.dispatchedBots) > 0 && m.hasActiveDispatchedBots() {
+		done := 0
+		var pills []string
+		for _, d := range m.dispatchedBots {
+			if b := m.findDispatchedBot(d); b != nil {
+				st := strings.ToUpper(clean(b.Status))
+				if st == "RUNNING" || st == "WORKING" || st == "QUEUED" {
+					sum := clip(strings.TrimSpace(clean(b.ProgressSummary)), 18)
+					if sum != "" {
+						pills = append(pills, fmt.Sprintf("@%s %s %s", clean(d.Slug), m.spin.View(), sum))
+					} else {
+						pills = append(pills, fmt.Sprintf("@%s %s", clean(d.Slug), m.spin.View()))
+					}
+				} else {
+					done++
+					pills = append(pills, "@"+clean(d.Slug)+" ✓")
+				}
+			} else {
+				pills = append(pills, fmt.Sprintf("@%s %s", clean(d.Slug), m.spin.View()))
+			}
+		}
+		line := fmt.Sprintf("%s 协作执行中 (%d/%d 已完成) · %s · 全部完成后将自动汇总", m.spin.View(), done, len(m.dispatchedBots), strings.Join(pills, " · "))
+		return s.Wait.Render(clip(line, w))
+	}
+	if !m.turnRunning && m.hasWorkingPeerBots() {
+		var working []string
+		for _, b := range m.Bots {
+			if b.ID == m.BotID {
+				continue
+			}
+			st := strings.ToUpper(clean(b.Status))
+			if st == "RUNNING" || st == "WORKING" || st == "QUEUED" {
+				working = append(working, "@"+clean(b.Slug))
+			}
+		}
+		if len(working) > 0 {
+			line := fmt.Sprintf("%s 后台协作 Bot 运行中: %s · 按 Ctrl+B 查看进度", m.spin.View(), strings.Join(working, " · "))
+			return s.Wait.Render(clip(line, w))
+		}
+	}
+	return ""
+}
+
+// renderLeftSidebar renders the detailed Grok Bot + Herdr left pane (toggled by Ctrl+B on wide screens).
 func (m *AppModel) renderLeftSidebar(sw int) string {
 	s := m.styles
 	items := m.targets()
@@ -389,7 +507,7 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 		rowMap = append(rowMap, idx)
 	}
 
-	hdrText := fmt.Sprintf(" BOTS (%d)", len(m.Bots))
+	hdrText := fmt.Sprintf(" BOTS (%d) · Ctrl+B收起", len(m.Bots))
 	hdrStyle := s.Heading
 	if m.focus == FocusSidebar {
 		hdrText = fmt.Sprintf(" ▶ BOTS (%d) ↑↓/Enter", len(m.Bots))
@@ -416,7 +534,7 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 		}
 		prevSection = sec
 
-		raw := clip(it.short, max(8, sw-2))
+		raw := clip(it.label, max(12, sw-2))
 		var styled string
 		switch {
 		case m.focus == FocusSidebar && i == m.sideIndex:
@@ -437,13 +555,35 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 			styled = "  " + raw
 		}
 		push(styled, i)
+
+		// Detailed second line for each Bot: show live ProgressSummary or assigned task.
+		if it.bot != "" && len(lines) < m.height-2 {
+			detail := ""
+			if bt := m.findBotByID(it.bot); bt != nil {
+				detail = strings.TrimSpace(clean(bt.ProgressSummary))
+				if detail == "" || strings.EqualFold(detail, "idle") {
+					detail = strings.TrimSpace(clean(bt.Instructions))
+				}
+			}
+			if detail == "" {
+				for _, d := range m.dispatchedBots {
+					if d.BotID == it.bot && strings.TrimSpace(d.Task) != "" {
+						detail = strings.TrimSpace(clean(d.Task))
+						break
+					}
+				}
+			}
+			if detail != "" {
+				push(s.Muted.Render("   ↳ "+clip(detail, max(10, sw-6))), i)
+			}
+		}
 	}
 
 	for len(lines) < m.height-1 {
 		push("", -1)
 	}
 	if len(lines) < m.height {
-		push(s.Muted.Render(clip(" Tab切栏 · Ctrl+N建Bot", sw)), -1)
+		push(s.Muted.Render(clip(" Ctrl+B收起 · Tab切栏 · Ctrl+N建Bot", sw)), -1)
 	}
 
 	m.sideRowMap = rowMap
@@ -465,12 +605,33 @@ func (m *AppModel) herdrStrip(w int) string {
 	state := s.Good.Render("○ idle")
 	if len(m.Inbox) > 0 {
 		state = s.Wait.Render(fmt.Sprintf("⚑ blocked(%d)", len(m.Inbox)))
+	} else if m.synthesizing && m.turnRunning {
+		elapsed := ""
+		if !m.synthStarted.IsZero() {
+			elapsed = fmt.Sprintf(" %.0fs", time.Since(m.synthStarted).Seconds())
+		}
+		state = s.Heading.Render(m.spin.View() + " 汇总报告" + elapsed)
 	} else if m.turnRunning {
 		elapsed := ""
 		if !m.turnStarted.IsZero() {
 			elapsed = fmt.Sprintf(" %.0fs", time.Since(m.turnStarted).Seconds())
 		}
 		state = s.Wait.Render(m.spin.View() + " working" + elapsed)
+	} else if m.hasActiveDispatchedBots() || m.hasWorkingPeerBots() {
+		running := 0
+		for _, b := range m.Bots {
+			if b.ID == m.BotID {
+				continue
+			}
+			st := strings.ToUpper(clean(b.Status))
+			if st == "RUNNING" || st == "WORKING" || st == "QUEUED" {
+				running++
+			}
+		}
+		if running == 0 {
+			running = len(m.dispatchedBots)
+		}
+		state = s.Wait.Render(fmt.Sprintf("%s 协作中(%d)", m.spin.View(), running))
 	}
 	prefix := "★ @"
 	for _, b := range m.Bots {
@@ -576,9 +737,9 @@ func (m *AppModel) buildStatusLine(avail int) string {
 	if m.expanded {
 		detailTag = "Ctrl+O 详情:开"
 	}
-	panelTag := "Ctrl+B 指挥台"
-	if m.modal == "bots_dashboard" {
-		panelTag = "Ctrl+B 关闭"
+	panelTag := "Ctrl+B 侧栏"
+	if m.sidebarVisible() || m.panelOpen {
+		panelTag = "Ctrl+B 收起侧栏"
 	}
 	hints := []string{
 		"Ctrl+N 新建Bot",

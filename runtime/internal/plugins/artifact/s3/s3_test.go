@@ -185,3 +185,33 @@ func TestMemoryArtifactStore(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestTencentCOSVirtualHostStyle(t *testing.T) {
+	st, err := New(Config{
+		Endpoint:  "https://cos.ap-shanghai.myqcloud.com",
+		Bucket:    "demo-123456",
+		AccessKey: "test-ak",
+		SecretKey: "test-sk",
+		Now:       func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("New COS store: %v", err)
+	}
+	if st.region != "ap-shanghai" {
+		t.Fatalf("expected inferred region ap-shanghai, got %q", st.region)
+	}
+	if !st.virtualHostStyle || st.endpoint.Host != "demo-123456.cos.ap-shanghai.myqcloud.com" {
+		t.Fatalf("expected virtual-hosted endpoint, got vh=%v host=%q", st.virtualHostStyle, st.endpoint.Host)
+	}
+	u, err := st.PresignGet(context.Background(), "u1", "users/u1/reports/r1.md", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("PresignGet: %v", err)
+	}
+	wantPrefix := "https://demo-123456.cos.ap-shanghai.myqcloud.com/users/u1/reports/r1.md?"
+	if !strings.HasPrefix(u, wantPrefix) {
+		t.Fatalf("expected virtual-hosted URL %q, got %q", wantPrefix, u)
+	}
+	if !strings.Contains(u, "ap-shanghai%2Fs3%2Faws4_request") {
+		t.Fatalf("expected ap-shanghai credential scope in %q", u)
+	}
+}

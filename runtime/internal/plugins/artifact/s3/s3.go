@@ -21,35 +21,84 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
-// Config configures the pure-Go S3/MinIO SigV4 artifact store.
+// Config configures the pure-Go S3/MinIO/COS/OSS SigV4 artifact store.
 type Config struct {
-	Endpoint     string // e.g. "http://minio:9000" or "https://s3.amazonaws.com"
-	PublicURL    string // optional public endpoint used for presigned URLs if different from internal Endpoint
-	Region       string // default "us-east-1"
-	Bucket       string
-	AccessKey    string
-	SecretKey    string
-	SessionToken string
-	HTTPClient   *http.Client
-	Now          func() time.Time
+	Endpoint         string // e.g. "http://minio:9000" or "https://cos.ap-shanghai.myqcloud.com"
+	PublicURL        string // optional public endpoint used for presigned URLs if different from internal Endpoint
+	Region           string // default "us-east-1"
+	Bucket           string
+	AccessKey        string
+	SecretKey        string
+	SessionToken     string
+	VirtualHostStyle bool // auto-enabled for myqcloud.com / aliyuncs.com or <bucket>.<host>
+	HTTPClient       *http.Client
+	Now              func() time.Time
 }
 
 // Store implements seams.ArtifactStore and direct PutObject/GetObject via pure-Go AWS SigV4.
 type Store struct {
-	endpoint     *url.URL
-	publicURL    *url.URL
-	region       string
-	bucket       string
-	accessKey    string
-	secretKey    string
-	sessionToken string
-	httpClient   *http.Client
-	now          func() time.Time
+	endpoint         *url.URL
+	publicURL        *url.URL
+	region           string
+	bucket           string
+	accessKey        string
+	secretKey        string
+	sessionToken     string
+	virtualHostStyle bool
+	httpClient       *http.Client
+	now              func() time.Time
 }
 
 var _ seams.ArtifactStore = (*Store)(nil)
 
-// New creates a new SigV4 S3/MinIO artifact store.
+func detectVirtualHostStyle(u *url.URL, bucket string, explicit bool) bool {
+	if explicit {
+		return true
+	}
+	h := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(h, ".myqcloud.com") || strings.HasSuffix(h, ".aliyuncs.com") {
+		return true
+	}
+	if bucket != "" && strings.HasPrefix(h, strings.ToLower(bucket)+".") {
+		return true
+	}
+	return false
+}
+
+func applyVirtualHost(u *url.URL, bucket string, virtualHost bool) *url.URL {
+	cp := *u
+	if !virtualHost || bucket == "" {
+		return &cp
+	}
+	if !strings.HasPrefix(strings.ToLower(cp.Host), strings.ToLower(bucket)+".") {
+		cp.Host = bucket + "." + cp.Host
+	}
+	return &cp
+}
+
+// InferRegionFromEndpoint extracts region from cloud S3 endpoints such as cos.ap-shanghai.myqcloud.com.
+func InferRegionFromEndpoint(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	h := strings.ToLower(u.Hostname())
+	if idx := strings.Index(h, ".cos."); idx >= 0 {
+		rest := h[idx+len(".cos."):]
+		if dot := strings.Index(rest, "."); dot > 0 {
+			return rest[:dot]
+		}
+	}
+	if strings.HasPrefix(h, "cos.") {
+		rest := strings.TrimPrefix(h, "cos.")
+		if dot := strings.Index(rest, "."); dot > 0 {
+			return rest[:dot]
+		}
+	}
+	return ""
+}
+
+// New creates a new SigV4 S3/MinIO/COS/OSS artifact store.
 func New(cfg Config) (*Store, error) {
 	ep, err := url.Parse(strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/"))
 	if err != nil || ep.Scheme == "" || ep.Host == "" {
@@ -65,11 +114,22 @@ func New(cfg Config) (*Store, error) {
 	}
 	region := strings.TrimSpace(cfg.Region)
 	if region == "" {
+		region = InferRegionFromEndpoint(cfg.Endpoint)
+	}
+	if region == "" {
+		region = InferRegionFromEndpoint(cfg.PublicURL)
+	}
+	if region == "" {
 		region = "us-east-1"
 	}
-	if strings.TrimSpace(cfg.Bucket) == "" {
+	bucket := strings.Trim(strings.TrimSpace(cfg.Bucket), "/")
+	if bucket == "" {
 		return nil, fmt.Errorf("s3 bucket is required")
 	}
+	vh := detectVirtualHostStyle(ep, bucket, cfg.VirtualHostStyle) || detectVirtualHostStyle(pub, bucket, false)
+	ep = applyVirtualHost(ep, bucket, vh)
+	pub = applyVirtualHost(pub, bucket, vh)
+
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 30 * time.Second}
@@ -79,15 +139,16 @@ func New(cfg Config) (*Store, error) {
 		nowFn = time.Now
 	}
 	return &Store{
-		endpoint:     ep,
-		publicURL:    pub,
-		region:       region,
-		bucket:       strings.Trim(cfg.Bucket, "/"),
-		accessKey:    cfg.AccessKey,
-		secretKey:    cfg.SecretKey,
-		sessionToken: cfg.SessionToken,
-		httpClient:   hc,
-		now:          nowFn,
+		endpoint:         ep,
+		publicURL:        pub,
+		region:           region,
+		bucket:           bucket,
+		accessKey:        cfg.AccessKey,
+		secretKey:        cfg.SecretKey,
+		sessionToken:     cfg.SessionToken,
+		virtualHostStyle: vh,
+		httpClient:       hc,
+		now:              nowFn,
 	}, nil
 }
 
@@ -154,7 +215,7 @@ func (s *Store) presign(method, key string, ttl time.Duration) (string, error) {
 	dateStamp := now.Format("20060102")
 	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, s.region)
 
-	canonicalURI := buildCanonicalURI(s.publicURL.Path, s.bucket, key)
+	canonicalURI := buildCanonicalURI(s.publicURL.Path, s.bucket, key, s.virtualHostStyle)
 	qParams := map[string]string{
 		"X-Amz-Algorithm":     "AWS4-HMAC-SHA256",
 		"X-Amz-Credential":    s.accessKey + "/" + scope,
@@ -307,8 +368,16 @@ func (s *Store) DeletePrefix(ctx context.Context, userID, prefix string) error {
 	return nil
 }
 
-// EnsureBucket creates the configured bucket if it does not already exist (idempotent for MinIO/S3).
+// EnsureBucket verifies the bucket is accessible (HEAD first for cloud COS/OSS) and creates it if missing.
 func (s *Store) EnsureBucket(ctx context.Context) error {
+	if headReq, err := s.newSignedRequest(ctx, http.MethodHead, "", nil, nil, ""); err == nil {
+		if headResp, herr := s.httpClient.Do(headReq); herr == nil {
+			_ = headResp.Body.Close()
+			if headResp.StatusCode >= 200 && headResp.StatusCode < 300 {
+				return nil
+			}
+		}
+	}
 	req, err := s.newSignedRequest(ctx, http.MethodPut, "", nil, nil, "")
 	if err != nil {
 		return err
@@ -334,7 +403,7 @@ func (s *Store) newSignedRequest(ctx context.Context, method, key string, query 
 	dateStamp := now.Format("20060102")
 	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, s.region)
 
-	canonicalURI := buildCanonicalURI(s.endpoint.Path, s.bucket, key)
+	canonicalURI := buildCanonicalURI(s.endpoint.Path, s.bucket, key, s.virtualHostStyle)
 	canonicalQuery := buildCanonicalQuery(query)
 	fullURL := fmt.Sprintf("%s://%s%s", s.endpoint.Scheme, s.endpoint.Host, canonicalURI)
 	if canonicalQuery != "" {
@@ -409,14 +478,16 @@ func (s *Store) newSignedRequest(ctx context.Context, method, key string, query 
 	return req, nil
 }
 
-func buildCanonicalURI(basePath, bucket, key string) string {
+func buildCanonicalURI(basePath, bucket, key string, virtualHost bool) string {
 	var segs []string
 	for _, part := range strings.Split(strings.Trim(basePath, "/"), "/") {
 		if part != "" {
 			segs = append(segs, awsURIEncode(part))
 		}
 	}
-	segs = append(segs, awsURIEncode(bucket))
+	if !virtualHost && bucket != "" {
+		segs = append(segs, awsURIEncode(bucket))
+	}
 	if key != "" {
 		for _, part := range strings.Split(key, "/") {
 			segs = append(segs, awsURIEncode(part))

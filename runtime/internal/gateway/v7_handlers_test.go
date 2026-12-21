@@ -129,4 +129,17 @@ func TestV7SkillsAndMCPRESTRoutes(t *testing.T) {
 	if code != http.StatusNoContent {
 		t.Fatalf("DELETE /v1/mcp/servers: %d %s", code, string(raw))
 	}
+
+	// 7. Public one-line installers (/install.sh & /install.ps1)
+	for _, path := range []string{"/install.sh", "/install.ps1"} {
+		resp, err := http.Get(env.pubURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("ws-daemon")) {
+			t.Fatalf("GET %s unexpected: %d %s", path, resp.StatusCode, string(body))
+		}
+	}
 }
