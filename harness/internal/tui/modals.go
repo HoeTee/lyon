@@ -129,6 +129,8 @@ func (m *AppModel) slash(line string) tea.Cmd {
 			return nil
 		case "/connect":
 			return m.openConnectModal()
+		case "/market":
+			return m.openMarketModal()
 		case "/new":
 			return m.openNewBotModal()
 		case "/drawer", "/inbox":
@@ -159,11 +161,17 @@ func (m *AppModel) slash(line string) tea.Cmd {
 			for _, lang := range i18n.AllLanguages() {
 				opts = append(opts, PickerOption{lang.NativeName + " · " + lang.Code, lang.Code})
 			}
-		case "/theme", "/density", "/effort", "/workspace", "/ws":
-			if name == "/ws" {
-				name = "/workspace"
+		case "/workspace", "/ws":
+			name = "/workspace"
+			opts = []PickerOption{
+				{Label: "模式 · 自动路由 (Auto)", Value: "AUTO"},
+				{Label: "模式 · 本地工作区 (Local)", Value: "LOCAL"},
+				{Label: "模式 · 云端电脑 (Cloud)", Value: "CLOUD"},
+				{Label: "动作 · 唤醒云端电脑", Value: "WAKE_CLOUD"},
+				{Label: "动作 · 挂载本地目录", Value: "ATTACH_LOCAL"},
 			}
-			for _, v := range strings.Fields(map[string]string{"/theme": "edge sigil", "/density": "rich compact plain", "/effort": "none low medium high", "/workspace": "AUTO LOCAL CLOUD WAKE_CLOUD ATTACH_LOCAL"}[name]) {
+		case "/theme", "/density", "/effort":
+			for _, v := range strings.Fields(map[string]string{"/theme": "edge sigil", "/density": "rich compact plain", "/effort": "none low medium high"}[name]) {
 				opts = append(opts, PickerOption{v, v})
 			}
 		default:
@@ -298,14 +306,17 @@ func (m *AppModel) fallback(line string) tea.Cmd {
 }
 
 func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
+	if m.modal == "connect" {
+		return m.connectKey(k)
+	}
+	if m.modal == "market" {
+		return m.marketKey(k)
+	}
 	key := k.String()
 	if key == "esc" || (key == "tab" && m.modal == "drawer") {
 		m.modal = ""
 		m.modelTargetBotID = ""
 		return m.setFocus(FocusInput)
-	}
-	if m.modal == "connect" {
-		return m.connectKey(k)
 	}
 	if m.modal == "bots_dashboard" {
 		items := m.targets()
@@ -575,6 +586,8 @@ func (m *AppModel) inlineModalView(avail int) string {
 	footer := "↑↓ 选择 · Enter 确认 · Esc 关闭"
 	if title == "connect" {
 		title, body, footer = m.renderConnectBody(w)
+	} else if title == "market" {
+		title, body, footer = m.renderMarketBody(w)
 	} else if title == "new_bot" {
 		title = "+ 新建独立 Bot"
 		m.newBotSlug.Width = max(10, w-12)

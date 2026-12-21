@@ -149,6 +149,7 @@ func (r *REPL) slashCommands() []ui.SlashCommand {
 		{Name: "/help", Description: "Show available commands"},
 		{Name: "/copy", Description: "Copy latest reply to clipboard (OSC-52)"},
 		{Name: "/connect", Description: "Connect OpenAI-compatible model provider (probe & discover)"},
+		{Name: "/market", Description: "Capability Market: install browser, Shipwright, Grill-Me, GitHub packs, or remote MCP"},
 		{Name: "/model", Aliases: []string{"/models"}, Description: "List, switch, set default, or manage models"},
 		{Name: "/repo", Description: "Manage GitHub/Git multi-repo: list|connect|clone|use|push|pr"},
 		{Name: "/account", Description: "Show current signed-in user & linked identities"},
@@ -158,7 +159,7 @@ func (r *REPL) slashCommands() []ui.SlashCommand {
 		{Name: "/local", Description: "Use local workspace [dir]"},
 		{Name: "/bot", Description: "Manage bots: list|new|use|rm|progress|hide|unhide|primary"},
 		{Name: "/inbox", Description: "List or resolve Needs You inbox items"},
-		{Name: "/drawer", Description: "Needs You (Ctrl+I)"},
+		{Name: "/drawer", Description: "Needs You (Ctrl+Y)"},
 		{Name: "/theme", Description: "edge|sigil"},
 		{Name: "/density", Description: "rich|compact|plain"},
 		{Name: "/effort", Description: "none|low|medium|high"},
@@ -758,6 +759,9 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	case "/mcp":
 		return false, r.handleMCPCommand(ctx, args)
 
+	case "/market":
+		return false, r.handleMarketCommand(ctx, args)
+
 	case "/thinking":
 		if len(args) > 0 {
 			switch strings.ToLower(args[0]) {
@@ -1105,11 +1109,13 @@ func (r *REPL) handleSkillCommand(ctx context.Context, args []string, rest strin
 		}
 		if len(skills) == 0 {
 			r.printf("%s\n", i18n.T(r.cfg.Lang, "no_skills"))
+			r.printf("Tip: open /market (or run 'lyon plugin market') to install browser, shipwright, grill-me, or GitHub skill packs.\n")
 			return nil
 		}
 		for _, s := range skills {
 			r.printf("  - %s@%s — %s\n", s.Name, s.Version, s.Summary)
 		}
+		r.printf("Tip: open /market to browse & install curated or GitHub skill packs.\n")
 		return nil
 	}
 	if strings.ToLower(args[0]) == "publish" {
@@ -1152,6 +1158,7 @@ func (r *REPL) handleMCPCommand(ctx context.Context, args []string) error {
 		for _, srv := range st.Servers {
 			r.printf("  - %s (%s) status=%s tools=%d\n", srv.Name, emptyDash(srv.Transport), emptyDash(srv.Status), srv.ToolCount)
 		}
+		r.printf("Tip: open /market (press 'm') to connect custom remote MCP servers or install managed capability packs.\n")
 		return nil
 	}
 	if strings.ToLower(args[0]) == "bind" && len(args) >= 3 {
@@ -1166,6 +1173,13 @@ func (r *REPL) handleMCPCommand(ctx context.Context, args []string) error {
 		return nil
 	}
 	return fmt.Errorf("usage: /mcp status | /mcp bind <name> <endpoint_url>")
+}
+
+func (r *REPL) handleMarketCommand(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return cmdPlugin(ctx, r.client, globalFlags{}, []string{"market"}, r.out)
+	}
+	return cmdPlugin(ctx, r.client, globalFlags{}, args, r.out)
 }
 
 // streamAndRenderThread consumes Plane-2 SSE events for a thread and renders them using StreamPrinter.

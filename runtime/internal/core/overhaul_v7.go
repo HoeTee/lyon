@@ -286,12 +286,27 @@ func (b *Brain) execSkillLoad(ctx context.Context, req *middleware.ToolReq) (*mi
 			}
 		}
 	}
-	return brainResult(map[string]any{
+	res := map[string]any{
 		"skill":    sk,
 		"skill_id": sk.SkillID,
 		"slug":     sk.Slug,
 		"content":  content,
-	}, nil)
+	}
+	if sk.PackageID != "" {
+		pkgDir := "$LYON_PKGS_DIR/" + sk.PackageID
+		res["package_id"] = sk.PackageID
+		res["package_dir"] = pkgDir
+		if sk.LocalRelPath != "" {
+			res["local_rel_path"] = sk.LocalRelPath
+		}
+		hint := fmt.Sprintf("\n\n<!-- package_context: package_id=%s dir=%s (fallback: /var/lib/ws-daemon/pkgs/%s)", sk.PackageID, pkgDir, sk.PackageID)
+		if sk.LocalRelPath != "" {
+			hint += fmt.Sprintf(" local_rel_path=%s", sk.LocalRelPath)
+		}
+		hint += " -->"
+		res["content"] = content + hint
+	}
+	return brainResult(res, nil)
 }
 
 func (b *Brain) execSkillPropose(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {

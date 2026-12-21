@@ -27,6 +27,13 @@ type Workspace struct {
 	Label  string `json:"label"`
 }
 
+type PackageSyncState struct {
+	PackageID   string `json:"package_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Status      string `json:"status"` // SYNCING | SYNCED | FAILED
+	Error       string `json:"error,omitempty"`
+}
+
 type InboxSummary struct {
 	ItemID      string          `json:"item_id"`
 	Kind        string          `json:"kind"`
@@ -57,6 +64,7 @@ type ThreadView struct {
 type UIState struct {
 	Bots                           []BotSummary
 	LocalWorkspace, CloudWorkspace Workspace
+	PackageSyncs                   map[string]PackageSyncState
 	OpenInbox                      []InboxSummary
 	ActiveBotID, ActiveThreadID    string
 	ThreadView
@@ -77,6 +85,12 @@ func (s *Store) Snapshot() UIState {
 	v.Bots = slices.Clone(v.Bots)
 	v.Messages = slices.Clone(v.Messages)
 	v.OpenInbox = slices.Clone(v.OpenInbox)
+	if len(s.state.PackageSyncs) > 0 {
+		v.PackageSyncs = make(map[string]PackageSyncState, len(s.state.PackageSyncs))
+		for k, val := range s.state.PackageSyncs {
+			v.PackageSyncs[k] = val
+		}
+	}
 	for i := range v.OpenInbox {
 		v.OpenInbox[i].PayloadJSON = slices.Clone(v.OpenInbox[i].PayloadJSON)
 	}
@@ -196,6 +210,15 @@ func (e Event) apply(s *Store) {
 				s.state.LocalWorkspace.Status = p.Status
 			}
 		}
+	case "workspace.package.sync":
+		var p PackageSyncState
+		if json.Unmarshal(e.Payload, &p) != nil || p.PackageID == "" {
+			return
+		}
+		if s.state.PackageSyncs == nil {
+			s.state.PackageSyncs = make(map[string]PackageSyncState)
+		}
+		s.state.PackageSyncs[p.PackageID] = p
 	default:
 		s.thread(e)
 		return

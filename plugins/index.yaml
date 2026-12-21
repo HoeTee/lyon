@@ -1,0 +1,38 @@
+version: "1.0.0"
+updated_at: "2026-12-21T00:00:00Z"
+presets:
+  - id: browser
+    name: browser
+    display_name: "无头浏览器 (Headless Browser)"
+    kind: TOOL_PACK
+    description: "开箱即用的云端 Chromium/Playwright 无头浏览器能力包：支持打开动态网页、提取渲染后正文、全页/视口高清中文截图与脚本求值，零服务部署。"
+    source_ref: "builtin:browser"
+    version: "1.0.0"
+    plugin_file: "browser/plugin.yaml"
+    tags: ["browser", "playwright", "screenshot", "web", "builtin"]
+    featured: true
+    builtin: true
+
+  - id: shipwright
+    name: shipwright
+    display_name: "Shipwright 工程流"
+    kind: SKILL_PACK
+    description: "HoeTee/shipwright 完整工程流技能仓（规划、架构、审查、诊断、测试、性能、发布全链路 Playbooks 与 Scripts），一键整包安装。"
+    source_ref: "github:HoeTee/shipwright"
+    version: "latest"
+    plugin_file: "shipwright/plugin.yaml"
+    tags: ["engineering", "workflow", "review", "testing", "github"]
+    featured: true
+    builtin: false
+
+  - id: grill-me
+    name: grill-me
+    display_name: "Grill-Me 需求拷问"
+    kind: SKILL_PACK
+    description: "mattpocock/grill-me 深度需求与架构压力测试技能：通过逐层追问暴露隐藏假设、边界条件与风险。"
+    source_ref: "github:mattpocock/grill-me"
+    version: "latest"
+    plugin_file: "grill-me/plugin.yaml"
+    tags: ["planning", "design", "requirements", "github"]
+    featured: true
+    builtin: false

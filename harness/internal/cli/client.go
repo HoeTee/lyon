@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strings"
@@ -1001,6 +1002,176 @@ func (c *Client) PingWorkspace(ctx context.Context, workspaceID string) error {
 	path := fmt.Sprintf("/v1/workspaces/%s/fs/tree?path=.&limit=1", url.PathEscape(workspaceID))
 	var raw json.RawMessage
 	return c.doJSON(ctx, http.MethodGet, path, nil, &raw)
+}
+
+// --- Capability Market & Hot-Pluggable Packages (/v1/market/*) ---
+
+type MarketPreset struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	DisplayName      string   `json:"display_name,omitempty"`
+	Kind             string   `json:"kind"`
+	Description      string   `json:"description,omitempty"`
+	SourceRef        string   `json:"source_ref,omitempty"`
+	Version          string   `json:"version,omitempty"`
+	Tags             []string `json:"tags,omitempty"`
+	Featured         bool     `json:"featured,omitempty"`
+	Builtin          bool     `json:"builtin,omitempty"`
+	Installed        bool     `json:"installed"`
+	InstalledVersion string   `json:"installed_version,omitempty"`
+	SkillCount       int      `json:"skill_count,omitempty"`
+	SyncStatus       string   `json:"sync_status,omitempty"`
+}
+
+type WorkspacePackageSync struct {
+	WorkspaceID string `json:"workspace_id"`
+	UserID      string `json:"user_id,omitempty"`
+	PackageID   string `json:"package_id"`
+	ChecksumSHA string `json:"checksum_sha,omitempty"`
+	Status      string `json:"status"`
+	LastError   string `json:"last_error,omitempty"`
+}
+
+type MarketPackage struct {
+	UserID         string                 `json:"user_id,omitempty"`
+	PackageID      string                 `json:"package_id"`
+	Kind           string                 `json:"kind"`
+	Scope          string                 `json:"scope"`
+	DisplayName    string                 `json:"display_name,omitempty"`
+	SourceRef      string                 `json:"source_ref,omitempty"`
+	Version        string                 `json:"version,omitempty"`
+	ChecksumSHA    string                 `json:"checksum_sha,omitempty"`
+	SkillCount     int                    `json:"skill_count"`
+	WorkspaceSyncs []WorkspacePackageSync `json:"workspace_syncs,omitempty"`
+}
+
+type MarketInstallReq struct {
+	RequestID    string            `json:"request_id"`
+	PresetID     string            `json:"preset_id,omitempty"`
+	GitHubRef    string            `json:"github_ref,omitempty"`
+	MCPURL       string            `json:"mcp_url,omitempty"`
+	MCPName      string            `json:"mcp_name,omitempty"`
+	MCPTransport string            `json:"mcp_transport,omitempty"`
+	AuthToken    string            `json:"auth_token,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	Scope        string            `json:"scope,omitempty"`
+}
+
+type MarketInstallResp struct {
+	Package        MarketPackage          `json:"package"`
+	SkillsCount    int                    `json:"skills_count"`
+	WorkspaceSyncs []WorkspacePackageSync `json:"workspace_syncs,omitempty"`
+}
+
+type MarketUploadReq struct {
+	RequestID   string
+	PackageID   string
+	DisplayName string
+	Filename    string
+	Data        []byte
+	Scope       string
+}
+
+func (c *Client) ListMarketPresets(ctx context.Context) ([]MarketPreset, error) {
+	var resp struct {
+		Presets []MarketPreset `json:"presets"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/market/presets", nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Presets, nil
+}
+
+func (c *Client) ListMarketPackages(ctx context.Context) ([]MarketPackage, error) {
+	var resp struct {
+		Packages []MarketPackage `json:"packages"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/market/packages", nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Packages, nil
+}
+
+func (c *Client) InstallMarketPackage(ctx context.Context, req MarketInstallReq) (*MarketInstallResp, error) {
+	if req.RequestID == "" {
+		req.RequestID = NewUUIDv7()
+	}
+	var resp MarketInstallResp
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/market/install", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) UploadMarketPackage(ctx context.Context, req MarketUploadReq) (*MarketInstallResp, error) {
+	if req.RequestID == "" {
+		req.RequestID = NewUUIDv7()
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("request_id", req.RequestID)
+	if req.PackageID != "" {
+		_ = mw.WriteField("package_id", req.PackageID)
+	}
+	if req.DisplayName != "" {
+		_ = mw.WriteField("display_name", req.DisplayName)
+	}
+	if req.Scope != "" {
+		_ = mw.WriteField("scope", req.Scope)
+	}
+	fname := req.Filename
+	if fname == "" {
+		fname = "SKILL.md"
+	}
+	fw, err := mw.CreateFormFile("file", fname)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := fw.Write(req.Data); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/market/upload", &buf)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	httpReq.Header.Set("Accept", "application/json")
+	if tok := c.bearerFor("/v1/market/upload"); tok != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	httpResp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer httpResp.Body.Close()
+	bodyBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		var apiErr APIError
+		_ = json.Unmarshal(bodyBytes, &apiErr)
+		apiErr.StatusCode = httpResp.StatusCode
+		if apiErr.Message == "" {
+			apiErr.Message = strings.TrimSpace(string(bodyBytes))
+		}
+		return nil, &apiErr
+	}
+	var resp MarketInstallResp
+	if err := json.Unmarshal(bodyBytes, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) RemoveMarketPackage(ctx context.Context, pkgID string) error {
+	path := fmt.Sprintf("/v1/market/packages/%s", url.PathEscape(pkgID))
+	return c.doJSON(ctx, http.MethodDelete, path, nil, nil)
 }
 
 // isTerminalHTTPStatus reports whether an API error should stop SSE reconnection.

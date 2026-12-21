@@ -21,7 +21,8 @@ COPY --from=builder /out/lyon-core /usr/local/bin/lyon-core
 COPY --from=builder /out/ws-daemon /usr/local/bin/ws-daemon
 COPY runtime/migrations /app/migrations
 COPY runtime/dist /app/downloads
-RUN chmod -R a+rX /app/migrations /app/downloads && adduser -D -u 10001 lyon
+COPY plugins /app/plugins
+RUN chmod -R a+rX /app/migrations /app/downloads /app/plugins && adduser -D -u 10001 lyon
 USER 10001:10001
 WORKDIR /app
 

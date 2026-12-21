@@ -38,7 +38,7 @@ const (
 	mcpGracefulCloseWait = 50 * time.Millisecond
 )
 
-// McpServerConfig describes one MCP server declared in root .mcp.json (stdio or localhost HTTP).
+// McpServerConfig describes one MCP server declared in root .mcp.json or managed_mcp.json.
 type McpServerConfig struct {
 	Command   string            `json:"command,omitempty"`
 	Args      []string          `json:"args,omitempty"`
@@ -47,6 +47,8 @@ type McpServerConfig struct {
 	URL       string            `json:"url,omitempty"`
 	Transport string            `json:"transport,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
+	PackageID string            `json:"package_id,omitempty"`
+	Managed   bool              `json:"managed,omitempty"`
 }
 
 func (c McpServerConfig) isHTTP() bool {
@@ -104,14 +106,6 @@ type mcpTransportError struct {
 
 func (e *mcpTransportError) Error() string { return e.err.Error() }
 func (e *mcpTransportError) Unwrap() error { return e.err }
-
-// killCmdProcess terminates a child process using cross-platform os.Process.Kill.
-func killCmdProcess(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Kill()
-}
 
 func mergeCancel(parent, sibling context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
@@ -199,6 +193,8 @@ func (s *mcpStdioSession) close() {
 		}
 		select {
 		case <-s.waitDone:
+			// Leader exited gracefully; still signal -pgid to reap any detached child processes.
+			killCmdProcess(s.cmd)
 			return
 		case <-time.After(mcpGracefulCloseWait):
 		}
@@ -921,7 +917,12 @@ func (p *McpSessionPool) startStdioSession(
 ) (*mcpStdioSession, error) {
 	cmd := exec.Command(srv.Command, srv.Args...)
 	cmd.Dir = cmdDir
-	cmd.Env = buildExecEnv(srv.Env)
+	setMCPCmdSysProcAttr(cmd)
+	if srv.Managed || srv.PackageID != "" {
+		cmd.Env = buildManagedMCPEnv(os.Environ(), srv.Env)
+	} else {
+		cmd.Env = buildExecEnv(srv.Env)
+	}
 	cmd.Stderr = io.Discard
 
 	stdin, err := cmd.StdinPipe()
@@ -1220,28 +1221,35 @@ func buildBaseCatalogMap(servers map[string]McpServerConfig) map[string]map[stri
 	return catalog
 }
 
-const trustedMCPFileName = "trusted_mcp.json"
+const (
+	trustedMCPFileName = "trusted_mcp.json"
+	managedMCPFileName = "managed_mcp.json"
+)
 
 type trustedMCPFile struct {
 	TrustedSHAs []string `json:"trusted_shas"`
 }
 
-// McpManager manages root-only .mcp.json watching, trust approval by SHA-256,
-// persistent MCP session pooling (stdio + localhost HTTP), and real tools/list discovery.
+// McpManager manages root-only .mcp.json watching (with SHA-256 trust approval in trusted_mcp.json)
+// AND isolated workspace-package managed MCP servers (in managed_mcp.json), persistent session pooling,
+// and real tools/list discovery.
 type McpManager struct {
 	rootDir  string
 	stateDir string
 	pool     *McpSessionPool
 
-	trustNotifyCh chan string
+	trustNotifyCh   chan string
+	managedNotifyCh chan struct{}
 
-	mu            sync.RWMutex
-	trustedSHAs   map[string]bool
-	lastSHA       string
-	servers       map[string]McpServerConfig
-	catalogJSON   []byte
-	toolsJSON     []byte
-	discoveredSHA string
+	mu              sync.RWMutex
+	trustedSHAs     map[string]bool
+	lastSHA         string
+	servers         map[string]McpServerConfig
+	managedLastSHA  string
+	managedServers  map[string]McpServerConfig
+	catalogJSON     []byte
+	toolsJSON       []byte
+	discoveredSHA   string
 }
 
 func NewMcpManager(rootDir string, stateDir ...string) *McpManager {
@@ -1258,14 +1266,17 @@ func NewMcpManager(rootDir string, stateDir ...string) *McpManager {
 		_ = os.MkdirAll(dir, 0o700)
 	}
 	mgr := &McpManager{
-		rootDir:       absRoot,
-		stateDir:      dir,
-		pool:          NewMcpSessionPool(defaultMcpIdleTTL),
-		trustNotifyCh: make(chan string, 4),
-		trustedSHAs:   make(map[string]bool),
-		servers:       make(map[string]McpServerConfig),
+		rootDir:         absRoot,
+		stateDir:        dir,
+		pool:            NewMcpSessionPool(defaultMcpIdleTTL),
+		trustNotifyCh:   make(chan string, 4),
+		managedNotifyCh: make(chan struct{}, 4),
+		trustedSHAs:     make(map[string]bool),
+		servers:         make(map[string]McpServerConfig),
+		managedServers:  make(map[string]McpServerConfig),
 	}
 	mgr.loadTrustedLocked()
+	_, _ = mgr.ScanManaged()
 	return mgr
 }
 
@@ -1383,14 +1394,20 @@ func (m *McpManager) ScanRoot() (*handsv1.McpCatalogEvt, error) {
 		if errors.As(err, &he) && he.Code == CodeENOENT {
 			m.mu.Lock()
 			hadConfig := m.lastSHA != ""
+			var invalidated []string
+			for name := range m.servers {
+				invalidated = append(invalidated, name)
+			}
 			m.lastSHA = ""
 			m.servers = make(map[string]McpServerConfig)
-			m.catalogJSON = nil
-			m.toolsJSON = nil
-			m.discoveredSHA = ""
+			if hadConfig {
+				m.rebuildMergedCatalogLocked()
+			}
 			m.mu.Unlock()
 			if hadConfig {
-				m.pool.CloseAllSessions()
+				for _, name := range invalidated {
+					m.pool.CloseServer(name)
+				}
 			}
 			return nil, nil
 		}
@@ -1403,7 +1420,6 @@ func (m *McpManager) ScanRoot() (*handsv1.McpCatalogEvt, error) {
 	}
 	sha := ComputeETag(data)
 	servers := parsed.allServers()
-	serversJSON, _ := json.Marshal(buildBaseCatalogMap(servers))
 
 	m.mu.Lock()
 	changed := sha != m.lastSHA
@@ -1417,11 +1433,10 @@ func (m *McpManager) ScanRoot() (*handsv1.McpCatalogEvt, error) {
 		}
 		m.lastSHA = sha
 		m.servers = servers
-		m.catalogJSON = serversJSON
-		m.toolsJSON = nil
-		m.discoveredSHA = ""
+		m.rebuildMergedCatalogLocked()
 	}
 	trusted := m.trustedSHAs[sha]
+	catJSON := append([]byte(nil), m.catalogJSON...)
 	m.mu.Unlock()
 
 	for _, name := range invalidated {
@@ -1433,23 +1448,126 @@ func (m *McpManager) ScanRoot() (*handsv1.McpCatalogEvt, error) {
 	}
 	return &handsv1.McpCatalogEvt{
 		ConfigSHA256: sha,
-		ServersJSON:  serversJSON,
+		ServersJSON:  catJSON,
 		NeedsTrust:   !trusted,
 	}, nil
 }
 
-// CurrentCatalog returns the current root .mcp.json catalog snapshot (scanning if needed).
+// ScanManaged reads <stateDir>/managed_mcp.json independently from root .mcp.json.
+// Managed MCP servers are written solely by ws-daemon on human-approved package installation,
+// so they maintain their own SHA & server map without clobbering trusted_mcp.json or repo .mcp.json.
+func (m *McpManager) ScanManaged() (bool, error) {
+	if m.stateDir == "" {
+		return false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(m.stateDir, managedMCPFileName))
+	if err != nil {
+		if os.IsNotExist(err) {
+			m.mu.Lock()
+			had := m.managedLastSHA != ""
+			var invalidated []string
+			for name := range m.managedServers {
+				invalidated = append(invalidated, name)
+			}
+			m.managedLastSHA = ""
+			m.managedServers = make(map[string]McpServerConfig)
+			if had {
+				m.rebuildMergedCatalogLocked()
+			}
+			m.mu.Unlock()
+			for _, name := range invalidated {
+				m.pool.CloseServer(name)
+			}
+			return had, nil
+		}
+		return false, err
+	}
+
+	var parsed mcpConfigFile
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return false, newHandsError(CodeInvalidArg, "invalid managed_mcp.json", err)
+	}
+	sha := ComputeETag(raw)
+	servers := parsed.allServers()
+	for name, cfg := range servers {
+		cfg.Managed = true
+		servers[name] = cfg
+	}
+
+	m.mu.Lock()
+	changed := sha != m.managedLastSHA
+	var invalidated []string
+	if changed {
+		for oldName, oldCfg := range m.managedServers {
+			newCfg, ok := servers[oldName]
+			if !ok || oldCfg.fingerprint() != newCfg.fingerprint() {
+				invalidated = append(invalidated, oldName)
+			}
+		}
+		m.managedLastSHA = sha
+		m.managedServers = servers
+		m.rebuildMergedCatalogLocked()
+	}
+	m.mu.Unlock()
+
+	for _, name := range invalidated {
+		m.pool.CloseServer(name)
+	}
+	return changed, nil
+}
+
+// ReloadManaged rescans managed_mcp.json immediately, invalidating removed/changed sessions
+// and signaling Watch() (if running) to broadcast the updated catalog.
+func (m *McpManager) ReloadManaged() *handsv1.McpCatalogEvt {
+	_, _ = m.ScanManaged()
+	select {
+	case m.managedNotifyCh <- struct{}{}:
+	default:
+	}
+	return m.CurrentCatalog()
+}
+
+// rebuildMergedCatalogLocked refreshes m.catalogJSON from repo servers + managed servers.
+// Caller holds m.mu.
+func (m *McpManager) rebuildMergedCatalogLocked() {
+	merged := make(map[string]McpServerConfig, len(m.servers)+len(m.managedServers))
+	for k, v := range m.servers {
+		merged[k] = v
+	}
+	for k, v := range m.managedServers {
+		merged[k] = v
+	}
+	if len(merged) == 0 {
+		m.catalogJSON = nil
+		m.toolsJSON = nil
+		m.discoveredSHA = ""
+		return
+	}
+	m.catalogJSON, _ = json.Marshal(buildBaseCatalogMap(merged))
+	m.toolsJSON = nil
+	m.discoveredSHA = ""
+}
+
+// CurrentCatalog returns the current merged repo .mcp.json + managed_mcp.json catalog snapshot.
 func (m *McpManager) CurrentCatalog() *handsv1.McpCatalogEvt {
 	_, _ = m.ScanRoot()
+	_, _ = m.ScanManaged()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.lastSHA == "" {
+	if m.lastSHA == "" && m.managedLastSHA == "" {
 		return nil
 	}
+	sha := m.lastSHA
+	needsTrust := false
+	if m.lastSHA != "" {
+		needsTrust = !m.trustedSHAs[m.lastSHA]
+	} else {
+		sha = "managed:" + m.managedLastSHA
+	}
 	return &handsv1.McpCatalogEvt{
-		ConfigSHA256: m.lastSHA,
+		ConfigSHA256: sha,
 		ServersJSON:  append([]byte(nil), m.catalogJSON...),
-		NeedsTrust:   !m.trustedSHAs[m.lastSHA],
+		NeedsTrust:   needsTrust,
 	}
 }
 
@@ -1528,22 +1646,31 @@ func (m *McpManager) DiscoverTools(ctx context.Context) ([]McpDiscoveredTool, er
 	if _, err := m.ScanRoot(); err != nil {
 		return nil, err
 	}
+	_, _ = m.ScanManaged()
 
 	m.mu.RLock()
 	sha := m.lastSHA
-	trusted := m.trustedSHAs[sha]
-	serversCopy := make(map[string]McpServerConfig, len(m.servers))
-	names := make([]string, 0, len(m.servers))
-	for name, cfg := range m.servers {
+	managedSHA := m.managedLastSHA
+	trusted := sha != "" && m.trustedSHAs[sha]
+	serversCopy := make(map[string]McpServerConfig, len(m.servers)+len(m.managedServers))
+	if trusted {
+		for name, cfg := range m.servers {
+			serversCopy[name] = cfg
+		}
+	}
+	for name, cfg := range m.managedServers {
 		serversCopy[name] = cfg
+	}
+	names := make([]string, 0, len(serversCopy))
+	for name := range serversCopy {
 		names = append(names, name)
 	}
 	m.mu.RUnlock()
 
-	if sha == "" {
+	if sha == "" && managedSHA == "" {
 		return nil, newHandsError(CodeNotFound, "root .mcp.json not found", nil)
 	}
-	if !trusted {
+	if len(serversCopy) == 0 && sha != "" && !trusted {
 		return nil, newHandsError(CodeEACCES, fmt.Sprintf("mcp config %q is not trusted; approve via TrustMcpReq first", sha), nil)
 	}
 
@@ -1581,10 +1708,10 @@ func (m *McpManager) DiscoverTools(ctx context.Context) ([]McpDiscoveredTool, er
 	catalogJSON, _ := json.Marshal(catalog)
 
 	m.mu.Lock()
-	if m.lastSHA == sha {
+	if m.lastSHA == sha && m.managedLastSHA == managedSHA {
 		m.toolsJSON = toolsJSON
 		m.catalogJSON = catalogJSON
-		m.discoveredSHA = sha
+		m.discoveredSHA = sha + "|" + managedSHA
 	}
 	m.mu.Unlock()
 
@@ -1613,9 +1740,13 @@ func (m *McpManager) Watch(ctx context.Context, onEvent func(*handsv1.McpCatalog
 		onEvent(evt)
 	}
 
-	// Initial scan on startup.
-	if evt, err := m.ScanRoot(); err == nil && evt != nil {
-		emitForEvt(evt)
+	// Initial scan on startup (both root .mcp.json and pre-existing managed_mcp.json).
+	// Unconditionally emit CurrentCatalog() when present so daemon restarts immediately
+	// run DiscoverTools for pre-existing managed MCP servers.
+	_, _ = m.ScanRoot()
+	_, _ = m.ScanManaged()
+	if cat := m.CurrentCatalog(); cat != nil {
+		emitForEvt(cat)
 	}
 
 	watcher, err := fsnotify.NewWatcher()
@@ -1624,9 +1755,15 @@ func (m *McpManager) Watch(ctx context.Context, onEvent func(*handsv1.McpCatalog
 	}
 	defer watcher.Close()
 
-	// Watch ONLY rootDir — never add .worktrees or .lyon-worktrees.
+	// Watch ONLY rootDir (never .worktrees or .lyon-worktrees) and stateDir (for managed_mcp.json).
 	if err := watcher.Add(m.rootDir); err != nil {
 		return err
+	}
+	var managedPath string
+	if m.stateDir != "" {
+		_ = os.MkdirAll(m.stateDir, 0o700)
+		_ = watcher.Add(m.stateDir)
+		managedPath = filepath.Clean(filepath.Join(m.stateDir, managedMCPFileName))
 	}
 
 	targetPath := filepath.Clean(filepath.Join(m.rootDir, mcpConfigFileName))
@@ -1666,8 +1803,10 @@ func (m *McpManager) Watch(ctx context.Context, onEvent func(*handsv1.McpCatalog
 				return nil
 			}
 			cleaned := filepath.Clean(ev.Name)
-			// Strictly ignore anything other than root .mcp.json (including .worktrees/.mcp.json).
-			if isWorktreePath(m.rootDir, cleaned) || cleaned != targetPath {
+			isManaged := managedPath != "" && cleaned == managedPath
+			isRepoMCP := !isWorktreePath(m.rootDir, cleaned) && cleaned == targetPath
+			// Strictly ignore anything other than root .mcp.json or stateDir/managed_mcp.json.
+			if !isManaged && !isRepoMCP {
 				continue
 			}
 			if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove) != 0 {
@@ -1679,6 +1818,23 @@ func (m *McpManager) Watch(ctx context.Context, onEvent func(*handsv1.McpCatalog
 			debounceTimer = nil
 			if evt, err := m.ScanRoot(); err == nil && evt != nil {
 				emitForEvt(evt)
+			}
+			if changed, err := m.ScanManaged(); err == nil && changed {
+				if cat := m.CurrentCatalog(); cat != nil {
+					emitForEvt(cat)
+				} else if onEvent != nil {
+					onEvent(&handsv1.McpCatalogEvt{ConfigSHA256: "managed:empty", ServersJSON: []byte("{}")})
+				}
+			}
+
+		case <-m.managedNotifyCh:
+			if ctx.Err() == nil {
+				_, _ = m.ScanManaged()
+				if cat := m.CurrentCatalog(); cat != nil {
+					emitForEvt(cat)
+				} else if onEvent != nil {
+					onEvent(&handsv1.McpCatalogEvt{ConfigSHA256: "managed:empty", ServersJSON: []byte("{}")})
+				}
 			}
 
 		case trustedSHA := <-m.trustNotifyCh:
@@ -1747,26 +1903,36 @@ func (m *McpManager) proxyScoped(ctx context.Context, req *handsv1.McpProxyReq, 
 		return nil, newHandsError(CodeInvalidArg, "server_name and method are required", nil)
 	}
 
-	// Reload latest root .mcp.json to enforce trust against the exact current config SHA.
-	_, err := m.ScanRoot()
-	if err != nil {
-		return nil, err
-	}
-
+	// Check managed_mcp.json first (trusted by construction via human-approved package install).
+	_, _ = m.ScanManaged()
 	m.mu.RLock()
-	sha := m.lastSHA
-	trusted := m.trustedSHAs[sha]
-	srv, exists := m.servers[req.ServerName]
+	srv, isManaged := m.managedServers[req.ServerName]
 	m.mu.RUnlock()
 
-	if sha == "" {
-		return nil, newHandsError(CodeNotFound, "root .mcp.json not found", nil)
-	}
-	if !trusted {
-		return nil, newHandsError(CodeEACCES, fmt.Sprintf("mcp config %q is not trusted; approve via TrustMcpReq first", sha), nil)
-	}
-	if !exists {
-		return nil, newHandsError(CodeNotFound, fmt.Sprintf("mcp server %q not declared in root .mcp.json", req.ServerName), nil)
+	var err error
+	if !isManaged {
+		// Reload latest root .mcp.json to enforce trust against the exact current config SHA.
+		_, err = m.ScanRoot()
+		if err != nil {
+			return nil, err
+		}
+
+		m.mu.RLock()
+		sha := m.lastSHA
+		trusted := m.trustedSHAs[sha]
+		var exists bool
+		srv, exists = m.servers[req.ServerName]
+		m.mu.RUnlock()
+
+		if sha == "" {
+			return nil, newHandsError(CodeNotFound, "root .mcp.json not found", nil)
+		}
+		if !trusted {
+			return nil, newHandsError(CodeEACCES, fmt.Sprintf("mcp config %q is not trusted; approve via TrustMcpReq first", sha), nil)
+		}
+		if !exists {
+			return nil, newHandsError(CodeNotFound, fmt.Sprintf("mcp server %q not declared in root .mcp.json", req.ServerName), nil)
+		}
 	}
 	if !srv.isHTTP() && strings.TrimSpace(srv.Command) == "" {
 		return nil, newHandsError(CodeInvalidArg, fmt.Sprintf("mcp server %q has empty command and url", req.ServerName), nil)
@@ -1798,22 +1964,44 @@ func (m *McpManager) proxyScoped(ctx context.Context, req *handsv1.McpProxyReq, 
 		}
 		resultRaw, err = m.pool.CallHTTP(runCtx, key, srv, method, params)
 	} else {
-		root, scope, scopeErr := openScope(m.rootDir, mode, worktreeID)
-		if scopeErr != nil {
-			return nil, scopeErr
+		var cmdDir string
+		if isManaged && srv.PackageID != "" && m.stateDir != "" {
+			if !validPackageID(srv.PackageID) {
+				return nil, newHandsError(CodeInvalidArg, fmt.Sprintf("invalid managed mcp package_id %q", srv.PackageID), nil)
+			}
+			pkgRootDir := filepath.Join(m.stateDir, "pkgs", srv.PackageID)
+			pkgRoot, rootErr := os.OpenRoot(pkgRootDir)
+			if rootErr != nil {
+				return nil, mapRootErr(pkgRootDir, rootErr)
+			}
+			defer pkgRoot.Close()
+			cwd, cwdErr := CleanRelPath(srv.Cwd, true)
+			if cwdErr != nil {
+				return nil, cwdErr
+			}
+			dir, dirErr := pkgRoot.OpenRoot(cwd)
+			if dirErr != nil {
+				return nil, mapRootErr(cwd, dirErr)
+			}
+			defer dir.Close()
+			cmdDir = filepath.Join(pkgRootDir, filepath.FromSlash(cwd))
+		} else {
+			root, scope, scopeErr := openScope(m.rootDir, mode, worktreeID)
+			if scopeErr != nil {
+				return nil, scopeErr
+			}
+			defer root.Close()
+			cwd, cwdErr := CleanRelPath(srv.Cwd, true)
+			if cwdErr != nil {
+				return nil, cwdErr
+			}
+			dir, dirErr := root.OpenRoot(cwd)
+			if dirErr != nil {
+				return nil, mapRootErr(cwd, dirErr)
+			}
+			defer dir.Close()
+			cmdDir = filepath.Join(scope, filepath.FromSlash(cwd))
 		}
-		defer root.Close()
-		cwd, cwdErr := CleanRelPath(srv.Cwd, true)
-		if cwdErr != nil {
-			return nil, cwdErr
-		}
-		dir, dirErr := root.OpenRoot(cwd)
-		if dirErr != nil {
-			return nil, mapRootErr(cwd, dirErr)
-		}
-		defer dir.Close()
-
-		cmdDir := filepath.Join(scope, filepath.FromSlash(cwd))
 		key := McpSessionKey{
 			ServerName:    req.ServerName,
 			WorktreeScope: cmdDir,

@@ -64,7 +64,7 @@ func sidebar(v store.UIState) []string {
 			row++
 		}
 	}
-	lines[v.Rows-1] = fmt.Sprintf("Ctrl+I  Needs You %d", len(v.OpenInbox))
+	lines[v.Rows-1] = fmt.Sprintf("Ctrl+Y  Needs You %d", len(v.OpenInbox))
 	return lines
 }
 
@@ -170,7 +170,7 @@ func Render(v store.UIState, color bool) Frame {
 
 func (f *Frame) drawer(v store.UIState) {
 	clear(f.Lines)
-	f.Lines[0] = fmt.Sprintf("Needs You %d · Ctrl+I close", len(v.OpenInbox))
+	f.Lines[0] = fmt.Sprintf("Needs You %d · Ctrl+Y close", len(v.OpenInbox))
 	f.CursorRow, f.CursorCol = 0, 0
 	if v.Rows < 2 {
 		return

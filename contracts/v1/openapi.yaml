@@ -61,6 +61,56 @@ components:
             user_feed: { type: boolean }
             delta_resume: { type: boolean }
             usage_counters: { type: integer, example: 5 }
+    WorkspacePackageSyncEvent:
+      type: object
+      description: Plane-1 user_feed SSE event (kind = workspace.package.sync)
+      required: [package_id, workspace_id, status]
+      properties:
+        package_id: { type: string }
+        workspace_id: { type: string }
+        status: { type: string, enum: [SYNCING, SYNCED, FAILED] }
+        error: { type: string }
+    MarketPresetResp:
+      type: object
+      required: [id, name, kind, installed]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        display_name: { type: string }
+        kind: { type: string, enum: [SKILL_PACK, TOOL_PACK] }
+        description: { type: string }
+        source_ref: { type: string }
+        version: { type: string }
+        tags: { type: array, items: { type: string } }
+        featured: { type: boolean }
+        builtin: { type: boolean }
+        installed: { type: boolean }
+        installed_version: { type: string }
+        skill_count: { type: integer }
+        sync_status: { type: string }
+    MarketInstallReq:
+      type: object
+      required: [request_id]
+      properties:
+        request_id: { type: string, description: Client-generated UUIDv7 }
+        preset_id: { type: string }
+        github_ref: { type: string, description: "github:owner/repo[@ref] or https://github.com/owner/repo" }
+        mcp_url: { type: string, description: Remote MCP endpoint URL }
+        mcp_name: { type: string }
+        mcp_transport: { type: string, enum: [STREAMABLE_HTTP, HTTP_SSE] }
+        auth_token: { type: string }
+        headers: { type: object, additionalProperties: { type: string } }
+        scope: { type: string, enum: [USER, GLOBAL], default: USER }
+    MarketUploadReq:
+      type: object
+      required: [request_id]
+      properties:
+        request_id: { type: string, description: Client-generated UUIDv7 }
+        package_id: { type: string }
+        display_name: { type: string }
+        filename: { type: string, description: ".zip, .tar.gz, or SKILL.md" }
+        archive_base64: { type: string }
+        scope: { type: string, enum: [USER, GLOBAL], default: USER }
 paths:
   /healthz:
     get:
@@ -89,13 +139,13 @@ paths:
 
   /v1/events:
     get:
-      summary: Account-level Plane-1 user_feed SSE stream (aggregated by user_id; Last-Event-ID supported)
+      summary: Account-level Plane-1 user_feed SSE stream (aggregated by user_id; Last-Event-ID supported; emits workspace.package.sync among other account events)
       parameters:
         - name: cursor
           in: query
           schema: { type: integer }
       responses:
-        "200": { description: text/event-stream (event: user_feed) }
+        "200": { description: text/event-stream (event: user_feed, including kind workspace.package.sync) }
 
   /v1/sessions:
     get:
@@ -739,3 +789,67 @@ paths:
         - { name: wid, in: path, required: true, schema: { type: string } }
       responses:
         "201": { description: Created PR URL and metadata }
+
+  /v1/market/presets:
+    get:
+      summary: List curated capability presets from plugins/index.yaml with live installed and sync state
+      responses:
+        "200":
+          description: Preset catalog list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  presets:
+                    type: array
+                    items: { $ref: "#/components/schemas/MarketPresetResp" }
+
+  /v1/market/packages:
+    get:
+      summary: List installed user/global capability packages and per-workspace sync statuses
+      responses:
+        "200": { description: Installed packages list }
+
+  /v1/market/install:
+    post:
+      summary: Install a curated preset, GitHub plugin/skill repository, or remote MCP server (HUMAN_ORIGIN required; GLOBAL scope admin-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MarketInstallReq" }
+      responses:
+        "201": { description: Installed package and registered skills/MCP servers }
+        "403": { description: Forbidden (HUMAN_ORIGIN or admin scope required) }
+
+  /v1/market/upload:
+    post:
+      summary: Upload a custom .zip, .tar.gz, or SKILL.md capability package (multipart/form-data or JSON base64; HUMAN_ORIGIN required)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MarketUploadReq" }
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                request_id: { type: string }
+                package_id: { type: string }
+                display_name: { type: string }
+                scope: { type: string, enum: [USER, GLOBAL] }
+                file: { type: string, format: binary }
+      responses:
+        "201": { description: Uploaded and installed package }
+        "403": { description: Forbidden (HUMAN_ORIGIN or admin scope required) }
+
+  /v1/market/packages/{pkg_id}:
+    delete:
+      summary: Uninstall a capability package, removing associated skills, MCP servers, archive, and workspace files (HUMAN_ORIGIN required)
+      parameters:
+        - { name: pkg_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Uninstalled }
+        "403": { description: Forbidden (HUMAN_ORIGIN or ownership required) }
+        "404": { description: Package not found }

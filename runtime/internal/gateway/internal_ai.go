@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -309,7 +310,7 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 	}
 
 	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
-	bearer := resolveMCPSecret(s.secretBox, srv.SecretRef)
+	bearer := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
 	argsJSON := req.ArgsJSON
 	if len(argsJSON) == 0 {
 		argsJSON = json.RawMessage(`{}`)

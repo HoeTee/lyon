@@ -75,6 +75,7 @@ var knownSubcommands = map[string]bool{
 	"attach":   true,
 	"admin":    true,
 	"models":   true,
+	"plugin":   true,
 	"snapshot": true,
 	"skill":    true,
 	"mcp":      true,
@@ -365,6 +366,8 @@ func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf glob
 		return cmdLogout(ctx, client, cfg, gf, out)
 	case "repo":
 		return cmdRepo(ctx, client, cfg, gf, args, out)
+	case "plugin":
+		return cmdPlugin(ctx, client, gf, args, out)
 	case "session":
 		return cmdSession(ctx, client, cfg, gf, args, out)
 	case "ask":
@@ -1122,8 +1125,9 @@ Authentication & Account:
   lyon whoami
   lyon logout
 
-Models & Repositories:
+Models, Plugins & Repositories:
   lyon models [list | connect --name <n> --base-url <url> --api-key <k> [--global] | default <id> | rm <id>]
+  lyon plugin <market | list | install <preset|github:owner/repo> | upload <file> | remove <pkg_id>>
   lyon repo <connect | list | clone | use | push | pr>
 
 One-Shot / Headless Usage (CI & Scripting):

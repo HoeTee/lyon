@@ -34,6 +34,7 @@ message HostFrame {
     TrustMcpReq       trust_mcp       = 18;
     WorktreeReq       worktree        = 19;
     RetireApprovalReq retire_approval = 21;
+    WorkspacePkgReq   workspace_pkg   = 22;
   }
   string action_sha    = 20;
 }
@@ -219,4 +220,25 @@ message WithdrawPresenceEvt {
   string workspace_id   = 1;
   string presence_token = 2;
   string reason         = 3;
+}
+
+message WorkspacePkgReq {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    INSTALL   = 1;
+    UNINSTALL = 2;
+    STATUS    = 3;
+    LIST      = 4;
+  }
+  Op                  op             = 1;
+  string              package_id     = 2;
+  string              version        = 3;
+  string              download_url   = 4;
+  string              archive_format = 5; // tar.gz | zip
+  string              checksum_sha   = 6;
+  bytes               inline_archive = 7;
+  string              manager        = 8; // "" | npm
+  bytes               mcp_spec_json  = 9;
+  map<string, string> env            = 10;
+  bool                read_only      = 11;
 }

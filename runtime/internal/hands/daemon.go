@@ -361,6 +361,7 @@ type Daemon struct {
 
 	epochMu     sync.Mutex
 	leaseEpochs map[string]int64
+	pkgMu       sync.Mutex
 
 	grantMu      sync.Mutex
 	uploadGrants map[string]*handsv1.UploadGrant
@@ -534,7 +535,7 @@ func (d *Daemon) requestAndAwaitUploadGrant(
 }
 
 func (d *Daemon) helloFrame() *handsv1.DaemonFrame {
-	caps := []string{"kept_pty", "git_worktree", "mcp_watch", "retire_approval", "withdraw_presence"}
+	caps := []string{"kept_pty", "git_worktree", "mcp_watch", "retire_approval", "withdraw_presence", "workspace_pkg"}
 	if d.mode == ModeCloud {
 		caps = append(caps, "oss_snapshot")
 	}
@@ -684,8 +685,10 @@ func (d *Daemon) HandleFrame(
 		return
 	}
 
-	// Step deduplication for idempotent operations (exclude interactive PTY attach/write/resize).
+	// Step deduplication for idempotent operations (exclude interactive PTY attach/write/resize
+	// and WorkspacePkg ops so transient download errors retry cleanly).
 	dedupEligible := frame.StepID != "" &&
+		frame.WorkspacePkg == nil &&
 		(frame.Exec == nil || frame.Exec.Op == handsv1.ExecOpRun || frame.Exec.Op == "")
 	if dedupEligible {
 		if rec, exists := d.steps.Get(frame.StepID); exists {
@@ -725,6 +728,8 @@ func (d *Daemon) HandleFrame(
 		res, err = d.handleWorktree(ctx, frame)
 	case frame.Snapshot != nil:
 		res, err = d.handleSnapshot(ctx, frame)
+	case frame.WorkspacePkg != nil:
+		res, err = d.handleWorkspacePkg(ctx, frame)
 	default:
 		err = newHandsError(CodeInvalidArg, "empty or unsupported HostFrame body", nil)
 	}

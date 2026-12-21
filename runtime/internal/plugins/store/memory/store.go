@@ -72,10 +72,15 @@ type Store struct {
 	llmModels      map[string]seams.LLMModel     // key: model_uid
 	gitConns       map[string]seams.GitConnection
 	wsRepos        map[string]seams.WorkspaceRepo
+
+	// PR 2 PackageStore maps
+	userPackages   map[string]seams.UserPackage          // key: userID + "\x00" + packageID
+	wsPackageSyncs map[string]seams.WorkspacePackageSync // key: workspaceID + "\x00" + packageID
 }
 
 var _ seams.Repository = (*Store)(nil)
 var _ seams.PlatformStore = (*Store)(nil)
+var _ seams.PackageStore = (*Store)(nil)
 
 // New creates a new in-memory Repository.
 func New() *Store {
@@ -124,6 +129,8 @@ func New() *Store {
 		llmModels:      make(map[string]seams.LLMModel),
 		gitConns:       make(map[string]seams.GitConnection),
 		wsRepos:        make(map[string]seams.WorkspaceRepo),
+		userPackages:   make(map[string]seams.UserPackage),
+		wsPackageSyncs: make(map[string]seams.WorkspacePackageSync),
 	}
 }
 

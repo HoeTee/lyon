@@ -33,7 +33,7 @@ func TestLayout(t *testing.T) {
 					t.Fatal(line)
 				}
 			}
-			for _, want := range []string{"★ @assistant", "● Swarm 3", "@测试机器人", "Ctrl+I", "◆  Hello", "世界", "└─ 正在检查", "› "} {
+			for _, want := range []string{"★ @assistant", "● Swarm 3", "@测试机器人", "Ctrl+Y", "◆  Hello", "世界", "└─ 正在检查", "› "} {
 				if !strings.Contains(text, want) {
 					t.Fatalf("missing %s:\n%s", want, text)
 				}

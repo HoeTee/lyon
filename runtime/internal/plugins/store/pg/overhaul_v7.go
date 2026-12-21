@@ -49,6 +49,8 @@ const skillColumns = `skill_id, COALESCE(owner_user_id,'') AS owner_user_id, nam
  COALESCE(body_md,'') AS body_md,
  default_global, environments, disable_model_invocation,
  COALESCE(source,'USER') AS source, COALESCE(status,'ACTIVE') AS status,
+ COALESCE(package_id,'') AS package_id, COALESCE(source_repo,'') AS source_repo,
+ COALESCE(local_rel_path,'') AS local_rel_path,
  enabled, created_at, updated_at`
 
 func (s *Store) GetSkill(ctx context.Context, userID, idOrSlug string) (*seams.Skill, error) {
@@ -94,8 +96,9 @@ func (s *Store) UpsertSkill(ctx context.Context, skill seams.Skill, authorKind, 
 		rows, err := tx.Query(ctx, `
 INSERT INTO skills (
   skill_id, owner_user_id, name, slug, version, content_sha, artifact_uri, summary,
-  description, body_md, default_global, environments, disable_model_invocation, source, status, enabled, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now())
+  description, body_md, default_global, environments, disable_model_invocation, source, status,
+  package_id, source_repo, local_rel_path, enabled, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,now())
 ON CONFLICT (skill_id) DO UPDATE SET
   name = EXCLUDED.name,
   slug = EXCLUDED.slug,
@@ -110,13 +113,16 @@ ON CONFLICT (skill_id) DO UPDATE SET
   disable_model_invocation = EXCLUDED.disable_model_invocation,
   source = EXCLUDED.source,
   status = EXCLUDED.status,
+  package_id = EXCLUDED.package_id,
+  source_repo = EXCLUDED.source_repo,
+  local_rel_path = EXCLUDED.local_rel_path,
   enabled = EXCLUDED.enabled,
   updated_at = now()
 RETURNING `+skillColumns,
 			skill.SkillID, nullStr(skill.OwnerUserID), skill.Name, skill.Slug, skill.Version,
 			skill.ContentSHA, skill.ArtifactURI, skill.Summary, skill.Description, skill.BodyMD,
 			skill.DefaultGlobal, skill.Environments, skill.DisableModelInvocation, skill.Source,
-			skill.Status, skill.Enabled,
+			skill.Status, skill.PackageID, skill.SourceRepo, skill.LocalRelPath, skill.Enabled,
 		)
 		if err != nil {
 			return mapPGErr(err)
@@ -218,18 +224,25 @@ SELECT user_id, bot_id, skill_id, mode, pinned_rev, updated_at
 
 // --- M6: Three-dimensional MCP Servers, Bot MCP Bindings & Tool Cache ---
 
-const mcpServerColumns = `server_id, user_id, name, scope_default, transport, placement,
- endpoint_url, command_json, headers_json, secret_ref, custom_instructions, config_sha256,
- enabled, created_at, updated_at`
+const mcpServerColumns = `server_id, user_id, name, scope_default,
+ COALESCE(tenant_scope,'USER') AS tenant_scope, COALESCE(package_id,'') AS package_id,
+ transport, placement, endpoint_url, command_json, headers_json, secret_ref,
+ COALESCE(auth_enc,'') AS auth_enc, COALESCE(auth_hint,'') AS auth_hint, COALESCE(oauth_enc,'') AS oauth_enc,
+ custom_instructions, config_sha256, enabled, created_at, updated_at`
 
 func (s *Store) ListMCPServers(ctx context.Context, userID string) ([]seams.MCPServer, error) {
 	return list[seams.MCPServer](ctx, s.account(userID), `
-SELECT `+mcpServerColumns+` FROM mcp_servers WHERE user_id = $1 ORDER BY name ASC`, userID)
+SELECT `+mcpServerColumns+` FROM mcp_servers
+ WHERE tenant_scope = 'GLOBAL' OR user_id = $1
+ ORDER BY name ASC`, userID)
 }
 
 func (s *Store) GetMCPServer(ctx context.Context, userID, serverID string) (*seams.MCPServer, error) {
 	return one[seams.MCPServer](ctx, s.account(userID), `
-SELECT `+mcpServerColumns+` FROM mcp_servers WHERE user_id = $1 AND (server_id = $2 OR name = $2) LIMIT 1`, userID, serverID)
+SELECT `+mcpServerColumns+` FROM mcp_servers
+ WHERE (tenant_scope = 'GLOBAL' OR user_id = $1) AND (server_id = $2 OR name = $2)
+ ORDER BY CASE WHEN user_id = $1 THEN 0 ELSE 1 END
+ LIMIT 1`, userID, serverID)
 }
 
 func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seams.MCPServer, error) {
@@ -237,28 +250,40 @@ func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seam
 		srv.ServerID = "mcp_" + uuid.NewString()[:12]
 	}
 	srv.ScopeDefault = cmp.Or(srv.ScopeDefault, "GLOBAL")
+	srv.TenantScope = strings.ToUpper(cmp.Or(srv.TenantScope, "USER"))
 	srv.Placement = cmp.Or(srv.Placement, "AUTO")
-	return one[seams.MCPServer](ctx, s.account(srv.UserID), `
+	txFn := s.account(srv.UserID)
+	if srv.TenantScope == "GLOBAL" {
+		txFn = s.withWorkerPGX
+	}
+	return one[seams.MCPServer](ctx, txFn, `
 INSERT INTO mcp_servers (
-  server_id, user_id, name, scope_default, transport, placement,
-  endpoint_url, command_json, headers_json, secret_ref, custom_instructions, config_sha256, enabled, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())
+  server_id, user_id, name, scope_default, tenant_scope, package_id, transport, placement,
+  endpoint_url, command_json, headers_json, secret_ref, auth_enc, auth_hint, oauth_enc,
+  custom_instructions, config_sha256, enabled, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
 ON CONFLICT (user_id, name) DO UPDATE SET
   scope_default = EXCLUDED.scope_default,
+  tenant_scope = EXCLUDED.tenant_scope,
+  package_id = EXCLUDED.package_id,
   transport = EXCLUDED.transport,
   placement = EXCLUDED.placement,
   endpoint_url = EXCLUDED.endpoint_url,
   command_json = EXCLUDED.command_json,
   headers_json = EXCLUDED.headers_json,
   secret_ref = CASE WHEN EXCLUDED.secret_ref <> '' THEN EXCLUDED.secret_ref ELSE mcp_servers.secret_ref END,
+  auth_enc = CASE WHEN EXCLUDED.auth_enc <> '' THEN EXCLUDED.auth_enc ELSE mcp_servers.auth_enc END,
+  auth_hint = CASE WHEN EXCLUDED.auth_hint <> '' THEN EXCLUDED.auth_hint ELSE mcp_servers.auth_hint END,
+  oauth_enc = CASE WHEN EXCLUDED.oauth_enc <> '' THEN EXCLUDED.oauth_enc ELSE mcp_servers.oauth_enc END,
   custom_instructions = EXCLUDED.custom_instructions,
   config_sha256 = EXCLUDED.config_sha256,
   enabled = EXCLUDED.enabled,
   updated_at = now()
 RETURNING `+mcpServerColumns,
-		srv.ServerID, srv.UserID, srv.Name, srv.ScopeDefault, srv.Transport, srv.Placement,
-		srv.EndpointURL, jsonOrEmptyObj(srv.CommandJSON), jsonOrEmptyObj(srv.HeadersJSON),
-		srv.SecretRef, srv.CustomInstructions, srv.ConfigSHA256, srv.Enabled)
+		srv.ServerID, srv.UserID, srv.Name, srv.ScopeDefault, srv.TenantScope, srv.PackageID,
+		srv.Transport, srv.Placement, srv.EndpointURL, jsonOrEmptyObj(srv.CommandJSON),
+		jsonOrEmptyObj(srv.HeadersJSON), srv.SecretRef, srv.AuthEnc, srv.AuthHint, srv.OAuthEnc,
+		srv.CustomInstructions, srv.ConfigSHA256, srv.Enabled)
 }
 
 func (s *Store) DeleteMCPServer(ctx context.Context, userID, serverID string) error {
@@ -274,7 +299,7 @@ func (s *Store) UpsertBotMCPBinding(ctx context.Context, b seams.BotMCPBinding) 
 INSERT INTO bot_mcp_bindings (user_id, bot_id, server_id, enabled, placement_override, disabled_tools, tool_permissions_json, updated_at)
 SELECT $1,$2,$3,$4,$5,$6,$7,now()
  WHERE EXISTS (SELECT 1 FROM bots WHERE bot_id = $2 AND user_id = $1)
-   AND EXISTS (SELECT 1 FROM mcp_servers WHERE server_id = $3 AND user_id = $1)
+   AND EXISTS (SELECT 1 FROM mcp_servers WHERE server_id = $3 AND (tenant_scope = 'GLOBAL' OR user_id = $1))
 ON CONFLICT (bot_id, server_id) DO UPDATE SET
   enabled = EXCLUDED.enabled,
   placement_override = EXCLUDED.placement_override,
@@ -294,14 +319,20 @@ SELECT user_id, bot_id, server_id, enabled, COALESCE(placement_override,'') AS p
 }
 
 func (s *Store) ReplaceMCPToolCache(ctx context.Context, userID, serverID string, tools []seams.MCPToolCacheEntry) error {
-	return s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM mcp_servers WHERE server_id = $1 AND user_id = $2)`, serverID, userID).Scan(&exists); err != nil {
-			return mapPGErr(err)
-		}
-		if !exists {
-			return seams.ErrNotFound
-		}
+	var ownerID, tenantScope string
+	if err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
+		return mapPGErr(tx.QueryRow(ctx, `
+SELECT user_id, COALESCE(tenant_scope, 'USER')
+  FROM mcp_servers
+ WHERE server_id = $1`, serverID).Scan(&ownerID, &tenantScope))
+	}); err != nil {
+		return err
+	}
+	if ownerID != userID {
+		return seams.ErrForbidden
+	}
+
+	replaceFn := func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM mcp_tool_cache WHERE server_id = $1`, serverID); err != nil {
 			return mapPGErr(err)
 		}
@@ -323,7 +354,12 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET
 			}
 		}
 		return nil
-	})
+	}
+
+	if strings.EqualFold(tenantScope, "GLOBAL") {
+		return s.withWorkerPGX(ctx, replaceFn)
+	}
+	return s.withUserPGX(ctx, userID, replaceFn)
 }
 
 func (s *Store) ListMCPToolCache(ctx context.Context, userID, serverID string) ([]seams.MCPToolCacheEntry, error) {
@@ -331,6 +367,6 @@ func (s *Store) ListMCPToolCache(ctx context.Context, userID, serverID string) (
 SELECT c.server_id, c.tool_name, c.description, c.input_schema_json, c.annotations_json, c.fetched_at
   FROM mcp_tool_cache c
   JOIN mcp_servers m ON m.server_id = c.server_id
- WHERE m.user_id = $1 AND ($2 = '' OR c.server_id = $2)
+ WHERE (m.tenant_scope = 'GLOBAL' OR m.user_id = $1) AND ($2 = '' OR c.server_id = $2)
  ORDER BY c.server_id, c.tool_name`, userID, serverID)
 }

@@ -353,6 +353,92 @@ func (b *tuiBackend) SetDefaultModel(ctx context.Context, modelID string) error 
 func (b *tuiBackend) DeleteModel(ctx context.Context, modelID string) error {
 	return b.r.client.DeleteModel(ctx, modelID)
 }
+
+func (b *tuiBackend) ListMarketPresets(ctx context.Context) ([]tui.MarketPresetItem, error) {
+	presets, err := b.r.client.ListMarketPresets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.MarketPresetItem, 0, len(presets))
+	for _, p := range presets {
+		out = append(out, tui.MarketPresetItem{
+			ID:               p.ID,
+			Name:             p.Name,
+			DisplayName:      p.DisplayName,
+			Kind:             p.Kind,
+			Description:      p.Description,
+			SourceRef:        p.SourceRef,
+			Installed:        p.Installed,
+			InstalledVersion: p.InstalledVersion,
+			SkillCount:       p.SkillCount,
+			SyncStatus:       p.SyncStatus,
+		})
+	}
+	return out, nil
+}
+
+func (b *tuiBackend) ListMarketPackages(ctx context.Context) ([]tui.MarketPackageItem, error) {
+	pkgs, err := b.r.client.ListMarketPackages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.MarketPackageItem, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		syncSt := ""
+		for _, ws := range pkg.WorkspaceSyncs {
+			if syncSt == "" || ws.Status == "SYNCED" || (syncSt != "SYNCED" && ws.Status == "SYNCING") {
+				syncSt = ws.Status
+			}
+		}
+		out = append(out, tui.MarketPackageItem{
+			PackageID:   pkg.PackageID,
+			Kind:        pkg.Kind,
+			Scope:       pkg.Scope,
+			DisplayName: pkg.DisplayName,
+			SourceRef:   pkg.SourceRef,
+			Version:     pkg.Version,
+			SkillCount:  pkg.SkillCount,
+			SyncStatus:  syncSt,
+		})
+	}
+	return out, nil
+}
+
+func (b *tuiBackend) InstallMarketPackage(ctx context.Context, opt tui.MarketInstallOption) (tui.MarketPackageItem, int, error) {
+	resp, err := b.r.client.InstallMarketPackage(ctx, MarketInstallReq{
+		RequestID:    NewUUIDv7(),
+		PresetID:     opt.PresetID,
+		GitHubRef:    opt.GitHubRef,
+		MCPURL:       opt.MCPURL,
+		MCPName:      opt.MCPName,
+		MCPTransport: opt.MCPTransport,
+		AuthToken:    opt.AuthToken,
+		Scope:        opt.Scope,
+	})
+	if err != nil {
+		return tui.MarketPackageItem{}, 0, err
+	}
+	syncSt := ""
+	for _, ws := range resp.WorkspaceSyncs {
+		if syncSt == "" || ws.Status == "SYNCED" {
+			syncSt = ws.Status
+		}
+	}
+	return tui.MarketPackageItem{
+		PackageID:   resp.Package.PackageID,
+		Kind:        resp.Package.Kind,
+		Scope:       resp.Package.Scope,
+		DisplayName: resp.Package.DisplayName,
+		SourceRef:   resp.Package.SourceRef,
+		Version:     resp.Package.Version,
+		SkillCount:  resp.SkillsCount,
+		SyncStatus:  syncSt,
+	}, resp.SkillsCount, nil
+}
+
+func (b *tuiBackend) RemoveMarketPackage(ctx context.Context, pkgID string) error {
+	return b.r.client.RemoveMarketPackage(ctx, pkgID)
+}
 func (b *tuiBackend) SwitchModel(ctx context.Context, id, model string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

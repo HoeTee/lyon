@@ -219,6 +219,22 @@ func (m *AppModel) feed(e FeedMsg) tea.Cmd {
 			w.ID = cmp.Or(id, w.ID)
 			w.Status = p.str("status")
 		}
+	case "workspace.package.sync":
+		pkgID := p.str("package_id")
+		wsID := p.str("workspace_id")
+		st := strings.ToUpper(p.str("status"))
+		errMsg := p.str("error")
+		if pkgID != "" {
+			m.market.applySyncStatus(pkgID, st)
+			switch st {
+			case "SYNCING":
+				m.notice = "正在同步能力包 " + pkgID + " -> " + cmp.Or(wsID, "workspace") + "…"
+			case "SYNCED":
+				m.notice = "能力包 " + pkgID + " 已同步至工作区"
+			case "FAILED":
+				m.notice = "能力包 " + pkgID + " 同步失败: " + cmp.Or(errMsg, "unknown error")
+			}
+		}
 	case "inbox.opened", "interaction.opened", "inbox.updated", "inbox.resolved", "inbox.cancelled":
 		return m.fetchInbox(e.Kind == "inbox.opened" || e.Kind == "interaction.opened")
 	case "bot.created", "bot.updated", "bot.removed", "bot.deleted", "bot.progress", "bot.primary_changed":

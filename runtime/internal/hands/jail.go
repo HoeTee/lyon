@@ -215,6 +215,12 @@ func IsReadOnlyMutating(frame *handsv1.HostFrame) bool {
 	if frame.UploadGrant != nil && strings.EqualFold(frame.UploadGrant.Method, "GET") {
 		return true
 	}
+	if frame.WorkspacePkg != nil {
+		switch frame.WorkspacePkg.Op {
+		case handsv1.WorkspacePkgOpInstall, handsv1.WorkspacePkgOpUninstall:
+			return true
+		}
+	}
 	return false
 }
 

@@ -9,6 +9,7 @@
 Common `kind` values:
 - `bot.created`, `bot.updated`, `bot.removed`, `bot.progress`
 - `workspace.status` (`{workspace_id, execution_kind, status}`)
+- `workspace.package.sync` (`{package_id, workspace_id, status: "SYNCING"|"SYNCED"|"FAILED", error}`)
 - `swarm.updated` (`workers[]` on spawn, `worker_id` + `status` on terminal, `cancelled[]` on cancel)
 - `inbox.opened`, `inbox.resolved`, `inbox.cancelled`
 - `schedule.updated`, `schedule.fired`

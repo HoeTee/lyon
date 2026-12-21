@@ -22,6 +22,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
+	"github.com/king-ly01/lyon-core/internal/market"
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
 	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -63,6 +64,7 @@ type PublicConfig struct {
 	CloudProvisioner     seams.WorkspaceProvisioner
 	Policy               seams.PolicyAndApproval
 	SecretBox            *secretbox.Box
+	PluginsDir           string
 	TunnelEndpoint       string
 	MaxBotsPerSession    int
 	SSEPollInterval      time.Duration
@@ -90,6 +92,8 @@ type PublicServer struct {
 	cloudProvisioner     seams.WorkspaceProvisioner
 	policy               seams.PolicyAndApproval
 	secretBox            *secretbox.Box
+	pluginsDir           string
+	market               *market.Service
 	tunnelEndpoint       string
 	maxBotsPerSession    int
 	ssePollInterval      time.Duration
@@ -140,7 +144,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		}
 		sbox, _ = secretbox.New(master)
 	}
-	return &PublicServer{
+	srv := &PublicServer{
 		repo:                 cfg.Repo,
 		auth:                 cfg.Auth,
 		cache:                cfg.Cache,
@@ -152,6 +156,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		cloudProvisioner:     cfg.CloudProvisioner,
 		policy:               cfg.Policy,
 		secretBox:            sbox,
+		pluginsDir:           market.ResolvePluginsDir(cfg.PluginsDir),
 		tunnelEndpoint:       tunnelEP,
 		maxBotsPerSession:    maxBots,
 		ssePollInterval:      pollInterval,
@@ -161,6 +166,14 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		oauthStates:          make(map[string]oauthPendingState),
 		authRate:             make(map[string]authRateBucket),
 	}
+	srv.market = &market.Service{
+		PluginsDir: srv.pluginsDir,
+		Repo:       srv.repo,
+		Artifacts:  srv.artifacts,
+		SecretBox:  srv.secretBox,
+		Dispatcher: &gatewayMarketDispatcher{s: srv},
+	}
+	return srv
 }
 
 // SetHub binds a Tunnel Hub after construction (used by ControlPlane wiring).
@@ -301,6 +314,13 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("PATCH /v1/mcp/servers/{sid}", s.handlePatchMCPServer)
 	authed.HandleFunc("DELETE /v1/mcp/servers/{sid}", s.handleDeleteMCPServer)
 	authed.HandleFunc("PUT /v1/bots/{bid}/mcp/{sid}", s.handleUpsertBotMCPBinding)
+
+	// Capability Market & Hot-Pluggable Packages
+	authed.HandleFunc("GET /v1/market/presets", s.handleListMarketPresets)
+	authed.HandleFunc("GET /v1/market/packages", s.handleListMarketPackages)
+	authed.HandleFunc("POST /v1/market/install", s.handleInstallMarketPackage)
+	authed.HandleFunc("POST /v1/market/upload", s.handleUploadMarketPackage)
+	authed.HandleFunc("DELETE /v1/market/packages/{pkg_id}", s.handleDeleteMarketPackage)
 
 	// Privileged Admin Reconcile
 	authed.HandleFunc("POST /admin/threads/{tid}/steps/{step_id}/reconcile", s.handleAdminReconcile)
@@ -751,6 +771,16 @@ func (s *PublicServer) onDaemonHello(ws tunnel.ConnectedWorkspace) {
 				"root_hint":    ws.RootHint,
 			})
 		}
+	}
+
+	// Auto-sync user/global capability packages onto workspaces advertising "workspace_pkg".
+	if ws.UserID != "" && hasWorkspaceCap(ws.Caps, "workspace_pkg") {
+		svc := s.marketService()
+		go func(userID, wsID string) {
+			syncCtx, syncCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer syncCancel()
+			svc.SyncWorkspaceOnHello(syncCtx, userID, wsID)
+		}(ws.UserID, ws.WorkspaceID)
 	}
 }
 

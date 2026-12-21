@@ -295,7 +295,7 @@ func (s *Store) ListMCPServers(ctx context.Context, userID string) ([]seams.MCPS
 	defer s.mu.RUnlock()
 	var out []seams.MCPServer
 	for _, srv := range s.mcpServers {
-		if srv.UserID == userID {
+		if srv.UserID == userID || strings.EqualFold(srv.TenantScope, "GLOBAL") {
 			out = append(out, cloneMCPServer(*srv))
 		}
 	}
@@ -309,13 +309,19 @@ func (s *Store) GetMCPServer(ctx context.Context, userID, serverID string) (*sea
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var best *seams.MCPServer
 	for _, srv := range s.mcpServers {
-		if srv.UserID == userID && (srv.ServerID == serverID || srv.Name == serverID) {
-			cp := cloneMCPServer(*srv)
-			return &cp, nil
+		if (srv.UserID == userID || strings.EqualFold(srv.TenantScope, "GLOBAL")) && (srv.ServerID == serverID || srv.Name == serverID) {
+			if best == nil || (best.UserID != userID && srv.UserID == userID) {
+				cp := cloneMCPServer(*srv)
+				best = &cp
+			}
 		}
 	}
-	return nil, seams.ErrNotFound
+	if best == nil {
+		return nil, seams.ErrNotFound
+	}
+	return best, nil
 }
 
 func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seams.MCPServer, error) {
@@ -326,6 +332,7 @@ func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seam
 	defer s.mu.Unlock()
 	now := s.currentTime()
 	srv.ScopeDefault = cmp.Or(srv.ScopeDefault, "GLOBAL")
+	srv.TenantScope = strings.ToUpper(cmp.Or(srv.TenantScope, "USER"))
 	srv.Placement = cmp.Or(srv.Placement, "AUTO")
 	for _, existing := range s.mcpServers {
 		if existing.UserID == srv.UserID && existing.Name == srv.Name {
@@ -333,6 +340,15 @@ func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seam
 			srv.CreatedAt = existing.CreatedAt
 			if srv.SecretRef == "" {
 				srv.SecretRef = existing.SecretRef
+			}
+			if srv.AuthEnc == "" {
+				srv.AuthEnc = existing.AuthEnc
+			}
+			if srv.AuthHint == "" {
+				srv.AuthHint = existing.AuthHint
+			}
+			if srv.OAuthEnc == "" {
+				srv.OAuthEnc = existing.OAuthEnc
 			}
 			break
 		}
@@ -381,7 +397,7 @@ func (s *Store) UpsertBotMCPBinding(ctx context.Context, b seams.BotMCPBinding) 
 		return nil, seams.ErrNotFound
 	}
 	srv, ok := s.mcpServers[b.ServerID]
-	if !ok || srv.UserID != b.UserID {
+	if !ok || (srv.UserID != b.UserID && !strings.EqualFold(srv.TenantScope, "GLOBAL")) {
 		return nil, seams.ErrNotFound
 	}
 	b.UpdatedAt = s.currentTime()
@@ -456,7 +472,7 @@ func (s *Store) ListMCPToolCache(ctx context.Context, userID, serverID string) (
 			continue
 		}
 		srv, ok := s.mcpServers[id]
-		if !ok || srv.UserID != userID {
+		if !ok || (srv.UserID != userID && !strings.EqualFold(srv.TenantScope, "GLOBAL")) {
 			continue
 		}
 		for _, e := range entries {

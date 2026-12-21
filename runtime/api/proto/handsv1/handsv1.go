@@ -60,6 +60,7 @@ type HostFrame struct {
 	TrustMcp       *TrustMcpReq       `json:"trust_mcp,omitempty"`
 	Worktree       *WorktreeReq       `json:"worktree,omitempty"`
 	RetireApproval *RetireApprovalReq `json:"retire_approval,omitempty"`
+	WorkspacePkg   *WorkspacePkgReq   `json:"workspace_pkg,omitempty"`
 }
 
 // DaemonFrame is sent from ws-daemon to Control Plane / Brain.
@@ -219,6 +220,29 @@ type WorktreeReq struct {
 	WorktreeID string     `json:"worktree_id,omitempty"`
 	BaseRef    string     `json:"base_ref,omitempty"`
 	PatchBytes []byte     `json:"patch_bytes,omitempty"`
+}
+
+type WorkspacePkgOp string
+
+const (
+	WorkspacePkgOpInstall   WorkspacePkgOp = "INSTALL"
+	WorkspacePkgOpUninstall WorkspacePkgOp = "UNINSTALL"
+	WorkspacePkgOpStatus    WorkspacePkgOp = "STATUS"
+	WorkspacePkgOpList      WorkspacePkgOp = "LIST"
+)
+
+type WorkspacePkgReq struct {
+	Op            WorkspacePkgOp    `json:"op"`
+	PackageID     string            `json:"package_id,omitempty"`
+	Version       string            `json:"version,omitempty"`
+	DownloadURL   string            `json:"download_url,omitempty"`
+	ArchiveFormat string            `json:"archive_format,omitempty"` // tar.gz | zip
+	ChecksumSHA   string            `json:"checksum_sha,omitempty"`
+	InlineArchive []byte            `json:"inline_archive,omitempty"`
+	Manager       string            `json:"manager,omitempty"` // "" | npm
+	MCPSpecJSON   []byte            `json:"mcp_spec_json,omitempty"`
+	Env           map[string]string `json:"env,omitempty"`
+	ReadOnly      bool              `json:"read_only,omitempty"`
 }
 
 type ResultFrame struct {

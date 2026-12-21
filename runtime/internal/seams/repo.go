@@ -376,6 +376,9 @@ type Skill struct {
 	DisableModelInvocation bool      `json:"disable_model_invocation" db:"disable_model_invocation"`
 	Source                 string    `json:"source,omitempty" db:"source"` // SYSTEM | USER | BOT_DRAFT | GIT
 	Status                 string    `json:"status,omitempty" db:"status"` // ACTIVE | DRAFT | ARCHIVED
+	PackageID              string    `json:"package_id,omitempty" db:"package_id"`
+	SourceRepo             string    `json:"source_repo,omitempty" db:"source_repo"`
+	LocalRelPath           string    `json:"local_rel_path,omitempty" db:"local_rel_path"`
 	Enabled                bool      `json:"enabled" db:"enabled"`
 	CreatedAt              time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt              time.Time `json:"updated_at,omitempty" db:"updated_at"`
@@ -406,12 +409,17 @@ type MCPServer struct {
 	UserID             string          `json:"user_id" db:"user_id"`
 	Name               string          `json:"name" db:"name"`
 	ScopeDefault       string          `json:"scope_default" db:"scope_default"` // GLOBAL | OPT_IN
+	TenantScope        string          `json:"tenant_scope,omitempty" db:"tenant_scope"` // USER | GLOBAL
+	PackageID          string          `json:"package_id,omitempty" db:"package_id"`
 	Transport          string          `json:"transport" db:"transport"`         // STDIO | STREAMABLE_HTTP | HTTP_SSE
 	Placement          string          `json:"placement" db:"placement"`         // AUTO | CLOUD_GATEWAY | CLOUD_WORKSPACE | LOCAL_DAEMON
 	EndpointURL        string          `json:"endpoint_url,omitempty" db:"endpoint_url"`
 	CommandJSON        json.RawMessage `json:"command_json,omitempty" db:"command_json"`
 	HeadersJSON        json.RawMessage `json:"headers_json,omitempty" db:"headers_json"`
 	SecretRef          string          `json:"secret_ref,omitempty" db:"secret_ref"`
+	AuthEnc            string          `json:"-" db:"auth_enc"`
+	AuthHint           string          `json:"auth_hint,omitempty" db:"auth_hint"`
+	OAuthEnc           string          `json:"-" db:"oauth_enc"`
 	CustomInstructions string          `json:"custom_instructions,omitempty" db:"custom_instructions"`
 	ConfigSHA256       string          `json:"config_sha256,omitempty" db:"config_sha256"`
 	Enabled            bool            `json:"enabled" db:"enabled"`

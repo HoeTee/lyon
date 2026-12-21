@@ -93,6 +93,7 @@ type AppModel struct {
 	newBotInstr                            textinput.Model
 	newBotField                            int
 	connect                                connectState
+	market                                 marketState
 	inboxVersion, botsVersion              int
 	resolving                              string
 	turnStarted                            time.Time
@@ -484,7 +485,7 @@ func (m *AppModel) copyLastReply() {
 func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
 	switch key {
-	case "ctrl+y", "ctrl+i", "alt+i":
+	case "ctrl+y":
 		m.panelOpen = false
 		return m.drawer()
 	case "ctrl+n":

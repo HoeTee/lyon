@@ -66,7 +66,7 @@ echo "  Harness & UI isolation: OK"
 echo "[4/7] Checking handsv1 proto <-> Go codec field sync..."
 PROTO="${ROOT_DIR}/runtime/api/proto/handsv1/tunnel.proto"
 CODEC="${ROOT_DIR}/runtime/api/proto/handsv1/handsv1.go"
-for tok in "action_sha" "DELETE" "refuse_unread" "stdin_data"; do
+for tok in "action_sha" "DELETE" "refuse_unread" "stdin_data" "workspace_pkg" "WorkspacePkgReq"; do
   grep -q "${tok}" "${PROTO}" || { echo "FAIL: ${tok} missing in tunnel.proto" >&2; exit 1; }
   grep -q "${tok}" "${CODEC}" || { echo "FAIL: ${tok} missing in handsv1.go" >&2; exit 1; }
 done

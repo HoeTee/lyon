@@ -1811,14 +1811,7 @@ SELECT artifact_id, user_id, COALESCE(workspace_id,''), COALESCE(session_id,''),
 
 func (s *Store) ListSkills(ctx context.Context, userID string) ([]seams.Skill, error) {
 	return list[seams.Skill](ctx, s.withWorkerPGX, `
-SELECT skill_id, COALESCE(owner_user_id,'') AS owner_user_id, name,
-       COALESCE(slug, lower(regexp_replace(name, '[^a-zA-Z0-9_-]+', '-', 'g'))) AS slug,
-       version, content_sha, artifact_uri, summary,
-       COALESCE(description, summary) AS description,
-       COALESCE(body_md,'') AS body_md,
-       default_global, environments, disable_model_invocation,
-       COALESCE(source,'USER') AS source, COALESCE(status,'ACTIVE') AS status,
-       enabled, created_at, updated_at
+SELECT `+skillColumns+`
   FROM skills
  WHERE enabled = TRUE AND status <> 'ARCHIVED' AND (owner_user_id IS NULL OR owner_user_id = $1)
  ORDER BY name ASC, version ASC`, userID)

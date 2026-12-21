@@ -236,7 +236,17 @@ func (d *Daemon) handleExecRun(
 		cwdAbs = filepath.Join(scopeAbs, filepath.FromSlash(cwdRel))
 	}
 
-	env := buildExecEnv(req.EnvExtra)
+	envExtra := req.EnvExtra
+	if d.stateDir != "" {
+		merged := make(map[string]string, len(req.EnvExtra)+2)
+		merged["LYON_STATE_DIR"] = d.stateDir
+		merged["LYON_PKGS_DIR"] = filepath.Join(d.stateDir, "pkgs")
+		for k, v := range req.EnvExtra {
+			merged[k] = v
+		}
+		envExtra = merged
+	}
+	env := buildExecEnv(envExtra)
 
 	if req.KeepPty {
 		return d.startKeptPty(ctx, frame, req, cwdAbs, env)
@@ -310,6 +320,36 @@ func isSensitiveEnvKey(key string) bool {
 // explicitly stripping sensitive host secrets before applying caller-specified extra vars.
 func buildExecEnv(extra map[string]string) []string {
 	return filterExecEnv(os.Environ(), extra)
+}
+
+// buildManagedMCPEnv constructs a clean allowlisted base environment from hostEnv (never
+// leaking host secrets), then overlays all explicit managed MCP env vars including secrets
+// scoped to that specific MCP server.
+func buildManagedMCPEnv(hostEnv []string, explicitEnv map[string]string) []string {
+	out := filterExecEnv(hostEnv, nil)
+	if len(explicitEnv) == 0 {
+		return out
+	}
+	idxByUpper := make(map[string]int, len(out))
+	for i, kv := range out {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			idxByUpper[strings.ToUpper(k)] = i
+		}
+	}
+	for k, v := range explicitEnv {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		up := strings.ToUpper(k)
+		entry := k + "=" + v
+		if idx, exists := idxByUpper[up]; exists {
+			out[idx] = entry
+		} else {
+			idxByUpper[up] = len(out)
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func filterExecEnv(hostEnv []string, extra map[string]string) []string {

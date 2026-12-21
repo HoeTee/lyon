@@ -363,7 +363,7 @@ func maskMCPServerSecret(srv seams.MCPServer) seams.MCPServer {
 
 func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
 	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
-	bearer := resolveMCPSecret(s.secretBox, srv.SecretRef)
+	bearer := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cl := mcpclient.NewClient(mcpclient.ServerConfig{
@@ -424,6 +424,11 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 	srv, err := s.repo.GetMCPServer(r.Context(), p.UserID, sid)
 	if err != nil {
 		mapError(w, r, err)
+		return
+	}
+	if (strings.EqualFold(srv.TenantScope, "GLOBAL") && !isAdminPrincipal(p)) ||
+		(!strings.EqualFold(srv.TenantScope, "GLOBAL") && srv.UserID != p.UserID) {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "insufficient permissions to modify this MCP server")
 		return
 	}
 	var req patchMCPServerReq

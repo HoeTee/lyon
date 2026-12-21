@@ -1,0 +1,10 @@
+id: shipwright
+name: shipwright
+display_name: "Shipwright 工程流"
+version: "latest"
+kind: SKILL_PACK
+description: "HoeTee/shipwright 完整工程流插件仓：涵盖需求澄清、架构设计、规划、实现、多视角审查、诊断、测试、性能与发布。"
+author: "HoeTee"
+homepage: "https://github.com/HoeTee/shipwright"
+source_ref: "github:HoeTee/shipwright"
+tags: ["engineering", "workflow", "review", "testing"]

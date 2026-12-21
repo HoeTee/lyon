@@ -87,6 +87,51 @@ type PlatformBackend interface {
 	SetDefaultModel(ctx context.Context, modelID string) error
 	DeleteModel(ctx context.Context, modelID string) error
 }
+
+// MarketPresetItem describes a curated capability card in the /market modal.
+type MarketPresetItem struct {
+	ID               string
+	Name             string
+	DisplayName      string
+	Kind             string
+	Description      string
+	SourceRef        string
+	Installed        bool
+	InstalledVersion string
+	SkillCount       int
+	SyncStatus       string
+}
+
+// MarketPackageItem describes an installed user/global capability package.
+type MarketPackageItem struct {
+	PackageID   string
+	Kind        string
+	Scope       string
+	DisplayName string
+	SourceRef   string
+	Version     string
+	SkillCount  int
+	SyncStatus  string
+}
+
+// MarketInstallOption submits a preset, GitHub repo, or remote MCP installation.
+type MarketInstallOption struct {
+	PresetID     string
+	GitHubRef    string
+	MCPURL       string
+	MCPName      string
+	MCPTransport string
+	AuthToken    string
+	Scope        string
+}
+
+// MarketBackend is an optional Backend extension for the /market capability modal.
+type MarketBackend interface {
+	ListMarketPresets(context.Context) ([]MarketPresetItem, error)
+	ListMarketPackages(context.Context) ([]MarketPackageItem, error)
+	InstallMarketPackage(context.Context, MarketInstallOption) (MarketPackageItem, int, error)
+	RemoveMarketPackage(context.Context, string) error
+}
 type InitSnapshot struct {
 	Session
 	Bots               []BotItem

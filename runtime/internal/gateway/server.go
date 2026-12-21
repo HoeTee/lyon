@@ -29,6 +29,7 @@ type Config struct {
 	RelayGRPCAddr        string // default ":9091"; set "disabled" to skip binding
 	SelfRelayAddr        string // advertised in Redis rt:ws:tunnel:{wid}
 	TunnelEndpoint       string // external tunnel endpoint returned by /v1/workspaces/local/pair
+	PluginsDir           string // plugins/ directory containing index.yaml
 	InternalToken        string
 	MaxBotsPerSession    int
 	SSEPollInterval      time.Duration
@@ -113,6 +114,7 @@ func NewControlPlane(cfg Config) *ControlPlane {
 		CloudProvisioner:     cfg.CloudProvisioner,
 		Policy:               cfg.Policy,
 		SecretBox:            sbox,
+		PluginsDir:           cfg.PluginsDir,
 		TunnelEndpoint:       cfg.TunnelEndpoint,
 		MaxBotsPerSession:    cfg.MaxBotsPerSession,
 		SSEPollInterval:      cfg.SSEPollInterval,

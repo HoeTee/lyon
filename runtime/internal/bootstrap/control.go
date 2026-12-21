@@ -50,6 +50,7 @@ func startControlPlane(
 		RelayGRPCAddr:    opts.RelayAddr,
 		SelfRelayAddr:    selfRelay,
 		TunnelEndpoint:   publicTunnelEP,
+		PluginsDir:       os.Getenv("LYON_PLUGINS_DIR"),
 		InternalToken:    internalTok,
 		Repo:             repo,
 		Auth:             authProv,

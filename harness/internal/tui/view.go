@@ -85,7 +85,7 @@ func (m *AppModel) renderWelcome() string {
 	lines := []string{
 		strings.TrimRight(banner, "\n"),
 		"",
-		s.Muted.Render("  · 直接自然语言派发多个 Bot 并行调研/编码；/connect 接入模型 · /model 切换 · /repo 挂载仓库"),
+		s.Muted.Render("  · 直接自然语言派发多个 Bot 并行调研/编码；/market 能力市场 · /connect 接入模型 · /model 切换 · /repo 挂载仓库"),
 		s.Muted.Render("  · Ctrl+B 展开/收起左侧栏 · Ctrl+N 新建独立 Bot · Ctrl+O 工具详情 · Ctrl+Y 待办审批"),
 	}
 	return strings.Join(lines, "\n")
