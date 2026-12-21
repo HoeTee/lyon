@@ -154,8 +154,8 @@ func TestMarketGatewayEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(recPresets.Body.Bytes(), &presetsResp); err != nil {
 		t.Fatalf("decode presets: %v", err)
 	}
-	if len(presetsResp.Presets) != 3 || !presetsResp.Presets[0].Installed {
-		t.Fatalf("expected browser preset installed=true for user, got %+v", presetsResp.Presets)
+	if len(presetsResp.Presets) != 4 || !presetsResp.Presets[0].Installed {
+		t.Fatalf("expected 4 presets with browser installed=true for user, got %+v", presetsResp.Presets)
 	}
 
 	// Non-admin cannot uninstall GLOBAL browser package

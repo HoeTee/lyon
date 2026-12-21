@@ -52,6 +52,12 @@ ssh "${REMOTE_HOST}" "bash -lc '
   ln -sf /home/linyang/.local/bin/lyon /home/linyang/.local/bin/lyonex
   (cd runtime && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/ws-daemon ./cmd/ws-daemon)
 
+  # Cross-compile Windows client binaries (including lyon-skydive.exe) into runtime/dist/ downloads.
+  mkdir -p runtime/dist/windows-amd64
+  (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o ../runtime/dist/windows-amd64/lyon.exe ./cmd/lyon)
+  (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o ../runtime/dist/windows-amd64/lyon-skydive.exe ./cmd/lyon-skydive)
+  (cd runtime && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o dist/windows-amd64/ws-daemon.exe ./cmd/ws-daemon)
+
   # Build heavy Debian Bookworm + Chromium/Playwright workspace base image only when missing or requested.
   if [ \"${REBUILD_BASE}\" = \"1\" ] || ! docker image inspect \"${WORKSPACE_BASE_IMAGE}\" >/dev/null 2>&1; then
     echo \"Building workspace base image ${WORKSPACE_BASE_IMAGE}...\"

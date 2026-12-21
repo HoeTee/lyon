@@ -51,11 +51,14 @@ func TestLoadIndexAndParseGitHubRef(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadIndex: %v", err)
 	}
-	if len(idx.Presets) != 3 {
-		t.Fatalf("expected 3 curated presets, got %d: %+v", len(idx.Presets), idx.Presets)
+	if len(idx.Presets) != 4 {
+		t.Fatalf("expected 4 curated presets, got %d: %+v", len(idx.Presets), idx.Presets)
 	}
 	if idx.Presets[0].ID != "browser" || !idx.Presets[0].Builtin {
 		t.Fatalf("expected first preset to be builtin browser, got %+v", idx.Presets[0])
+	}
+	if idx.Presets[3].ID != "skydive-win" || !idx.Presets[3].Builtin || idx.Presets[3].Kind != "SKILL_PACK" {
+		t.Fatalf("expected fourth preset to be builtin SKILL_PACK skydive-win, got %+v", idx.Presets[3])
 	}
 
 	ref, err := ParseGitHubRef("github:HoeTee/shipwright@v1.2")

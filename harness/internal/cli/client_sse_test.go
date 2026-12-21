@@ -154,3 +154,72 @@ func TestNewUUIDv7Format(t *testing.T) {
 		t.Fatalf("expected distinct UUID v7 values, got duplicate %q", u1)
 	}
 }
+
+func TestStreamInboxEventsReconnectAndDecode(t *testing.T) {
+	var attempts atomic.Int32
+	var seenAuth, seenLastIDs []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/inbox/events" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		seenLastIDs = append(seenLastIDs, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		n := attempts.Add(1)
+		if n == 1 {
+			_, _ = fmt.Fprint(w, "id: inb_1\nevent: inbox_item\ndata: {\"item_id\":\"inb_1\",\"thread_id\":\"th_1\",\"kind\":\"APPROVAL\",\"title\":\"Allow bash?\",\"status\":\"OPEN\"}\n\n")
+			flusher.Flush()
+			return // drop to test reconnect
+		}
+		_, _ = fmt.Fprint(w, "id: inb_1\nevent: inbox_item\ndata: {\"item_id\":\"inb_1\",\"thread_id\":\"th_1\",\"kind\":\"APPROVAL\",\"title\":\"Allow bash?\",\"status\":\"RESOLVED\"}\n\n")
+		_, _ = fmt.Fprint(w, "id: unk_1\nevent: future_custom_event\ndata: {\"hello\":\"world\"}\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{RuntimeURL: srv.URL, UserAPIKey: "tok_inbox"})
+	c.ReconnectMinDelay = 5 * time.Millisecond
+	c.ReconnectMaxDelay = 20 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var got []SSEEvent
+	err := c.StreamInboxEvents(ctx, func(evt SSEEvent) {
+		got = append(got, evt)
+		if len(got) == 3 {
+			cancel()
+		}
+	})
+	if err != nil && err != context.Canceled {
+		t.Fatalf("StreamInboxEvents: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 SSE events, got %d: %+v", len(got), got)
+	}
+	if got[0].EventType != "inbox_item" || got[0].Item == nil || got[0].Item.Status != "OPEN" || got[0].Item.ItemID != "inb_1" {
+		t.Fatalf("unexpected first inbox event: %+v", got[0])
+	}
+	if got[1].EventType != "inbox_item" || got[1].Item == nil || got[1].Item.Status != "RESOLVED" {
+		t.Fatalf("unexpected second inbox event: %+v", got[1])
+	}
+	if got[2].EventType != "future_custom_event" || got[2].Item != nil {
+		t.Fatalf("expected unknown event passed through without failing, got %+v", got[2])
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenAuth) < 2 || seenAuth[0] != "Bearer tok_inbox" {
+		t.Fatalf("expected Bearer auth header, got %v", seenAuth)
+	}
+	if len(seenLastIDs) < 2 || seenLastIDs[1] != "inb_1" {
+		t.Fatalf("expected reconnect Last-Event-ID=inb_1, got %v", seenLastIDs)
+	}
+}

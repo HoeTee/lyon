@@ -79,6 +79,14 @@ type ThreadSSEFrame struct {
 	RawData   string
 }
 
+// SSEEvent represents a Server-Sent Event frame delivered by GET /v1/inbox/events.
+type SSEEvent struct {
+	ID        string
+	EventType string
+	Data      string
+	Item      *InboxItem
+}
+
 type rawSSEMessage struct {
 	ID    string
 	Event string
@@ -213,6 +221,81 @@ func (c *Client) openSSE(ctx context.Context, path, lastEventID string) (*http.R
 // Last-Event-ID reconnection until ctx cancels or onEvent returns ErrStopStream/an error.
 func (c *Client) StreamSessionEvents(ctx context.Context, sessionID string, cursor int64, onEvent func(SessionFeedEvent) error) error {
 	return c.streamFeed(ctx, fmt.Sprintf("/v1/sessions/%s/events", url.PathEscape(sessionID)), cursor, onEvent)
+}
+
+// StreamInboxEvents subscribes to GET /v1/inbox/events with automatic Last-Event-ID
+// reconnection until ctx cancels or a terminal HTTP error occurs.
+func (c *Client) StreamInboxEvents(ctx context.Context, onEvent func(SSEEvent)) error {
+	lastID := ""
+	minDelay, maxDelay := c.reconnectBounds()
+	backoff := minDelay
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		resp, err := c.openSSE(ctx, "/v1/inbox/events", lastID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if isTerminalHTTPStatus(err) {
+				return err
+			}
+			if werr := sleepContext(ctx, backoff); werr != nil {
+				return werr
+			}
+			backoff = nextBackoff(backoff, maxDelay)
+			continue
+		}
+
+		backoff = minDelay
+		streamErr := parseSSEStream(resp.Body, func(msg rawSSEMessage) error {
+			if msg.Retry > 0 {
+				backoff = time.Duration(msg.Retry) * time.Millisecond
+			}
+			if msg.ID != "" {
+				lastID = msg.ID
+			}
+			if msg.Data == "" {
+				return nil
+			}
+			evType := strings.TrimSpace(msg.Event)
+			if evType == "" {
+				evType = "inbox_item"
+			}
+			evt := SSEEvent{
+				ID:        msg.ID,
+				EventType: evType,
+				Data:      msg.Data,
+			}
+			if evType == "inbox_item" {
+				var item InboxItem
+				if err := json.Unmarshal([]byte(msg.Data), &item); err == nil && item.ItemID != "" {
+					evt.Item = &item
+				}
+			}
+			if onEvent != nil {
+				onEvent(evt)
+			}
+			if ctx.Err() != nil {
+				return ErrStopStream
+			}
+			return nil
+		})
+		_ = resp.Body.Close()
+
+		if errors.Is(streamErr, ErrStopStream) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if werr := sleepContext(ctx, backoff); werr != nil {
+			return werr
+		}
+		backoff = nextBackoff(backoff, maxDelay)
+	}
 }
 
 func (c *Client) StreamUserEvents(ctx context.Context, cursor int64, onEvent func(SessionFeedEvent) error) error {

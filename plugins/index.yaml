@@ -36,3 +36,15 @@ presets:
     tags: ["planning", "design", "requirements", "github"]
     featured: true
     builtin: false
+
+  - id: skydive-win
+    name: skydive-win
+    display_name: "Skydive 桌面浮窗适配器 (Windows)"
+    kind: SKILL_PACK
+    description: "将开源 Windows 桌面浮窗 HarnessPanel.exe (dsh-skydive-win, MIT) 通过 lyon-skydive.exe 接入 Lyon /v1：支持原生步骤边界 STEER、多端审批自动同步与 Tailscale 远程连接。"
+    source_ref: "builtin:skydive-win"
+    version: "1.0.0"
+    plugin_file: "skydive-win/plugin.yaml"
+    tags: ["windows", "overlay", "desktop", "voice", "skydive", "builtin"]
+    featured: true
+    builtin: true
