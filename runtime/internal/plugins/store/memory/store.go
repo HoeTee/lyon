@@ -232,6 +232,9 @@ func (s *Store) AcquireLease(ctx context.Context, nodeID string, limit int) ([]s
 		c.thread.LeaseEpoch++
 		expCopy := exp
 		c.thread.LeaseExpiresAt = &expCopy
+		// Clear NextReadyAt upon acquiring the lease so concurrent MarkThreadReady calls
+		// during execution are preserved when ReleaseLease(..., nil) runs.
+		c.thread.NextReadyAt = nil
 		res = append(res, seams.LeasedThread{
 			ThreadID:   c.thread.ThreadID,
 			UserID:     c.thread.UserID,
@@ -829,7 +832,13 @@ func (s *Store) ReleaseLease(ctx context.Context, threadID, ownerNode string, ep
 	}
 	t.LeaseOwner = ""
 	t.LeaseExpiresAt = nil
-	t.NextReadyAt = cloneTimePtr(nextReadyAt)
+	// Preserve any concurrent MarkThreadReady wakeup that arrived while leased.
+	if nextReadyAt != nil {
+		n := nextReadyAt.UTC()
+		if t.NextReadyAt == nil || n.Before(*t.NextReadyAt) {
+			t.NextReadyAt = &n
+		}
+	}
 	return nil
 }
 

@@ -4,13 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-const defaultPoolMaxConns = 16
+const defaultPoolMaxConns = 8
+
+func configuredPoolMaxConns() int {
+	if raw := strings.TrimSpace(os.Getenv("PG_POOL_MAX_CONNS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultPoolMaxConns
+}
 
 // Pool is a bounded, thread-safe PostgreSQL connection pool built directly on github.com/jackc/pgx/v5.
 type Pool struct {
@@ -28,7 +40,7 @@ func NewPool(dsn string, maxConns int) (*Pool, error) {
 		return nil, fmt.Errorf("parse pg dsn: %w", err)
 	}
 	if maxConns <= 0 {
-		maxConns = defaultPoolMaxConns
+		maxConns = configuredPoolMaxConns()
 	}
 	return &Pool{
 		cfg:      cfg,

@@ -335,6 +335,112 @@ func ModelCircuitBreaker(failureThreshold int, cooldown time.Duration) ModelMidd
 	return NewCircuitBreaker(failureThreshold, cooldown).Middleware()
 }
 
+// ProviderKeyFromModel extracts the provider namespace from a model identifier
+// (e.g. "deepseek/deepseek-chat" -> "deepseek"; "gpt-4o" -> "gpt-4o"; "" -> "default").
+func ProviderKeyFromModel(modelID string) string {
+	m := strings.TrimSpace(modelID)
+	if m == "" {
+		return "default"
+	}
+	if idx := strings.IndexByte(m, '/'); idx > 0 {
+		return strings.ToLower(strings.TrimSpace(m[:idx]))
+	}
+	return strings.ToLower(m)
+}
+
+// KeyedCircuitBreaker isolates circuit breakers per provider_id so one unhealthy
+// upstream provider never trips healthy providers on the same Brain pod.
+type KeyedCircuitBreaker struct {
+	mu               sync.Mutex
+	failureThreshold int
+	cooldown         time.Duration
+	keyFn            func(*seams.ModelReq) string
+	now              func() time.Time
+	breakers         map[string]*CircuitBreaker
+}
+
+// NewKeyedCircuitBreaker creates a per-key circuit breaker registry.
+func NewKeyedCircuitBreaker(failureThreshold int, cooldown time.Duration, keyFn func(*seams.ModelReq) string) *KeyedCircuitBreaker {
+	if failureThreshold <= 0 {
+		failureThreshold = 5
+	}
+	if cooldown <= 0 {
+		cooldown = 30 * time.Second
+	}
+	if keyFn == nil {
+		keyFn = func(req *seams.ModelReq) string {
+			if req == nil {
+				return "default"
+			}
+			return ProviderKeyFromModel(req.Model)
+		}
+	}
+	return &KeyedCircuitBreaker{
+		failureThreshold: failureThreshold,
+		cooldown:         cooldown,
+		keyFn:            keyFn,
+		now:              time.Now,
+		breakers:         make(map[string]*CircuitBreaker),
+	}
+}
+
+// SetClock overrides the clock used by existing and future per-key circuit breakers.
+func (k *KeyedCircuitBreaker) SetClock(now func() time.Time) {
+	if now == nil {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.now = now
+	for _, cb := range k.breakers {
+		cb.SetClock(now)
+	}
+}
+
+// Breaker returns (or lazily creates) the CircuitBreaker for key.
+func (k *KeyedCircuitBreaker) Breaker(key string) *CircuitBreaker {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		key = "default"
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	cb, ok := k.breakers[key]
+	if !ok {
+		cb = NewCircuitBreaker(k.failureThreshold, k.cooldown)
+		if k.now != nil {
+			cb.SetClock(k.now)
+		}
+		k.breakers[key] = cb
+	}
+	return cb
+}
+
+// State returns the effective CircuitState for key (CircuitClosed if unseen).
+func (k *KeyedCircuitBreaker) State(key string) CircuitState {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		key = "default"
+	}
+	k.mu.Lock()
+	cb, ok := k.breakers[key]
+	k.mu.Unlock()
+	if !ok {
+		return CircuitClosed
+	}
+	return cb.State()
+}
+
+// Middleware returns a ModelMiddleware routing each request through its provider-specific CircuitBreaker.
+func (k *KeyedCircuitBreaker) Middleware() ModelMiddleware {
+	return func(next ModelHandler) ModelHandler {
+		return func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+			cb := k.Breaker(k.keyFn(req))
+			return cb.Middleware()(next)(ctx, req, onChunk)
+		}
+	}
+}
+
 // PrefixCacheGuard verifies that the immutable prefix tool list order, names, and
 // serialized definitions remain byte-identical across turns and rejects accidental
 // dynamic tool injection into the fixed prefix.

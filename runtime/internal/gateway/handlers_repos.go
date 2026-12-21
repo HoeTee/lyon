@@ -18,6 +18,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
@@ -33,40 +34,53 @@ func sanitizeRepoDirComponent(s string) string {
 	return out
 }
 
-func gitProviderAPIBase(provider, host string) string {
+func gitProviderAPIBase(provider, host string) (base string, allowPrivate bool) {
+	envAllow := strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_GIT_ENDPOINTS")), "true")
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "github":
 		if override := strings.TrimSpace(os.Getenv("GITHUB_API_BASE_URL")); override != "" && (host == "" || host == "github.com") {
-			return strings.TrimRight(override, "/")
+			return strings.TrimRight(override, "/"), true
 		}
 		if host == "" || host == "github.com" {
-			return "https://api.github.com"
+			return "https://api.github.com", envAllow
 		}
-		return "https://" + strings.TrimRight(host, "/") + "/api/v3"
+		return "https://" + strings.TrimRight(host, "/") + "/api/v3", envAllow
 	case "gitlab":
 		if override := strings.TrimSpace(os.Getenv("GITLAB_API_BASE_URL")); override != "" {
-			return strings.TrimRight(override, "/")
+			return strings.TrimRight(override, "/"), true
 		}
 		h := cmp.Or(strings.TrimRight(host, "/"), "gitlab.com")
-		return "https://" + h + "/api/v4"
+		return "https://" + h + "/api/v4", envAllow
 	case "gitee":
 		h := cmp.Or(strings.TrimRight(host, "/"), "gitee.com")
-		return "https://" + h + "/api/v5"
+		return "https://" + h + "/api/v5", envAllow
 	default:
-		return ""
+		return "", envAllow
 	}
+}
+
+func newGitHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
+	if allowPrivate {
+		return &http.Client{Timeout: timeout}
+	}
+	return netguard.NewSSRFProtectedClient(timeout, nil)
 }
 
 func probeGitToken(ctx context.Context, provider, host, token string) (username, email, scopes string, err error) {
 	provider = cmp.Or(strings.ToLower(strings.TrimSpace(provider)), "github")
-	apiBase := gitProviderAPIBase(provider, host)
+	apiBase, allowPrivate := gitProviderAPIBase(provider, host)
 	if apiBase == "" {
 		if strings.TrimSpace(token) == "" {
 			return "", "", "", errors.New("token is required")
 		}
 		return "git", "", "generic", nil
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	if !allowPrivate {
+		if _, _, err := netguard.ValidatePublicURL(ctx, nil, apiBase); err != nil {
+			return "", "", "", err
+		}
+	}
+	client := newGitHTTPClient(allowPrivate, 15*time.Second)
 	var req *http.Request
 	switch provider {
 	case "github":
@@ -260,8 +274,8 @@ func (s *PublicServer) handleListRemoteRepos(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-	apiBase := gitProviderAPIBase(conn.Provider, conn.Host)
-	client := &http.Client{Timeout: 15 * time.Second}
+	apiBase, allowPrivate := gitProviderAPIBase(conn.Provider, conn.Host)
+	client := newGitHTTPClient(allowPrivate, 15*time.Second)
 
 	type remoteRepo struct {
 		FullName      string `json:"full_name"`
@@ -843,8 +857,8 @@ func (s *PublicServer) handleCreateWorkspaceRepoPR(w http.ResponseWriter, r *htt
 		return
 	}
 
-	apiBase := gitProviderAPIBase(conn.Provider, conn.Host)
-	client := &http.Client{Timeout: 20 * time.Second}
+	apiBase, allowPrivate := gitProviderAPIBase(conn.Provider, conn.Host)
+	client := newGitHTTPClient(allowPrivate, 20*time.Second)
 	switch conn.Provider {
 	case "github":
 		payload, _ := json.Marshal(map[string]any{

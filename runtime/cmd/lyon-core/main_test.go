@@ -43,12 +43,14 @@ func TestEndToEnd_ControlPlane_Brain_Daemon_ThinCLI(t *testing.T) {
 	})
 	policyEng := core.NewPolicyEngine(repo, authProv)
 
+	const testInternalTok = "e2e-internal-token"
 	cp := gateway.NewControlPlane(gateway.Config{
 		PublicAddr:     "127.0.0.1:0",
 		InternalAIAddr: "127.0.0.1:0",
 		TunnelGRPCAddr: "127.0.0.1:0",
 		RelayGRPCAddr:  "127.0.0.1:0",
 		SelfRelayAddr:  "127.0.0.1:0",
+		InternalToken:  testInternalTok,
 		Repo:           repo,
 		Auth:           authProv,
 		Cache:          cache,
@@ -66,13 +68,15 @@ func TestEndToEnd_ControlPlane_Brain_Daemon_ThinCLI(t *testing.T) {
 	// Brain talks ONLY to :8081 internal AI Gateway (zero LLM keys) & Hub
 	internalURL := "http://" + cp.InternalAIAddr()
 	brain := core.NewBrain(core.BrainConfig{
-		NodeID:       "brain-e2e-1",
-		PollInterval: 30 * time.Millisecond,
+		NodeID:            "brain-e2e-1",
+		PollInterval:      30 * time.Millisecond,
+		InternalAIBaseURL: internalURL,
+		InternalAIToken:   testInternalTok,
 	}, core.BrainDeps{
 		Repo:      repo,
 		Cache:     cache,
-		Model:     openai.NewGatewayClient(internalURL, ""),
-		WebSearch: websearch.NewGatewayClient(internalURL, ""),
+		Model:     openai.NewGatewayClient(internalURL, testInternalTok),
+		WebSearch: websearch.NewGatewayClient(internalURL, testInternalTok),
 		ExecHost:  cp.Hub,
 		Policy:    policyEng,
 		Artifacts: artifacts,

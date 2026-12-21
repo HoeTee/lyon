@@ -65,9 +65,17 @@ paths:
   /healthz:
     get:
       security: []
-      summary: Liveness and readiness check
+      summary: Liveness check
       responses:
         "200": { description: OK }
+
+  /readyz:
+    get:
+      security: []
+      summary: Readiness check (verifies PostgreSQL and Redis connectivity)
+      responses:
+        "200": { description: Ready }
+        "503": { description: Dependency unavailable }
 
   /v1/capabilities:
     get:

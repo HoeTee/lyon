@@ -19,6 +19,7 @@ useEmptyDir: true
 
 controlPlane:
   replicas: 2
+  terminationGracePeriodSeconds: 45
   httpServiceType: NodePort
   httpNodePort: 30808
   tunnelServiceType: NodePort
@@ -53,6 +54,12 @@ workspacePod:
   enableDindSidecar: false # toggle true when running Docker builds inside cloud workspaces
   dindImage: docker:27-dind-rootless
   shmSizeLimit: 256Mi
+  networkPolicy:
+    allowInClusterMinio: true
+    extraEgress:
+      - cidr: "172.18.0.2/32"
+        port: 30900
+        protocol: TCP
 
 postgres:
   database: lyon
@@ -80,6 +87,7 @@ secrets:
   minioAccessKey: "lyonminio"
   minioSecretKey: "lyonminiosecret123"
   jwtSecret: "lyon-k3d-dev-jwt-secret-change-in-prod"
+  internalAiToken: "lyon-k3d-dev-internal-ai-token-change-in-prod"
   userApiKey: "lyon_user_dev_key"
   adminApiKey: "lyon_admin_dev_key"
   llmProvider: "openai"

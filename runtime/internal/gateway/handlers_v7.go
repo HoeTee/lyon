@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -224,8 +225,9 @@ func (s *PublicServer) handleListMCPServers(w http.ResponseWriter, r *http.Reque
 		if tools == nil {
 			tools = []seams.MCPToolCacheEntry{}
 		}
+		masked := maskMCPServerSecret(srv)
 		views = append(views, serverView{
-			MCPServer:          srv,
+			MCPServer:          masked,
 			EffectivePlacement: ResolveMCPPlacement(srv.Transport, srv.Placement, srv.EndpointURL),
 			Tools:              tools,
 		})
@@ -249,8 +251,23 @@ type upsertMCPServerReq struct {
 	SkipProbe          bool            `json:"skip_probe,omitempty"`
 }
 
+func validateMCPSecretRef(p seams.Principal, secretRef string) error {
+	ref := strings.TrimSpace(secretRef)
+	if strings.HasPrefix(ref, "env:") {
+		envKey := strings.TrimSpace(strings.TrimPrefix(ref, "env:"))
+		if !isAdminPrincipal(p) || !strings.HasPrefix(envKey, mcpSecretEnvPrefix) {
+			return fmt.Errorf("%w: env: secret_ref requires admin role and %s prefix", seams.ErrForbidden, mcpSecretEnvPrefix)
+		}
+	}
+	return nil
+}
+
 func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
+	if err := s.requireHumanOrigin(p); err != nil {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "HUMAN_ORIGIN required to configure MCP servers")
+		return
+	}
 	var req upsertMCPServerReq
 	if err := decodeStrictJSON(r, &req, false); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
@@ -289,6 +306,16 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		enabled = *req.Enabled
 	}
 
+	secretRef := strings.TrimSpace(req.SecretRef)
+	if err := validateMCPSecretRef(p, secretRef); err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if secretRef != "" && secretRef != "***" && !strings.HasPrefix(secretRef, "v1:") && !strings.HasPrefix(secretRef, "env:") && s.secretBox != nil {
+		if enc, encErr := s.secretBox.Encrypt(secretRef); encErr == nil {
+			secretRef = enc
+		}
+	}
 	saved, err := s.repo.UpsertMCPServer(r.Context(), seams.MCPServer{
 		ServerID:           strings.TrimSpace(req.ServerID),
 		UserID:             p.UserID,
@@ -299,7 +326,7 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		EndpointURL:        strings.TrimSpace(req.EndpointURL),
 		CommandJSON:        req.CommandJSON,
 		HeadersJSON:        req.HeadersJSON,
-		SecretRef:          strings.TrimSpace(req.SecretRef),
+		SecretRef:          secretRef,
 		CustomInstructions: req.CustomInstructions,
 		ConfigSHA256:       strings.TrimSpace(req.ConfigSHA256),
 		Enabled:            enabled,
@@ -318,26 +345,34 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 	if probedTools == nil {
 		probedTools = []seams.MCPToolCacheEntry{}
 	}
+	masked := maskMCPServerSecret(*saved)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"server":              saved,
+		"server":              &masked,
 		"effective_placement": effPlacement,
 		"tools":               probedTools,
 		"probe_error":         probeErrStr,
 	})
 }
 
-func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
-	headers := map[string]string{}
-	if len(srv.HeadersJSON) > 0 {
-		_ = json.Unmarshal(srv.HeadersJSON, &headers)
+func maskMCPServerSecret(srv seams.MCPServer) seams.MCPServer {
+	if srv.SecretRef != "" {
+		srv.SecretRef = "***"
 	}
+	return srv
+}
+
+func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
+	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
+	bearer := resolveMCPSecret(s.secretBox, srv.SecretRef)
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cl := mcpclient.NewClient(mcpclient.ServerConfig{
-		EndpointURL: srv.EndpointURL,
-		Transport:   srv.Transport,
-		Headers:     headers,
-		Timeout:     10 * time.Second,
+		EndpointURL:       srv.EndpointURL,
+		Transport:         srv.Transport,
+		Headers:           headers,
+		BearerToken:       bearer,
+		Timeout:           10 * time.Second,
+		AllowPrivateHosts: allowPrivateMCPEndpoints(),
 	})
 	defer func() { _ = cl.Close() }()
 	specs, err := cl.ListTools(probeCtx)
@@ -381,6 +416,10 @@ type patchMCPServerReq struct {
 
 func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
+	if err := s.requireHumanOrigin(p); err != nil {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "HUMAN_ORIGIN required to update MCP servers")
+		return
+	}
 	sid := r.PathValue("sid")
 	srv, err := s.repo.GetMCPServer(r.Context(), p.UserID, sid)
 	if err != nil {
@@ -408,7 +447,19 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 		srv.HeadersJSON = req.HeadersJSON
 	}
 	if req.SecretRef != nil {
-		srv.SecretRef = strings.TrimSpace(*req.SecretRef)
+		sr := strings.TrimSpace(*req.SecretRef)
+		if err := validateMCPSecretRef(p, sr); err != nil {
+			mapError(w, r, err)
+			return
+		}
+		if sr != "" && sr != "***" {
+			if !strings.HasPrefix(sr, "v1:") && !strings.HasPrefix(sr, "env:") && s.secretBox != nil {
+				if enc, encErr := s.secretBox.Encrypt(sr); encErr == nil {
+					sr = enc
+				}
+			}
+			srv.SecretRef = sr
+		}
 	}
 	if req.CustomInstructions != nil {
 		srv.CustomInstructions = *req.CustomInstructions
@@ -426,8 +477,9 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 	if req.RefreshTools && saved.Enabled && effPlacement == "CLOUD_GATEWAY" {
 		_, probeErrStr = s.probeRemoteMCPTools(r.Context(), p.UserID, *saved)
 	}
+	masked := maskMCPServerSecret(*saved)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server":              saved,
+		"server":              &masked,
 		"effective_placement": effPlacement,
 		"probe_error":         probeErrStr,
 	})
@@ -435,6 +487,10 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 
 func (s *PublicServer) handleDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
+	if err := s.requireHumanOrigin(p); err != nil {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "HUMAN_ORIGIN required to delete MCP servers")
+		return
+	}
 	sid := r.PathValue("sid")
 	if err := s.repo.DeleteMCPServer(r.Context(), p.UserID, sid); err != nil {
 		mapError(w, r, err)

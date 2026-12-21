@@ -3,6 +3,7 @@ package gateway
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,19 +16,73 @@ func (s *PublicServer) downloadsDir() string {
 	return "/app/downloads"
 }
 
+const defaultSafeOrigin = "http://127.0.0.1:8080"
+
+func isSafeOriginHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	// Reject any shell metacharacters, whitespace, quotes, or URL path/userinfo delimiters.
+	if strings.ContainsAny(host, " \t\n\r'\"`$;|&\\<>()[]{}/?#@") {
+		// Allow RFC 3986 IPv6 brackets ONLY when the entire host is a bracketed IPv6 literal with optional :port.
+		if !strings.HasPrefix(host, "[") {
+			return false
+		}
+		if strings.ContainsAny(host, " \t\n\r'\"`$;|&\\<>(){}/?#@") {
+			return false
+		}
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '-' || c == ':' || c == '[' || c == ']'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeBaseOrigin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	if u.User != nil || !isSafeOriginHost(u.Host) {
+		return "", false
+	}
+	return scheme + "://" + u.Host, true
+}
+
 func requestOrigin(r *http.Request) string {
+	if explicit := strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")); explicit != "" {
+		if safe, ok := sanitizeBaseOrigin(explicit); ok {
+			return safe
+		}
+	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "https"
+	if r != nil {
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			scheme = "https"
+		}
+		host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+		if idx := strings.IndexByte(host, ','); idx >= 0 {
+			host = strings.TrimSpace(host[:idx])
+		}
+		if host == "" {
+			host = strings.TrimSpace(r.Host)
+		}
+		if isSafeOriginHost(host) {
+			return scheme + "://" + host
+		}
 	}
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if host == "" {
-		host = strings.TrimSpace(r.Host)
-	}
-	if host == "" {
-		host = "127.0.0.1:8080"
-	}
-	return scheme + "://" + host
+	return defaultSafeOrigin
 }
 
 func (s *PublicServer) handleInstallSh(w http.ResponseWriter, r *http.Request) {

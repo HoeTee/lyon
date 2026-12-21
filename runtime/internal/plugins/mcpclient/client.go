@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/king-ly01/lyon-core/internal/plugins/websearch"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 )
 
 const (
@@ -161,7 +161,7 @@ func NewClient(cfg ServerConfig) *Client {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
 			}
-			if _, err := websearch.ValidateURL(req.URL.String()); err != nil {
+			if _, err := netguard.ValidateURL(req.URL.String()); err != nil {
 				return err
 			}
 			return nil
@@ -176,7 +176,7 @@ func NewClient(cfg ServerConfig) *Client {
 			CheckRedirect: checkRedirect,
 		}
 	} else {
-		protected := websearch.NewSSRFProtectedClient(timeout, nil)
+		protected := netguard.NewSSRFProtectedClient(timeout, nil)
 		httpClient = protected
 		sseClient = &http.Client{
 			Transport:     protected.Transport,
@@ -881,12 +881,12 @@ func (c *Client) doLegacySSERequest(ctx context.Context, payload []byte, idKey s
 }
 
 func (c *Client) validateTargetURL(ctx context.Context, rawURL string) (*url.URL, error) {
-	u, err := websearch.ValidateURL(rawURL)
+	u, err := netguard.ValidateURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
 	if !c.cfg.AllowPrivateHosts {
-		if _, err := websearch.CheckHostAllowed(ctx, nil, u.Hostname()); err != nil {
+		if _, err := netguard.CheckHostAllowed(ctx, nil, u.Hostname()); err != nil {
 			return nil, err
 		}
 	}

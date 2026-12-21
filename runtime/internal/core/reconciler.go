@@ -179,7 +179,7 @@ func (b *Brain) openUnknownReconcileInbox(ctx context.Context, th *seams.Thread,
 		"thread_id": item.ThreadID,
 		"step_id":   st.StepID,
 	})
-	_, _ = b.Repo.AppendSessionFeed(ctx, th.UserID, th.SessionID, "inbox.opened", feedPayload)
+	b.appendFeed(ctx, th.UserID, th.SessionID, "inbox.opened", feedPayload)
 	return nil
 }
 

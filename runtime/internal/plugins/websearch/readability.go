@@ -8,18 +8,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/king-ly01/lyon-core/internal/seams"
 	xhtml "golang.org/x/net/html"
 )
 
-// PageMetadata holds structured metadata extracted from an HTML document's
-// <title>, <meta>, <link rel="canonical">, <time>, and JSON-LD blocks.
-type PageMetadata struct {
-	Title        string `json:"title,omitempty"`
-	PublishedAt  string `json:"published_at,omitempty"`
-	Author       string `json:"author,omitempty"`
-	CanonicalURL string `json:"canonical_url,omitempty"`
-	Description  string `json:"description,omitempty"`
-}
+// PageMetadata aliases seams.WebPageMetadata for backward compatibility.
+type PageMetadata = seams.WebPageMetadata
 
 // ExtractReadableMarkdown parses rawHTML with golang.org/x/net/html, extracts structured
 // PageMetadata, strips navigation/boilerplate/script/style noise, prefers substantial

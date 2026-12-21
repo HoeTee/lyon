@@ -18,6 +18,7 @@ storageClass: ""
 
 controlPlane:
   replicas: 2
+  terminationGracePeriodSeconds: 45
   resources:
     requests:
       cpu: 500m
@@ -46,6 +47,9 @@ workspacePod:
   enableDindSidecar: true
   dindImage: docker:27-dind-rootless
   shmSizeLimit: 256Mi
+  networkPolicy:
+    allowInClusterMinio: false
+    extraEgress: []
 
 postgres:
   database: lyon
@@ -68,6 +72,7 @@ secrets:
   minioAccessKey: "REPLACE_VIA_SECRET_MANAGER"
   minioSecretKey: "REPLACE_VIA_SECRET_MANAGER"
   jwtSecret: "REPLACE_VIA_SECRET_MANAGER"
+  internalAiToken: "REPLACE_VIA_SECRET_MANAGER"
   userApiKey: "REPLACE_VIA_SECRET_MANAGER"
   adminApiKey: "REPLACE_VIA_SECRET_MANAGER"
   llmProvider: "openai"

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/model"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -44,7 +46,10 @@ type DynamicRegistry struct {
 	userDef     map[string]string
 }
 
-var _ seams.ModelProvider = (*DynamicRegistry)(nil)
+var (
+	_ seams.ModelProvider           = (*DynamicRegistry)(nil)
+	_ seams.ReloadableModelProvider = (*DynamicRegistry)(nil)
+)
 
 // NewDynamicRegistry creates a hot-reloadable multi-provider ModelProvider.
 func NewDynamicRegistry(base seams.ModelProvider, repo seams.Repository, box *secretbox.Box, cache seams.CacheAndSignal) *DynamicRegistry {
@@ -123,7 +128,11 @@ func (d *DynamicRegistry) reload(ctx context.Context, ver string) error {
 				apiKey = pt
 			}
 		}
-		clientsByProv[p.ProviderID] = model.NewClient(p.BaseURL, apiKey, cmp.Or(p.APIType, "chat"), "en")
+		c := model.NewClient(p.BaseURL, apiKey, cmp.Or(p.APIType, "chat"), "en")
+		if p.Scope != "GLOBAL" && !strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_LLM_ENDPOINTS")), "true") {
+			c.HTTPClient = netguard.NewSSRFProtectedClient(5*time.Minute, nil)
+		}
+		clientsByProv[p.ProviderID] = c
 	}
 
 	globalMap := make(map[string]dynamicEntry)

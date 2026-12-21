@@ -14,6 +14,7 @@ spec:
         app: lyon-control-plane
     spec:
       serviceAccountName: lyon-control-plane
+      terminationGracePeriodSeconds: {{ .Values.controlPlane.terminationGracePeriodSeconds | default 45 }}
       containers:
         - name: control-plane
           image: "{{ .Values.images.core.repository }}:{{ .Values.images.core.tag }}"
@@ -70,7 +71,7 @@ spec:
             {{- toYaml .Values.controlPlane.resources | nindent 12 }}
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8080
             initialDelaySeconds: 3
             periodSeconds: 5

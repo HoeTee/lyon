@@ -1,32 +1,42 @@
 package gateway
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/plugins/llm/openai"
-	"github.com/king-ly01/lyon-core/internal/plugins/websearch"
+	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
 
-// InternalAIConfig configures the :8081 Internal AI Gateway & WebSearch server.
-// Only this server holds upstream LLM and web search API keys (Brain holds zero keys).
+const mcpSecretEnvPrefix = "LYON_MCP_SECRET_"
+
+// InternalAIConfig configures the :8081 Internal AI Gateway, WebSearch, and Remote MCP proxy server.
+// Only this server holds upstream LLM, web search, and remote MCP credentials (Brain holds zero keys).
 type InternalAIConfig struct {
 	Models        seams.ModelProvider
 	WebSearch     seams.WebSearchProvider
+	Repo          seams.Repository
+	SecretBox     *secretbox.Box
 	InternalToken string
 	Audit         seams.AuditSink
 }
 
 // InternalAIServer implements the :8081 internal endpoints called by Brain's
-// openai.GatewayClient and websearch.GatewayClient.
+// openai.GatewayClient, websearch.GatewayClient, and remote MCP D6 proxy.
 type InternalAIServer struct {
 	models        seams.ModelProvider
 	webSearch     seams.WebSearchProvider
+	repo          seams.Repository
+	secretBox     *secretbox.Box
 	internalToken string
 	audit         seams.AuditSink
 }
@@ -36,6 +46,8 @@ func NewInternalAIServer(cfg InternalAIConfig) *InternalAIServer {
 	return &InternalAIServer{
 		models:        cfg.Models,
 		webSearch:     cfg.WebSearch,
+		repo:          cfg.Repo,
+		secretBox:     cfg.SecretBox,
 		internalToken: strings.TrimSpace(cfg.InternalToken),
 		audit:         cfg.Audit,
 	}
@@ -56,6 +68,7 @@ func (s *InternalAIServer) Handler() http.Handler {
 	internal.HandleFunc("POST /internal/v1/chat/stream", s.handleChatStream)
 	internal.HandleFunc("POST /internal/v1/web/search", s.handleWebSearch)
 	internal.HandleFunc("POST /internal/v1/web/fetch", s.handleWebFetch)
+	internal.HandleFunc("POST /internal/v1/mcp/call", s.handleMCPCall)
 
 	root.Handle("/internal/", s.internalTokenMiddleware(internal))
 	return traceMiddleware(root)
@@ -63,12 +76,15 @@ func (s *InternalAIServer) Handler() http.Handler {
 
 func (s *InternalAIServer) internalTokenMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.internalToken != "" {
-			got := strings.TrimSpace(r.Header.Get("X-Internal-Token"))
-			if len(got) != len(s.internalToken) || subtle.ConstantTimeCompare([]byte(got), []byte(s.internalToken)) != 1 {
-				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "invalid internal token")
-				return
-			}
+		// Fail-closed: :8081 internal endpoints require a configured INTERNAL_AI_TOKEN.
+		if s.internalToken == "" {
+			writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "internal token not configured")
+			return
+		}
+		got := strings.TrimSpace(r.Header.Get("X-Internal-Token"))
+		if len(got) != len(s.internalToken) || subtle.ConstantTimeCompare([]byte(got), []byte(s.internalToken)) != 1 {
+			writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "invalid internal token")
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -177,7 +193,7 @@ func (s *InternalAIServer) handleWebSearch(w http.ResponseWriter, r *http.Reques
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	hits, err := s.webSearch.Search(r.Context(), req)
+	hits, err := s.webSearch.SearchWithOptions(r.Context(), req)
 	if err != nil {
 		mapError(w, r, err)
 		return
@@ -193,12 +209,12 @@ func (s *InternalAIServer) handleWebFetch(w http.ResponseWriter, r *http.Request
 		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "web search provider not configured")
 		return
 	}
-	var req websearch.FetchReq
+	var req seams.WebFetchReq
 	if err := decodeStrictJSON(r, &req, false); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	res, err := s.webSearch.FetchClean(r.Context(), req.URL, req.MaxBytes)
+	res, err := s.webSearch.FetchPage(r.Context(), req.URL, req.MaxBytes)
 	if err != nil {
 		if errors.Is(err, seams.ErrForbidden) {
 			writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
@@ -208,4 +224,120 @@ func (s *InternalAIServer) handleWebFetch(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func resolveMCPSecret(box *secretbox.Box, secretRef string) string {
+	ref := strings.TrimSpace(secretRef)
+	if ref == "" {
+		return ""
+	}
+	if strings.HasPrefix(ref, "v1:") {
+		if box != nil {
+			if pt, err := box.Decrypt(ref); err == nil {
+				return strings.TrimSpace(pt)
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(ref, "env:") {
+		envKey := strings.TrimSpace(strings.TrimPrefix(ref, "env:"))
+		// Strictly allowlist LYON_MCP_SECRET_* so internal Control Plane secrets
+		// (LLM_API_KEY, INTERNAL_AI_TOKEN, JWT_SECRET, PG_ADMIN_DSN, etc.) can never be exfiltrated.
+		if !strings.HasPrefix(envKey, mcpSecretEnvPrefix) {
+			return ""
+		}
+		return strings.TrimSpace(os.Getenv(envKey))
+	}
+	return ref
+}
+
+func resolveMCPHeaders(box *secretbox.Box, raw json.RawMessage) map[string]string {
+	headers := map[string]string{}
+	if len(raw) == 0 {
+		return headers
+	}
+	_ = json.Unmarshal(raw, &headers)
+	for k, v := range headers {
+		if strings.HasPrefix(strings.TrimSpace(v), "v1:") && box != nil {
+			if pt, err := box.Decrypt(strings.TrimSpace(v)); err == nil {
+				headers[k] = pt
+			}
+		}
+	}
+	return headers
+}
+
+func allowPrivateMCPEndpoints() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_MCP_ENDPOINTS")), "true")
+}
+
+func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request) {
+	if s.repo == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "mcp repository not configured")
+		return
+	}
+	var req struct {
+		UserID   string          `json:"user_id"`
+		ServerID string          `json:"server_id"`
+		ToolName string          `json:"tool_name"`
+		ArgsJSON json.RawMessage `json:"args_json,omitempty"`
+	}
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	req.UserID = strings.TrimSpace(req.UserID)
+	req.ServerID = strings.TrimSpace(req.ServerID)
+	req.ToolName = strings.TrimSpace(req.ToolName)
+	if req.UserID == "" || req.ServerID == "" || req.ToolName == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "user_id, server_id, and tool_name are required")
+		return
+	}
+
+	srv, err := s.repo.GetMCPServer(r.Context(), req.UserID, req.ServerID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if !srv.Enabled {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "mcp server is disabled")
+		return
+	}
+	if strings.TrimSpace(srv.EndpointURL) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "mcp server has no endpoint_url")
+		return
+	}
+
+	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
+	bearer := resolveMCPSecret(s.secretBox, srv.SecretRef)
+	argsJSON := req.ArgsJSON
+	if len(argsJSON) == 0 {
+		argsJSON = json.RawMessage(`{}`)
+	}
+
+	callCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	cl := mcpclient.NewClient(mcpclient.ServerConfig{
+		EndpointURL:       srv.EndpointURL,
+		Transport:         srv.Transport,
+		Headers:           headers,
+		BearerToken:       bearer,
+		Timeout:           30 * time.Second,
+		AllowPrivateHosts: allowPrivateMCPEndpoints(),
+	})
+	defer func() { _ = cl.Close() }()
+
+	out, isErr, err := cl.CallTool(callCtx, req.ToolName, argsJSON)
+	if err != nil {
+		if errors.Is(err, seams.ErrForbidden) {
+			writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
+			return
+		}
+		writeError(w, r, http.StatusBadGateway, "MCP_CALL_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"output":   out,
+		"is_error": isErr,
+	})
 }

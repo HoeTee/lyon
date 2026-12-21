@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
@@ -236,5 +238,68 @@ func TestProvisioner_PVCWorkspacePersistence(t *testing.T) {
 	}
 	if !foundPVCVol || createdPod.Spec.SecurityContext == nil || createdPod.Spec.SecurityContext.FSGroup == nil {
 		t.Fatalf("expected workspace-data PVC mount and fsGroup, got %+v", createdPod.Spec)
+	}
+}
+
+func TestProvisioner_SATokenRotationTTLAnd401Retry(t *testing.T) {
+	tokenFile := t.TempDir() + "/token"
+	if err := os.WriteFile(tokenFile, []byte("sa-token-v1\n"), 0o600); err != nil {
+		t.Fatalf("write token v1: %v", err)
+	}
+
+	activeExpected := "Bearer sa-token-v1"
+	var seenAuths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		seenAuths = append(seenAuths, auth)
+		if auth != activeExpected {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"token expired"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":{"phase":"Running"}}`))
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	prov, err := New(Config{
+		APIServer:       srv.URL,
+		Namespace:       "lyon-core",
+		TokenPath:       tokenFile,
+		TokenRefreshTTL: 60 * time.Second,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	prov.SetClock(func() time.Time { return now })
+
+	// 1. Uses v1 token initially.
+	if _, err := prov.EnsureRunning(context.Background(), seams.WorkspaceSpec{WorkspaceID: "ws-rot"}); err != nil {
+		t.Fatalf("EnsureRunning v1 failed: %v", err)
+	}
+
+	// 2. Token rotates on disk; server rejects v1 with 401 BEFORE TTL expires -> provisioner reloads and retries!
+	if err := os.WriteFile(tokenFile, []byte("sa-token-v2\n"), 0o600); err != nil {
+		t.Fatalf("write token v2: %v", err)
+	}
+	activeExpected = "Bearer sa-token-v2"
+	if _, err := prov.EnsureRunning(context.Background(), seams.WorkspaceSpec{WorkspaceID: "ws-rot"}); err != nil {
+		t.Fatalf("EnsureRunning 401-retry failed: %v", err)
+	}
+
+	// 3. Token rotates to v3 and clock advances past 60s TTL -> reloads proactively without 401!
+	if err := os.WriteFile(tokenFile, []byte("sa-token-v3\n"), 0o600); err != nil {
+		t.Fatalf("write token v3: %v", err)
+	}
+	activeExpected = "Bearer sa-token-v3"
+	now = now.Add(61 * time.Second)
+	if _, err := prov.EnsureRunning(context.Background(), seams.WorkspaceSpec{WorkspaceID: "ws-rot"}); err != nil {
+		t.Fatalf("EnsureRunning TTL-refresh failed: %v", err)
+	}
+
+	if len(seenAuths) != 4 || seenAuths[0] != "Bearer sa-token-v1" || seenAuths[1] != "Bearer sa-token-v1" || seenAuths[2] != "Bearer sa-token-v2" || seenAuths[3] != "Bearer sa-token-v3" {
+		t.Fatalf("unexpected auth rotation sequence: %v", seenAuths)
 	}
 }

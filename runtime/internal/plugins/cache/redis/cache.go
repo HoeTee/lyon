@@ -60,6 +60,14 @@ func NewRedisCacheFromURL(rawURL string) (*RedisCache, error) {
 	return &RedisCache{client: goredis.NewClient(opts)}, nil
 }
 
+// Ping verifies Redis connectivity for /readyz checks.
+func (c *RedisCache) Ping(ctx context.Context) error {
+	if c.client == nil {
+		return errors.New("redis client not initialized")
+	}
+	return c.client.Ping(ctx).Err()
+}
+
 // Close closes the underlying Redis client.
 func (c *RedisCache) Close() error {
 	if c.client != nil {
@@ -269,6 +277,11 @@ func NewMemoryCache() *MemoryCache {
 		subs:    make(map[string]map[int]chan seams.CtrlEnvelope),
 		quotas:  make(map[string]*quotaEntry),
 	}
+}
+
+// Ping implements readiness checks for MemoryCache.
+func (m *MemoryCache) Ping(ctx context.Context) error {
+	return ctx.Err()
 }
 
 func (m *MemoryCache) SetRoute(ctx context.Context, key, val string, ttl time.Duration) error {

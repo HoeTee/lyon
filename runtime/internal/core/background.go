@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/king-ly01/lyon-core/internal/plugins/websearch"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -91,7 +91,7 @@ func (b *Brain) fireRoutine(ctx context.Context, r seams.Routine, now time.Time)
 }
 
 func (b *Brain) startWebhookLoop(ctx context.Context) {
-	client := websearch.NewSSRFProtectedClient(4*time.Second, nil)
+	client := netguard.NewSSRFProtectedClient(4*time.Second, nil)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	b.startLoop(ctx, func(ctx context.Context, now time.Time) { b.deliverNotifications(ctx, client, now) })
 }

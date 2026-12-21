@@ -55,8 +55,7 @@ func (b *Brain) parkProposal(ctx context.Context, req *middleware.ToolReq, kind,
 		return nil, err
 	}
 	feed, _ := json.Marshal(map[string]string{"item_id": item.ItemID, "kind": kind, "interaction_id": id, "thread_id": req.ThreadID})
-	_, _ = b.Repo.AppendSessionFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feed)
-	_, _ = b.Repo.AppendUserFeed(ctx, req.UserID, "inbox.opened", feed)
+	b.appendFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feed)
 	return nil, seams.ErrParked
 }
 

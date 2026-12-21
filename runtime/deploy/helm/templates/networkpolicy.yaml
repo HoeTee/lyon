@@ -1,0 +1,67 @@
+# Isolate cloud workspace pods (`app: lyon-workspace`) from internal Control Plane (:8081/:9091),
+# PostgreSQL (:5432), Redis (:6379), and cloud metadata (169.254.169.254).
+# Allow only Control Plane :9090 reverse tunnel, cluster DNS, optional MinIO/extraEgress (dev/k3d),
+# and public internet egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lyon-workspace-isolation
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: lyon-workspace
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    # 1. Reverse gRPC tunnel ONLY to Control Plane :9090
+    - to:
+        - podSelector:
+            matchLabels:
+              app: lyon-control-plane
+      ports:
+        - protocol: TCP
+          port: 9090
+    # 2. Cluster DNS (CoreDNS / kube-dns)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if and .Values.workspacePod.networkPolicy .Values.workspacePod.networkPolicy.allowInClusterMinio }}
+    # 3a. Optional in-cluster MinIO artifact upload/spill (enabled in dev/k3d; disabled in prod)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: lyon-minio
+      ports:
+        - protocol: TCP
+          port: 9000
+    {{- end }}
+    {{- if and .Values.workspacePod.networkPolicy .Values.workspacePod.networkPolicy.extraEgress }}
+    # 3b. Optional explicit egress entries (e.g. radar-k3d NodePort MinIO 172.18.0.2:30900)
+    {{- range .Values.workspacePod.networkPolicy.extraEgress }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        - protocol: {{ .protocol | default "TCP" }}
+          port: {{ .port }}
+    {{- end }}
+    {{- end }}
+    # 4. Public internet only (blocks RFC1918 cluster services, CGNAT, and 169.254.169.254 metadata)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10

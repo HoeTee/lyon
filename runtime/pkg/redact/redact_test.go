@@ -43,6 +43,18 @@ func TestTextRedactsKnownSecrets(t *testing.T) {
 			mustKeep: Placeholder,
 		},
 		{
+			name:     "lyon_user_token",
+			input:    "user_api_key=lyon_u_AbCdEf1234567890_xyz",
+			mustHide: "lyon_u_AbCdEf",
+			mustKeep: Placeholder,
+		},
+		{
+			name:     "pair_token",
+			input:    "PAIR_TOKEN=pair_0123456789abcdef0123456789abcdef",
+			mustHide: "pair_0123456789",
+			mustKeep: Placeholder,
+		},
+		{
 			name:     "preserves_git_sha",
 			input:    "commit 2589614ec291894cd2ffec6585d6558b1cf0b145 passed",
 			mustHide: "",

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +30,7 @@ import (
 const (
 	defaultMaxBotsPerSession    = 8
 	defaultMaxRequestBodyBytes  = 4 << 20 // 4 MiB
-	defaultSSEPollInterval      = 50 * time.Millisecond
+	defaultSSEPollInterval      = 500 * time.Millisecond
 	defaultSSEKeepaliveInterval = 15 * time.Second
 	defaultPairTokenTTL         = 120 * time.Second
 	defaultPresignTTL           = 15 * time.Minute
@@ -181,6 +182,7 @@ func (s *PublicServer) Handler() http.Handler {
 
 	// Public unauthenticated endpoints
 	root.HandleFunc("GET /healthz", s.handleHealthz)
+	root.HandleFunc("GET /readyz", s.handleReadyz)
 	root.HandleFunc("GET /install.sh", s.handleInstallSh)
 	root.HandleFunc("GET /install.ps1", s.handleInstallPS1)
 	root.HandleFunc("GET /downloads/{platform}/{file}", s.handleDownloadBinary)
@@ -311,6 +313,36 @@ func (s *PublicServer) Handler() http.Handler {
 }
 
 func (s *PublicServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+func (s *PublicServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if p, ok := s.repo.(pinger); ok && p != nil {
+		if err := p.Ping(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "not_ready",
+				"check":  "postgres",
+				"error":  err.Error(),
+			})
+			return
+		}
+	}
+	if p, ok := s.cache.(pinger); ok && p != nil {
+		if err := p.Ping(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "not_ready",
+				"check":  "redis",
+				"error":  err.Error(),
+			})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -611,15 +643,19 @@ func (s *PublicServer) cancelThreadWorkspaces(ctx context.Context, userID, sessi
 }
 
 func (s *PublicServer) appendSessionFeed(ctx context.Context, userID, sessionID, kind string, payload any) {
-	if s.repo == nil || sessionID == "" {
+	if s.repo == nil {
 		return
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		raw = []byte(`{}`)
 	}
-	_, _ = s.repo.AppendSessionFeed(ctx, userID, sessionID, kind, raw)
-	_, _ = s.repo.AppendUserFeed(ctx, userID, kind, raw)
+	if sessionID != "" {
+		_, _ = s.repo.AppendSessionFeed(ctx, userID, sessionID, kind, raw)
+	}
+	if userID != "" {
+		_, _ = s.repo.AppendUserFeed(ctx, userID, kind, raw)
+	}
 }
 
 func sanitizeFilename(name string) (string, error) {
@@ -780,20 +816,130 @@ func (s *PublicServer) onDaemonOutput(workspaceID string, evt *handsv1.OutputEve
 	}
 }
 
+type daemonCatalogToolEntry struct {
+	Name        string          `json:"name"`
+	Server      string          `json:"server,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type daemonDiscoveredTool struct {
+	Server      string          `json:"server,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
+	Error       string          `json:"error,omitempty"`
+}
+
+// parseDaemonMcpServersJSON converts ws-daemon's McpCatalogEvt.ServersJSON map
+// into flat []daemonCatalogToolEntry matching core.loadDynamicToolCatalog plus
+// per-server discovered tools for mcp_tool_cache sync.
+func parseDaemonMcpServersJSON(raw []byte) ([]daemonCatalogToolEntry, map[string][]daemonDiscoveredTool) {
+	if len(raw) == 0 || !json.Valid(raw) {
+		return nil, nil
+	}
+	var serverMap map[string]struct {
+		Tools []daemonDiscoveredTool `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &serverMap); err == nil && serverMap != nil {
+		names := make([]string, 0, len(serverMap))
+		for name := range serverMap {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		entries := make([]daemonCatalogToolEntry, 0)
+		byServer := make(map[string][]daemonDiscoveredTool, len(names))
+		for _, srvName := range names {
+			srv := serverMap[srvName]
+			for _, t := range srv.Tools {
+				if strings.TrimSpace(t.Name) == "" || strings.TrimSpace(t.Error) != "" {
+					continue
+				}
+				schema := t.InputSchema
+				if len(bytes.TrimSpace(schema)) == 0 {
+					schema = t.Parameters
+				}
+				if len(bytes.TrimSpace(schema)) == 0 {
+					schema = json.RawMessage(`{"type":"object"}`)
+				}
+				fullName := t.Name
+				if !strings.HasPrefix(fullName, "mcp.") {
+					fullName = "mcp." + srvName + "." + t.Name
+				}
+				entries = append(entries, daemonCatalogToolEntry{
+					Name:        fullName,
+					Server:      srvName,
+					Description: t.Description,
+					Parameters:  schema,
+				})
+				byServer[srvName] = append(byServer[srvName], t)
+			}
+		}
+		return entries, byServer
+	}
+
+	// Defensive fallback if an older daemon sends a flat array of tools directly.
+	var flat []daemonCatalogToolEntry
+	if err := json.Unmarshal(raw, &flat); err == nil && len(flat) > 0 {
+		return flat, nil
+	}
+	return nil, nil
+}
+
 func (s *PublicServer) onDaemonMcpCatalog(workspaceID string, evt *handsv1.McpCatalogEvt) {
 	if evt == nil {
 		return
 	}
 	s.setMcpCatalog(workspaceID, evt)
 
-	if !evt.NeedsTrust || s.repo == nil {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ws, ok := s.getTrackedWorkspace(workspaceID)
-	if !ok || ws.UserID == "" || ws.SessionID == "" {
+	ws, tracked := s.getTrackedWorkspace(workspaceID)
+
+	// Multi-replica sync: when trusted, convert ServersJSON into []dynamicToolEntry,
+	// persist to Redis keyed by workspaceID (so LOCAL/CLOUD never clobber each other),
+	// and sync mcp_tool_cache for matching registered mcp_servers rows.
+	if !evt.NeedsTrust && len(evt.ServersJSON) > 0 {
+		entries, byServer := parseDaemonMcpServersJSON(evt.ServersJSON)
+		if s.cacheExt != nil && len(entries) > 0 {
+			if raw, err := json.Marshal(entries); err == nil {
+				_ = s.cacheExt.SetToolCatalog(ctx, workspaceID, raw, 0)
+			}
+		}
+		if s.repo != nil && tracked && ws.UserID != "" && len(byServer) > 0 {
+			now := time.Now().UTC()
+			for srvName, tools := range byServer {
+				srv, err := s.repo.GetMCPServer(ctx, ws.UserID, srvName)
+				if err != nil || srv == nil {
+					continue
+				}
+				cacheRows := make([]seams.MCPToolCacheEntry, 0, len(tools))
+				for _, t := range tools {
+					schema := t.InputSchema
+					if len(bytes.TrimSpace(schema)) == 0 {
+						schema = json.RawMessage(`{"type":"object"}`)
+					}
+					cacheRows = append(cacheRows, seams.MCPToolCacheEntry{
+						ServerID:        srv.ServerID,
+						ToolName:        t.Name,
+						Description:     t.Description,
+						InputSchemaJSON: schema,
+						AnnotationsJSON: t.Annotations,
+						FetchedAt:       now,
+					})
+				}
+				_ = s.repo.ReplaceMCPToolCache(ctx, ws.UserID, srv.ServerID, cacheRows)
+			}
+		}
+	}
+
+	if !evt.NeedsTrust || s.repo == nil {
+		return
+	}
+	if !tracked || ws.UserID == "" || ws.SessionID == "" {
 		return
 	}
 	var threadID, botID string

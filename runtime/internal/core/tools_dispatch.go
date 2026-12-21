@@ -117,7 +117,9 @@ func (p *approvalAwarePolicy) ResolveInboxItem(ctx context.Context, pr seams.Pri
 
 // buildToolChain constructs the full onion chain:
 // ToolOtelMiddleware -> PolicyAndHitl -> JsonSchemaValidate -> EffectSandwich ->
-// FileMutationQueue -> SecretRedaction -> SpillPolicy -> executor
+// FileMutationQueue -> SpillPolicy -> SecretRedaction -> executor
+// SecretRedaction is strictly INNER to SpillPolicy so >64 KiB outputs are fully
+// redacted BEFORE spilling to COS/MinIO.
 func (b *Brain) buildToolChain() middleware.ToolHandler {
 	pol := b.Policy
 	if pol == nil {
@@ -132,9 +134,21 @@ func (b *Brain) buildToolChain() middleware.ToolHandler {
 		middleware.JsonSchemaValidate(coreToolSchemas()),
 		middleware.EffectSandwich(b.Repo),
 		b.mutationQueue.Middleware(),
-		middleware.SecretRedaction(),
 		middleware.SpillPolicy(b.Repo, b.Artifacts, middleware.DefaultMaxInlineBytes),
+		middleware.SecretRedaction(),
 	)
+}
+
+func (b *Brain) appendFeed(ctx context.Context, userID, sessionID, kind string, payload json.RawMessage) {
+	if b.Repo == nil {
+		return
+	}
+	if sessionID != "" {
+		_, _ = b.Repo.AppendSessionFeed(ctx, userID, sessionID, kind, payload)
+	}
+	if userID != "" {
+		_, _ = b.Repo.AppendUserFeed(ctx, userID, kind, payload)
+	}
 }
 
 func (b *Brain) onApprovalPark(ctx context.Context, req *middleware.ToolReq, _ seams.PolicyDecision) error {
@@ -235,7 +249,7 @@ func (b *Brain) onApprovalPark(ctx context.Context, req *middleware.ToolReq, _ s
 		"thread_id":      req.ThreadID,
 		"step_id":        req.StepID,
 	})
-	_, _ = b.Repo.AppendSessionFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feedPayload)
+	b.appendFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feedPayload)
 	return nil
 }
 
@@ -706,7 +720,12 @@ type toolCatalogReader interface {
 func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID string) []dynamicToolEntry {
 	entries := brainTools()
 	seen := make(map[string]struct{})
-	botID := getToolExecCtx(ctx).botID()
+	tc := getToolExecCtx(ctx)
+	botID := tc.botID()
+	workspaceID := ""
+	if tc != nil {
+		workspaceID = tc.workspaceID
+	}
 
 	// M6: Load Effective MCP Servers + real mcp_tool_cache entries (normalized as mcp.<server>.<tool>).
 	for _, eff := range b.EffectiveMCPServers(ctx, userID, botID) {
@@ -730,7 +749,10 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 	}
 
 	if cr, ok := b.Cache.(toolCatalogReader); ok && cr != nil {
-		if raw, err := cr.GetToolCatalog(ctx, sessionID); err == nil && len(raw) > 0 {
+		appendCatalogBlob := func(raw []byte) {
+			if len(raw) == 0 {
+				return
+			}
 			var list []dynamicToolEntry
 			if json.Unmarshal(raw, &list) == nil {
 				for _, e := range list {
@@ -741,20 +763,35 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 						}
 					}
 				}
-			} else {
-				var wrapped struct {
-					Tools []dynamicToolEntry `json:"tools"`
-				}
-				if json.Unmarshal(raw, &wrapped) == nil {
-					for _, e := range wrapped.Tools {
-						if e.Name != "" && !strings.HasPrefix(e.Name, "brain.") {
-							if _, dup := seen[e.Name]; !dup {
-								seen[e.Name] = struct{}{}
-								entries = append(entries, e)
-							}
+				return
+			}
+			var wrapped struct {
+				Tools []dynamicToolEntry `json:"tools"`
+			}
+			if json.Unmarshal(raw, &wrapped) == nil {
+				for _, e := range wrapped.Tools {
+					if e.Name != "" && !strings.HasPrefix(e.Name, "brain.") {
+						if _, dup := seen[e.Name]; !dup {
+							seen[e.Name] = struct{}{}
+							entries = append(entries, e)
 						}
 					}
 				}
+			}
+		}
+
+		// Read workspace-scoped catalog first (so LOCAL/CLOUD never clobber each other),
+		// then fallback to legacy sessionID key.
+		loadedWorkspace := false
+		if workspaceID != "" {
+			if raw, err := cr.GetToolCatalog(ctx, workspaceID); err == nil && len(raw) > 0 {
+				appendCatalogBlob(raw)
+				loadedWorkspace = true
+			}
+		}
+		if !loadedWorkspace && sessionID != "" && sessionID != workspaceID {
+			if raw, err := cr.GetToolCatalog(ctx, sessionID); err == nil && len(raw) > 0 {
+				appendCatalogBlob(raw)
 			}
 		}
 	}
@@ -1017,7 +1054,7 @@ func (b *Brain) execAskQuestion(ctx context.Context, req *middleware.ToolReq) (*
 		"kind":           "QUESTION",
 		"thread_id":      req.ThreadID,
 	})
-	_, _ = b.Repo.AppendSessionFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feedPayload)
+	b.appendFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feedPayload)
 
 	metaBytes, _ := json.Marshal(parkedStepMeta{
 		InteractionID: interID,

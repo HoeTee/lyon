@@ -97,6 +97,17 @@ func run(args []string) int {
 		return 1
 	}
 
+	internalTok := strings.TrimSpace(os.Getenv("INTERNAL_AI_TOKEN"))
+	if internalTok == "" {
+		if *role == "all" {
+			if gen, gErr := secretbox.GenerateToken("int_"); gErr == nil {
+				internalTok = gen
+			}
+		} else {
+			logger.Warn("INTERNAL_AI_TOKEN is empty; :8081 internal gateway and :9091 tunnel relay will fail closed until INTERNAL_AI_TOKEN is set", "role", *role)
+		}
+	}
+
 	// Role 2: --role=control (or combined "all")
 	var cp *gateway.ControlPlane
 	if *role == "control" || *role == "all" {
@@ -137,7 +148,7 @@ func run(args []string) int {
 			RelayGRPCAddr:    *relayAddr,
 			SelfRelayAddr:    selfRelay,
 			TunnelEndpoint:   publicTunnelEP,
-			InternalToken:    os.Getenv("INTERNAL_AI_TOKEN"),
+			InternalToken:    internalTok,
 			Repo:             repo,
 			Auth:             authProv,
 			Cache:            cache,
@@ -169,7 +180,6 @@ func run(args []string) int {
 		if cp != nil {
 			internalURL = "http://" + cp.InternalAIAddr()
 		}
-		internalTok := os.Getenv("INTERNAL_AI_TOKEN")
 		modelClient := openai.NewGatewayClient(internalURL, internalTok)
 		webClient := websearch.NewGatewayClient(internalURL, internalTok)
 
@@ -179,11 +189,13 @@ func run(args []string) int {
 		} else {
 			execHost = tunnel.NewHub(tunnel.Config{
 				SelfRelayAddr: "brain-client",
+				InternalToken: internalTok,
 				Cache:         cache,
 			})
 		}
 
 		maxCMWorkers := envInt("MAX_CODEMODE_WORKERS", 4)
+		maxConcurrentRuns := envInt("BRAIN_MAX_CONCURRENT_RUNS", 12)
 		cmSup := codemode.NewSupervisor(codemode.SupervisorConfig{
 			MaxWorkers: maxCMWorkers,
 			CPULimit:   5 * time.Second,
@@ -192,8 +204,11 @@ func run(args []string) int {
 		nodeID := envOr("POD_NAME", fmt.Sprintf("brain-%d", os.Getpid()))
 
 		brain = core.NewBrain(core.BrainConfig{
-			NodeID:       nodeID,
-			PollInterval: 250 * time.Millisecond,
+			NodeID:            nodeID,
+			PollInterval:      250 * time.Millisecond,
+			MaxConcurrentRuns: maxConcurrentRuns,
+			InternalAIBaseURL: internalURL,
+			InternalAIToken:   internalTok,
 		}, core.BrainDeps{
 			Repo:      repo,
 			Cache:     cache,

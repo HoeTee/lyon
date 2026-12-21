@@ -13,8 +13,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/model"
-	"github.com/king-ly01/lyon-core/internal/plugins/llm/openai"
-	"github.com/king-ly01/lyon-core/internal/plugins/websearch"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -54,14 +53,18 @@ func normalizeProviderSlug(raw string) string {
 	return s
 }
 
+func allowPrivateLLMEndpoints(isAdmin bool) bool {
+	return isAdmin || strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_LLM_ENDPOINTS")), "true")
+}
+
 func validateProviderBaseURL(ctx context.Context, rawURL string, isAdmin bool) error {
-	u, err := websearch.ValidateURL(rawURL)
+	u, err := netguard.ValidateURL(rawURL)
 	if err != nil {
 		return err
 	}
 	// SSRF defense: regular users cannot probe/register loopback, RFC1918, ClusterIP, or metadata hosts.
-	if !isAdmin && !strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_LLM_ENDPOINTS")), "true") {
-		if _, err := websearch.CheckHostAllowed(ctx, nil, u.Hostname()); err != nil {
+	if !allowPrivateLLMEndpoints(isAdmin) {
+		if _, err := netguard.CheckHostAllowed(ctx, nil, u.Hostname()); err != nil {
 			return fmt.Errorf("%w: private/local LLM endpoints require admin role", seams.ErrForbidden)
 		}
 	}
@@ -69,8 +72,8 @@ func validateProviderBaseURL(ctx context.Context, rawURL string, isAdmin bool) e
 }
 
 func (s *PublicServer) triggerModelReload(ctx context.Context) {
-	if dr, ok := s.models.(*openai.DynamicRegistry); ok && dr != nil {
-		_ = dr.NotifyReload(ctx)
+	if rp, ok := s.models.(seams.ReloadableModelProvider); ok && rp != nil {
+		_ = rp.NotifyReload(ctx)
 	}
 }
 
@@ -115,6 +118,9 @@ func (s *PublicServer) handleProbeProvider(w http.ResponseWriter, r *http.Reques
 	defer cancel()
 	apiType := cmp.Or(strings.ToLower(strings.TrimSpace(req.APIType)), "chat")
 	client := model.NewClient(req.BaseURL, strings.TrimSpace(req.APIKey), apiType, "en")
+	if !allowPrivateLLMEndpoints(isAdminPrincipal(p)) {
+		client.HTTPClient = netguard.NewSSRFProtectedClient(15*time.Second, nil)
+	}
 
 	started := time.Now()
 	modelsList, listErr := client.ListModels(probeCtx)
@@ -241,7 +247,12 @@ func (s *PublicServer) handleUpsertProvider(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "only administrators can configure GLOBAL providers")
 		return
 	}
-	if err := validateProviderBaseURL(r.Context(), req.BaseURL, isAdminPrincipal(p)); err != nil {
+	allowPrivate := isAdminPrincipal(p) && scope == "GLOBAL"
+	if err := validateProviderBaseURL(r.Context(), req.BaseURL, allowPrivate); err != nil {
+		if isAdminPrincipal(p) && scope != "GLOBAL" && errors.Is(err, seams.ErrForbidden) {
+			writeError(w, r, http.StatusForbidden, "FORBIDDEN", "private/local LLM endpoints require GLOBAL scope (or ALLOW_PRIVATE_LLM_ENDPOINTS=true)")
+			return
+		}
 		mapError(w, r, err)
 		return
 	}

@@ -99,7 +99,7 @@ func NewControlPlane(cfg Config) *ControlPlane {
 	sbox, _ := secretbox.New(sboxMaster)
 
 	modelsProv := cfg.Models
-	if _, alreadyDynamic := modelsProv.(*openai.DynamicRegistry); !alreadyDynamic && cfg.Repo != nil {
+	if _, alreadyReloadable := modelsProv.(seams.ReloadableModelProvider); !alreadyReloadable && cfg.Repo != nil {
 		modelsProv = openai.NewDynamicRegistry(modelsProv, cfg.Repo, sbox, cfg.Cache)
 	}
 
@@ -123,6 +123,7 @@ func NewControlPlane(cfg Config) *ControlPlane {
 	if hub == nil {
 		hub = tunnel.NewHub(tunnel.Config{
 			SelfRelayAddr:        cfg.SelfRelayAddr,
+			InternalToken:        cfg.InternalToken,
 			Cache:                cfg.Cache,
 			Callbacks:            pub.TunnelCallbacks(),
 			AllowUnpairedForTest: cfg.AllowUnpairedForTest,
@@ -133,6 +134,8 @@ func NewControlPlane(cfg Config) *ControlPlane {
 	ai := NewInternalAIServer(InternalAIConfig{
 		Models:        modelsProv,
 		WebSearch:     cfg.WebSearch,
+		Repo:          cfg.Repo,
+		SecretBox:     sbox,
 		InternalToken: cfg.InternalToken,
 		Audit:         auditSink,
 	})
@@ -227,7 +230,9 @@ func (cp *ControlPlane) Start(ctx context.Context) error {
 		}
 		listeners = append(listeners, ln)
 		cp.relayGRPCAddr = ln.Addr().String()
-		cp.relayGRPC = grpc.NewServer(handsv1.ServerOptionForceCodec())
+		relayOpts := []grpc.ServerOption{handsv1.ServerOptionForceCodec()}
+		relayOpts = append(relayOpts, cp.Hub.RelayServerOptions()...)
+		cp.relayGRPC = grpc.NewServer(relayOpts...)
 		handsv1.RegisterTunnelRelayServer(cp.relayGRPC, cp.Hub)
 		cp.wg.Add(1)
 		go func(srv *grpc.Server, l net.Listener) {

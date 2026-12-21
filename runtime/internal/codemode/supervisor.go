@@ -174,22 +174,40 @@ func NewSupervisor(cfg SupervisorConfig) *Supervisor {
 	}
 }
 
+func minimalWorkerEnv() []string {
+	env := []string{"GOMEMLIMIT=16MiB", "GOGC=50"}
+	if p := os.Getenv("PATH"); p != "" {
+		env = append(env, "PATH="+p)
+	}
+	return env
+}
+
 func defaultWorkerCmd(_ context.Context) *exec.Cmd {
 	cmd := exec.Command(os.Args[0], "--role=codemode-worker")
-	cmd.Env = ensureGoMemLimit(os.Environ(), "GOMEMLIMIT=16MiB")
+	cmd.Env = minimalWorkerEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd
 }
 
-func ensureGoMemLimit(env []string, setting string) []string {
+// enforceWorkerEnvLimits guarantees GOMEMLIMIT=16MiB and GOGC=50 are always set,
+// overriding any pre-existing GOMEMLIMIT so parent Brain pod limits never leak or weaken 16MiB.
+func enforceWorkerEnvLimits(env []string) []string {
+	out := make([]string, 0, len(env)+2)
+	hasGOGC := false
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "GOMEMLIMIT=") {
-			return env
+			continue
 		}
+		if strings.HasPrefix(kv, "GOGC=") {
+			hasGOGC = true
+		}
+		out = append(out, kv)
 	}
-	out := make([]string, len(env), len(env)+1)
-	copy(out, env)
-	return append(out, setting)
+	out = append(out, "GOMEMLIMIT=16MiB")
+	if !hasGOGC {
+		out = append(out, "GOGC=50")
+	}
+	return out
 }
 
 type readLineResult struct {
@@ -229,9 +247,9 @@ func (s *Supervisor) Run(
 		cmd.SysProcAttr = &attr
 	}
 	if len(cmd.Env) == 0 {
-		cmd.Env = ensureGoMemLimit(os.Environ(), "GOMEMLIMIT=16MiB")
+		cmd.Env = minimalWorkerEnv()
 	} else {
-		cmd.Env = ensureGoMemLimit(cmd.Env, "GOMEMLIMIT=16MiB")
+		cmd.Env = enforceWorkerEnvLimits(cmd.Env)
 	}
 
 	stdinPipe, err := cmd.StdinPipe()

@@ -1220,11 +1220,18 @@ func buildBaseCatalogMap(servers map[string]McpServerConfig) map[string]map[stri
 	return catalog
 }
 
+const trustedMCPFileName = "trusted_mcp.json"
+
+type trustedMCPFile struct {
+	TrustedSHAs []string `json:"trusted_shas"`
+}
+
 // McpManager manages root-only .mcp.json watching, trust approval by SHA-256,
 // persistent MCP session pooling (stdio + localhost HTTP), and real tools/list discovery.
 type McpManager struct {
-	rootDir string
-	pool    *McpSessionPool
+	rootDir  string
+	stateDir string
+	pool     *McpSessionPool
 
 	trustNotifyCh chan string
 
@@ -1237,18 +1244,75 @@ type McpManager struct {
 	discoveredSHA string
 }
 
-func NewMcpManager(rootDir string) *McpManager {
+func NewMcpManager(rootDir string, stateDir ...string) *McpManager {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		absRoot = rootDir
 	}
-	return &McpManager{
+	var dir string
+	if len(stateDir) > 0 && strings.TrimSpace(stateDir[0]) != "" {
+		dir = strings.TrimSpace(stateDir[0])
+		if absState, sErr := filepath.Abs(dir); sErr == nil {
+			dir = absState
+		}
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	mgr := &McpManager{
 		rootDir:       absRoot,
+		stateDir:      dir,
 		pool:          NewMcpSessionPool(defaultMcpIdleTTL),
 		trustNotifyCh: make(chan string, 4),
 		trustedSHAs:   make(map[string]bool),
 		servers:       make(map[string]McpServerConfig),
 	}
+	mgr.loadTrustedLocked()
+	return mgr
+}
+
+func (m *McpManager) loadTrustedLocked() {
+	if m.stateDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(m.stateDir, trustedMCPFileName))
+	if err != nil {
+		return
+	}
+	var persisted trustedMCPFile
+	if json.Unmarshal(raw, &persisted) == nil && len(persisted.TrustedSHAs) > 0 {
+		for _, sha := range persisted.TrustedSHAs {
+			if s := strings.TrimSpace(sha); s != "" {
+				m.trustedSHAs[s] = true
+			}
+		}
+		return
+	}
+	// Legacy/simple map fallback.
+	var legacy map[string]bool
+	if json.Unmarshal(raw, &legacy) == nil {
+		for sha, ok := range legacy {
+			if ok && strings.TrimSpace(sha) != "" {
+				m.trustedSHAs[strings.TrimSpace(sha)] = true
+			}
+		}
+	}
+}
+
+func (m *McpManager) saveTrusted(shas []string) {
+	if m.stateDir == "" {
+		return
+	}
+	sort.Strings(shas)
+	data, err := json.MarshalIndent(trustedMCPFile{TrustedSHAs: shas}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(m.stateDir, 0o700)
+	dst := filepath.Join(m.stateDir, trustedMCPFileName)
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, dst)
 }
 
 // Pool returns the underlying persistent McpSessionPool.
@@ -1264,14 +1328,21 @@ func (m *McpManager) Close() error {
 	return m.pool.Close()
 }
 
-// Trust marks a specific .mcp.json SHA-256 digest as trusted.
+// Trust marks a specific .mcp.json SHA-256 digest as trusted and persists it to stateDir.
 func (m *McpManager) Trust(configSHA256 string) {
 	if configSHA256 == "" {
 		return
 	}
 	m.mu.Lock()
 	m.trustedSHAs[configSHA256] = true
+	shas := make([]string, 0, len(m.trustedSHAs))
+	for sha, ok := range m.trustedSHAs {
+		if ok {
+			shas = append(shas, sha)
+		}
+	}
 	m.mu.Unlock()
+	m.saveTrusted(shas)
 	select {
 	case m.trustNotifyCh <- configSHA256:
 	default:

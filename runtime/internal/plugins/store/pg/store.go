@@ -53,7 +53,8 @@ ON CONFLICT (thread_id, request_id) DO NOTHING`
 UPDATE threads t
    SET lease_owner      = $1,
        lease_epoch      = t.lease_epoch + 1,
-       lease_expires_at = now() + interval '20 seconds'
+       lease_expires_at = now() + interval '20 seconds',
+       next_ready_at    = NULL
   FROM picked
  WHERE t.thread_id = picked.thread_id
 RETURNING t.thread_id, t.user_id, t.session_id, t.lease_epoch`
@@ -88,19 +89,35 @@ func NewFromDSNs(ctx context.Context, appDSN, workerDSN string) (*Store, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	appPool, err := NewPool(appDSN, defaultPoolMaxConns)
+	maxConns := configuredPoolMaxConns()
+	appPool, err := NewPool(appDSN, maxConns)
 	if err != nil {
 		return nil, fmt.Errorf("connect app pool: %w", err)
 	}
 	if workerDSN == "" || workerDSN == appDSN {
 		return New(appPool, appPool), nil
 	}
-	workerPool, err := NewPool(workerDSN, defaultPoolMaxConns)
+	workerPool, err := NewPool(workerDSN, maxConns)
 	if err != nil {
 		appPool.Close()
 		return nil, fmt.Errorf("connect worker pool: %w", err)
 	}
 	return New(appPool, workerPool), nil
+}
+
+// Ping verifies PostgreSQL connectivity for /readyz checks.
+func (s *Store) Ping(ctx context.Context) error {
+	if s.appPool != nil {
+		if err := s.appPool.Ping(ctx); err != nil {
+			return err
+		}
+	}
+	if s.workerPool != nil && s.workerPool != s.appPool {
+		if err := s.workerPool.Ping(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying connection pools.

@@ -528,7 +528,13 @@ func (s *Store) ReleaseLease(ctx context.Context, threadID, ownerNode string, ep
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 UPDATE threads
-   SET lease_owner = NULL, lease_expires_at = NULL, next_ready_at = $4
+   SET lease_owner = NULL,
+       lease_expires_at = NULL,
+       next_ready_at = CASE
+         WHEN $4::timestamptz IS NULL THEN next_ready_at
+         WHEN next_ready_at IS NULL THEN $4::timestamptz
+         ELSE LEAST(next_ready_at, $4::timestamptz)
+       END
  WHERE thread_id = $1 AND lease_owner = $2 AND lease_epoch = $3`, threadID, ownerNode, epoch, nextReadyAt)
 		if err != nil {
 			return mapPGErr(err)

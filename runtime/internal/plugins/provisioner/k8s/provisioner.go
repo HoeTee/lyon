@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -26,6 +27,7 @@ const (
 	saTokenPath           = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	saCACertPath          = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	saNamespacePath       = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	defaultSATokenTTL     = 60 * time.Second
 )
 
 // ForbiddenEnvKeys lists environment variables that MUST NEVER be overwritten in workspace pods
@@ -40,7 +42,9 @@ var ForbiddenEnvKeys = map[string]bool{
 type Config struct {
 	APIServer          string // e.g. "https://10.96.0.1:443"; auto-detected from KUBERNETES_SERVICE_HOST/PORT if empty
 	Namespace          string // default "lyon-core"
-	BearerToken        string // auto-loaded from ServiceAccount token file if empty
+	BearerToken        string // static token override; when empty, auto-refreshes from TokenPath (default SA token file)
+	TokenPath          string // defaults to /var/run/secrets/kubernetes.io/serviceaccount/token
+	TokenRefreshTTL    time.Duration // defaults to 60s
 	CACertPEM          []byte // auto-loaded from ServiceAccount ca.crt if empty
 	HTTPClient         *http.Client
 	WorkspaceImage     string            // default "lyon-workspace:dev"
@@ -61,7 +65,13 @@ type Config struct {
 type Provisioner struct {
 	apiServer          string
 	namespace          string
-	bearerToken        string
+	staticToken        string
+	tokenPath          string
+	tokenTTL           time.Duration
+	tokenMu            sync.RWMutex
+	cachedToken        string
+	tokenFetchedAt     time.Time
+	nowFn              func() time.Time
 	httpClient         *http.Client
 	workspaceImage     string
 	imagePullPolicy    string
@@ -107,10 +117,21 @@ func New(cfg Config) (*Provisioner, error) {
 		}
 	}
 
-	token := strings.TrimSpace(cfg.BearerToken)
-	if token == "" {
-		if raw, err := os.ReadFile(saTokenPath); err == nil {
-			token = strings.TrimSpace(string(raw))
+	staticToken := strings.TrimSpace(cfg.BearerToken)
+	tokenPath := strings.TrimSpace(cfg.TokenPath)
+	if tokenPath == "" {
+		tokenPath = saTokenPath
+	}
+	tokenTTL := cfg.TokenRefreshTTL
+	if tokenTTL <= 0 {
+		tokenTTL = defaultSATokenTTL
+	}
+	var initialToken string
+	var fetchedAt time.Time
+	if staticToken == "" {
+		if raw, err := os.ReadFile(tokenPath); err == nil {
+			initialToken = strings.TrimSpace(string(raw))
+			fetchedAt = time.Now()
 		}
 	}
 
@@ -173,7 +194,12 @@ func New(cfg Config) (*Provisioner, error) {
 	return &Provisioner{
 		apiServer:          apiServer,
 		namespace:          ns,
-		bearerToken:        token,
+		staticToken:        staticToken,
+		tokenPath:          tokenPath,
+		tokenTTL:           tokenTTL,
+		cachedToken:        initialToken,
+		tokenFetchedAt:     fetchedAt,
+		nowFn:              time.Now,
 		httpClient:         hc,
 		workspaceImage:     wsImage,
 		imagePullPolicy:    pullPolicy,
@@ -514,33 +540,94 @@ func (p *Provisioner) podURL(podName string) string {
 	return base + "/" + podName
 }
 
+func (p *Provisioner) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
+}
+
+// SetClock overrides the internal clock (for deterministic token rotation tests).
+func (p *Provisioner) SetClock(fn func() time.Time) {
+	p.tokenMu.Lock()
+	p.nowFn = fn
+	p.tokenMu.Unlock()
+}
+
+func (p *Provisioner) getBearerToken(forceRefresh bool) string {
+	if p.staticToken != "" {
+		return p.staticToken
+	}
+	if p.tokenPath == "" {
+		return ""
+	}
+	now := p.now()
+	if !forceRefresh {
+		p.tokenMu.RLock()
+		tok := p.cachedToken
+		fresh := tok != "" && !p.tokenFetchedAt.IsZero() && now.Sub(p.tokenFetchedAt) < p.tokenTTL
+		p.tokenMu.RUnlock()
+		if fresh {
+			return tok
+		}
+	}
+	p.tokenMu.Lock()
+	defer p.tokenMu.Unlock()
+	if !forceRefresh && p.cachedToken != "" && !p.tokenFetchedAt.IsZero() && now.Sub(p.tokenFetchedAt) < p.tokenTTL {
+		return p.cachedToken
+	}
+	if raw, err := os.ReadFile(p.tokenPath); err == nil {
+		p.cachedToken = strings.TrimSpace(string(raw))
+		p.tokenFetchedAt = now
+	}
+	return p.cachedToken
+}
+
 func (p *Provisioner) doJSON(ctx context.Context, method, rawURL string, body any) (int, []byte, error) {
-	var r io.Reader
+	var bodyBytes []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return 0, nil, err
 		}
-		r = bytes.NewReader(b)
+		bodyBytes = b
 	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, r)
-	if err != nil {
-		return 0, nil, err
+
+	doOnce := func(token string) (int, []byte, error) {
+		var r io.Reader
+		if bodyBytes != nil {
+			r = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, rawURL, r)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := p.httpClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		return resp.StatusCode, raw, err
 	}
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+
+	token := p.getBearerToken(false)
+	status, raw, err := doOnce(token)
+	if err == nil && status == http.StatusUnauthorized && p.staticToken == "" && p.tokenPath != "" {
+		// ServiceAccount projected token may have rotated: force-reload and retry once.
+		refreshed := p.getBearerToken(true)
+		if refreshed != "" && refreshed != token {
+			return doOnce(refreshed)
+		}
 	}
-	if p.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+p.bearerToken)
-	}
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	return resp.StatusCode, raw, err
+	return status, raw, err
 }
 
 func (p *Provisioner) EnsureRunning(ctx context.Context, ws seams.WorkspaceSpec) (seams.WorkspaceEndpoint, error) {

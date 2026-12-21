@@ -440,8 +440,20 @@ func (f *fakeWebSearchProvider) Search(_ context.Context, _ seams.WebSearchReq) 
 	return nil, nil
 }
 
+func (f *fakeWebSearchProvider) SearchWithOptions(_ context.Context, _ seams.WebSearchReq) ([]seams.WebSearchHit, error) {
+	return nil, nil
+}
+
 func (f *fakeWebSearchProvider) FetchClean(ctx context.Context, rawURL string, maxBytes int64) (*seams.WebFetchResult, error) {
 	return f.fetchFn(ctx, rawURL, maxBytes)
+}
+
+func (f *fakeWebSearchProvider) FetchPage(ctx context.Context, rawURL string, maxBytes int64) (*seams.WebFetchPageResult, error) {
+	res, err := f.fetchFn(ctx, rawURL, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return &seams.WebFetchPageResult{WebFetchResult: *res}, nil
 }
 
 func TestM3_BrainSurvivesMultiple403WebFetchesAndEmitsSettlementCode(t *testing.T) {

@@ -214,6 +214,13 @@ type ModelProvider interface {
 	StreamChat(ctx context.Context, req ModelReq, onChunk func(ModelChunk) error) (*ModelResp, error)
 }
 
+// ReloadableModelProvider is implemented by dynamic model registries that support
+// cross-replica hot reload without process restarts.
+type ReloadableModelProvider interface {
+	ModelProvider
+	NotifyReload(ctx context.Context) error
+}
+
 type DaemonResult struct {
 	ExitCode     int32
 	Status       string
@@ -321,12 +328,29 @@ type AuditSink interface {
 type WebSearchReq struct {
 	Query      string `json:"query"`
 	MaxResults int    `json:"max_results,omitempty"`
+	TimeRange  string `json:"time_range,omitempty"` // "day" | "week" | "month" | "year"
+	Topic      string `json:"topic,omitempty"`      // "general" | "news"
 }
 
 type WebSearchHit struct {
-	Title   string `json:"title"`
-	URL     string `json:"url"`
-	Snippet string `json:"snippet"`
+	Title         string `json:"title"`
+	URL           string `json:"url"`
+	Snippet       string `json:"snippet"`
+	PublishedDate string `json:"published_date,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+}
+
+type WebPageMetadata struct {
+	Title        string `json:"title,omitempty"`
+	PublishedAt  string `json:"published_at,omitempty"`
+	Author       string `json:"author,omitempty"`
+	CanonicalURL string `json:"canonical_url,omitempty"`
+	Description  string `json:"description,omitempty"`
+}
+
+type WebFetchReq struct {
+	URL      string `json:"url"`
+	MaxBytes int64  `json:"max_bytes,omitempty"`
 }
 
 type WebFetchResult struct {
@@ -337,8 +361,15 @@ type WebFetchResult struct {
 	Truncated   bool   `json:"truncated"`
 }
 
+type WebFetchPageResult struct {
+	WebFetchResult
+	Metadata WebPageMetadata `json:"metadata,omitempty"`
+}
+
 // 11. WebSearchProvider: Control Plane :8081 search & SSRF-protected web fetch.
 type WebSearchProvider interface {
 	Search(ctx context.Context, req WebSearchReq) ([]WebSearchHit, error)
+	SearchWithOptions(ctx context.Context, req WebSearchReq) ([]WebSearchHit, error)
 	FetchClean(ctx context.Context, rawURL string, maxBytes int64) (*WebFetchResult, error)
+	FetchPage(ctx context.Context, rawURL string, maxBytes int64) (*WebFetchPageResult, error)
 }

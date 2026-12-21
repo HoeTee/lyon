@@ -45,6 +45,11 @@ spec:
                 secretKeyRef:
                   name: lyon-infra-secrets
                   key: MINIO_ROOT_PASSWORD
+            - name: INTERNAL_AI_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-infra-secrets
+                  key: INTERNAL_AI_TOKEN
             - name: REDIS_ADDR
               value: "lyon-redis:6379"
             - name: MINIO_ENDPOINT

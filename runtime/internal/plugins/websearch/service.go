@@ -51,28 +51,14 @@ type BrowserFetcher interface {
 	FetchRendered(ctx context.Context, rawURL string) (string, string, error)
 }
 
-// SearchRequest extends seams.WebSearchReq with optional time-range and topic filters.
-type SearchRequest struct {
-	Query      string `json:"query"`
-	MaxResults int    `json:"max_results,omitempty"`
-	TimeRange  string `json:"time_range,omitempty"` // "day" | "week" | "month" | "year"
-	Topic      string `json:"topic,omitempty"`      // "general" | "news"
-}
+// SearchRequest aliases seams.WebSearchReq (with optional time_range and topic filters).
+type SearchRequest = seams.WebSearchReq
 
-// SearchHit extends seams.WebSearchHit with publication metadata and source provider.
-type SearchHit struct {
-	Title         string `json:"title"`
-	URL           string `json:"url"`
-	Snippet       string `json:"snippet"`
-	PublishedDate string `json:"published_date,omitempty"`
-	Provider      string `json:"provider,omitempty"`
-}
+// SearchHit aliases seams.WebSearchHit (with publication metadata and source provider).
+type SearchHit = seams.WebSearchHit
 
-// FetchPageResult pairs seams.WebFetchResult with extracted PageMetadata.
-type FetchPageResult struct {
-	seams.WebFetchResult
-	Metadata PageMetadata `json:"metadata,omitempty"`
-}
+// FetchPageResult aliases seams.WebFetchPageResult (pairing WebFetchResult with PageMetadata).
+type FetchPageResult = seams.WebFetchPageResult
 
 // Config configures the Control Plane WebSearchProvider.
 type Config struct {
@@ -146,10 +132,7 @@ func NewService(cfg Config) *Service {
 }
 
 func (s *Service) Search(ctx context.Context, req seams.WebSearchReq) ([]seams.WebSearchHit, error) {
-	hits, err := s.SearchWithOptions(ctx, SearchRequest{
-		Query:      req.Query,
-		MaxResults: req.MaxResults,
-	})
+	hits, err := s.SearchWithOptions(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -164,9 +147,11 @@ func (s *Service) Search(ctx context.Context, req seams.WebSearchReq) ([]seams.W
 			}
 		}
 		out = append(out, seams.WebSearchHit{
-			Title:   h.Title,
-			URL:     h.URL,
-			Snippet: snippet,
+			Title:         h.Title,
+			URL:           h.URL,
+			Snippet:       snippet,
+			PublishedDate: h.PublishedDate,
+			Provider:      h.Provider,
 		})
 	}
 	return out, nil

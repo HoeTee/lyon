@@ -1,17 +1,19 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/middleware"
 	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
-	"github.com/king-ly01/lyon-core/internal/plugins/websearch"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
@@ -451,23 +453,12 @@ func (b *Brain) execWebSearchV7(ctx context.Context, req *middleware.ToolReq) (*
 	if a.MaxResults <= 0 {
 		a.MaxResults = 10
 	}
-	type richSearcher interface {
-		SearchWithOptions(ctx context.Context, req websearch.SearchRequest) ([]websearch.SearchHit, error)
-	}
-	if rs, ok := b.WebSearch.(richSearcher); ok {
-		hits, err := rs.SearchWithOptions(ctx, websearch.SearchRequest{
-			Query:      a.Query,
-			MaxResults: a.MaxResults,
-			TimeRange:  a.TimeRange,
-			Topic:      a.Topic,
-		})
-		if err != nil {
-			return &middleware.ToolResp{IsError: true, ErrorCode: "WEBSEARCH_ERROR", Output: err.Error()}, nil
-		}
-		data, _ := json.Marshal(hits)
-		return &middleware.ToolResp{Output: string(data), Data: data}, nil
-	}
-	hits, err := b.WebSearch.Search(ctx, seams.WebSearchReq{Query: a.Query, MaxResults: a.MaxResults})
+	hits, err := b.WebSearch.SearchWithOptions(ctx, seams.WebSearchReq{
+		Query:      a.Query,
+		MaxResults: a.MaxResults,
+		TimeRange:  a.TimeRange,
+		Topic:      a.Topic,
+	})
 	if err != nil {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "WEBSEARCH_ERROR", Output: err.Error()}, nil
 	}
@@ -484,32 +475,71 @@ func (b *Brain) execWebFetchV7(ctx context.Context, req *middleware.ToolReq) (*m
 		MaxBytes int64  `json:"max_bytes"`
 	}
 	_ = json.Unmarshal(req.ArgsJSON, &a)
-	type richFetcher interface {
-		FetchPage(ctx context.Context, rawURL string, maxBytes int64) (*websearch.FetchPageResult, error)
-	}
-	if rf, ok := b.WebSearch.(richFetcher); ok {
-		page, err := rf.FetchPage(ctx, a.URL, a.MaxBytes)
-		if err != nil {
-			return &middleware.ToolResp{IsError: true, ErrorCode: "WEBFETCH_ERROR", Output: err.Error()}, nil
-		}
-		data, _ := json.Marshal(page)
-		return &middleware.ToolResp{Output: string(data), Data: data}, nil
-	}
-	res, err := b.WebSearch.FetchClean(ctx, a.URL, a.MaxBytes)
+	page, err := b.WebSearch.FetchPage(ctx, a.URL, a.MaxBytes)
 	if err != nil {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "WEBFETCH_ERROR", Output: err.Error()}, nil
 	}
-	data, _ := json.Marshal(res)
+	data, _ := json.Marshal(page)
 	return &middleware.ToolResp{Output: string(data), Data: data}, nil
 }
 
 func (b *Brain) execRemoteMCPViaGateway(ctx context.Context, srv seams.MCPServer, toolName string, argsJSON json.RawMessage) (*middleware.ToolResp, error) {
+	if len(argsJSON) == 0 {
+		argsJSON = json.RawMessage(`{}`)
+	}
+	// D6 Zero-Secret Brain: proxy remote MCP calls through Control Plane :8081/internal/v1/mcp/call
+	// whenever InternalAIBaseURL is configured so Brain never decrypts or holds MCP credentials.
+	if base := strings.TrimRight(strings.TrimSpace(b.cfg.InternalAIBaseURL), "/"); base != "" {
+		callCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		defer cancel()
+		payload, err := json.Marshal(map[string]any{
+			"user_id":   srv.UserID,
+			"server_id": cmp.Or(srv.ServerID, srv.Name),
+			"tool_name": toolName,
+			"args_json": json.RawMessage(argsJSON),
+		})
+		if err != nil {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_CALL_ERROR", Output: err.Error()}, nil
+		}
+		httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, base+"/internal/v1/mcp/call", bytes.NewReader(payload))
+		if err != nil {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_CALL_ERROR", Output: err.Error()}, nil
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if tok := strings.TrimSpace(b.cfg.InternalAIToken); tok != "" {
+			httpReq.Header.Set("X-Internal-Token", tok)
+		}
+		client := &http.Client{Timeout: 35 * time.Second}
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_CALL_ERROR", Output: err.Error()}, nil
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return &middleware.ToolResp{
+				IsError:   true,
+				ErrorCode: "MCP_CALL_ERROR",
+				Output:    fmt.Sprintf("internal mcp proxy HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))),
+			}, nil
+		}
+		var out struct {
+			Output  string `json:"output"`
+			IsError bool   `json:"is_error"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_CALL_ERROR", Output: fmt.Sprintf("decode internal mcp response: %v", err)}, nil
+		}
+		if out.IsError {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_TOOL_ERROR", Output: out.Output}, nil
+		}
+		return &middleware.ToolResp{Output: out.Output}, nil
+	}
+
+	// All-in-one / local test fallback (no InternalAIBaseURL configured).
 	headers := map[string]string{}
 	if len(srv.HeadersJSON) > 0 {
 		_ = json.Unmarshal(srv.HeadersJSON, &headers)
-	}
-	if len(argsJSON) == 0 {
-		argsJSON = json.RawMessage(`{}`)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

@@ -3,6 +3,8 @@ package tunnel
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,23 +17,51 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
 const (
-	defaultRouteTTL     = 30 * time.Second
-	defaultPairTokenTTL = 120 * time.Second
-	defaultPingInterval = 10 * time.Second
-	defaultHTTPPollWait = 20 * time.Second
+	defaultRouteTTL         = 30 * time.Second
+	defaultPairTokenTTL     = 120 * time.Second
+	defaultWorkspaceAuthTTL = 30 * 24 * time.Hour
+	defaultPingInterval     = 10 * time.Second
+	defaultHTTPPollWait     = 20 * time.Second
+
+	// InternalTokenMetadataKey is the gRPC metadata key carrying INTERNAL_AI_TOKEN on :9091 TunnelRelay.
+	InternalTokenMetadataKey = "x-lyon-internal-token"
 )
 
 // RouteKey returns the Redis routing key for a workspace tunnel.
 func RouteKey(workspaceID string) string {
 	return "rt:ws:tunnel:" + workspaceID
+}
+
+func wsAuthKey(workspaceID string) string {
+	return "rt:ws:auth:" + workspaceID
+}
+
+func wsAuthTokenKey(tokenHash string) string {
+	return "rt:ws:authtok:" + tokenHash
+}
+
+func hashTunnelToken(tok string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(tok)))
+	return hex.EncodeToString(sum[:])
+}
+
+// workspaceAuthInfo persists post-pair workspace tunnel identity across rolling upgrades.
+type workspaceAuthInfo struct {
+	TokenHash   string `json:"token_hash"`
+	WorkspaceID string `json:"workspace_id"`
+	UserID      string `json:"user_id"`
+	SessionID   string `json:"session_id"`
 }
 
 // PairTokenInfo holds server-authoritative identity bound to a short-lived pair token.
@@ -212,6 +242,7 @@ func (d *connectedDaemon) deliverResponse(frame *handsv1.DaemonFrame) bool {
 // Config configures a Control Plane Tunnel Hub.
 type Config struct {
 	SelfRelayAddr        string // e.g. "10.42.0.5:9091" or pod DNS:9091
+	InternalToken        string // shared INTERNAL_AI_TOKEN for :9091 TunnelRelay gRPC auth
 	Cache                seams.CacheAndSignal
 	RouteTTL             time.Duration
 	PingInterval         time.Duration
@@ -223,6 +254,7 @@ type Config struct {
 // seams.ExecHost, and HTTP tunnel fallback endpoints for HTTP-only Ingress environments.
 type Hub struct {
 	selfRelayAddr string
+	internalToken string
 	cache         seams.CacheAndSignal
 	routeTTL      time.Duration
 	pingInterval  time.Duration
@@ -236,6 +268,7 @@ type Hub struct {
 
 	tokenMu sync.RWMutex
 	tokens  map[string]PairTokenInfo
+	wsAuth  map[string]workspaceAuthInfo
 
 	peerMu sync.Mutex
 	peers  map[string]*grpc.ClientConn
@@ -257,6 +290,7 @@ func NewHub(cfg Config) *Hub {
 	}
 	return &Hub{
 		selfRelayAddr: strings.TrimSpace(cfg.SelfRelayAddr),
+		internalToken: strings.TrimSpace(cfg.InternalToken),
 		cache:         cfg.Cache,
 		routeTTL:      cfg.RouteTTL,
 		pingInterval:  cfg.PingInterval,
@@ -264,7 +298,52 @@ func NewHub(cfg Config) *Hub {
 		allowUnpaired: cfg.AllowUnpairedForTest,
 		daemons:       make(map[string]*connectedDaemon),
 		tokens:        make(map[string]PairTokenInfo),
+		wsAuth:        make(map[string]workspaceAuthInfo),
 		peers:         make(map[string]*grpc.ClientConn),
+	}
+}
+
+// RelayServerOptions returns gRPC server options enforcing shared-token authentication
+// on :9091 TunnelRelayServer unary and streaming RPCs.
+func (h *Hub) RelayServerOptions() []grpc.ServerOption {
+	return RelayAuthServerOptions(h.internalToken)
+}
+
+// RelayAuthServerOptions builds fail-closed gRPC interceptors checking x-lyon-internal-token metadata
+// whenever internalToken is non-empty (and rejecting unauthenticated calls if configured empty).
+func RelayAuthServerOptions(internalToken string) []grpc.ServerOption {
+	tok := strings.TrimSpace(internalToken)
+	validate := func(ctx context.Context) error {
+		if tok == "" {
+			return status.Error(codes.Unauthenticated, "internal relay token not configured")
+		}
+		md, ok := metadata.FromIncomingContext(ctx)
+		if !ok {
+			return status.Error(codes.Unauthenticated, "missing internal relay metadata")
+		}
+		vals := md.Get(InternalTokenMetadataKey)
+		if len(vals) == 0 {
+			return status.Error(codes.Unauthenticated, "missing internal relay token")
+		}
+		got := strings.TrimSpace(vals[0])
+		if len(got) != len(tok) || subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
+			return status.Error(codes.Unauthenticated, "invalid internal relay token")
+		}
+		return nil
+	}
+	return []grpc.ServerOption{
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if err := validate(ctx); err != nil {
+				return nil, err
+			}
+			return handler(ctx, req)
+		}),
+		grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if err := validate(ss.Context()); err != nil {
+				return err
+			}
+			return handler(srv, ss)
+		}),
 	}
 }
 
@@ -441,6 +520,189 @@ func (h *Hub) handleDaemonFrame(ctx context.Context, d *connectedDaemon, frame *
 	return false
 }
 
+func (h *Hub) deleteRoute(key string) {
+	if h.cache == nil || key == "" {
+		return
+	}
+	if deleter, ok := h.cache.(interface {
+		DeleteRoute(context.Context, string) error
+	}); ok {
+		_ = deleter.DeleteRoute(context.Background(), key)
+	}
+}
+
+func (h *Hub) consumePairToken(token string) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return
+	}
+	h.tokenMu.Lock()
+	delete(h.tokens, tok)
+	h.tokenMu.Unlock()
+	h.deleteRoute("rt:ws:pair:" + tok)
+}
+
+func (h *Hub) persistWorkspaceAuth(info PairTokenInfo, token string) {
+	wsID := strings.TrimSpace(info.WorkspaceID)
+	tokHash := hashTunnelToken(token)
+	if wsID == "" || tokHash == "" {
+		return
+	}
+	rec := workspaceAuthInfo{
+		TokenHash:   tokHash,
+		WorkspaceID: wsID,
+		UserID:      info.UserID,
+		SessionID:   info.SessionID,
+	}
+
+	var prevHash string
+	h.tokenMu.Lock()
+	if prev, ok := h.wsAuth[wsID]; ok && prev.TokenHash != tokHash {
+		prevHash = prev.TokenHash
+	}
+	h.wsAuth[wsID] = rec
+	h.tokenMu.Unlock()
+
+	if h.cache != nil {
+		if prevHash == "" {
+			if raw, err := h.cache.GetRoute(context.Background(), wsAuthKey(wsID)); err == nil && raw != "" {
+				var remote workspaceAuthInfo
+				if json.Unmarshal([]byte(raw), &remote) == nil && remote.TokenHash != "" && remote.TokenHash != tokHash {
+					prevHash = remote.TokenHash
+				}
+			}
+		}
+		if raw, err := json.Marshal(rec); err == nil {
+			_ = h.cache.SetRoute(context.Background(), wsAuthKey(wsID), string(raw), defaultWorkspaceAuthTTL)
+			_ = h.cache.SetRoute(context.Background(), wsAuthTokenKey(tokHash), string(raw), defaultWorkspaceAuthTTL)
+		}
+		if prevHash != "" {
+			h.deleteRoute(wsAuthTokenKey(prevHash))
+		}
+	}
+}
+
+func (h *Hub) verifyWorkspaceAuth(token, workspaceID string) (PairTokenInfo, error) {
+	if strings.TrimSpace(token) == "" {
+		return PairTokenInfo{}, seams.ErrForbidden
+	}
+	gotHash := hashTunnelToken(token)
+	wsID := strings.TrimSpace(workspaceID)
+
+	var (
+		rec workspaceAuthInfo
+		ok  bool
+	)
+	if h.cache != nil {
+		// Multi-replica authority: when Redis/cache is configured, always verify against cache
+		// first so revocations on any peer Control Plane replica take effect immediately.
+		if wsID != "" {
+			raw, err := h.cache.GetRoute(context.Background(), wsAuthKey(wsID))
+			if err != nil || raw == "" {
+				h.tokenMu.Lock()
+				delete(h.wsAuth, wsID)
+				h.tokenMu.Unlock()
+				return PairTokenInfo{}, seams.ErrForbidden
+			}
+			var remote workspaceAuthInfo
+			if json.Unmarshal([]byte(raw), &remote) == nil && remote.WorkspaceID == wsID {
+				rec = remote
+				ok = true
+			}
+		} else {
+			raw, err := h.cache.GetRoute(context.Background(), wsAuthTokenKey(gotHash))
+			if err != nil || raw == "" {
+				h.tokenMu.Lock()
+				for id, candidate := range h.wsAuth {
+					if candidate.TokenHash == gotHash {
+						delete(h.wsAuth, id)
+					}
+				}
+				h.tokenMu.Unlock()
+				return PairTokenInfo{}, seams.ErrForbidden
+			}
+			var remote workspaceAuthInfo
+			if json.Unmarshal([]byte(raw), &remote) == nil && remote.WorkspaceID != "" {
+				// Confirm workspace-level auth record also still exists and matches token hash.
+				if wsRaw, wErr := h.cache.GetRoute(context.Background(), wsAuthKey(remote.WorkspaceID)); wErr == nil && wsRaw != "" {
+					var wsRec workspaceAuthInfo
+					if json.Unmarshal([]byte(wsRaw), &wsRec) == nil &&
+						len(wsRec.TokenHash) == len(gotHash) &&
+						subtle.ConstantTimeCompare([]byte(wsRec.TokenHash), []byte(gotHash)) == 1 {
+						rec = wsRec
+						ok = true
+					}
+				}
+			}
+		}
+	} else {
+		// Standalone mode (no shared cache): local wsAuth map is authoritative.
+		if wsID != "" {
+			h.tokenMu.RLock()
+			rec, ok = h.wsAuth[wsID]
+			h.tokenMu.RUnlock()
+		} else {
+			h.tokenMu.RLock()
+			for _, candidate := range h.wsAuth {
+				if len(candidate.TokenHash) == len(gotHash) && subtle.ConstantTimeCompare([]byte(candidate.TokenHash), []byte(gotHash)) == 1 {
+					rec = candidate
+					ok = true
+					break
+				}
+			}
+			h.tokenMu.RUnlock()
+		}
+	}
+
+	if !ok || len(rec.TokenHash) != len(gotHash) || subtle.ConstantTimeCompare([]byte(rec.TokenHash), []byte(gotHash)) != 1 {
+		return PairTokenInfo{}, seams.ErrForbidden
+	}
+	if wsID != "" && rec.WorkspaceID != wsID {
+		return PairTokenInfo{}, seams.ErrForbidden
+	}
+
+	info := PairTokenInfo{
+		Token:       token,
+		WorkspaceID: rec.WorkspaceID,
+		UserID:      rec.UserID,
+		SessionID:   rec.SessionID,
+	}
+	// Refresh local cache and Redis TTL so active daemons never expire across rolling upgrades.
+	h.persistWorkspaceAuth(info, token)
+	return info, nil
+}
+
+// RevokeWorkspaceAuth removes persisted post-pair reconnect credentials for workspaceID.
+func (h *Hub) RevokeWorkspaceAuth(workspaceID string) {
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID == "" {
+		return
+	}
+	h.tokenMu.Lock()
+	prev, ok := h.wsAuth[wsID]
+	delete(h.wsAuth, wsID)
+	h.tokenMu.Unlock()
+
+	prevHash := ""
+	if ok {
+		prevHash = prev.TokenHash
+	}
+	if h.cache != nil {
+		if prevHash == "" {
+			if raw, err := h.cache.GetRoute(context.Background(), wsAuthKey(wsID)); err == nil && raw != "" {
+				var remote workspaceAuthInfo
+				if json.Unmarshal([]byte(raw), &remote) == nil {
+					prevHash = remote.TokenHash
+				}
+			}
+		}
+		h.deleteRoute(wsAuthKey(wsID))
+		if prevHash != "" {
+			h.deleteRoute(wsAuthTokenKey(prevHash))
+		}
+	}
+}
+
 func (h *Hub) authenticateHello(hello *handsv1.Hello) (ConnectedWorkspace, error) {
 	if hello == nil {
 		return ConnectedWorkspace{}, seams.ErrForbidden
@@ -452,6 +714,16 @@ func (h *Hub) authenticateHello(hello *handsv1.Hello) (ConnectedWorkspace, error
 		if wsID == "" {
 			wsID = hello.WorkspaceID
 		}
+		userID = info.UserID
+		sessID = info.SessionID
+		// Promote successful first handshake to persistent post-pair workspace tunnel auth
+		// and consume the one-time initial pair token so all subsequent reconnects flow
+		// through verifyWorkspaceAuth (honoring multi-replica RevokeWorkspaceAuth immediately).
+		info.WorkspaceID = wsID
+		h.persistWorkspaceAuth(info, hello.PairToken)
+		h.consumePairToken(hello.PairToken)
+	} else if info, err := h.verifyWorkspaceAuth(hello.PairToken, hello.WorkspaceID); err == nil {
+		wsID = info.WorkspaceID
 		userID = info.UserID
 		sessID = info.SessionID
 	} else if h.allowUnpaired && hello.WorkspaceID != "" {
@@ -694,7 +966,11 @@ func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv
 		return nil, fmt.Errorf("dial tunnel relay %s: %w", peerAddr, err)
 	}
 	client := handsv1.NewTunnelRelayClient(cc)
-	stream, err := client.Forward(ctx)
+	relayCtx := ctx
+	if h.internalToken != "" {
+		relayCtx = metadata.AppendToOutgoingContext(ctx, InternalTokenMetadataKey, h.internalToken)
+	}
+	stream, err := client.Forward(relayCtx)
 	if err != nil {
 		return nil, fmt.Errorf("open relay stream to %s: %w", peerAddr, err)
 	}

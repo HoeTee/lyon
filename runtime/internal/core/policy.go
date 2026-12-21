@@ -12,47 +12,105 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+// PolicyConfig holds injectable command classification rules for PolicyEngine.
+type PolicyConfig struct {
+	CatastrophicCmdPatterns []string
+	LocalAskCmdPatterns     []string
+	LocalSafePrefixes       []string
+}
+
+// DefaultPolicyConfig returns a copy of the default command policy rules.
+func DefaultPolicyConfig() PolicyConfig {
+	return PolicyConfig{
+		CatastrophicCmdPatterns: []string{
+			"rm -rf /",
+			"rm -fr /",
+			"mkfs.",
+			"dd if=/dev/zero of=/dev/",
+			":(){:|:&};:",
+			"shutdown -h",
+			"reboot",
+		},
+		LocalAskCmdPatterns: []string{
+			"git push",
+			"git reset --hard",
+			"curl ",
+			"wget ",
+			"sudo ",
+			"docker push",
+			"kubectl delete",
+			"kubectl apply",
+			"helm uninstall",
+			"rm -rf ",
+			"chmod -R",
+			"chown ",
+		},
+		LocalSafePrefixes: []string{
+			"go test", "go vet", "go build", "go list", "go fmt", "go mod ", "gofmt",
+			"git status", "git diff", "git log", "git branch", "git ls-files", "git show",
+			"ls", "pwd", "cat ", "head ", "tail ", "wc ", "echo ", "grep ", "rg ", "find ",
+			"pytest", "npm test", "cargo test", "sleep ",
+		},
+	}
+}
+
 // PolicyEngine implements seams.PolicyAndApproval with LOCAL allowlist/ASK rules,
 // CLOUD defaults, catastrophic DENY rules, and SWARM_WORKER Fail-Closed behavior.
 type PolicyEngine struct {
 	Repo seams.Repository
 	Auth seams.AuthAndRBAC
+
+	CatastrophicCmdPatterns []string
+	LocalAskCmdPatterns     []string
+	LocalSafePrefixes       []string
 }
 
 func NewPolicyEngine(repo seams.Repository, auth seams.AuthAndRBAC) *PolicyEngine {
-	return &PolicyEngine{Repo: repo, Auth: auth}
+	return NewPolicyEngineWithConfig(repo, auth, DefaultPolicyConfig())
 }
 
-var catastrophicCmdPatterns = []string{
-	"rm -rf /",
-	"rm -fr /",
-	"mkfs.",
-	"dd if=/dev/zero of=/dev/",
-	":(){:|:&};:",
-	"shutdown -h",
-	"reboot",
+func NewPolicyEngineWithConfig(repo seams.Repository, auth seams.AuthAndRBAC, cfg PolicyConfig) *PolicyEngine {
+	def := DefaultPolicyConfig()
+	catastrophic := cfg.CatastrophicCmdPatterns
+	if catastrophic == nil {
+		catastrophic = def.CatastrophicCmdPatterns
+	}
+	ask := cfg.LocalAskCmdPatterns
+	if ask == nil {
+		ask = def.LocalAskCmdPatterns
+	}
+	safe := cfg.LocalSafePrefixes
+	if safe == nil {
+		safe = def.LocalSafePrefixes
+	}
+	return &PolicyEngine{
+		Repo:                    repo,
+		Auth:                    auth,
+		CatastrophicCmdPatterns: append([]string(nil), catastrophic...),
+		LocalAskCmdPatterns:     append([]string(nil), ask...),
+		LocalSafePrefixes:       append([]string(nil), safe...),
+	}
 }
 
-var localAskCmdPatterns = []string{
-	"git push",
-	"git reset --hard",
-	"curl ",
-	"wget ",
-	"sudo ",
-	"docker push",
-	"kubectl delete",
-	"kubectl apply",
-	"helm uninstall",
-	"rm -rf ",
-	"chmod -R",
-	"chown ",
+func (p *PolicyEngine) catastrophicPatterns() []string {
+	if p != nil && p.CatastrophicCmdPatterns != nil {
+		return p.CatastrophicCmdPatterns
+	}
+	return DefaultPolicyConfig().CatastrophicCmdPatterns
 }
 
-var localSafePrefixes = []string{
-	"go test", "go vet", "go build", "go list", "go fmt", "go mod ", "gofmt",
-	"git status", "git diff", "git log", "git branch", "git ls-files", "git show",
-	"ls", "pwd", "cat ", "head ", "tail ", "wc ", "echo ", "grep ", "rg ", "find ",
-	"pytest", "npm test", "cargo test", "sleep ",
+func (p *PolicyEngine) localAskPatterns() []string {
+	if p != nil && p.LocalAskCmdPatterns != nil {
+		return p.LocalAskCmdPatterns
+	}
+	return DefaultPolicyConfig().LocalAskCmdPatterns
+}
+
+func (p *PolicyEngine) localSafePrefixes() []string {
+	if p != nil && p.LocalSafePrefixes != nil {
+		return p.LocalSafePrefixes
+	}
+	return DefaultPolicyConfig().LocalSafePrefixes
 }
 
 func (p *PolicyEngine) Evaluate(ctx context.Context, req seams.PolicyEvalReq) (seams.PolicyDecision, error) {
@@ -202,14 +260,14 @@ func (p *PolicyEngine) evalExec(req seams.PolicyEvalReq) seams.PolicyDecision {
 	}
 	lower := strings.ToLower(cmd)
 
-	for _, bad := range catastrophicCmdPatterns {
+	for _, bad := range p.catastrophicPatterns() {
 		if strings.Contains(lower, bad) {
 			return seams.PolicyDeny
 		}
 	}
 
 	isAsk := false
-	for _, risky := range localAskCmdPatterns {
+	for _, risky := range p.localAskPatterns() {
 		if strings.Contains(lower, risky) {
 			isAsk = true
 			break
@@ -217,7 +275,7 @@ func (p *PolicyEngine) evalExec(req seams.PolicyEvalReq) seams.PolicyDecision {
 	}
 
 	if !isAsk && req.ExecutionKind == "LOCAL" {
-		if cmd != "" && !isSafeLocalCompoundCommand(lower) {
+		if cmd != "" && !p.isSafeLocalCompoundCommand(lower) {
 			isAsk = true
 		}
 	}
@@ -235,7 +293,7 @@ func (p *PolicyEngine) evalExec(req seams.PolicyEvalReq) seams.PolicyDecision {
 // (e.g. "gofmt -l . && go vet ./... && go test -race ./...") ONLY when every
 // segment matches localSafePrefixes and there is no output redirection, subshell,
 // newline injection, or backgrounding.
-func isSafeLocalCompoundCommand(lower string) bool {
+func (p *PolicyEngine) isSafeLocalCompoundCommand(lower string) bool {
 	if strings.ContainsAny(lower, "><`\n\r") || strings.Contains(lower, "$(") {
 		return false
 	}
@@ -244,6 +302,7 @@ func isSafeLocalCompoundCommand(lower string) bool {
 	if strings.Contains(normalized, "&") {
 		return false
 	}
+	safePrefixes := p.localSafePrefixes()
 	segments := strings.Split(normalized, "\n")
 	seen := 0
 	for _, seg := range segments {
@@ -253,7 +312,7 @@ func isSafeLocalCompoundCommand(lower string) bool {
 		}
 		seen++
 		ok := false
-		for _, pref := range localSafePrefixes {
+		for _, pref := range safePrefixes {
 			if strings.HasPrefix(seg, pref) || seg == strings.TrimSpace(pref) {
 				ok = true
 				break

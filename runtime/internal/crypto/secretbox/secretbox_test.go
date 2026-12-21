@@ -1,8 +1,12 @@
 package secretbox
 
 import (
+	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/scrypt"
 )
 
 func TestEncryptDecryptAndTamper(t *testing.T) {
@@ -51,5 +55,37 @@ func TestPasswordHashAndMask(t *testing.T) {
 	tok, err := GenerateToken("lyon_u_")
 	if err != nil || !strings.HasPrefix(tok, "lyon_u_") || len(tok) < 40 {
 		t.Fatalf("unexpected token: %q err=%v", tok, err)
+	}
+}
+
+func TestVerifyPasswordCustomScryptParamsAndBounds(t *testing.T) {
+	salt := []byte("0123456789abcdef")
+	dk, err := scrypt.Key([]byte("custom-pass-42"), salt, 16384, 4, 2, 32)
+	if err != nil {
+		t.Fatalf("scrypt.Key: %v", err)
+	}
+	stored := fmt.Sprintf("scrypt$16384$4$2$%s$%s",
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(dk),
+	)
+	if !VerifyPassword("custom-pass-42", stored) {
+		t.Fatal("expected VerifyPassword to honor custom scrypt N=16384/r=4/p=2")
+	}
+	if VerifyPassword("wrong-pass", stored) {
+		t.Fatal("expected wrong password to fail with custom scrypt params")
+	}
+
+	// Out-of-bounds / DoS parameters must be rejected safely without OOM or panic.
+	badHashes := []string{
+		fmt.Sprintf("scrypt$%d$8$1$%s$%s", 1<<24, base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(dk)), // huge N
+		fmt.Sprintf("scrypt$30000$8$1$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(dk)),     // non power-of-2 N
+		fmt.Sprintf("scrypt$512$8$1$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(dk)),       // too small N
+		fmt.Sprintf("scrypt$32768$99$1$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(dk)),    // huge r
+		fmt.Sprintf("scrypt$32768$8$99$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(dk)),    // huge p
+	}
+	for _, h := range badHashes {
+		if VerifyPassword("custom-pass-42", h) {
+			t.Errorf("expected unsafe scrypt hash %q to be rejected", h)
+		}
 	}
 }

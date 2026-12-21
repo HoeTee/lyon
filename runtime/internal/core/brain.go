@@ -38,8 +38,11 @@ type BrainConfig struct {
 	MaxStepsPerTurn     int
 	ContextWindowTokens int
 	LeaseBatchSize      int
+	MaxConcurrentRuns   int
 	ModelRPMLimit       int64
 	DailySpendMicros    int64
+	InternalAIBaseURL   string
+	InternalAIToken     string
 }
 
 func (c *BrainConfig) applyDefaults() {
@@ -75,6 +78,9 @@ func (c *BrainConfig) applyDefaults() {
 	}
 	if c.LeaseBatchSize <= 0 {
 		c.LeaseBatchSize = 8
+	}
+	if c.MaxConcurrentRuns <= 0 {
+		c.MaxConcurrentRuns = 12
 	}
 }
 
@@ -114,13 +120,14 @@ type Brain struct {
 	Audit     seams.AuditSink
 	Logger    *slog.Logger
 
-	ActiveRuns     *ActiveRunRegistry
-	Coalescer      *SwarmBatchCoalescer
-	mutationQueue  *middleware.FileMutationQueue
-	circuitBreaker *middleware.CircuitBreaker
-	modelChain     middleware.ModelHandler
-	toolChain      middleware.ToolHandler
+	ActiveRuns      *ActiveRunRegistry
+	Coalescer       *SwarmBatchCoalescer
+	mutationQueue   *middleware.FileMutationQueue
+	circuitBreakers *middleware.KeyedCircuitBreaker
+	modelChain      middleware.ModelHandler
+	toolChain       middleware.ToolHandler
 
+	runningCount  atomic.Int64
 	pollTriggerCh chan struct{}
 	stopAcquireCh chan struct{}
 	stopAcqOnce   sync.Once
@@ -161,11 +168,11 @@ func NewBrain(cfg BrainConfig, deps BrainDeps) *Brain {
 		Codemode:       deps.Codemode,
 		Audit:          audit,
 		Logger:         logger,
-		ActiveRuns:     NewActiveRunRegistry(deps.ExecHost),
-		mutationQueue:  middleware.NewFileMutationQueue(),
-		circuitBreaker: middleware.NewCircuitBreaker(5, 30*time.Second),
-		pollTriggerCh:  make(chan struct{}, 1),
-		stopAcquireCh:  make(chan struct{}),
+		ActiveRuns:      NewActiveRunRegistry(deps.ExecHost),
+		mutationQueue:   middleware.NewFileMutationQueue(),
+		circuitBreakers: middleware.NewKeyedCircuitBreaker(5, 30*time.Second, nil),
+		pollTriggerCh:   make(chan struct{}, 1),
+		stopAcquireCh:   make(chan struct{}),
 	}
 
 	b.Coalescer = NewSwarmBatchCoalescer(cfg.SwarmCoalesceWindow, func(threadID string) {
@@ -181,7 +188,7 @@ func NewBrain(cfg BrainConfig, deps BrainDeps) *Brain {
 		middleware.ModelProviderHandler(b.Model),
 		middleware.ModelOtelMiddleware(b.Logger, nil),
 		middleware.RateLimitAndSpendCap(b.Cache, b.cfg.ModelRPMLimit, b.cfg.DailySpendMicros),
-		b.circuitBreaker.Middleware(),
+		b.circuitBreakers.Middleware(),
 		middleware.PrefixCacheGuard(FixedBuiltinToolNames),
 	)
 	b.toolChain = b.buildToolChain()
@@ -389,7 +396,15 @@ func (b *Brain) pollOnce(ctx context.Context) {
 	if b.draining.Load() || b.Repo == nil || ctx.Err() != nil {
 		return
 	}
-	leased, err := b.Repo.AcquireLease(ctx, b.cfg.NodeID, b.cfg.LeaseBatchSize)
+	avail := b.cfg.MaxConcurrentRuns - int(b.runningCount.Load())
+	if avail <= 0 {
+		return
+	}
+	limit := b.cfg.LeaseBatchSize
+	if avail < limit {
+		limit = avail
+	}
+	leased, err := b.Repo.AcquireLease(ctx, b.cfg.NodeID, limit)
 	if err != nil || len(leased) == 0 {
 		return
 	}
@@ -401,8 +416,15 @@ func (b *Brain) pollOnce(ctx context.Context) {
 				_ = b.Cache.SetRoute(rCtx, "rt:thread:owner:"+tid, b.cfg.NodeID, 30*time.Second)
 			}(lt.ThreadID)
 		}
+		b.runningCount.Add(1)
 		b.wg.Add(1)
-		go b.superviseRun(lt)
+		go func(lt seams.LeasedThread) {
+			defer func() {
+				b.runningCount.Add(-1)
+				b.triggerPoll()
+			}()
+			b.superviseRun(lt)
+		}(lt)
 	}
 }
 

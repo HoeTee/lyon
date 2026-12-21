@@ -12,17 +12,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"golang.org/x/crypto/scrypt"
 )
 
 const (
-	encPrefix   = "v1:"
-	scryptN     = 32768
-	scryptR     = 8
-	scryptP     = 1
-	scryptKeyLn = 32
+	encPrefix        = "v1:"
+	scryptN          = 32768
+	scryptR          = 8
+	scryptP          = 1
+	scryptKeyLn      = 32
+	minScryptN       = 1024
+	maxScryptN       = 1 << 20
+	maxScryptR       = 32
+	maxScryptP       = 16
+	maxScryptMemByte = 256 << 20 // 256 MiB DoS cap
 )
 
 // Box provides authenticated AES-256-GCM encryption for Control Plane stored credentials
@@ -108,21 +114,37 @@ func HashPassword(password string) (string, error) {
 	), nil
 }
 
-// VerifyPassword compares a plaintext password against a stored scrypt hash in constant time.
+// VerifyPassword compares a plaintext password against a stored scrypt hash in constant time,
+// honoring the stored N/r/p cost parameters within safe DoS bounds.
 func VerifyPassword(password, stored string) bool {
 	parts := strings.Split(stored, "$")
 	if len(parts) != 6 || parts[0] != "scrypt" {
 		return false
 	}
+	n, errN := strconv.Atoi(parts[1])
+	r, errR := strconv.Atoi(parts[2])
+	p, errP := strconv.Atoi(parts[3])
+	if errN != nil || errR != nil || errP != nil {
+		return false
+	}
+	if n < minScryptN || n > maxScryptN || (n&(n-1)) != 0 {
+		return false
+	}
+	if r < 1 || r > maxScryptR || p < 1 || p > maxScryptP {
+		return false
+	}
+	if int64(n)*int64(r)*128 > maxScryptMemByte {
+		return false
+	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
+	if err != nil || len(salt) == 0 {
 		return false
 	}
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
+	if err != nil || len(want) < 16 || len(want) > 64 {
 		return false
 	}
-	dk, err := scrypt.Key([]byte(password), salt, scryptN, scryptR, scryptP, len(want))
+	dk, err := scrypt.Key([]byte(password), salt, n, r, p, len(want))
 	if err != nil {
 		return false
 	}

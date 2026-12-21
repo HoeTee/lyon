@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/king-ly01/lyon-core/internal/plugins/websearch"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 )
 
 func TestStreamableHTTPJSON(t *testing.T) {
@@ -474,8 +474,8 @@ func TestSSRFProtection(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected SSRF error for %s, got nil", tc.url)
 			}
-			if !errors.Is(err, websearch.ErrSSRFBlocked) {
-				t.Fatalf("expected errors.Is(err, websearch.ErrSSRFBlocked) for %s, got: %v", tc.url, err)
+			if !errors.Is(err, netguard.ErrSSRFBlocked) {
+				t.Fatalf("expected errors.Is(err, netguard.ErrSSRFBlocked) for %s, got: %v", tc.url, err)
 			}
 		})
 	}

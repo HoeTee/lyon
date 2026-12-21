@@ -402,7 +402,7 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		approvals:     NewPersistentApprovalLedger(stateDir),
 		procs:         NewProcessRegistry(stateDir),
 		steps:         NewStepIndex(stateDir),
-		mcp:           NewMcpManager(absRoot),
+		mcp:           NewMcpManager(absRoot, stateDir),
 		leaseEpochs:   make(map[string]int64),
 		uploadGrants:  make(map[string]*handsv1.UploadGrant),
 		grantWaiters:  make(map[string]chan *handsv1.UploadGrant),

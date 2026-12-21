@@ -24,9 +24,9 @@ var rules = []rule{
 		re:   regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s"',;]+`),
 		repl: `${1}` + Placeholder,
 	},
-	// OpenAI / xAI / Anthropic / Stripe / GitHub / Slack / AWS well-known prefixes
+	// OpenAI / xAI / Anthropic / Stripe / GitHub / Slack / AWS / Lyon well-known prefixes
 	{
-		re:   regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}|xai-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{16,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{35}|whsec_[A-Za-z0-9+/=_\-]{16,})\b`),
+		re:   regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}|xai-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{16,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{35}|whsec_[A-Za-z0-9+/=_\-]{16,}|lyon_u_[A-Za-z0-9_-]{12,}|pair_[A-Za-z0-9_-]{12,})\b`),
 		repl: Placeholder,
 	},
 	// JWT (3 base64url segments)
