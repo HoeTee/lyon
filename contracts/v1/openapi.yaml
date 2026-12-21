@@ -521,3 +521,213 @@ paths:
         - { name: step_id, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Reconciled }
+
+  /v1/auth/methods:
+    get:
+      summary: List authentication methods enabled on this server (password, github, google, oidc)
+      responses:
+        "200": { description: Enabled auth methods }
+
+  /v1/auth/register:
+    post:
+      summary: Self-register a new user account with username and password
+      responses:
+        "201": { description: Registered user and issued session token }
+
+  /v1/auth/login:
+    post:
+      summary: Authenticate with username and password and issue a revocable device token
+      responses:
+        "200": { description: Logged in user and issued session token }
+
+  /v1/auth/logout:
+    post:
+      summary: Revoke the current caller device token
+      responses:
+        "204": { description: Logged out }
+
+  /v1/auth/me:
+    get:
+      summary: Return current authenticated user profile, role, and linked identities
+      responses:
+        "200": { description: User profile }
+
+  /v1/auth/github/start:
+    post:
+      summary: Start GitHub Device Flow login (intranet-compatible)
+      responses:
+        "200": { description: Device code and verification URI }
+
+  /v1/auth/github/poll:
+    post:
+      summary: Poll GitHub Device Flow authorization status and mint Lyon token
+      responses:
+        "200": { description: Pending or completed login token }
+
+  /v1/auth/oauth/{provider}/start:
+    post:
+      summary: Start Google or generic OIDC browser login with server-side callback polling
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Authorization URL and polling state }
+
+  /v1/auth/oauth/{provider}/callback:
+    get:
+      summary: OAuth2/OIDC callback endpoint completing browser login
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: HTML login completion page }
+
+  /v1/auth/oauth-poll/{state}:
+    get:
+      summary: Poll completion state of a browser OAuth2/OIDC login
+      parameters:
+        - { name: state, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Pending or completed login token }
+
+  /v1/admin/bootstrap:
+    post:
+      summary: Bootstrap initial admin account claiming legacy user-1 data (requires admin API key)
+      responses:
+        "200": { description: Bootstrapped admin user }
+
+  /v1/admin/users:
+    get:
+      summary: List all registered users (admin only)
+      responses:
+        "200": { description: Users list }
+    post:
+      summary: Create or update a user account (admin only)
+      responses:
+        "201": { description: Created user }
+
+  /v1/providers/presets:
+    get:
+      summary: List built-in OpenAI-compatible model provider presets
+      responses:
+        "200": { description: Provider presets }
+
+  /v1/providers/probe:
+    post:
+      summary: Test connectivity and auto-discover models from an upstream OpenAI-compatible provider (SSRF-checked)
+      responses:
+        "200": { description: Connectivity probe result and discovered models }
+
+  /v1/providers:
+    get:
+      summary: List user and global model providers (masked key hints only)
+      responses:
+        "200": { description: Model providers list }
+    post:
+      summary: Register or update a model provider and enabled models (encrypted at rest, hot-reloaded)
+      responses:
+        "201": { description: Saved provider and models }
+
+  /v1/providers/{pid}:
+    delete:
+      summary: Delete a registered model provider and its models
+      parameters:
+        - { name: pid, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /v1/models/{id}/default:
+    patch:
+      summary: Set default model for the caller (or globally if admin)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Updated default model }
+
+  /v1/models/{id}:
+    delete:
+      summary: Delete a registered model entry
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /v1/git/connections/probe:
+    post:
+      summary: Validate a GitHub/GitLab/Gitee PAT and return account username and scopes
+      responses:
+        "200": { description: Git connection probe result }
+
+  /v1/git/connections:
+    get:
+      summary: List caller's saved Git provider connections (masked hints only)
+      responses:
+        "200": { description: Git connections list }
+    post:
+      summary: Save an encrypted Git provider connection
+      responses:
+        "201": { description: Saved git connection }
+
+  /v1/git/connections/{cid}:
+    delete:
+      summary: Remove a saved Git provider connection
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /v1/git/connections/{cid}/repos:
+    get:
+      summary: Search remote repositories accessible via a saved Git connection
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Remote repositories list }
+
+  /v1/workspaces/{wid}/repos:
+    get:
+      summary: List Git repositories mounted in a workspace
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Workspace repositories list }
+
+  /v1/workspaces/{wid}/repo/clone:
+    post:
+      summary: Clone and mount a remote repository into a workspace with ephemeral zero-trace credentials
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "201": { description: Mounted repository }
+
+  /v1/workspaces/{wid}/repo/{rid}/active:
+    patch:
+      summary: Set active writable repository in a multi-repo workspace (locks inactive repos read-only)
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+        - { name: rid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Updated active repository }
+
+  /v1/workspaces/{wid}/repo/{rid}:
+    delete:
+      summary: Unbind a repository from a workspace
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+        - { name: rid, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Unbound }
+
+  /v1/workspaces/{wid}/repo/push:
+    post:
+      summary: Push a workspace repository working branch (protected against default branch blind push)
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Push receipt or Needs You approval item }
+
+  /v1/workspaces/{wid}/repo/pr:
+    post:
+      summary: Create a Pull Request via Control Plane Git provider API
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "201": { description: Created PR URL and metadata }

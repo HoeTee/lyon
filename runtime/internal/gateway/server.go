@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +14,9 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
+	"github.com/king-ly01/lyon-core/internal/plugins/llm/openai"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -86,15 +89,30 @@ func NewControlPlane(cfg Config) *ControlPlane {
 		auditSink = cfg.Repo
 	}
 
+	sboxMaster := strings.TrimSpace(os.Getenv("LYON_CREDENTIAL_KEY"))
+	if sboxMaster == "" {
+		sboxMaster = strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	}
+	if sboxMaster == "" {
+		sboxMaster = "lyon-dev-credential-master-key"
+	}
+	sbox, _ := secretbox.New(sboxMaster)
+
+	modelsProv := cfg.Models
+	if _, alreadyDynamic := modelsProv.(*openai.DynamicRegistry); !alreadyDynamic && cfg.Repo != nil {
+		modelsProv = openai.NewDynamicRegistry(modelsProv, cfg.Repo, sbox, cfg.Cache)
+	}
+
 	pub := NewPublicServer(PublicConfig{
 		Repo:                 cfg.Repo,
 		Auth:                 cfg.Auth,
 		Cache:                cfg.Cache,
 		Hub:                  cfg.Hub,
 		Artifacts:            cfg.Artifacts,
-		Models:               cfg.Models,
+		Models:               modelsProv,
 		CloudProvisioner:     cfg.CloudProvisioner,
 		Policy:               cfg.Policy,
+		SecretBox:            sbox,
 		TunnelEndpoint:       cfg.TunnelEndpoint,
 		MaxBotsPerSession:    cfg.MaxBotsPerSession,
 		SSEPollInterval:      cfg.SSEPollInterval,
@@ -113,7 +131,7 @@ func NewControlPlane(cfg Config) *ControlPlane {
 	pub.SetHub(hub)
 
 	ai := NewInternalAIServer(InternalAIConfig{
-		Models:        cfg.Models,
+		Models:        modelsProv,
 		WebSearch:     cfg.WebSearch,
 		InternalToken: cfg.InternalToken,
 		Audit:         auditSink,

@@ -618,3 +618,62 @@ func TestStaleDeltaAfterTurnSucceededDoesNotReopenWorking(t *testing.T) {
 		t.Fatalf("stale delta re-opened finished turn! running=%v draft=%q", m.turnRunning, m.main.draft)
 	}
 }
+
+type fakePlatformBackend struct {
+	*fakeBackend
+	presets []ProviderPresetOption
+	probed  bool
+	saved   *ConnectProviderReq
+}
+
+func (f *fakePlatformBackend) ListProviderPresets(context.Context) ([]ProviderPresetOption, error) {
+	return f.presets, nil
+}
+func (f *fakePlatformBackend) ProbeProvider(_ context.Context, _, _, _, _ string) (ProviderProbeResult, error) {
+	f.probed = true
+	return ProviderProbeResult{OK: true, Method: "models_list", LatencyMs: 42, DiscoveredModels: []string{"deepseek-chat", "deepseek-reasoner"}}, nil
+}
+func (f *fakePlatformBackend) UpsertProvider(_ context.Context, req ConnectProviderReq) ([]string, error) {
+	cp := req
+	f.saved = &cp
+	return []string{"deepseek/" + req.ModelIDs[0]}, nil
+}
+func (f *fakePlatformBackend) SetDefaultModel(context.Context, string) error { return nil }
+func (f *fakePlatformBackend) DeleteModel(context.Context, string) error     { return nil }
+
+func TestIconicLyonBannerAndConnectWizard(t *testing.T) {
+	fb := &fakePlatformBackend{
+		fakeBackend: &fakeBackend{models: []PickerOption{{Label: "★ env-model", Value: "env-model"}}},
+		presets: []ProviderPresetOption{
+			{ID: "deepseek", Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", APIType: "chat", Description: "DeepSeek API"},
+		},
+	}
+	m := NewAppModel(context.Background(), fb, InitSnapshot{
+		Session: Session{BotID: "bot_main", Slug: "main", ThreadID: "th_main", Model: "env-model", Theme: ThemeEdge, Density: "rich", Username: "linyang", UserRole: "admin", ActiveRepo: "HoeTee/lyon@main", Version: "4.5.0", Workspace: WorkspaceSummary{Mode: "AUTO"}},
+		Bots:    []BotItem{{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE"}},
+	})
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	v := m.View()
+	if !strings.Contains(v, "╱╱") || !strings.Contains(v, "╲─────╱") || !strings.Contains(v, "HoeTee/lyon@main") || !strings.Contains(v, "user:linyang") {
+		t.Fatalf("expected iconic LYON ASCII banner, user:linyang, and active repo in welcome view:\n%s", v)
+	}
+
+	// Open /connect wizard -> choose DeepSeek -> submit probe -> save discovered model
+	run(m, m.slash("/connect"))
+	if m.modal != "connect" || m.connect.step != "presets" {
+		t.Fatalf("expected /connect presets modal, got modal=%q step=%q", m.modal, m.connect.step)
+	}
+	press(m, tea.KeyEnter) // pick deepseek -> form
+	if m.connect.step != "form" || m.connect.urlIn.Value() != "https://api.deepseek.com/v1" {
+		t.Fatalf("expected deepseek form prefilled, got step=%q url=%q", m.connect.step, m.connect.urlIn.Value())
+	}
+	m.connect.keyIn.SetValue("sk-test-key")
+	run(m, press(m, tea.KeyEnter)) // runs probe -> pick_models
+	if !fb.probed || m.connect.step != "pick_models" || len(m.connect.discovered) != 2 {
+		t.Fatalf("expected probe success and pick_models, got probed=%v step=%q discovered=%v", fb.probed, m.connect.step, m.connect.discovered)
+	}
+	run(m, press(m, tea.KeyEnter)) // saves provider & hot-reloads
+	if fb.saved == nil || fb.saved.Scope != "GLOBAL" || m.Model != "deepseek/deepseek-chat" {
+		t.Fatalf("expected GLOBAL provider saved & active model updated, got saved=%+v model=%q", fb.saved, m.Model)
+	}
+}

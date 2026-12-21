@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -177,6 +178,28 @@ func (p *Provider) Authenticate(ctx context.Context, bearer string) (seams.Princ
 			Role:   matched.Role,
 			Origin: seams.OriginHuman,
 		}, nil
+	}
+
+	// 1b. Check revocable database user tokens (lyon_u_... / PATs).
+	if ps, ok := p.repo.(seams.PlatformStore); ok && ps != nil {
+		if ut, u, err := ps.LookupUserToken(ctx, secretbox.HashToken(tok)); err == nil && ut != nil && u != nil {
+			now := p.now().UTC()
+			if u.Status != "ACTIVE" || (!ut.ExpiresAt.IsZero() && !ut.ExpiresAt.After(now)) {
+				return seams.Principal{}, ErrUnauthorized
+			}
+			if now.Sub(ut.LastUsedAt) > time.Hour {
+				_ = ps.TouchUserToken(ctx, ut.TokenID, now, now.Add(30*24*time.Hour))
+			}
+			role := strings.TrimSpace(u.Role)
+			if role == "" {
+				role = "user"
+			}
+			return seams.Principal{
+				UserID: u.UserID,
+				Role:   role,
+				Origin: seams.OriginHuman,
+			}, nil
+		}
 	}
 
 	// 2. Parse and verify HS256 JWT.

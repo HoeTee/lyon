@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -185,5 +186,55 @@ func TestK8sProvisionerLifecycleHTTP(t *testing.T) {
 	// Destroy on already-deleted pod is idempotent
 	if err := prov.Destroy(ctx, "ws-42"); err != nil {
 		t.Fatalf("Destroy idempotent failed: %v", err)
+	}
+}
+
+func TestProvisioner_PVCWorkspacePersistence(t *testing.T) {
+	var createdPVC bool
+	var createdPod PodManifest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods/lyon-ws-ws-pvc"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/persistentvolumeclaims"):
+			createdPVC = true
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"kind":"PersistentVolumeClaim"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pods"):
+			_ = json.NewDecoder(r.Body).Decode(&createdPod)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"kind":"Pod"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	prov, err := New(Config{
+		APIServer:       srv.URL,
+		Namespace:       "lyon-core",
+		BearerToken:     "tok",
+		HTTPClient:      srv.Client(),
+		EnablePVC:       true,
+		PVCStorageClass: "local-path",
+		PVCSize:         "5Gi",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := prov.EnsureRunning(context.Background(), seams.WorkspaceSpec{WorkspaceID: "ws-pvc", UserID: "u1", SessionID: "s1", PairToken: "pt"}); err != nil {
+		t.Fatalf("EnsureRunning PVC: %v", err)
+	}
+	if !createdPVC {
+		t.Fatal("expected PVC to be created before Pod")
+	}
+	foundPVCVol := false
+	for _, v := range createdPod.Spec.Volumes {
+		if v.Name == "workspace-data" && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "lyon-pvc-ws-pvc" {
+			foundPVCVol = true
+		}
+	}
+	if !foundPVCVol || createdPod.Spec.SecurityContext == nil || createdPod.Spec.SecurityContext.FSGroup == nil {
+		t.Fatalf("expected workspace-data PVC mount and fsGroup, got %+v", createdPod.Spec)
 	}
 }

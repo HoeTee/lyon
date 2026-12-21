@@ -92,6 +92,7 @@ type AppModel struct {
 	newBotSlug                             textinput.Model
 	newBotInstr                            textinput.Model
 	newBotField                            int
+	connect                                connectState
 	inboxVersion, botsVersion              int
 	resolving                              string
 	turnStarted                            time.Time

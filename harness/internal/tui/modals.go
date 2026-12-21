@@ -127,6 +127,8 @@ func (m *AppModel) slash(line string) tea.Cmd {
 		case "/copy":
 			m.copyLastReply()
 			return nil
+		case "/connect":
+			return m.openConnectModal()
 		case "/new":
 			return m.openNewBotModal()
 		case "/drawer", "/inbox":
@@ -302,6 +304,9 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 		m.modelTargetBotID = ""
 		return m.setFocus(FocusInput)
 	}
+	if m.modal == "connect" {
+		return m.connectKey(k)
+	}
 	if m.modal == "bots_dashboard" {
 		items := m.targets()
 		switch key {
@@ -416,6 +421,48 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	if m.modal != "drawer" {
+		if m.modal == "/model" {
+			switch key {
+			case "c":
+				return m.openConnectModal()
+			case "s":
+				if pb, ok := m.backend.(PlatformBackend); ok && m.selected < len(m.options) {
+					val := m.options[m.selected].Value
+					ctx := m.ctx
+					return func() tea.Msg {
+						err := pb.SetDefaultModel(ctx, val)
+						return result(func(m *AppModel) tea.Cmd {
+							if err != nil {
+								m.notice = "设置默认失败: " + err.Error()
+							} else {
+								m.Model = val
+								m.notice = "已设默认模型为 " + val
+							}
+							return nil
+						})
+					}
+				}
+				return nil
+			case "d", "delete":
+				if pb, ok := m.backend.(PlatformBackend); ok && m.selected < len(m.options) {
+					val := m.options[m.selected].Value
+					ctx := m.ctx
+					return func() tea.Msg {
+						err := pb.DeleteModel(ctx, val)
+						return result(func(m *AppModel) tea.Cmd {
+							if err != nil {
+								m.notice = "删除失败: " + err.Error()
+								return nil
+							}
+							m.notice = "已删除模型 " + val
+							m.modal = ""
+							return m.slash("/model")
+						})
+					}
+				}
+				return nil
+			}
+		}
 		if key != "enter" {
 			return nil
 		}
@@ -526,7 +573,9 @@ func (m *AppModel) inlineModalView(avail int) string {
 	body := []string{}
 	title := m.modal
 	footer := "↑↓ 选择 · Enter 确认 · Esc 关闭"
-	if title == "new_bot" {
+	if title == "connect" {
+		title, body, footer = m.renderConnectBody(w)
+	} else if title == "new_bot" {
 		title = "+ 新建独立 Bot"
 		m.newBotSlug.Width = max(10, w-12)
 		m.newBotInstr.Width = max(10, w-12)
@@ -576,6 +625,9 @@ func (m *AppModel) inlineModalView(avail int) string {
 		}
 		if len(body) == 0 {
 			body = append(body, "暂无可选项")
+		}
+		if title == "/model" {
+			footer = "↑↓ 选择 · Enter 切换 · c 接入供应商 · s 设默认 · d 删除 · Esc 关闭"
 		}
 	}
 	text := ansi.Hardwrap(strings.Join(body, "\n"), max(12, w-4), true)

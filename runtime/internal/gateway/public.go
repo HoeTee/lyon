@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
 	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -59,6 +61,7 @@ type PublicConfig struct {
 	Models               seams.ModelProvider
 	CloudProvisioner     seams.WorkspaceProvisioner
 	Policy               seams.PolicyAndApproval
+	SecretBox            *secretbox.Box
 	TunnelEndpoint       string
 	MaxBotsPerSession    int
 	SSEPollInterval      time.Duration
@@ -85,6 +88,7 @@ type PublicServer struct {
 	models               seams.ModelProvider
 	cloudProvisioner     seams.WorkspaceProvisioner
 	policy               seams.PolicyAndApproval
+	secretBox            *secretbox.Box
 	tunnelEndpoint       string
 	maxBotsPerSession    int
 	ssePollInterval      time.Duration
@@ -94,6 +98,8 @@ type PublicServer struct {
 	mu           sync.RWMutex
 	connectedWS  map[string]tunnel.ConnectedWorkspace
 	mcpCatalogs  map[string]mcpCatalogState
+	oauthStates  map[string]oauthPendingState
+	authRate     map[string]authRateBucket
 }
 
 // NewPublicServer creates a configured PublicServer.
@@ -122,6 +128,17 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 	if ext, ok := cfg.Cache.(rediscache.CacheExt); ok {
 		cacheExt = ext
 	}
+	sbox := cfg.SecretBox
+	if sbox == nil {
+		master := strings.TrimSpace(os.Getenv("LYON_CREDENTIAL_KEY"))
+		if master == "" {
+			master = strings.TrimSpace(os.Getenv("JWT_SECRET"))
+		}
+		if master == "" {
+			master = "lyon-dev-credential-master-key"
+		}
+		sbox, _ = secretbox.New(master)
+	}
 	return &PublicServer{
 		repo:                 cfg.Repo,
 		auth:                 cfg.Auth,
@@ -133,12 +150,15 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		models:               cfg.Models,
 		cloudProvisioner:     cfg.CloudProvisioner,
 		policy:               cfg.Policy,
+		secretBox:            sbox,
 		tunnelEndpoint:       tunnelEP,
 		maxBotsPerSession:    maxBots,
 		ssePollInterval:      pollInterval,
 		sseKeepaliveInterval: keepalive,
 		connectedWS:          make(map[string]tunnel.ConnectedWorkspace),
 		mcpCatalogs:          make(map[string]mcpCatalogState),
+		oauthStates:          make(map[string]oauthPendingState),
+		authRate:             make(map[string]authRateBucket),
 	}
 }
 
@@ -150,6 +170,11 @@ func (s *PublicServer) SetHub(h *tunnel.Hub) {
 	}
 }
 
+// SetExecHostForTest injects a mock ExecHost in gateway unit tests.
+func (s *PublicServer) SetExecHostForTest(h seams.ExecHost) {
+	s.execHost = h
+}
+
 // Handler returns the complete :8080 HTTP handler.
 func (s *PublicServer) Handler() http.Handler {
 	root := http.NewServeMux()
@@ -159,6 +184,14 @@ func (s *PublicServer) Handler() http.Handler {
 	root.HandleFunc("GET /install.sh", s.handleInstallSh)
 	root.HandleFunc("GET /install.ps1", s.handleInstallPS1)
 	root.HandleFunc("GET /downloads/{platform}/{file}", s.handleDownloadBinary)
+	root.HandleFunc("GET /v1/auth/methods", s.handleAuthMethods)
+	root.HandleFunc("POST /v1/auth/register", s.handleAuthRegister)
+	root.HandleFunc("POST /v1/auth/login", s.handleAuthLogin)
+	root.HandleFunc("POST /v1/auth/github/start", s.handleAuthGitHubStart)
+	root.HandleFunc("POST /v1/auth/github/poll", s.handleAuthGitHubPoll)
+	root.HandleFunc("POST /v1/auth/oauth/{provider}/start", s.handleAuthOAuthStart)
+	root.HandleFunc("GET /v1/auth/oauth/{provider}/callback", s.handleAuthOAuthCallback)
+	root.HandleFunc("GET /v1/auth/oauth-poll/{state}", s.handleAuthOAuthPoll)
 	root.HandleFunc("POST /v1/tunnel/connect", s.handleTunnelConnect)
 	root.HandleFunc("GET /v1/tunnel/connect", s.handleTunnelConnect)
 	root.HandleFunc("GET /v1/tunnel/poll", s.handleTunnelPoll)
@@ -168,6 +201,11 @@ func (s *PublicServer) Handler() http.Handler {
 	authed := http.NewServeMux()
 
 	authed.HandleFunc("GET /v1/capabilities", s.handleCapabilities)
+	authed.HandleFunc("GET /v1/auth/me", s.handleAuthMe)
+	authed.HandleFunc("POST /v1/auth/logout", s.handleAuthLogout)
+	authed.HandleFunc("POST /v1/admin/bootstrap", s.handleAdminBootstrap)
+	authed.HandleFunc("GET /v1/admin/users", s.handleAdminUsers)
+	authed.HandleFunc("POST /v1/admin/users", s.handleAdminUsers)
 	authed.HandleFunc("GET /v1/events", s.handleFeedSSE)
 	authed.HandleFunc("GET /v1/bots", s.handleListBots)
 	authed.HandleFunc("POST /v1/bots", s.handleCreateBot)
@@ -222,6 +260,17 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("GET /v1/workspaces/{wid}/worktrees", s.handleListWorktrees)
 	authed.HandleFunc("POST /v1/workspaces/{wid}/worktrees/{mid}/merge", s.handleMergeWorktree)
 	authed.HandleFunc("POST /v1/workspaces/{wid}/worktrees/{mid}/discard", s.handleDiscardWorktree)
+	authed.HandleFunc("POST /v1/git/connections/probe", s.handleProbeGitConnection)
+	authed.HandleFunc("GET /v1/git/connections", s.handleGitConnections)
+	authed.HandleFunc("POST /v1/git/connections", s.handleGitConnections)
+	authed.HandleFunc("DELETE /v1/git/connections/{cid}", s.handleDeleteGitConnection)
+	authed.HandleFunc("GET /v1/git/connections/{cid}/repos", s.handleListRemoteRepos)
+	authed.HandleFunc("GET /v1/workspaces/{wid}/repos", s.handleListWorkspaceRepos)
+	authed.HandleFunc("POST /v1/workspaces/{wid}/repo/clone", s.handleCloneWorkspaceRepo)
+	authed.HandleFunc("PATCH /v1/workspaces/{wid}/repo/{rid}/active", s.handleSetActiveWorkspaceRepo)
+	authed.HandleFunc("DELETE /v1/workspaces/{wid}/repo/{rid}", s.handleDeleteWorkspaceRepo)
+	authed.HandleFunc("POST /v1/workspaces/{wid}/repo/push", s.handlePushWorkspaceRepo)
+	authed.HandleFunc("POST /v1/workspaces/{wid}/repo/pr", s.handleCreateWorkspaceRepoPR)
 
 	// Uploads, Artifacts, Skills, Snapshots, Models, MCP
 	authed.HandleFunc("POST /v1/uploads/presign", s.handlePresignUpload)
@@ -234,6 +283,15 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("PUT /v1/bots/{bid}/skills/{sid}", s.handleUpsertBotSkillBinding)
 	authed.HandleFunc("POST /v1/workspaces/{wid}/snapshots", s.handleCreateSnapshot)
 	authed.HandleFunc("GET /v1/models", s.handleListModels)
+	authed.HandleFunc("PATCH /v1/models/default", s.handleSetDefaultModel)
+	authed.HandleFunc("PATCH /v1/models/{id}/default", s.handleSetDefaultModel)
+	authed.HandleFunc("DELETE /v1/models", s.handleDeleteModel)
+	authed.HandleFunc("DELETE /v1/models/{id}", s.handleDeleteModel)
+	authed.HandleFunc("GET /v1/providers/presets", s.handleListProviderPresets)
+	authed.HandleFunc("POST /v1/providers/probe", s.handleProbeProvider)
+	authed.HandleFunc("GET /v1/providers", s.handleListProviders)
+	authed.HandleFunc("POST /v1/providers", s.handleUpsertProvider)
+	authed.HandleFunc("DELETE /v1/providers/{pid}", s.handleDeleteProvider)
 	authed.HandleFunc("GET /v1/workspaces/{wid}/mcp/status", s.handleWorkspaceMCPStatus)
 	authed.HandleFunc("POST /v1/sessions/{sid}/mcps", s.handleBindSessionMCP)
 	authed.HandleFunc("GET /v1/mcp/servers", s.handleListMCPServers)

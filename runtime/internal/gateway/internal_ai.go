@@ -41,6 +41,9 @@ func NewInternalAIServer(cfg InternalAIConfig) *InternalAIServer {
 	}
 }
 
+// Models returns the active ModelProvider wired into the Internal AI Gateway.
+func (s *InternalAIServer) Models() seams.ModelProvider { return s.models }
+
 // Handler returns the :8081 HTTP handler.
 func (s *InternalAIServer) Handler() http.Handler {
 	root := http.NewServeMux()

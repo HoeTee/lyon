@@ -51,6 +51,9 @@ type Config struct {
 	DaemonUID          int64             // default 1001 (ws-daemon system UID)
 	WorkspaceUID       int64             // default 1000 (unprivileged user command UID)
 	ServiceAccountName string            // optional Pod serviceAccountName
+	EnablePVC          bool              // persist /workspace via per-workspace PVC instead of EmptyDir
+	PVCStorageClass    string            // optional StorageClassName (e.g. "local-path")
+	PVCSize            string            // default "5Gi"
 	ExtraEnv           map[string]string // optional extra env vars (forbidden keys are strictly filtered out)
 }
 
@@ -68,6 +71,9 @@ type Provisioner struct {
 	daemonUID          int64
 	workspaceUID       int64
 	serviceAccountName string
+	enablePVC          bool
+	pvcStorageClass    string
+	pvcSize            string
 	extraEnv           map[string]string
 }
 
@@ -159,6 +165,11 @@ func New(cfg Config) (*Provisioner, error) {
 		extra[k] = v
 	}
 
+	pvcSize := strings.TrimSpace(cfg.PVCSize)
+	if pvcSize == "" {
+		pvcSize = "5Gi"
+	}
+
 	return &Provisioner{
 		apiServer:          apiServer,
 		namespace:          ns,
@@ -172,6 +183,9 @@ func New(cfg Config) (*Provisioner, error) {
 		daemonUID:          daemonUID,
 		workspaceUID:       wsUID,
 		serviceAccountName: strings.TrimSpace(cfg.ServiceAccountName),
+		enablePVC:          cfg.EnablePVC,
+		pvcStorageClass:    strings.TrimSpace(cfg.PVCStorageClass),
+		pvcSize:            pvcSize,
 		extraEnv:           extra,
 	}, nil
 }
@@ -196,7 +210,37 @@ func PodName(workspaceID string) string {
 	return name
 }
 
-// --- Minimal Kubernetes Pod manifest structs ---
+// PVCName maps a workspaceID to a RFC-1123 compliant PersistentVolumeClaim name.
+func PVCName(workspaceID string) string {
+	name := strings.Replace(PodName(workspaceID), "lyon-ws-", "lyon-pvc-", 1)
+	if len(name) > 63 {
+		name = strings.TrimRight(name[:63], "-")
+	}
+	return name
+}
+
+// --- Minimal Kubernetes Pod & PVC manifest structs ---
+
+type PVCManifest struct {
+	APIVersion string     `json:"apiVersion"`
+	Kind       string     `json:"kind"`
+	Metadata   ObjectMeta `json:"metadata"`
+	Spec       PVCSpec    `json:"spec"`
+}
+
+type PVCSpec struct {
+	AccessModes      []string     `json:"accessModes"`
+	StorageClassName *string      `json:"storageClassName,omitempty"`
+	Resources        ResourceReqs `json:"resources"`
+}
+
+type PodSecurityContext struct {
+	FSGroup *int64 `json:"fsGroup,omitempty"`
+}
+
+type PVCVolumeSource struct {
+	ClaimName string `json:"claimName"`
+}
 
 type PodManifest struct {
 	APIVersion string     `json:"apiVersion"`
@@ -213,12 +257,13 @@ type ObjectMeta struct {
 }
 
 type PodSpec struct {
-	RestartPolicy                 string      `json:"restartPolicy"`
-	ServiceAccountName            string      `json:"serviceAccountName,omitempty"`
-	AutomountServiceAccountToken  *bool       `json:"automountServiceAccountToken,omitempty"`
-	TerminationGracePeriodSeconds *int64      `json:"terminationGracePeriodSeconds,omitempty"`
-	Containers                    []Container `json:"containers"`
-	Volumes                       []Volume    `json:"volumes,omitempty"`
+	RestartPolicy                 string              `json:"restartPolicy"`
+	ServiceAccountName            string              `json:"serviceAccountName,omitempty"`
+	AutomountServiceAccountToken  *bool               `json:"automountServiceAccountToken,omitempty"`
+	TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
+	SecurityContext               *PodSecurityContext `json:"securityContext,omitempty"`
+	Containers                    []Container         `json:"containers"`
+	Volumes                       []Volume            `json:"volumes,omitempty"`
 }
 
 type Container struct {
@@ -257,9 +302,10 @@ type VolumeMount struct {
 }
 
 type Volume struct {
-	Name     string          `json:"name"`
-	EmptyDir *EmptyDirSource `json:"emptyDir,omitempty"`
-	HostPath *HostPathSource `json:"hostPath,omitempty"`
+	Name                  string           `json:"name"`
+	EmptyDir              *EmptyDirSource  `json:"emptyDir,omitempty"`
+	HostPath              *HostPathSource  `json:"hostPath,omitempty"`
+	PersistentVolumeClaim *PVCVolumeSource `json:"persistentVolumeClaim,omitempty"`
 }
 
 type EmptyDirSource struct {
@@ -346,8 +392,15 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 		},
 	}
 
+	wsVol := Volume{Name: "workspace-data", EmptyDir: &EmptyDirSource{}}
+	var podSC *PodSecurityContext
+	if p.enablePVC {
+		wsVol = Volume{Name: "workspace-data", PersistentVolumeClaim: &PVCVolumeSource{ClaimName: PVCName(ws.WorkspaceID)}}
+		fsGroup := p.daemonUID
+		podSC = &PodSecurityContext{FSGroup: &fsGroup}
+	}
 	volumes := []Volume{
-		{Name: "workspace-data", EmptyDir: &EmptyDirSource{}},
+		wsVol,
 		{Name: "dshm", EmptyDir: &EmptyDirSource{Medium: "Memory", SizeLimit: "256Mi"}},
 		{Name: "cpu-online", HostPath: &HostPathSource{Path: "/sys/devices/system/cpu/online", Type: "File"}},
 	}
@@ -398,10 +451,59 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 			ServiceAccountName:            p.serviceAccountName,
 			AutomountServiceAccountToken:  &automountFalse,
 			TerminationGracePeriodSeconds: &grace,
+			SecurityContext:               podSC,
 			Containers:                    containers,
 			Volumes:                       volumes,
 		},
 	}
+}
+
+func (p *Provisioner) pvcURL(name string) string {
+	base := fmt.Sprintf("%s/api/v1/namespaces/%s/persistentvolumeclaims", p.apiServer, p.namespace)
+	if name == "" {
+		return base
+	}
+	return base + "/" + name
+}
+
+func (p *Provisioner) ensureWorkspacePVC(ctx context.Context, ws seams.WorkspaceSpec) error {
+	if !p.enablePVC {
+		return nil
+	}
+	name := PVCName(ws.WorkspaceID)
+	var sc *string
+	if p.pvcStorageClass != "" {
+		v := p.pvcStorageClass
+		sc = &v
+	}
+	pvc := &PVCManifest{
+		APIVersion: "v1",
+		Kind:       "PersistentVolumeClaim",
+		Metadata: ObjectMeta{
+			Name:      name,
+			Namespace: p.namespace,
+			Labels: map[string]string{
+				"app":               "lyon-workspace",
+				"lyon.workspace_id": ws.WorkspaceID,
+				"lyon.user_id":      ws.UserID,
+			},
+		},
+		Spec: PVCSpec{
+			AccessModes:      []string{"ReadWriteOnce"},
+			StorageClassName: sc,
+			Resources: ResourceReqs{
+				Requests: map[string]string{"storage": p.pvcSize},
+			},
+		},
+	}
+	status, raw, err := p.doJSON(ctx, http.MethodPost, p.pvcURL(""), pvc)
+	if err != nil {
+		return fmt.Errorf("create pvc %s: %w", name, err)
+	}
+	if status == http.StatusOK || status == http.StatusCreated || status == http.StatusConflict {
+		return nil
+	}
+	return fmt.Errorf("k8s create pvc %s HTTP %d: %s", name, status, strings.TrimSpace(string(raw)))
 }
 
 func (p *Provisioner) podURL(podName string) string {
@@ -466,7 +568,10 @@ func (p *Provisioner) EnsureRunning(ctx context.Context, ws seams.WorkspaceSpec)
 		return seams.WorkspaceEndpoint{}, fmt.Errorf("k8s get pod %s HTTP %d: %s", podName, status, strings.TrimSpace(string(raw)))
 	}
 
-	// 2. Create pod.
+	// 2. Ensure persistent workspace PVC (if enabled) and create pod.
+	if err := p.ensureWorkspacePVC(ctx, ws); err != nil {
+		return seams.WorkspaceEndpoint{}, err
+	}
 	manifest := p.BuildPodManifest(ws)
 	status, raw, err = p.doJSON(ctx, http.MethodPost, p.podURL(""), manifest)
 	if err != nil {

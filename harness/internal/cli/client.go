@@ -123,7 +123,7 @@ func (c *Client) streamClient() *http.Client {
 }
 
 func (c *Client) bearerFor(path string) string {
-	if strings.HasPrefix(path, "/admin/") && c.AdminAPIKey != "" {
+	if (strings.HasPrefix(path, "/admin/") || strings.HasPrefix(path, "/v1/admin/")) && c.AdminAPIKey != "" {
 		return c.AdminAPIKey
 	}
 	return c.UserAPIKey
@@ -548,9 +548,18 @@ type WorktreeActionResp struct {
 }
 
 type ModelInfo struct {
-	ID       string `json:"id"`
-	Provider string `json:"provider,omitempty"`
-	API      string `json:"api,omitempty"`
+	ID            string `json:"id"`
+	Provider      string `json:"provider,omitempty"`
+	API           string `json:"api,omitempty"`
+	DisplayName   string `json:"display_name,omitempty"`
+	ProviderID    string `json:"provider_id,omitempty"`
+	ProviderName  string `json:"provider_name,omitempty"`
+	UpstreamModel string `json:"upstream_model,omitempty"`
+	ContextWindow int    `json:"context_window,omitempty"`
+	IsDefault     bool   `json:"is_default,omitempty"`
+	Scope         string `json:"scope,omitempty"`
+	Source        string `json:"source,omitempty"`
+	KeyHint       string `json:"key_hint,omitempty"`
 }
 
 type WorkspaceSnapshot struct {

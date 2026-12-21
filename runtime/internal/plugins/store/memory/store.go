@@ -63,9 +63,19 @@ type Store struct {
 	mcpToolCache   map[string][]seams.MCPToolCacheEntry
 	snapshots      map[string]*seams.WorkspaceSnapshot
 	audits         []seams.AuditRecord
+
+	// Phase 0/1/2 PlatformStore maps
+	users          map[string]seams.User
+	authIdentities map[string]seams.AuthIdentity // key: provider + "\x00" + subject
+	userTokens     map[string]seams.UserToken    // key: token_hash
+	llmProviders   map[string]seams.LLMProvider  // key: provider_id
+	llmModels      map[string]seams.LLMModel     // key: model_uid
+	gitConns       map[string]seams.GitConnection
+	wsRepos        map[string]seams.WorkspaceRepo
 }
 
 var _ seams.Repository = (*Store)(nil)
+var _ seams.PlatformStore = (*Store)(nil)
 
 // New creates a new in-memory Repository.
 func New() *Store {
@@ -107,6 +117,13 @@ func New() *Store {
 		botMCPs:        make(map[string]seams.BotMCPBinding),
 		mcpToolCache:   make(map[string][]seams.MCPToolCacheEntry),
 		snapshots:      make(map[string]*seams.WorkspaceSnapshot),
+		users:          make(map[string]seams.User),
+		authIdentities: make(map[string]seams.AuthIdentity),
+		userTokens:     make(map[string]seams.UserToken),
+		llmProviders:   make(map[string]seams.LLMProvider),
+		llmModels:      make(map[string]seams.LLMModel),
+		gitConns:       make(map[string]seams.GitConnection),
+		wsRepos:        make(map[string]seams.WorkspaceRepo),
 	}
 }
 

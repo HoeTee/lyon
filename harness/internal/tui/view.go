@@ -57,15 +57,36 @@ func (m *AppModel) viewportHeight() int {
 
 func (m *AppModel) renderWelcome() string {
 	s := m.styles
+	wsLabel := clean(m.Workspace.Mode)
+	if m.ActiveRepo != "" {
+		wsLabel += " · " + clean(m.ActiveRepo)
+	}
+	userLabel := "lyon-core / v1.1"
+	if m.Username != "" {
+		userLabel = "@" + clean(m.Username)
+		if m.UserRole != "" {
+			userLabel += " (" + clean(m.UserRole) + ")"
+		}
+	}
+	banner := ui.RenderBanner(ui.BannerInfo{
+		Version:    cmp.Or(m.Version, "4.5.0"),
+		Model:      cmp.Or(clean(m.Model), "gateway-managed"),
+		API:        userLabel,
+		Workspace:  wsLabel,
+		Mode:       clean(m.Workspace.Mode),
+		Sandbox:    cmp.Or(clean(m.ActiveRepo), "AUTO"),
+		Lang:       cmp.Or(m.Lang, "zh-CN"),
+		Width:      min(82, max(32, m.contentWidth())),
+		Theme:      cmp.Or(m.Theme, ThemeEdge),
+		Density:    cmp.Or(m.Density, "rich"),
+		Docked:     true,
+		Configured: true,
+	}, m.Color)
 	lines := []string{
+		strings.TrimRight(banner, "\n"),
 		"",
-		s.Heading.Render("  ╱╱ LYON  ·  Grok Bot Workbench"),
-		s.Muted.Render(fmt.Sprintf("  @%s  ·  %s  ·  %s", clean(m.Slug), clean(m.Model), clean(m.Workspace.Mode))),
-		"",
-		s.Muted.Render("  · 直接自然语言说「用 3 个 Bot 分别调查 A/B/C」→ 批量生成独立 Bot 并行开工"),
-		s.Muted.Render("  · 左侧点击或按 Ctrl+N 随时新建独立 Bot；Tab 在左侧栏与输入框间切换"),
-		s.Muted.Render("  · 触控板/滚轮或 PgUp/PgDn 翻阅历史；Shift+鼠标拖选 或 /copy 复制回复"),
-		s.Muted.Render("  · Ctrl+B 折叠/展开左侧栏 · Ctrl+O 切换工具详情 · Ctrl+Y 待办审批"),
+		s.Muted.Render("  · 直接自然语言派发多个 Bot 并行调研/编码；/connect 接入模型 · /model 切换 · /repo 挂载仓库"),
+		s.Muted.Render("  · Ctrl+B 展开/收起左侧栏 · Ctrl+N 新建独立 Bot · Ctrl+O 工具详情 · Ctrl+Y 待办审批"),
 	}
 	return strings.Join(lines, "\n")
 }
@@ -680,6 +701,12 @@ func (m *AppModel) herdrStrip(w int) string {
 	ws := strings.ToLower(clean(m.Workspace.Mode))
 	if ws == "auto" && m.Workspace.Local.Status != "" && m.Workspace.Cloud.Status != "" {
 		ws = "local+cloud"
+	}
+	if m.Username != "" {
+		parts = append(parts, s.Muted.Render("user:"+clean(m.Username)))
+	}
+	if m.ActiveRepo != "" {
+		parts = append(parts, s.Active.Render(clip(clean(m.ActiveRepo), 22)))
 	}
 	parts = append(parts, s.Muted.Render(ws))
 	if m.Model != "" {

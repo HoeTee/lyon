@@ -68,6 +68,9 @@ type REPL struct {
 
 	mu               sync.Mutex
 	sessionID        string
+	username         string
+	userRole         string
+	activeRepo       string
 	activeBotSlug    string
 	activeBotID      string
 	activeThreadID   string
@@ -145,7 +148,11 @@ func (r *REPL) slashCommands() []ui.SlashCommand {
 	return []ui.SlashCommand{
 		{Name: "/help", Description: "Show available commands"},
 		{Name: "/copy", Description: "Copy latest reply to clipboard (OSC-52)"},
-		{Name: "/model", Aliases: []string{"/models"}, Description: "List or switch gateway models"},
+		{Name: "/connect", Description: "Connect OpenAI-compatible model provider (probe & discover)"},
+		{Name: "/model", Aliases: []string{"/models"}, Description: "List, switch, set default, or manage models"},
+		{Name: "/repo", Description: "Manage GitHub/Git multi-repo: list|connect|clone|use|push|pr"},
+		{Name: "/account", Description: "Show current signed-in user & linked identities"},
+		{Name: "/logout", Description: "Sign out, revoke token, and stop local ws-daemon"},
 		{Name: "/workspace", Aliases: []string{"/ws"}, Description: "Choose auto, local or cloud"},
 		{Name: "/cloud", Description: "Wake cloud computer or check status"},
 		{Name: "/local", Description: "Use local workspace [dir]"},
@@ -585,6 +592,12 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 		return false, r.accountCommand(ctx, cmd, args, rest)
 	case "/quit", "/exit":
 		return true, nil
+	case "/logout":
+		return true, r.handleLogoutCommand(ctx)
+	case "/account":
+		return false, r.handleAccountCommand(ctx)
+	case "/repo":
+		return false, r.handleRepoCommand(ctx, args)
 
 	case "/", "/help":
 		r.printf("%s:\n", i18n.T(r.cfg.Lang, "help_title"))

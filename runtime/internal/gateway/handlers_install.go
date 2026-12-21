@@ -33,9 +33,6 @@ func requestOrigin(r *http.Request) string {
 func (s *PublicServer) handleInstallSh(w http.ResponseWriter, r *http.Request) {
 	origin := requestOrigin(r)
 	apiKey := strings.TrimSpace(os.Getenv("LYON_INSTALL_API_KEY"))
-	if apiKey == "" {
-		apiKey = "lyon_user_dev_key"
-	}
 	script := fmt.Sprintf(`#!/usr/bin/env sh
 set -eu
 
@@ -71,6 +68,12 @@ if curl -fsSL "${RUNTIME_URL}/downloads/${PLATFORM}/ws-daemon" -o "${BIN_DIR}/ws
   mv -f "${BIN_DIR}/ws-daemon.tmp" "${BIN_DIR}/ws-daemon"
 fi
 
+# Preserve existing user_api_key on upgrades unless LYON_API_KEY is explicitly provided.
+if [ -z "$API_KEY" ] && [ -f "${CFG_DIR}/config.json" ]; then
+  API_KEY="$(sed -n 's/.*"user_api_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${CFG_DIR}/config.json" | head -n 1 || true)"
+fi
+
+if [ -n "$API_KEY" ]; then
 cat > "${CFG_DIR}/config.json" <<EOF
 {
   "runtime_url": "${RUNTIME_URL}",
@@ -78,6 +81,14 @@ cat > "${CFG_DIR}/config.json" <<EOF
   "ws_daemon_bin": "${BIN_DIR}/ws-daemon"
 }
 EOF
+else
+cat > "${CFG_DIR}/config.json" <<EOF
+{
+  "runtime_url": "${RUNTIME_URL}",
+  "ws_daemon_bin": "${BIN_DIR}/ws-daemon"
+}
+EOF
+fi
 chmod 600 "${CFG_DIR}/config.json"
 
 case ":${PATH}:" in
@@ -93,9 +104,14 @@ case ":${PATH}:" in
 esac
 
 echo "[lyon] Installed to ${BIN_DIR}/lyon"
-"${BIN_DIR}/lyon" doctor || true
-echo ""
-echo "Ready! Run: lyon"
+if [ -n "$API_KEY" ]; then
+  "${BIN_DIR}/lyon" doctor || true
+  echo ""
+  echo "Ready! Run: lyon"
+else
+  echo ""
+  echo "Installed! Run 'lyon' to sign in (or register an account) and start."
+fi
 `, origin, apiKey)
 
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
@@ -106,14 +122,12 @@ echo "Ready! Run: lyon"
 func (s *PublicServer) handleInstallPS1(w http.ResponseWriter, r *http.Request) {
 	origin := requestOrigin(r)
 	apiKey := strings.TrimSpace(os.Getenv("LYON_INSTALL_API_KEY"))
-	if apiKey == "" {
-		apiKey = "lyon_user_dev_key"
-	}
 	script := fmt.Sprintf(`$ErrorActionPreference = "Stop"
 $RuntimeUrl = if ($env:LYON_RUNTIME_URL) { $env:LYON_RUNTIME_URL } else { "%s" }
 $ApiKey = if ($env:LYON_API_KEY) { $env:LYON_API_KEY } else { "%s" }
 $BinDir = Join-Path $env:USERPROFILE ".local\bin"
 $CfgDir = Join-Path $env:USERPROFILE ".config\lyonex"
+$CfgFile = Join-Path $CfgDir "config.json"
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
@@ -125,12 +139,19 @@ Write-Host "[lyon] Downloading lyon.exe & ws-daemon.exe from $RuntimeUrl..."
 Invoke-WebRequest -UseBasicParsing -Uri "$RuntimeUrl/downloads/windows-amd64/lyon.exe" -OutFile $LyonPath
 Invoke-WebRequest -UseBasicParsing -Uri "$RuntimeUrl/downloads/windows-amd64/ws-daemon.exe" -OutFile $DaemonPath
 
+if (-not $ApiKey -and (Test-Path $CfgFile)) {
+  try {
+    $prev = Get-Content $CfgFile -Raw | ConvertFrom-Json
+    if ($prev.user_api_key) { $ApiKey = $prev.user_api_key }
+  } catch {}
+}
+
 $cfg = @{
   runtime_url   = $RuntimeUrl
-  user_api_key  = $ApiKey
   ws_daemon_bin = $DaemonPath
-} | ConvertTo-Json -Depth 3
-Set-Content -Path (Join-Path $CfgDir "config.json") -Value $cfg -Encoding UTF8
+}
+if ($ApiKey) { $cfg["user_api_key"] = $ApiKey }
+$cfg | ConvertTo-Json -Depth 3 | Set-Content -Path $CfgFile -Encoding UTF8
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -notlike "*$BinDir*") {
@@ -139,9 +160,14 @@ if ($userPath -notlike "*$BinDir*") {
 }
 
 Write-Host "[lyon] Installed to $LyonPath"
-& $LyonPath doctor
-Write-Host ""
-Write-Host "Ready! Run: lyon"
+if ($ApiKey) {
+  & $LyonPath doctor
+  Write-Host ""
+  Write-Host "Ready! Run: lyon"
+} else {
+  Write-Host ""
+  Write-Host "Installed! Run 'lyon' to sign in (or register an account) and start."
+}
 `, origin, apiKey)
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

@@ -13,11 +13,11 @@ import (
 )
 
 func TestLyonCommandVersionAndSkillInstallAndDaemonStatus(t *testing.T) {
-	// 1. Verify `lyon version` prints `lyon 4.4.0`
+	// 1. Verify `lyon version` prints `lyon <Version>`
 	var out, errOut bytes.Buffer
 	code := Run(context.Background(), []string{"version"}, strings.NewReader(""), &out, &errOut)
-	if code != 0 || !strings.HasPrefix(out.String(), "lyon 4.4.0") {
-		t.Fatalf("expected lyon 4.4.0, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	if code != 0 || !strings.HasPrefix(out.String(), "lyon "+Version) {
+		t.Fatalf("expected lyon %s, got code=%d out=%q err=%q", Version, code, out.String(), errOut.String())
 	}
 
 	// 2. Verify `lyon daemon status` with isolated LYON_DAEMON_DIR reports stopped cleanly

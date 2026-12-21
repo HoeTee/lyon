@@ -16,6 +16,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/internal/codemode"
 	"github.com/king-ly01/lyon-core/internal/core"
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/gateway"
 	"github.com/king-ly01/lyon-core/internal/model"
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
@@ -99,6 +100,7 @@ func run(args []string) int {
 	// Role 2: --role=control (or combined "all")
 	var cp *gateway.ControlPlane
 	if *role == "control" || *role == "all" {
+		bootstrapInitialAdmin(ctx, repo, logger)
 		authProv := initAuth(repo)
 		modelsProv := initUpstreamModels(logger)
 		wsProv := initUpstreamWebSearch()
@@ -115,6 +117,9 @@ func run(args []string) int {
 				DefaultTunnelAddr: envOr("WORKSPACE_TUNNEL_ADDR", "lyon-control-tunnel:9090"),
 				DaemonUID:         10001,
 				WorkspaceUID:      10002,
+				EnablePVC:         strings.EqualFold(os.Getenv("WORKSPACE_PVC_ENABLED"), "true"),
+				PVCStorageClass:   strings.TrimSpace(os.Getenv("WORKSPACE_PVC_STORAGE_CLASS")),
+				PVCSize:           envOr("WORKSPACE_PVC_SIZE", "5Gi"),
 			})
 			if kerr != nil {
 				logger.Warn("k8s provisioner unavailable", "err", kerr)
@@ -310,7 +315,7 @@ func bootstrapPostgres(ctx context.Context, adminDSN, migrationsDir string, logg
 	}
 
 	// Migrate discovers SQL files in order. Reject incomplete deployment bundles.
-	for _, name := range []string{"0001_init.sql", "0002_bots_swarm_inbox.sql", "0003_grok_bot_account_and_features.sql", "0004_turn_execution_hint.sql"} {
+	for _, name := range []string{"0001_init.sql", "0002_bots_swarm_inbox.sql", "0003_grok_bot_account_and_features.sql", "0004_turn_execution_hint.sql", "0005_skills_and_mcp_v2.sql", "0006_auth_providers_repos.sql"} {
 		if _, err := os.Stat(filepath.Join(migrationsDir, name)); err != nil {
 			return fmt.Errorf("required migration: %w", err)
 		}
@@ -391,6 +396,41 @@ func initArtifacts(ctx context.Context, logger *slog.Logger) (seams.ArtifactStor
 		}
 	}
 	return store, nil
+}
+
+func bootstrapInitialAdmin(ctx context.Context, repo seams.Repository, logger *slog.Logger) {
+	ps, ok := repo.(seams.PlatformStore)
+	if !ok || ps == nil {
+		return
+	}
+	username := strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_USERNAME"))
+	password := strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"))
+	if username == "" || password == "" {
+		return
+	}
+	claimID := envOr("BOOTSTRAP_ADMIN_USER_ID", "user-1")
+	if existing, err := ps.GetUserByID(ctx, claimID); err == nil && existing != nil {
+		return
+	}
+	hash, err := secretbox.HashPassword(password)
+	if err != nil {
+		logger.Warn("bootstrap admin skipped: invalid password", "err", err)
+		return
+	}
+	u, err := ps.CreateUser(ctx, seams.User{
+		UserID:       claimID,
+		Username:     username,
+		Email:        strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAIL")),
+		DisplayName:  username,
+		PasswordHash: hash,
+		Role:         "admin",
+		Status:       "ACTIVE",
+	})
+	if err != nil {
+		logger.Warn("bootstrap admin creation skipped", "username", username, "err", err)
+		return
+	}
+	logger.Info("bootstrapped initial admin claiming legacy user_id", "username", u.Username, "user_id", u.UserID)
 }
 
 func initAuth(repo seams.Repository) seams.AuthAndRBAC {

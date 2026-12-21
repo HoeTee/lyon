@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the thin lyon CLI version matching contracts/v1/openapi.yaml.
-var Version = "4.4.0"
+var Version = "4.5.0"
 
 // Main is the process entrypoint invoked by cmd/lyon/main.go (and legacy cmd/lyonex/main.go).
 func Main(args []string) int {
@@ -49,9 +49,15 @@ type globalFlags struct {
 	autoApprove  bool
 	outputFormat string
 	modelID      string
+	repoSpec     string
 }
 
 var knownSubcommands = map[string]bool{
+	"login":    true,
+	"register": true,
+	"whoami":   true,
+	"logout":   true,
+	"repo":     true,
 	"exec":     true,
 	"review":   true,
 	"doctor":   true,
@@ -273,6 +279,12 @@ func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, erro
 				return gf, "", nil, err
 			}
 			gf.modelID = v
+		case "repo":
+			v, err := nextVal()
+			if err != nil {
+				return gf, "", nil, err
+			}
+			gf.repoSpec = v
 		case "p", "print":
 			gf.printMode = true
 			if hasEq {
@@ -303,10 +315,6 @@ func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, erro
 }
 
 func runInteractive(ctx context.Context, client *Client, cfg Config, gf globalFlags, in io.Reader, out, errOut io.Writer) error {
-	opts, err := startSession(ctx, client, cfg, gf, errOut)
-	if err != nil {
-		return err
-	}
 	var inFD, outFD uintptr = ^uintptr(0), ^uintptr(0)
 	if f, ok := in.(*os.File); ok {
 		inFD = f.Fd()
@@ -314,7 +322,28 @@ func runInteractive(ctx context.Context, client *Client, cfg Config, gf globalFl
 	if f, ok := out.(*os.File); ok {
 		outFD = f.Fd()
 	}
-	opts.Term = ui.NewTerminal(in, out, inFD, outFD)
+	probeTerm := ui.NewTerminal(in, out, inFD, outFD)
+	if err := ensureInteractiveAuth(ctx, client, &cfg, gf, probeTerm.FullScreen()); err != nil {
+		return err
+	}
+	opts, err := startSession(ctx, client, cfg, gf, errOut)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(gf.repoSpec) != "" {
+		wid := opts.CloudWorkspaceID
+		if wid == "" {
+			wid = opts.LocalWorkspaceID
+		}
+		if wid != "" {
+			if rp, cerr := client.CloneWorkspaceRepo(ctx, wid, gf.repoSpec, "", ""); cerr != nil {
+				_, _ = fmt.Fprintf(errOut, "warn: clone repo %s failed: %v\n", gf.repoSpec, cerr)
+			} else {
+				_, _ = fmt.Fprintf(errOut, "mounted repo %s/%s@%s -> %s\n", rp.Owner, rp.Name, rp.ActiveBranch, rp.MountDir)
+			}
+		}
+	}
+	opts.Term = probeTerm
 	opts.Out, opts.ErrOut = out, errOut
 	if opts.Term.FullScreen() && !gf.inline {
 		backend := newTUIBackend(opts)
@@ -326,6 +355,16 @@ func runInteractive(ctx context.Context, client *Client, cfg Config, gf globalFl
 
 func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf globalFlags, subcmd string, args []string, out io.Writer) error {
 	switch subcmd {
+	case "login":
+		return cmdLogin(ctx, client, cfg, gf, args, out)
+	case "register":
+		return cmdRegister(ctx, client, cfg, gf, args, out)
+	case "whoami":
+		return cmdWhoami(ctx, client, gf, out)
+	case "logout":
+		return cmdLogout(ctx, client, cfg, gf, out)
+	case "repo":
+		return cmdRepo(ctx, client, cfg, gf, args, out)
 	case "session":
 		return cmdSession(ctx, client, cfg, gf, args, out)
 	case "ask":
@@ -353,7 +392,7 @@ func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf glob
 	case "admin":
 		return cmdAdmin(ctx, client, gf, args, out)
 	case "models":
-		return cmdModels(ctx, client, gf, out)
+		return cmdModels(ctx, client, gf, args, out)
 	case "snapshot":
 		return cmdSnapshot(ctx, client, gf, args, out)
 	case "skill":
@@ -844,49 +883,117 @@ func cmdAttach(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 }
 
 func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] != "reconcile" {
-		return fmt.Errorf("usage: lyon admin reconcile --thread <tid> --step <step_id> --outcome <COMPLETED|FAILED> --evidence \"<text>\"")
+	if len(args) == 0 {
+		return fmt.Errorf("usage: lyon admin <bootstrap|user|reconcile> ...")
 	}
-	fs := newFlagSet("admin reconcile")
-	threadID := fs.String("thread", "", "Thread ID")
-	stepID := fs.String("step", "", "Step ID")
-	outcome := fs.String("outcome", "", "Outcome: COMPLETED | FAILED")
-	evidence := fs.String("evidence", "", "Verification evidence")
-	summary := fs.String("result-summary", "", "Optional result summary")
-	if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
-		return err
-	}
-	if *threadID == "" || *stepID == "" || *outcome == "" || *evidence == "" {
-		return fmt.Errorf("--thread, --step, --outcome, and --evidence are required")
-	}
-	resp, err := client.AdminReconcileStep(ctx, *threadID, *stepID, ReconcileStepReq{
-		Outcome:       strings.ToUpper(strings.TrimSpace(*outcome)),
-		Evidence:      *evidence,
-		ResultSummary: *summary,
-	})
-	if err != nil {
-		return err
-	}
-	if gf.jsonOut {
-		return writeJSON(out, resp)
-	}
-	_, _ = fmt.Fprintf(out, "thread_id=%s step_id=%s outcome=%s status=%s\n",
-		*threadID, *stepID, firstNonEmpty(resp.Outcome, *outcome), emptyDash(firstNonEmpty(resp.Status, "RECONCILED")))
-	return nil
-}
+	switch args[0] {
+	case "bootstrap":
+		fs := newFlagSet("admin bootstrap")
+		username := fs.String("username", "linyang", "Initial admin username")
+		password := fs.String("password", "", "Initial admin password")
+		email := fs.String("email", "", "Email (optional)")
+		claimID := fs.String("claim-user-id", "user-1", "Legacy user_id to claim")
+		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+			return err
+		}
+		pw := *password
+		if pw == "" {
+			var err error
+			pw, err = readPasswordPrompt(out, "Initial Admin Password: ")
+			if err != nil {
+				return err
+			}
+		}
+		u, err := client.AdminBootstrap(ctx, *username, pw, *email, *claimID)
+		if err != nil {
+			return err
+		}
+		if gf.jsonOut {
+			return writeJSON(out, u)
+		}
+		_, _ = fmt.Fprintf(out, "Bootstrapped admin @%s (user_id=%s · role=%s)\n", u.Username, u.UserID, u.Role)
+		return nil
 
-func cmdModels(ctx context.Context, client *Client, gf globalFlags, out io.Writer) error {
-	models, err := client.ListModels(ctx)
-	if err != nil {
-		return err
+	case "user":
+		if len(args) < 2 || args[1] == "list" {
+			users, err := client.AdminListUsers(ctx)
+			if err != nil {
+				return err
+			}
+			if gf.jsonOut {
+				return writeJSON(out, users)
+			}
+			for _, u := range users {
+				_, _ = fmt.Fprintf(out, "%s\t@%-16s\trole=%-6s\tstatus=%s\t%s\n", u.UserID, u.Username, u.Role, u.Status, u.Email)
+			}
+			return nil
+		}
+		switch args[1] {
+		case "add":
+			fs := newFlagSet("admin user add")
+			username := fs.String("username", "", "Username")
+			password := fs.String("password", "", "Password")
+			role := fs.String("role", "user", "Role: user|admin")
+			email := fs.String("email", "", "Email")
+			if err := fs.Parse(reorderFlags(args[2:], nil)); err != nil {
+				return err
+			}
+			if *username == "" {
+				return fmt.Errorf("--username is required")
+			}
+			u, err := client.AdminUpsertUser(ctx, map[string]any{
+				"username": *username, "password": *password, "role": *role, "email": *email,
+			})
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(out, "Created @%s (%s · role=%s)\n", u.Username, u.UserID, u.Role)
+			return nil
+		case "disable":
+			if len(args) < 3 {
+				return fmt.Errorf("usage: lyon admin user disable <user_id>")
+			}
+			u, err := client.AdminUpsertUser(ctx, map[string]any{"user_id": args[2], "status": "DISABLED"})
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(out, "Disabled @%s (%s)\n", u.Username, u.UserID)
+			return nil
+		default:
+			return fmt.Errorf("usage: lyon admin user <list|add|disable>")
+		}
+
+	case "reconcile":
+		fs := newFlagSet("admin reconcile")
+		threadID := fs.String("thread", "", "Thread ID")
+		stepID := fs.String("step", "", "Step ID")
+		outcome := fs.String("outcome", "", "Outcome: COMPLETED | FAILED")
+		evidence := fs.String("evidence", "", "Verification evidence")
+		summary := fs.String("result-summary", "", "Optional result summary")
+		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+			return err
+		}
+		if *threadID == "" || *stepID == "" || *outcome == "" || *evidence == "" {
+			return fmt.Errorf("--thread, --step, --outcome, and --evidence are required")
+		}
+		resp, err := client.AdminReconcileStep(ctx, *threadID, *stepID, ReconcileStepReq{
+			Outcome:       strings.ToUpper(strings.TrimSpace(*outcome)),
+			Evidence:      *evidence,
+			ResultSummary: *summary,
+		})
+		if err != nil {
+			return err
+		}
+		if gf.jsonOut {
+			return writeJSON(out, resp)
+		}
+		_, _ = fmt.Fprintf(out, "thread_id=%s step_id=%s outcome=%s status=%s\n",
+			*threadID, *stepID, firstNonEmpty(resp.Outcome, *outcome), emptyDash(firstNonEmpty(resp.Status, "RECONCILED")))
+		return nil
+
+	default:
+		return fmt.Errorf("usage: lyon admin <bootstrap|user|reconcile> ...")
 	}
-	if gf.jsonOut {
-		return writeJSON(out, models)
-	}
-	for _, m := range models {
-		_, _ = fmt.Fprintf(out, "%s\tprovider=%s\tapi=%s\n", m.ID, emptyDash(m.Provider), emptyDash(m.API))
-	}
-	return nil
 }
 
 func cmdSnapshot(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
@@ -1006,8 +1113,18 @@ func printRootUsage(out io.Writer) {
 	_, _ = fmt.Fprintf(out, `lyon %s — Thin CLI Client for lyon-core Workspace Agent Runtime
 
 Interactive Usage:
-  lyon [--inline] [--local [dir]] [-c|--continue] [--model ID] [--runtime-url URL] [--api-key KEY] [--session SID]
-  lyon --cloud [--runtime-url URL] [--api-key KEY]
+  lyon [--inline] [--local [dir]] [-c|--continue] [--model ID] [--repo owner/name] [--runtime-url URL] [--api-key KEY]
+  lyon --cloud [--repo owner/name] [--runtime-url URL]
+
+Authentication & Account:
+  lyon login [--github | --google | --oidc | --username <name> | --token <key>]
+  lyon register [--username <name>] [--email <email>]
+  lyon whoami
+  lyon logout
+
+Models & Repositories:
+  lyon models [list | connect --name <n> --base-url <url> --api-key <k> [--global] | default <id> | rm <id>]
+  lyon repo <connect | list | clone | use | push | pr>
 
 One-Shot / Headless Usage (CI & Scripting):
   lyon -p "<prompt>" [--local dir] [-c|--continue] [-y|--yolo|--auto-approve] [--output-format text|json|stream-json]

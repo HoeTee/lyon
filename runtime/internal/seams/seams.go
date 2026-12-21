@@ -128,9 +128,18 @@ type WorkspaceProvisioner interface {
 }
 
 type ModelInfo struct {
-	ID       string `json:"id"`
-	Provider string `json:"provider"`
-	API      string `json:"api"`
+	ID            string `json:"id"`
+	Provider      string `json:"provider"`
+	API           string `json:"api"`
+	DisplayName   string `json:"display_name,omitempty"`
+	ProviderID    string `json:"provider_id,omitempty"`
+	ProviderName  string `json:"provider_name,omitempty"`
+	UpstreamModel string `json:"upstream_model,omitempty"`
+	ContextWindow int    `json:"context_window,omitempty"`
+	IsDefault     bool   `json:"is_default,omitempty"`
+	Scope         string `json:"scope,omitempty"`
+	Source        string `json:"source,omitempty"`
+	KeyHint       string `json:"key_hint,omitempty"`
 }
 
 type ChatMessage struct {

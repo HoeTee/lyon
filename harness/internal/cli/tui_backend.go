@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -19,6 +21,7 @@ type tuiBackend struct {
 }
 
 var _ tui.Backend = (*tuiBackend)(nil)
+var _ tui.PlatformBackend = (*tuiBackend)(nil)
 
 func newTUIBackend(o REPLOptions) *tuiBackend {
 	b := &tuiBackend{color: o.Term.Color()}
@@ -33,12 +36,42 @@ func (b *tuiBackend) session() tui.Session {
 	r := b.r
 	v := r.view()
 	density, theme := r.term.Display()
-	return tui.Session{BotID: r.activeBotID, Slug: r.activeBotSlug, ThreadID: r.activeThreadID, Model: r.defaultModel, Theme: theme, Density: density, Lang: r.cfg.Lang, Workspace: tui.WorkspaceSummary{Mode: r.executionMode, ThreadID: r.activeThreadID, Local: v.LocalWorkspace, Cloud: v.CloudWorkspace}}
+	return tui.Session{
+		BotID:      r.activeBotID,
+		Slug:       r.activeBotSlug,
+		ThreadID:   r.activeThreadID,
+		Model:      r.defaultModel,
+		Theme:      theme,
+		Density:    density,
+		Lang:       r.cfg.Lang,
+		Username:   r.username,
+		UserRole:   r.userRole,
+		ActiveRepo: r.activeRepo,
+		Version:    Version,
+		Workspace:  tui.WorkspaceSummary{Mode: r.executionMode, ThreadID: r.activeThreadID, Local: v.LocalWorkspace, Cloud: v.CloudWorkspace},
+	}
 }
 func (b *tuiBackend) Session() tui.Session { b.mu.Lock(); defer b.mu.Unlock(); return b.session() }
 func (b *tuiBackend) InitialState(ctx context.Context) (tui.InitSnapshot, error) {
 	r := b.r
 	s := tui.InitSnapshot{Commands: r.slashCommands(), Color: b.color, AutoApprove: r.autoApprove}
+	if me, err := r.client.AuthMe(ctx); err == nil && me != nil {
+		r.username = cmp.Or(me.Username, me.UserID)
+		r.userRole = me.Role
+	}
+	if wid := r.activeWorkspaceID(); wid != "" {
+		if repos, err := r.client.ListWorkspaceRepos(ctx, wid); err == nil && len(repos) > 0 {
+			for _, rp := range repos {
+				if rp.IsActive {
+					r.activeRepo = rp.Owner + "/" + rp.Name + "@" + rp.ActiveBranch
+					break
+				}
+			}
+			if r.activeRepo == "" {
+				r.activeRepo = repos[0].Owner + "/" + repos[0].Name + "@" + repos[0].ActiveBranch
+			}
+		}
+	}
 	caps, err := r.client.GetCapabilities(ctx)
 	if err != nil {
 		return s, err
@@ -228,9 +261,97 @@ func (b *tuiBackend) ListModels(ctx context.Context) ([]tui.PickerOption, error)
 	models, err := b.r.client.ListModels(ctx)
 	var opts []tui.PickerOption
 	for _, m := range models {
-		opts = append(opts, tui.PickerOption{Label: strings.TrimSpace(m.ID + "  " + m.Provider), Value: m.ID})
+		star := "  "
+		if m.IsDefault {
+			star = "★ "
+		}
+		prov := cmp.Or(m.ProviderName, m.Provider, "openai")
+		scope := cmp.Or(m.Scope, m.Source, "env")
+		cw := ""
+		if m.ContextWindow > 0 {
+			cw = fmt.Sprintf(" · %dk", m.ContextWindow/1000)
+		}
+		label := fmt.Sprintf("%s%-28s  [%s · %s%s]", star, m.ID, prov, scope, cw)
+		opts = append(opts, tui.PickerOption{Label: label, Value: m.ID})
 	}
 	return opts, err
+}
+
+func (b *tuiBackend) ListProviderPresets(ctx context.Context) ([]tui.ProviderPresetOption, error) {
+	presets, err := b.r.client.ListProviderPresets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.ProviderPresetOption, 0, len(presets))
+	for _, p := range presets {
+		out = append(out, tui.ProviderPresetOption{
+			ID:            p.ID,
+			Name:          p.Name,
+			BaseURL:       p.BaseURL,
+			APIType:       p.APIType,
+			RequiresKey:   p.RequiresKey,
+			Description:   p.Description,
+			DefaultModels: p.DefaultModels,
+		})
+	}
+	return out, nil
+}
+
+func (b *tuiBackend) ProbeProvider(ctx context.Context, baseURL, apiKey, apiType, testModel string) (tui.ProviderProbeResult, error) {
+	pr, err := b.r.client.ProbeProvider(ctx, baseURL, apiKey, apiType, testModel)
+	if err != nil {
+		return tui.ProviderProbeResult{}, err
+	}
+	return tui.ProviderProbeResult{
+		OK:               pr.OK,
+		Method:           pr.Method,
+		LatencyMs:        pr.LatencyMs,
+		DiscoveredModels: pr.DiscoveredModels,
+		Note:             pr.Note,
+		Error:            pr.Error,
+	}, nil
+}
+
+func (b *tuiBackend) UpsertProvider(ctx context.Context, req tui.ConnectProviderReq) ([]string, error) {
+	_, saved, err := b.r.client.UpsertProvider(ctx, UpsertProviderReq{
+		Name:            req.Name,
+		Slug:            req.Slug,
+		Preset:          req.Preset,
+		Scope:           req.Scope,
+		BaseURL:         req.BaseURL,
+		APIType:         req.APIType,
+		APIKey:          req.APIKey,
+		ModelIDs:        req.ModelIDs,
+		SetDefaultModel: req.SetDefaultModel,
+		ContextWindow:   req.ContextWindow,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(saved))
+	for _, m := range saved {
+		ids = append(ids, m.ID)
+	}
+	if len(ids) > 0 {
+		b.mu.Lock()
+		b.r.defaultModel = ids[0]
+		b.mu.Unlock()
+	}
+	return ids, nil
+}
+
+func (b *tuiBackend) SetDefaultModel(ctx context.Context, modelID string) error {
+	if err := b.r.client.SetDefaultModel(ctx, modelID); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.r.defaultModel = modelID
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *tuiBackend) DeleteModel(ctx context.Context, modelID string) error {
+	return b.r.client.DeleteModel(ctx, modelID)
 }
 func (b *tuiBackend) SwitchModel(ctx context.Context, id, model string) error {
 	b.mu.Lock()

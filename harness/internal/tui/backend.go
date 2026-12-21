@@ -40,7 +40,52 @@ type WorkspaceSummary struct {
 }
 type Session struct {
 	BotID, Slug, ThreadID, Model, Theme, Density, Lang string
+	Username, UserRole, ActiveRepo, Version            string
 	Workspace                                          WorkspaceSummary
+}
+
+// ProviderPresetOption describes an OpenAI-compatible model provider preset returned by GET /v1/providers/presets.
+type ProviderPresetOption struct {
+	ID            string
+	Name          string
+	BaseURL       string
+	APIType       string
+	RequiresKey   bool
+	Description   string
+	DefaultModels []string
+}
+
+// ProviderProbeResult carries connectivity check & auto-discovered model IDs from POST /v1/providers/probe.
+type ProviderProbeResult struct {
+	OK               bool
+	Method           string
+	LatencyMs        int64
+	DiscoveredModels []string
+	Note             string
+	Error            string
+}
+
+// ConnectProviderReq submits a new/updated provider + selected model IDs to POST /v1/providers.
+type ConnectProviderReq struct {
+	Name            string
+	Slug            string
+	Preset          string
+	Scope           string // USER | GLOBAL
+	BaseURL         string
+	APIType         string
+	APIKey          string
+	ModelIDs        []string
+	SetDefaultModel string
+	ContextWindow   int
+}
+
+// PlatformBackend is an optional Backend extension for Phase 1 /connect & /model management.
+type PlatformBackend interface {
+	ListProviderPresets(context.Context) ([]ProviderPresetOption, error)
+	ProbeProvider(ctx context.Context, baseURL, apiKey, apiType, testModel string) (ProviderProbeResult, error)
+	UpsertProvider(ctx context.Context, req ConnectProviderReq) ([]string, error)
+	SetDefaultModel(ctx context.Context, modelID string) error
+	DeleteModel(ctx context.Context, modelID string) error
 }
 type InitSnapshot struct {
 	Session
