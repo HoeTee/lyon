@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/king-ly01/lyon-core/internal/bootstrap"
 	"github.com/king-ly01/lyon-core/internal/core"
 	"github.com/king-ly01/lyon-core/internal/gateway"
 	"github.com/king-ly01/lyon-core/internal/hands"
@@ -55,7 +56,7 @@ func TestEndToEnd_ControlPlane_Brain_Daemon_ThinCLI(t *testing.T) {
 		Auth:           authProv,
 		Cache:          cache,
 		Artifacts:      artifacts,
-		Models:         newBuiltInMockModel("lyon-mock-1"),
+		Models:         bootstrap.NewBuiltInMockModel("lyon-mock-1"),
 		WebSearch:      websearch.NewService(websearch.Config{Provider: "mock"}),
 		Policy:         policyEng,
 		Audit:          repo,

@@ -25,6 +25,9 @@ import (
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
 
+// DefaultMaxStepsPerTurn is the canonical default reasoning/tool step cap per turn.
+const DefaultMaxStepsPerTurn = 40
+
 // BrainConfig configures the stateless Brain Runtime and its 6 coordinated loops.
 type BrainConfig struct {
 	NodeID              string
@@ -71,7 +74,7 @@ func (c *BrainConfig) applyDefaults() {
 		c.ShutdownGrace = 15 * time.Second
 	}
 	if c.MaxStepsPerTurn <= 0 {
-		c.MaxStepsPerTurn = 40
+		c.MaxStepsPerTurn = DefaultMaxStepsPerTurn
 	}
 	if c.ContextWindowTokens <= 0 {
 		c.ContextWindowTokens = defaultContextWindowTokens
@@ -157,17 +160,17 @@ func NewBrain(cfg BrainConfig, deps BrainDeps) *Brain {
 	}
 
 	b := &Brain{
-		cfg:            cfg,
-		Repo:           deps.Repo,
-		Cache:          deps.Cache,
-		Model:          deps.Model,
-		WebSearch:      deps.WebSearch,
-		ExecHost:       deps.ExecHost,
-		Policy:         policy,
-		Artifacts:      deps.Artifacts,
-		Codemode:       deps.Codemode,
-		Audit:          audit,
-		Logger:         logger,
+		cfg:             cfg,
+		Repo:            deps.Repo,
+		Cache:           deps.Cache,
+		Model:           deps.Model,
+		WebSearch:       deps.WebSearch,
+		ExecHost:        deps.ExecHost,
+		Policy:          policy,
+		Artifacts:       deps.Artifacts,
+		Codemode:        deps.Codemode,
+		Audit:           audit,
+		Logger:          logger,
 		ActiveRuns:      NewActiveRunRegistry(deps.ExecHost),
 		mutationQueue:   middleware.NewFileMutationQueue(),
 		circuitBreakers: middleware.NewKeyedCircuitBreaker(5, 30*time.Second, nil),
@@ -1708,10 +1711,10 @@ func deterministicStepID(turnID string, stepIter, idx int, callID string) string
 }
 
 // updateStalledCounters evaluates Invariant I9 with transient external error resilience:
-// - EXTERNAL_TRANSIENT errors (WEBFETCH_ERROR, WEBSEARCH_ERROR, WORKSPACE_OFFLINE, HTTP 403/404/429/5xx,
-//   timeouts/connection resets) do NOT increment NoProgressStreak.
-// - 5 consecutive rounds with non-transient failures and zero successful tool calls => stalled.
-// - 3 consecutive identical tool+args+error digests => stalled (catches true identical loops).
+//   - EXTERNAL_TRANSIENT errors (WEBFETCH_ERROR, WEBSEARCH_ERROR, WORKSPACE_OFFLINE, HTTP 403/404/429/5xx,
+//     timeouts/connection resets) do NOT increment NoProgressStreak.
+//   - 5 consecutive rounds with non-transient failures and zero successful tool calls => stalled.
+//   - 3 consecutive identical tool+args+error digests => stalled (catches true identical loops).
 func updateStalledCounters(turn *seams.Turn, outcomes []toolCallOutcome) (stalled bool, reason string) {
 	successCount := 0
 	nonTransientErrCount := 0

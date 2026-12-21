@@ -22,8 +22,9 @@ const (
 	defaultNamespace      = "lyon-core"
 	defaultWorkspaceImage = "lyon-workspace:dev"
 	defaultDinDImage      = "docker:27-dind-rootless"
-	defaultDaemonUID      = int64(1001)
-	defaultWorkspaceUID   = int64(1000)
+	defaultDaemonUID      = int64(10001)
+	defaultWorkspaceUID   = int64(10002)
+	defaultShmSizeLimit   = "512Mi"
 	saTokenPath           = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	saCACertPath          = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	saNamespacePath       = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -40,24 +41,25 @@ var ForbiddenEnvKeys = map[string]bool{
 
 // Config configures the Kubernetes Pod WorkspaceProvisioner.
 type Config struct {
-	APIServer          string // e.g. "https://10.96.0.1:443"; auto-detected from KUBERNETES_SERVICE_HOST/PORT if empty
-	Namespace          string // default "lyon-core"
-	BearerToken        string // static token override; when empty, auto-refreshes from TokenPath (default SA token file)
-	TokenPath          string // defaults to /var/run/secrets/kubernetes.io/serviceaccount/token
+	APIServer          string        // e.g. "https://10.96.0.1:443"; auto-detected from KUBERNETES_SERVICE_HOST/PORT if empty
+	Namespace          string        // default "lyon-core"
+	BearerToken        string        // static token override; when empty, auto-refreshes from TokenPath (default SA token file)
+	TokenPath          string        // defaults to /var/run/secrets/kubernetes.io/serviceaccount/token
 	TokenRefreshTTL    time.Duration // defaults to 60s
-	CACertPEM          []byte // auto-loaded from ServiceAccount ca.crt if empty
+	CACertPEM          []byte        // auto-loaded from ServiceAccount ca.crt if empty
 	HTTPClient         *http.Client
 	WorkspaceImage     string            // default "lyon-workspace:dev"
 	ImagePullPolicy    string            // default "IfNotPresent"
 	DinDImage          string            // default "docker:27-dind-rootless"
 	EnableDinD         *bool             // default true in cloud profile
 	DefaultTunnelAddr  string            // fallback if WorkspaceSpec.TunnelAddr is empty
-	DaemonUID          int64             // default 1001 (ws-daemon system UID)
-	WorkspaceUID       int64             // default 1000 (unprivileged user command UID)
+	DaemonUID          int64             // default 10001 (ws-daemon system UID)
+	WorkspaceUID       int64             // default 10002 (unprivileged user command UID)
 	ServiceAccountName string            // optional Pod serviceAccountName
-	EnablePVC          bool              // persist /workspace via per-workspace PVC instead of EmptyDir
+	EnablePVC          bool              // persist /workspace & /var/lib/ws-daemon via per-workspace PVC instead of EmptyDir
 	PVCStorageClass    string            // optional StorageClassName (e.g. "local-path")
 	PVCSize            string            // default "5Gi"
+	ShmSizeLimit       string            // default "512Mi" for Chromium stability
 	ExtraEnv           map[string]string // optional extra env vars (forbidden keys are strictly filtered out)
 }
 
@@ -84,6 +86,7 @@ type Provisioner struct {
 	enablePVC          bool
 	pvcStorageClass    string
 	pvcSize            string
+	shmSizeLimit       string
 	extraEnv           map[string]string
 }
 
@@ -190,6 +193,10 @@ func New(cfg Config) (*Provisioner, error) {
 	if pvcSize == "" {
 		pvcSize = "5Gi"
 	}
+	shmSize := strings.TrimSpace(cfg.ShmSizeLimit)
+	if shmSize == "" {
+		shmSize = defaultShmSizeLimit
+	}
 
 	return &Provisioner{
 		apiServer:          apiServer,
@@ -212,6 +219,7 @@ func New(cfg Config) (*Provisioner, error) {
 		enablePVC:          cfg.EnablePVC,
 		pvcStorageClass:    strings.TrimSpace(cfg.PVCStorageClass),
 		pvcSize:            pvcSize,
+		shmSizeLimit:       shmSize,
 		extraEnv:           extra,
 	}, nil
 }
@@ -288,6 +296,7 @@ type PodSpec struct {
 	AutomountServiceAccountToken  *bool               `json:"automountServiceAccountToken,omitempty"`
 	TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
 	SecurityContext               *PodSecurityContext `json:"securityContext,omitempty"`
+	InitContainers                []Container         `json:"initContainers,omitempty"`
 	Containers                    []Container         `json:"containers"`
 	Volumes                       []Volume            `json:"volumes,omitempty"`
 }
@@ -296,6 +305,7 @@ type Container struct {
 	Name            string           `json:"name"`
 	Image           string           `json:"image"`
 	ImagePullPolicy string           `json:"imagePullPolicy,omitempty"`
+	Command         []string         `json:"command,omitempty"`
 	Args            []string         `json:"args,omitempty"`
 	Env             []EnvVar         `json:"env,omitempty"`
 	SecurityContext *SecurityContext `json:"securityContext,omitempty"`
@@ -324,6 +334,7 @@ type SeccompProfile struct {
 type VolumeMount struct {
 	Name      string `json:"name"`
 	MountPath string `json:"mountPath"`
+	SubPath   string `json:"subPath,omitempty"`
 	ReadOnly  bool   `json:"readOnly,omitempty"`
 }
 
@@ -383,10 +394,20 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 		env = append(env, EnvVar{Name: k, Value: v})
 	}
 
-	mainMounts := []VolumeMount{
-		{Name: "workspace-data", MountPath: "/workspace"},
-		{Name: "dshm", MountPath: "/dev/shm"},
-		{Name: "cpu-online", MountPath: "/sys/devices/system/cpu/online", ReadOnly: true},
+	var mainMounts []VolumeMount
+	if p.enablePVC {
+		mainMounts = []VolumeMount{
+			{Name: "workspace-data", MountPath: "/workspace", SubPath: "workspace"},
+			{Name: "workspace-data", MountPath: "/var/lib/ws-daemon", SubPath: "state"},
+			{Name: "dshm", MountPath: "/dev/shm"},
+			{Name: "cpu-online", MountPath: "/sys/devices/system/cpu/online", ReadOnly: true},
+		}
+	} else {
+		mainMounts = []VolumeMount{
+			{Name: "workspace-data", MountPath: "/workspace"},
+			{Name: "dshm", MountPath: "/dev/shm"},
+			{Name: "cpu-online", MountPath: "/sys/devices/system/cpu/online", ReadOnly: true},
+		}
 	}
 	if p.enableDinD {
 		mainMounts = append(mainMounts, VolumeMount{Name: "dind-sock", MountPath: "/var/run/dind"})
@@ -420,14 +441,36 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 
 	wsVol := Volume{Name: "workspace-data", EmptyDir: &EmptyDirSource{}}
 	var podSC *PodSecurityContext
+	var initContainers []Container
 	if p.enablePVC {
 		wsVol = Volume{Name: "workspace-data", PersistentVolumeClaim: &PVCVolumeSource{ClaimName: PVCName(ws.WorkspaceID)}}
 		fsGroup := p.daemonUID
 		podSC = &PodSecurityContext{FSGroup: &fsGroup}
+		rootUID := int64(0)
+		initCmd := fmt.Sprintf(
+			"mkdir -p /pvc/workspace /pvc/state && chown %d:%d /pvc/workspace && chmod 2775 /pvc/workspace && chown %d:%d /pvc/state && chmod 0755 /pvc/state",
+			p.workspaceUID, p.daemonUID, p.daemonUID, p.daemonUID,
+		)
+		initContainers = []Container{
+			{
+				Name:            "init-workspace-dirs",
+				Image:           p.workspaceImage,
+				ImagePullPolicy: p.imagePullPolicy,
+				Command:         []string{"/bin/sh", "-c"},
+				Args:            []string{initCmd},
+				SecurityContext: &SecurityContext{
+					RunAsUser:  &rootUID,
+					RunAsGroup: &rootUID,
+				},
+				VolumeMounts: []VolumeMount{
+					{Name: "workspace-data", MountPath: "/pvc"},
+				},
+			},
+		}
 	}
 	volumes := []Volume{
 		wsVol,
-		{Name: "dshm", EmptyDir: &EmptyDirSource{Medium: "Memory", SizeLimit: "256Mi"}},
+		{Name: "dshm", EmptyDir: &EmptyDirSource{Medium: "Memory", SizeLimit: p.shmSizeLimit}},
 		{Name: "cpu-online", HostPath: &HostPathSource{Path: "/sys/devices/system/cpu/online", Type: "File"}},
 	}
 
@@ -478,6 +521,7 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 			AutomountServiceAccountToken:  &automountFalse,
 			TerminationGracePeriodSeconds: &grace,
 			SecurityContext:               podSC,
+			InitContainers:                initContainers,
 			Containers:                    containers,
 			Volumes:                       volumes,
 		},

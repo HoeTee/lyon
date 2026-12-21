@@ -5,10 +5,29 @@ REMOTE_HOST="${REMOTE_HOST:-linyang@100.99.32.117}"
 REMOTE_DIR="${REMOTE_DIR:-/home/linyang/lyon_go}"
 K3D_CLUSTER="${K3D_CLUSTER:-radar-k3d}"
 NAMESPACE="${NAMESPACE:-lyon-core}"
+WORKSPACE_BASE_IMAGE="${WORKSPACE_BASE_IMAGE:-lyon-workspace-base:bookworm-pw}"
+REBUILD_BASE=0
 
-echo "[1/4] Local quality checks (standalone modules, GOWORK=off)..."
+for arg in "$@"; do
+  case "${arg}" in
+    --rebuild-base)
+      REBUILD_BASE=1
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--rebuild-base]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: ${arg}" >&2
+      exit 2
+      ;;
+  esac
+done
+
+echo "[1/4] Local quality checks (standalone 3-module checks, GOWORK=off)..."
 export PATH="$PATH:/usr/local/go/bin"
 export GOTOOLCHAIN=local
+(cd sdk && gofmt -l . && GOWORK=off go vet ./... && GOWORK=off go test -race ./...)
 (cd runtime && gofmt -l cmd internal pkg api && GOWORK=off go vet ./... && GOWORK=off go test -race ./...)
 (cd harness && gofmt -l cmd internal && GOWORK=off go vet ./... && GOWORK=off go test -race ./...)
 
@@ -27,10 +46,26 @@ ssh "${REMOTE_HOST}" "bash -lc '
   export PATH=\"\$PATH:/usr/local/go/bin:/home/linyang/.local/bin\"
   export GOTOOLCHAIN=local
   cd \"${REMOTE_DIR}\"
-  (cd harness && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/lyonex ./cmd/lyonex)
+
+  # Build primary CLI (cmd/lyon) and preserve lyonex compatibility symlink.
+  (cd harness && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/lyon ./cmd/lyon)
+  ln -sf /home/linyang/.local/bin/lyon /home/linyang/.local/bin/lyonex
   (cd runtime && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/ws-daemon ./cmd/ws-daemon)
-  docker build --provenance=false --sbom=false -f runtime/deploy/Dockerfile.core -t lyon-core:dev runtime
-  docker build --provenance=false --sbom=false -f runtime/deploy/Dockerfile.workspace -t lyon-workspace:dev runtime
+
+  # Build heavy Debian Bookworm + Chromium/Playwright workspace base image only when missing or requested.
+  if [ \"${REBUILD_BASE}\" = \"1\" ] || ! docker image inspect \"${WORKSPACE_BASE_IMAGE}\" >/dev/null 2>&1; then
+    echo \"Building workspace base image ${WORKSPACE_BASE_IMAGE}...\"
+    docker build --provenance=false --sbom=false -f runtime/deploy/Dockerfile.workspace-base -t \"${WORKSPACE_BASE_IMAGE}\" .
+  else
+    echo \"Reusing cached workspace base image ${WORKSPACE_BASE_IMAGE} (pass --rebuild-base to rebuild).\"
+  fi
+
+  # Routine fast builds using repo-root context for sdk/ + runtime/.
+  docker build --provenance=false --sbom=false -f runtime/deploy/Dockerfile.core -t lyon-core:dev .
+  docker build --provenance=false --sbom=false \
+    --build-arg \"WORKSPACE_BASE_IMAGE=${WORKSPACE_BASE_IMAGE}\" \
+    -f runtime/deploy/Dockerfile.workspace -t lyon-workspace:dev .
+
   for node in k3d-${K3D_CLUSTER}-server-0 k3d-${K3D_CLUSTER}-server-1 k3d-${K3D_CLUSTER}-server-2; do
     if docker inspect \"\$node\" >/dev/null 2>&1; then
       docker save lyon-core:dev | docker exec -i \"\$node\" ctr -n k8s.io images import - >/dev/null

@@ -1,0 +1,18 @@
+# Ignore VCS, docs, local secrets, harness, and build/temp artifacts to preserve Docker layer cache.
+.git/
+.github/
+.shipwright/
+.agents/
+harness/
+docs/
+spec/
+scripts/
+docs.tar.gz
+*.md
+!plugins/**/*.md
+!**/SKILL.md
+**/values-k3d-local.yaml
+*.log
+*.out
+*.tmp
+tmp/

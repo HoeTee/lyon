@@ -7,11 +7,14 @@ require (
 	github.com/fsnotify/fsnotify v1.8.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.5
+	github.com/king-ly01/lyon-sdk v0.0.0
 	github.com/redis/go-redis/v9 v9.7.3
 	golang.org/x/sys v0.32.0
 	google.golang.org/grpc v1.71.1
 	mvdan.cc/sh/v3 v3.11.0
 )
+
+replace github.com/king-ly01/lyon-sdk => ../sdk
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

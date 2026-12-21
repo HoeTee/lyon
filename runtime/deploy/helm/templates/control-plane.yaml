@@ -50,12 +50,24 @@ spec:
               value: {{ .Values.controlPlane.minioPublicEndpoint | default "http://lyon-minio:9000" | quote }}
             - name: MINIO_BUCKET
               value: {{ .Values.minio.bucket | quote }}
+            - name: PROVISIONER_BACKEND
+              value: {{ .Values.controlPlane.provisionerBackend | default "k8s" | quote }}
             - name: WORKSPACE_IMAGE
               value: "{{ .Values.images.workspace.repository }}:{{ .Values.images.workspace.tag }}"
             - name: WORKSPACE_DIND_ENABLED
               value: {{ .Values.workspacePod.enableDindSidecar | quote }}
             - name: WORKSPACE_DIND_IMAGE
               value: {{ .Values.workspacePod.dindImage | quote }}
+            - name: WORKSPACE_PVC_ENABLED
+              value: {{ .Values.workspacePod.enablePVC | default false | quote }}
+            - name: WORKSPACE_PVC_STORAGE_CLASS
+              value: {{ .Values.workspacePod.pvcStorageClass | default .Values.storageClass | default "" | quote }}
+            - name: WORKSPACE_PVC_SIZE
+              value: {{ .Values.workspacePod.pvcSize | default "5Gi" | quote }}
+            - name: WORKSPACE_SHM_SIZE
+              value: {{ .Values.workspacePod.shmSizeLimit | default "512Mi" | quote }}
+            - name: WORKSPACE_IDLE_HIBERNATE_MINUTES
+              value: {{ if hasKey .Values.workspacePod "idleHibernateMinutes" }}{{ .Values.workspacePod.idleHibernateMinutes | quote }}{{ else }}"30"{{ end }}
             - name: WORKSPACE_TUNNEL_ADDR
               value: "lyon-control-tunnel.{{ .Release.Namespace }}.svc.cluster.local:9090"
             - name: PUBLIC_TUNNEL_ENDPOINT

@@ -43,10 +43,10 @@ func TestBuildPodManifestCompliance(t *testing.T) {
 		PairToken:    "pair_xyz",
 	})
 
-	// 1. Assert /dev/shm 256Mi Memory emptyDir volume & mount
+	// 1. Assert /dev/shm 512Mi Memory emptyDir volume & mount
 	var foundShmVol, foundCPUVol bool
 	for _, v := range pod.Spec.Volumes {
-		if v.Name == "dshm" && v.EmptyDir != nil && v.EmptyDir.Medium == "Memory" && v.EmptyDir.SizeLimit == "256Mi" {
+		if v.Name == "dshm" && v.EmptyDir != nil && v.EmptyDir.Medium == "Memory" && v.EmptyDir.SizeLimit == "512Mi" {
 			foundShmVol = true
 		}
 		if v.Name == "cpu-online" && v.HostPath != nil && v.HostPath.Path == "/sys/devices/system/cpu/online" {
@@ -54,7 +54,7 @@ func TestBuildPodManifestCompliance(t *testing.T) {
 		}
 	}
 	if !foundShmVol {
-		t.Fatalf("missing /dev/shm emptyDir Memory 256Mi volume: %+v", pod.Spec.Volumes)
+		t.Fatalf("missing /dev/shm emptyDir Memory 512Mi volume: %+v", pod.Spec.Volumes)
 	}
 	if !foundCPUVol {
 		t.Fatalf("missing /sys/devices/system/cpu/online hostPath volume: %+v", pod.Spec.Volumes)
@@ -75,8 +75,8 @@ func TestBuildPodManifestCompliance(t *testing.T) {
 		"PAIR_TOKEN":         "pair_xyz",
 		"MODE":               "CLOUD",
 		"DOCKER_HOST":        "unix:///var/run/dind/docker.sock",
-		"LYON_DAEMON_UID":    "1001",
-		"LYON_WORKSPACE_UID": "1000",
+		"LYON_DAEMON_UID":    "10001",
+		"LYON_WORKSPACE_UID": "10002",
 		"CUSTOM_OK":          "1",
 	} {
 		if envMap[k] != want {
@@ -88,8 +88,8 @@ func TestBuildPodManifestCompliance(t *testing.T) {
 			t.Fatalf("forbidden env override %q MUST NOT be set", forbidden)
 		}
 	}
-	if mainC.SecurityContext == nil || mainC.SecurityContext.RunAsUser == nil || *mainC.SecurityContext.RunAsUser != 1001 {
-		t.Fatalf("expected dual-UID RunAsUser=1001, got %+v", mainC.SecurityContext)
+	if mainC.SecurityContext == nil || mainC.SecurityContext.RunAsUser == nil || *mainC.SecurityContext.RunAsUser != 10001 {
+		t.Fatalf("expected dual-UID RunAsUser=10001, got %+v", mainC.SecurityContext)
 	}
 	var foundShmMount, foundCPUMountRO, foundDinDMount bool
 	for _, vm := range mainC.VolumeMounts {
@@ -231,13 +231,36 @@ func TestProvisioner_PVCWorkspacePersistence(t *testing.T) {
 		t.Fatal("expected PVC to be created before Pod")
 	}
 	foundPVCVol := false
+	foundShm512 := false
 	for _, v := range createdPod.Spec.Volumes {
 		if v.Name == "workspace-data" && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "lyon-pvc-ws-pvc" {
 			foundPVCVol = true
 		}
+		if v.Name == "dshm" && v.EmptyDir != nil && v.EmptyDir.Medium == "Memory" && v.EmptyDir.SizeLimit == "512Mi" {
+			foundShm512 = true
+		}
 	}
-	if !foundPVCVol || createdPod.Spec.SecurityContext == nil || createdPod.Spec.SecurityContext.FSGroup == nil {
-		t.Fatalf("expected workspace-data PVC mount and fsGroup, got %+v", createdPod.Spec)
+	if !foundPVCVol || !foundShm512 || createdPod.Spec.SecurityContext == nil || createdPod.Spec.SecurityContext.FSGroup == nil || *createdPod.Spec.SecurityContext.FSGroup != 10001 {
+		t.Fatalf("expected workspace-data PVC mount, 512Mi dshm, and fsGroup=10001, got %+v", createdPod.Spec)
+	}
+	var hasWorkspaceSubPath, hasStateSubPath bool
+	for _, vm := range createdPod.Spec.Containers[0].VolumeMounts {
+		if vm.Name == "workspace-data" && vm.MountPath == "/workspace" && vm.SubPath == "workspace" {
+			hasWorkspaceSubPath = true
+		}
+		if vm.Name == "workspace-data" && vm.MountPath == "/var/lib/ws-daemon" && vm.SubPath == "state" {
+			hasStateSubPath = true
+		}
+	}
+	if !hasWorkspaceSubPath || !hasStateSubPath {
+		t.Fatalf("expected PVC subPath mounts for both /workspace (workspace) and /var/lib/ws-daemon (state), got %+v", createdPod.Spec.Containers[0].VolumeMounts)
+	}
+	if len(createdPod.Spec.InitContainers) != 1 || createdPod.Spec.InitContainers[0].Name != "init-workspace-dirs" {
+		t.Fatalf("expected init-workspace-dirs initContainer to ensure PVC dir ownership, got %+v", createdPod.Spec.InitContainers)
+	}
+	initArgs := strings.Join(createdPod.Spec.InitContainers[0].Args, " ")
+	if !strings.Contains(initArgs, "10002:10001") || !strings.Contains(initArgs, "2775") || !strings.Contains(initArgs, "10001:10001") || !strings.Contains(initArgs, "0755") {
+		t.Fatalf("unexpected init-workspace-dirs permissions script: %s", initArgs)
 	}
 }
 

@@ -630,3 +630,12 @@ type Repository interface {
 	CreateWorkspaceSnapshot(ctx context.Context, snap WorkspaceSnapshot) error
 	ListWorkspaceSnapshots(ctx context.Context, userID, workspaceID string) ([]WorkspaceSnapshot, error)
 }
+
+// IdleCloudWorkspaceStore is an optional Repository extension implemented by
+// PostgreSQL and in-memory stores to support automatic idle cloud workspace hibernation.
+type IdleCloudWorkspaceStore interface {
+	ListIdleCloudWorkspaces(ctx context.Context, idleBefore time.Time, limit int) ([]Workspace, error)
+	UpdateWorkspaceStatus(ctx context.Context, workspaceID, status string) error
+	GetUserComputer(ctx context.Context, userID string) (*UserComputer, error)
+	UpsertUserComputer(ctx context.Context, uc UserComputer) error
+}

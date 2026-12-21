@@ -89,25 +89,25 @@ func New() *Store {
 		webhooks:      make(map[string]seams.UserWebhook),
 		notifications: make(map[string]seams.NotificationItem),
 
-		now:          time.Now,
-		sessions:     make(map[string]*seams.Session),
-		workspaces:   make(map[string]*seams.Workspace),
-		mounts:       make(map[string]*seams.WorkspaceMount),
-		threads:      make(map[string]*seams.Thread),
-		bots:         make(map[string]*seams.Bot),
-		inbox:        make(map[int64]*seams.ControlInboxItem),
-		inboxByReq:   make(map[string]int64),
-		turns:        make(map[string]*seams.Turn),
-		runs:         make(map[string]*seams.Run),
-		checkpoints:  make(map[string][]seams.Checkpoint),
-		events:       make(map[string][]seams.ThreadEvent),
-		projections:  make(map[string]*seams.Projection),
-		sessionFeeds: make(map[string][]seams.SessionFeedEvent),
-		toolSteps:    make(map[string]*seams.ToolStep),
-		interactions: make(map[string]*seams.Interaction),
-		userInbox:    make(map[string]*seams.UserInboxItem),
-		swarmJobs:    make(map[string]*seams.SwarmJob),
-		swarmWorkers: make(map[string]*seams.SwarmWorker),
+		now:            time.Now,
+		sessions:       make(map[string]*seams.Session),
+		workspaces:     make(map[string]*seams.Workspace),
+		mounts:         make(map[string]*seams.WorkspaceMount),
+		threads:        make(map[string]*seams.Thread),
+		bots:           make(map[string]*seams.Bot),
+		inbox:          make(map[int64]*seams.ControlInboxItem),
+		inboxByReq:     make(map[string]int64),
+		turns:          make(map[string]*seams.Turn),
+		runs:           make(map[string]*seams.Run),
+		checkpoints:    make(map[string][]seams.Checkpoint),
+		events:         make(map[string][]seams.ThreadEvent),
+		projections:    make(map[string]*seams.Projection),
+		sessionFeeds:   make(map[string][]seams.SessionFeedEvent),
+		toolSteps:      make(map[string]*seams.ToolStep),
+		interactions:   make(map[string]*seams.Interaction),
+		userInbox:      make(map[string]*seams.UserInboxItem),
+		swarmJobs:      make(map[string]*seams.SwarmJob),
+		swarmWorkers:   make(map[string]*seams.SwarmWorker),
 		artifacts:      make(map[string]*seams.Artifact),
 		skills:         make(map[string]*seams.Skill),
 		skillRevisions: make(map[string][]seams.SkillRevision),
@@ -502,6 +502,111 @@ func (s *Store) UpdateWorkspaceStatus(ctx context.Context, workspaceID, status s
 	now := s.currentTime()
 	ws.LastSeenAt = &now
 	return nil
+}
+
+// ListIdleCloudWorkspaces returns active/creating CLOUD workspaces whose last activity
+// precedes idleBefore and that have no active thread leases, no active/waiting/paused turns,
+// and no recently updated turns across session, target_workspace_id, or user_computers bindings.
+func (s *Store) ListIdleCloudWorkspaces(ctx context.Context, idleBefore time.Time, limit int) ([]seams.Workspace, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := s.currentTime()
+	hasActiveWork := func(ws *seams.Workspace) bool {
+		uc, hasUC := s.computers[ws.UserID]
+		ucBound := hasUC && uc.CloudWorkspaceID == ws.WorkspaceID
+
+		threadRelated := func(th *seams.Thread) bool {
+			if th == nil || th.UserID != ws.UserID {
+				return false
+			}
+			if ucBound {
+				return true
+			}
+			if ws.SessionID != "" && th.SessionID == ws.SessionID {
+				return true
+			}
+			if sess := s.sessions[th.SessionID]; sess != nil {
+				if sess.CloudWorkspaceID == ws.WorkspaceID || sess.DefaultWorkspaceID == ws.WorkspaceID {
+					return true
+				}
+			}
+			return false
+		}
+
+		// (a) Active leases directly on threads (even if no turn row exists yet).
+		for _, th := range s.threads {
+			if th.LeaseOwner != "" && th.LeaseExpiresAt != nil && th.LeaseExpiresAt.After(now) {
+				if threadRelated(th) {
+					return true
+				}
+			}
+		}
+
+		// (b) Queued/running/waiting/paused turns OR turns with recent activity (>= idleBefore).
+		for _, tu := range s.turns {
+			if tu.UserID != ws.UserID {
+				continue
+			}
+			blockingStatus := tu.Status == "QUEUED" || tu.Status == "RUNNING" || tu.Status == "WAITING" || tu.Status == "PAUSED"
+			activityAt := tu.UpdatedAt
+			if activityAt.IsZero() {
+				activityAt = tu.CreatedAt
+			}
+			recentTurn := !activityAt.IsZero() && !activityAt.Before(idleBefore)
+			if !blockingStatus && !recentTurn {
+				continue
+			}
+			if tu.TargetWorkspaceID == ws.WorkspaceID {
+				return true
+			}
+			if threadRelated(s.threads[tu.ThreadID]) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var out []seams.Workspace
+	for _, ws := range s.workspaces {
+		if ws.ExecutionKind != "CLOUD" {
+			continue
+		}
+		if ws.Status != "RUNNING" && ws.Status != "CREATING" {
+			continue
+		}
+		lastActive := ws.CreatedAt
+		if ws.LastSeenAt != nil && !ws.LastSeenAt.IsZero() {
+			lastActive = *ws.LastSeenAt
+		}
+		if !lastActive.Before(idleBefore) {
+			continue
+		}
+		if hasActiveWork(ws) {
+			continue
+		}
+		out = append(out, cloneWorkspace(*ws))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ti, tj := out[i].CreatedAt, out[j].CreatedAt
+		if out[i].LastSeenAt != nil {
+			ti = *out[i].LastSeenAt
+		}
+		if out[j].LastSeenAt != nil {
+			tj = *out[j].LastSeenAt
+		}
+		return ti.Before(tj)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (s *Store) ListActiveWorkspaceMounts(ctx context.Context, workspaceID string) ([]seams.WorkspaceMount, error) {

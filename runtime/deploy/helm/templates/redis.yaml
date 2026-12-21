@@ -17,7 +17,7 @@ spec:
         - name: redis
           image: {{ .Values.images.redis }}
           imagePullPolicy: IfNotPresent
-          args: ["--save", "", "--appendonly", "no", "--maxmemory", {{ .Values.redis.maxmemory | quote }}, "--maxmemory-policy", "allkeys-lru"]
+          args: ["--save", "", "--appendonly", "no", "--maxmemory", {{ .Values.redis.maxmemory | quote }}, "--maxmemory-policy", "volatile-lru"]
           ports:
             - containerPort: 6379
           readinessProbe:

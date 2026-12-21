@@ -4,11 +4,14 @@ go 1.24.2
 
 require (
 	github.com/charmbracelet/x/ansi v0.11.6
+	github.com/king-ly01/lyon-sdk v0.0.0
 	github.com/mattn/go-runewidth v0.0.19
 	github.com/rivo/uniseg v0.4.7
 	golang.org/x/sys v0.38.0
 	golang.org/x/term v0.31.0
 )
+
+replace github.com/king-ly01/lyon-sdk => ../sdk
 
 require (
 	github.com/atotto/clipboard v0.1.4 // indirect

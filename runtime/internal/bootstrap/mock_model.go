@@ -1,4 +1,4 @@
-package main
+package bootstrap
 
 import (
 	"context"
@@ -9,29 +9,29 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
-// builtInMockModel provides a zero-key deterministic ModelProvider for local development
+// BuiltInMockModel provides a zero-key deterministic ModelProvider for local development
 // and automated radar-k3d acceptance testing when LLM_BASE_URL / LLM_API_KEY are unset.
 // When a real LLM_BASE_URL + LLM_API_KEY are provided in values-k3d-local.yaml,
 // Control Plane uses openai.NewAdapter instead.
-type builtInMockModel struct {
+type BuiltInMockModel struct {
 	modelID string
 }
 
-func newBuiltInMockModel(modelID string) *builtInMockModel {
+// NewBuiltInMockModel constructs a deterministic mock model provider.
+func NewBuiltInMockModel(modelID string) *BuiltInMockModel {
 	if strings.TrimSpace(modelID) == "" {
 		modelID = "lyon-mock-1"
 	}
-	return &builtInMockModel{modelID: modelID}
+	return &BuiltInMockModel{modelID: modelID}
 }
 
-func (m *builtInMockModel) ListModels(_ context.Context, _ string) ([]seams.ModelInfo, error) {
+func (m *BuiltInMockModel) ListModels(_ context.Context, _ string) ([]seams.ModelInfo, error) {
 	return []seams.ModelInfo{
 		{ID: m.modelID, Provider: "lyon-mock", API: "chat"},
 	}, nil
 }
 
-func (m *builtInMockModel) StreamChat(_ context.Context, req seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
-	// Find the last non-system message: if it's a tool result, summarize all trailing tool results and finish cleanly.
+func (m *BuiltInMockModel) StreamChat(_ context.Context, req seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
 	lastNonSys := len(req.Messages) - 1
 	for lastNonSys >= 0 && req.Messages[lastNonSys].Role == "system" {
 		lastNonSys--
@@ -45,7 +45,6 @@ func (m *builtInMockModel) StreamChat(_ context.Context, req seams.ModelReq, onC
 		return m.emitText(reply, onChunk)
 	}
 
-	// Find latest user prompt and strip authoritative [From ...] provenance header line if present.
 	lastUser := ""
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		if req.Messages[i].Role == "user" {
@@ -68,7 +67,6 @@ func (m *builtInMockModel) StreamChat(_ context.Context, req seams.ModelReq, onC
 		_ = onChunk(seams.ModelChunk{Kind: "thinking", Text: "Analyzing request in lyon-core runtime..."})
 	}
 
-	// Deterministic directive triggers for automated acceptance testing on radar-k3d:
 	switch {
 	case strings.HasPrefix(lastUser, "[EXEC] "):
 		cmd := strings.TrimSpace(strings.TrimPrefix(lastUser, "[EXEC] "))
@@ -128,7 +126,7 @@ func (m *builtInMockModel) StreamChat(_ context.Context, req seams.ModelReq, onC
 	return m.emitText(reply, onChunk)
 }
 
-func (m *builtInMockModel) emitTool(name string, args json.RawMessage, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+func (m *BuiltInMockModel) emitTool(name string, args json.RawMessage, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
 	if onChunk != nil {
 		_ = onChunk(seams.ModelChunk{Kind: "usage", In: 64, Out: 24})
 	}
@@ -142,9 +140,8 @@ func (m *builtInMockModel) emitTool(name string, args json.RawMessage, onChunk f
 	}, nil
 }
 
-func (m *builtInMockModel) emitText(text string, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+func (m *BuiltInMockModel) emitText(text string, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
 	if onChunk != nil {
-		// Stream in two chunks to exercise live delta streaming.
 		mid := len(text) / 2
 		if mid > 0 {
 			_ = onChunk(seams.ModelChunk{Kind: "text", Text: text[:mid]})

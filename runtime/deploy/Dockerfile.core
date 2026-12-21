@@ -5,19 +5,22 @@ ENV GOTOOLCHAIN=local
 ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
 
-COPY go.mod go.sum ./
-RUN go mod download
+COPY sdk/go.mod sdk/
+COPY runtime/go.mod runtime/go.sum runtime/
+RUN cd runtime && GOWORK=off go mod download
 
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/lyon-core ./cmd/lyon-core \
- && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/ws-daemon ./cmd/ws-daemon
+COPY sdk/ sdk/
+COPY runtime/ runtime/
+RUN cd runtime \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o /out/lyon-core ./cmd/lyon-core \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o /out/ws-daemon ./cmd/ws-daemon
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata
 COPY --from=builder /out/lyon-core /usr/local/bin/lyon-core
 COPY --from=builder /out/ws-daemon /usr/local/bin/ws-daemon
-COPY migrations /app/migrations
-COPY dist /app/downloads
+COPY runtime/migrations /app/migrations
+COPY runtime/dist /app/downloads
 RUN chmod -R a+rX /app/migrations /app/downloads && adduser -D -u 10001 lyon
 USER 10001:10001
 WORKDIR /app

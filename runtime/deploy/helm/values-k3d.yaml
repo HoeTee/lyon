@@ -20,6 +20,7 @@ useEmptyDir: true
 controlPlane:
   replicas: 2
   terminationGracePeriodSeconds: 45
+  provisionerBackend: "k8s"
   httpServiceType: NodePort
   httpNodePort: 30808
   tunnelServiceType: NodePort
@@ -53,7 +54,10 @@ brain:
 workspacePod:
   enableDindSidecar: false # toggle true when running Docker builds inside cloud workspaces
   dindImage: docker:27-dind-rootless
-  shmSizeLimit: 256Mi
+  enablePVC: true
+  pvcSize: 5Gi
+  shmSizeLimit: 512Mi
+  idleHibernateMinutes: 30
   networkPolicy:
     allowInClusterMinio: true
     extraEgress:

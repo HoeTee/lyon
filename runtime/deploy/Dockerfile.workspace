@@ -1,35 +1,23 @@
 # syntax=docker/dockerfile:1
+ARG WORKSPACE_BASE_IMAGE=lyon-workspace-base:bookworm-pw
+
 FROM golang:1.24-bookworm AS builder
 WORKDIR /src
 ENV GOTOOLCHAIN=local
 ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
 
-COPY go.mod go.sum ./
-RUN go mod download
+COPY sdk/go.mod sdk/
+COPY runtime/go.mod runtime/go.sum runtime/
+RUN cd runtime && GOWORK=off go mod download
 
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/ws-daemon ./cmd/ws-daemon
+COPY sdk/ sdk/
+COPY runtime/ runtime/
+RUN cd runtime \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o /out/ws-daemon ./cmd/ws-daemon
 
-FROM alpine:3.20
-RUN apk add --no-cache ca-certificates git bash curl jq python3 ripgrep procps
-
-# Dual UID layout per spec/07-deploy-slices.md §2.1:
-#   lyon-daemon (10001) runs ws-daemon
-#   workspace   (10002) owns /workspace files & user commands
-RUN addgroup -g 10001 lyon \
- && adduser -D -u 10001 -G lyon -s /bin/sh lyon-daemon \
- && adduser -D -u 10002 -G lyon -s /bin/bash workspace \
- && mkdir -p /workspace /var/lib/ws-daemon /skills \
- && chown -R 10002:10001 /workspace \
- && chmod 2775 /workspace \
- && chown -R 10001:10001 /var/lib/ws-daemon
-
+FROM ${WORKSPACE_BASE_IMAGE}
 COPY --from=builder /out/ws-daemon /usr/local/bin/ws-daemon
-
-# Preserve standard Go/Playwright cache locations (never overwrite GOMODCACHE / PLAYWRIGHT_BROWSERS_PATH / XDG_CACHE_HOME).
-ENV WORKSPACE_ROOT=/workspace \
-    WS_STATE_DIR=/var/lib/ws-daemon
 
 USER 10001:10001
 WORKDIR /workspace

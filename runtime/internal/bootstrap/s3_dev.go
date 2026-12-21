@@ -1,4 +1,4 @@
-package main
+package bootstrap
 
 import (
 	"context"
@@ -16,7 +16,6 @@ import (
 
 // runDevS3Server provides a lightweight disk-backed S3-compatible server on :9000
 // for offline / mirror-restricted k3d dev environments where pulling external minio images is blocked.
-// Production deployments use real MinIO / AWS S3 / Aliyun OSS via values-prod.yaml.
 func runDevS3Server(ctx context.Context, addr, dataDir string, logger *slog.Logger) int {
 	if addr == "" {
 		addr = ":9000"
@@ -49,7 +48,6 @@ func runDevS3Server(ctx context.Context, addr, dataDir string, logger *slog.Logg
 		}
 		bucketDir := filepath.Join(dataDir, bucket)
 
-		// Bucket-level operations
 		if len(parts) == 1 || parts[1] == "" {
 			switch r.Method {
 			case http.MethodPut:
@@ -91,7 +89,6 @@ func runDevS3Server(ctx context.Context, addr, dataDir string, logger *slog.Logg
 			return
 		}
 
-		// Object-level operations
 		key := filepath.ToSlash(filepath.Clean("/" + parts[1]))
 		key = strings.TrimPrefix(key, "/")
 		if key == "" || strings.HasPrefix(key, "..") {

@@ -19,6 +19,7 @@ storageClass: ""
 controlPlane:
   replicas: 2
   terminationGracePeriodSeconds: 45
+  provisionerBackend: "k8s"
   resources:
     requests:
       cpu: 500m
@@ -44,9 +45,12 @@ brain:
       memory: 2Gi
 
 workspacePod:
-  enableDindSidecar: true
+  enableDindSidecar: false
   dindImage: docker:27-dind-rootless
-  shmSizeLimit: 256Mi
+  enablePVC: true
+  pvcSize: 5Gi
+  shmSizeLimit: 512Mi
+  idleHibernateMinutes: 30
   networkPolicy:
     allowInClusterMinio: false
     extraEgress: []
