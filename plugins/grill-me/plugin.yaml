@@ -1,10 +1,10 @@
 id: grill-me
 name: grill-me
-display_name: "Grill-Me 需求拷问"
+display_name: "Grill-Me & Matt Pocock Skills"
 version: "latest"
 kind: SKILL_PACK
-description: "mattpocock/grill-me 深度需求拷问技能：对设计、计划与需求进行高强度压力测试，逐项消除模糊与隐患。"
+description: "mattpocock/skills 工程与需求技能仓（含经典 grill-me 深度需求拷问技能）：对设计、计划与需求进行高强度压力测试，逐项消除模糊与隐患。"
 author: "mattpocock"
-homepage: "https://github.com/mattpocock/grill-me"
-source_ref: "github:mattpocock/grill-me"
+homepage: "https://github.com/mattpocock/skills"
+source_ref: "github:mattpocock/skills"
 tags: ["planning", "design", "requirements"]

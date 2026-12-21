@@ -334,7 +334,7 @@ func buildBundleFromFiles(
 		if !strings.EqualFold(base, "SKILL.md") {
 			continue
 		}
-		if rel == "SKILL.md" || strings.HasPrefix(rel, "skills/") {
+		if rel == "SKILL.md" || (strings.HasPrefix(rel, "skills/") && !strings.HasPrefix(rel, "skills/deprecated/")) {
 			skillPaths = append(skillPaths, rel)
 		}
 	}

@@ -52,11 +52,18 @@ ssh "${REMOTE_HOST}" "bash -lc '
   ln -sf /home/linyang/.local/bin/lyon /home/linyang/.local/bin/lyonex
   (cd runtime && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/ws-daemon ./cmd/ws-daemon)
 
-  # Cross-compile Windows client binaries (including lyon-skydive.exe) into runtime/dist/ downloads.
-  mkdir -p runtime/dist/windows-amd64
-  (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o ../runtime/dist/windows-amd64/lyon.exe ./cmd/lyon)
+  # Cross-compile all 5 client platforms (plus Windows lyon-skydive.exe) into runtime/dist/ downloads.
+  for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+    os="${pair%/*}"
+    arch="${pair#*/}"
+    ext=""
+    [ "${os}" = "windows" ] && ext=".exe"
+    out="runtime/dist/${os}-${arch}"
+    mkdir -p "${out}"
+    (cd harness && CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" GOWORK=off go build -buildvcs=false -trimpath -o "../${out}/lyon${ext}" ./cmd/lyon)
+    (cd runtime && CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" GOWORK=off go build -buildvcs=false -trimpath -o "dist/${os}-${arch}/ws-daemon${ext}" ./cmd/ws-daemon)
+  done
   (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o ../runtime/dist/windows-amd64/lyon-skydive.exe ./cmd/lyon-skydive)
-  (cd runtime && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o dist/windows-amd64/ws-daemon.exe ./cmd/ws-daemon)
 
   # Build heavy Debian Bookworm + Chromium/Playwright workspace base image only when missing or requested.
   if [ \"${REBUILD_BASE}\" = \"1\" ] || ! docker image inspect \"${WORKSPACE_BASE_IMAGE}\" >/dev/null 2>&1; then

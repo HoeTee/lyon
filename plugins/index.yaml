@@ -27,10 +27,10 @@ presets:
 
   - id: grill-me
     name: grill-me
-    display_name: "Grill-Me 需求拷问"
+    display_name: "Grill-Me & Matt Pocock Skills"
     kind: SKILL_PACK
-    description: "mattpocock/grill-me 深度需求与架构压力测试技能：通过逐层追问暴露隐藏假设、边界条件与风险。"
-    source_ref: "github:mattpocock/grill-me"
+    description: "mattpocock/skills 工程与需求技能仓（含经典 grill-me 深度需求拷问、架构拆解与工程流技能），一键整包安装。"
+    source_ref: "github:mattpocock/skills"
     version: "latest"
     plugin_file: "grill-me/plugin.yaml"
     tags: ["planning", "design", "requirements", "github"]
