@@ -315,15 +315,19 @@ func (m *AppModel) fetchInbox(open bool) tea.Cmd {
 					}
 				}
 			}
+			if m.AutoApprove && m.resolving == "" {
+				for _, it := range items {
+					if it.AutoAllowed && it.Kind == "APPROVAL" {
+						return m.resolve(it, "ALLOW_ONCE", "")
+					}
+				}
+			}
 			if open && m.resolving == "" {
 				for i, it := range items {
 					if it.ThreadID == m.main.id && it.Kind != "UNKNOWN_RECONCILE" {
 						m.selected = i
 						m.modal = "drawer"
 						m.panelOpen = false
-						if m.AutoApprove && it.AutoAllowed && it.Kind == "APPROVAL" && m.turnRunning {
-							return m.resolve(it, "ALLOW_ONCE", "")
-						}
 						break
 					}
 				}

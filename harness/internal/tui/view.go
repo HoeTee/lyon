@@ -270,6 +270,23 @@ func (m *AppModel) workerPriority(w worker) (int, string, string) {
 	return 3, "✓", "done"
 }
 
+func botDisplayName(slug string, isPrimary bool) string {
+	cl := clean(slug)
+	if isPrimary || strings.EqualFold(cl, "main") {
+		return "LysenBot"
+	}
+	return "@" + cl
+}
+
+func (m *AppModel) activeBotLabel() string {
+	for _, b := range m.Bots {
+		if b.ID == m.BotID {
+			return botDisplayName(b.Slug, b.IsPrimary)
+		}
+	}
+	return botDisplayName(m.Slug, strings.EqualFold(clean(m.Slug), "main"))
+}
+
 func (m *AppModel) targets() []target {
 	type rankedBot struct {
 		bot   BotItem
@@ -283,14 +300,15 @@ func (m *AppModel) targets() []target {
 		ranked = append(ranked, rankedBot{bot: b, prio: p, tag: tag, badge: badge})
 	}
 	slices.SortStableFunc(ranked, func(a, b rankedBot) int {
-		if a.prio != b.prio {
-			return cmp.Compare(a.prio, b.prio)
-		}
+		// Primary Bot (LysenBot) is ALWAYS pinned strictly at the top of the sidebar.
 		if a.bot.IsPrimary != b.bot.IsPrimary {
 			if a.bot.IsPrimary {
 				return -1
 			}
 			return 1
+		}
+		if a.prio != b.prio {
+			return cmp.Compare(a.prio, b.prio)
 		}
 		return 0
 	})
@@ -305,9 +323,10 @@ func (m *AppModel) targets() []target {
 		if b.IsPrimary {
 			mark = "★"
 		}
+		name := botDisplayName(b.Slug, b.IsPrimary)
 		items = append(items, target{
-			label: fmt.Sprintf("%s @%s  [%s]", mark, clean(b.Slug), rb.tag),
-			short: fmt.Sprintf("%s @%s %s", mark, clean(b.Slug), rb.badge),
+			label: fmt.Sprintf("%s %s  [%s]", mark, name, rb.tag),
+			short: fmt.Sprintf("%s %s %s", mark, name, rb.badge),
 			bot:   b.ID,
 		})
 
@@ -343,24 +362,6 @@ func (m *AppModel) targets() []target {
 		short:  "+ 新建 Bot  Ctrl+N",
 		newBot: true,
 	})
-
-	for _, mode := range []string{"AUTO", "LOCAL", "CLOUD"} {
-		st := ""
-		if mode == "LOCAL" {
-			st = " · " + strings.ToLower(cmp.Or(m.Workspace.Local.Status, "offline"))
-		} else if mode == "CLOUD" {
-			st = " · " + strings.ToLower(cmp.Or(m.Workspace.Cloud.Status, "offline"))
-		}
-		mark := "○"
-		if mode == m.Workspace.Mode {
-			mark = "●"
-		}
-		items = append(items, target{
-			label: fmt.Sprintf("%s Workspace: %s%s", mark, mode, st),
-			short: fmt.Sprintf("%s WS:%s%s", mark, mode, st),
-			mode:  mode,
-		})
-	}
 	items = append(items, target{
 		label: fmt.Sprintf("⚑ Needs You (%d)", len(m.Inbox)),
 		short: fmt.Sprintf("⚑ Needs You (%d)", len(m.Inbox)),
@@ -670,13 +671,16 @@ func (m *AppModel) herdrStrip(w int) string {
 		}
 		state = s.Wait.Render(fmt.Sprintf("%s 协作中(%d)", m.spin.View(), running))
 	}
-	prefix := "★ @"
+	prefix := "★ "
 	for _, b := range m.Bots {
 		if b.ID == m.BotID && !b.IsPrimary {
-			prefix = "● @"
+			prefix = "● "
 		}
 	}
-	parts := []string{s.Heading.Render(prefix + clean(m.Slug)), state}
+	parts := []string{s.Heading.Render(prefix + m.activeBotLabel()), state}
+	if m.AutoApprove {
+		parts = append(parts, s.Wait.Render("⚡ yolo"))
+	}
 
 	var sw []string
 	for _, wk := range m.workers {
@@ -749,7 +753,7 @@ func (m *AppModel) panelViewWithRows(w int) (string, map[int]int) {
 	items := m.targets()
 	var lines []string
 	rowMap := map[int]int{}
-	lines = append(lines, clip(s.Heading.Render("BOTS · SWARM · WORKSPACES")+"  "+s.Muted.Render("↑↓ 选择 · Enter 切换 · 点击可选 · Esc 关"), max(12, boxW-2)))
+	lines = append(lines, clip(s.Heading.Render("BOTS · SWARM")+"  "+s.Muted.Render("↑↓ 选择 · Enter 切换 · 点击可选 · Esc 关"), max(12, boxW-2)))
 	maxShow := min(len(items), max(4, m.height/2))
 	start := max(0, m.sideIndex-maxShow+1)
 	for i := start; i < min(len(items), start+maxShow); i++ {
@@ -784,10 +788,15 @@ func (m *AppModel) buildStatusLine(avail int) string {
 	if m.sidebarVisible() || m.panelOpen {
 		panelTag = "Ctrl+B 收起侧栏"
 	}
+	yoloTag := "Shift+Tab 放行:关"
+	if m.AutoApprove {
+		yoloTag = "Shift+Tab 放行:开"
+	}
 	hints := []string{
-		"Ctrl+N 新建Bot",
 		panelTag,
 		detailTag,
+		yoloTag,
+		"Ctrl+N 新建Bot",
 		fmt.Sprintf("Ctrl+Y 待办(%d)", len(m.Inbox)),
 		"/copy 复制",
 		"Shift+拖选",
@@ -878,7 +887,7 @@ func (m *AppModel) renderRightPane(rw int) string {
 
 	inputText, _, _, _ := m.input.Render(s)
 	if m.peek != nil {
-		inputText = s.Muted.Render("👁 只读围观模式 · 按 Esc 返回 @" + clean(m.Slug))
+		inputText = s.Muted.Render("👁 只读围观模式 · 按 Esc 返回 " + m.activeBotLabel())
 	}
 	ruleStyle := s.Muted
 	if m.focus == FocusInput && m.modal == "" && !m.panelOpen {

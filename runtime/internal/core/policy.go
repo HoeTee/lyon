@@ -47,8 +47,9 @@ func DefaultPolicyConfig() PolicyConfig {
 		},
 		LocalSafePrefixes: []string{
 			"go test", "go vet", "go build", "go list", "go fmt", "go mod ", "gofmt",
-			"git status", "git diff", "git log", "git branch", "git ls-files", "git show",
-			"ls", "pwd", "cat ", "head ", "tail ", "wc ", "echo ", "grep ", "rg ", "find ",
+			"git status", "git diff", "git log", "git branch", "git ls-files", "git show", "git rev-parse", "git remote -v",
+			"ls", "pwd", "cat ", "head ", "tail ", "wc ", "echo ", "grep ", "rg ", "find ", "fd ", "tree",
+			"which ", "uname", "date", "stat ", "file ", "du ", "df ", "jq ",
 			"pytest", "npm test", "cargo test", "sleep ",
 		},
 	}

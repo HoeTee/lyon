@@ -152,10 +152,12 @@ func (m *AppModel) slash(line string) tea.Cmd {
 					return nil
 				})
 			}
+		case "/yolo", "/auto-approve", "/skip-permissions":
+			return m.toggleAutoApprove("")
 		case "/bot":
 			opts = append(opts, PickerOption{"+ 新建 Bot (Ctrl+N)", "__new__"})
 			for _, bot := range m.Bots {
-				opts = append(opts, PickerOption{"@" + bot.Slug, bot.ID})
+				opts = append(opts, PickerOption{botDisplayName(bot.Slug, bot.IsPrimary), bot.ID})
 			}
 		case "/lang":
 			for _, lang := range i18n.AllLanguages() {
@@ -179,6 +181,9 @@ func (m *AppModel) slash(line string) tea.Cmd {
 		}
 		m.picker(name, opts)
 		return nil
+	}
+	if name == "/yolo" || name == "/auto-approve" || name == "/skip-permissions" {
+		return m.toggleAutoApprove(fields[1])
 	}
 	if name == "/workspace" || name == "/ws" {
 		return m.workspace(strings.ToUpper(strings.ReplaceAll(fields[1], "-", "_")))
@@ -247,8 +252,38 @@ func (m *AppModel) changeThread(id string) tea.Cmd {
 	m.cancelPending = false
 	m.followBottom = true
 	delete(m.unreadDone, m.BotID)
-	m.input.SetPlaceholder("Message @" + clean(m.Slug) + "  ·  / commands  ·  Shift+Enter 换行")
+	m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
 	return m.stream(m.main, true)
+}
+
+// toggleAutoApprove toggles (or explicitly sets "on"/"off") skip-permissions mode for APPROVAL items.
+// Strictly follows lyon-v1-protocol Rule 4: ONLY auto-resolves APPROVAL items (it.AutoAllowed),
+// NEVER auto-resolves BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL, MCP_TRUST, QUESTION, or UNKNOWN_RECONCILE.
+func (m *AppModel) toggleAutoApprove(arg string) tea.Cmd {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "on", "true", "1", "enable":
+		m.AutoApprove = true
+	case "off", "false", "0", "disable":
+		m.AutoApprove = false
+	default:
+		m.AutoApprove = !m.AutoApprove
+	}
+	if m.AutoApprove {
+		m.notice = "⚡ 已开启自动放行 (skip-permissions：自动允许非灾难性命令，提案/提问仍需确认)"
+		if m.resolving == "" {
+			for _, it := range m.Inbox {
+				if it.AutoAllowed && it.Kind == "APPROVAL" {
+					if m.modal == "drawer" {
+						m.modal = ""
+					}
+					return m.resolve(it, "ALLOW_ONCE", "")
+				}
+			}
+		}
+		return nil
+	}
+	m.notice = "已关闭自动放行（敏感命令将恢复手动确认）"
+	return nil
 }
 
 func (m *AppModel) fallback(line string) tea.Cmd {

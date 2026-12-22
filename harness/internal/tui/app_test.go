@@ -120,14 +120,14 @@ func TestHerdrStripAndNarrowCtrlBAndCtrlO(t *testing.T) {
 
 	// Herdr strip always visible at 72 cols!
 	view := m.View()
-	if !strings.Contains(view, "★ @main") || !strings.Contains(view, "语言设计") || !strings.Contains(view, "Ctrl+O 详情:关") {
+	if !strings.Contains(view, "★ LysenBot") || !strings.Contains(view, "语言设计") || !strings.Contains(view, "Ctrl+O 详情:关") {
 		t.Fatalf("missing Herdr strip or Ctrl+O state on narrow window:\n%s", view)
 	}
 
-	// Ctrl+B opens compact Bot/Swarm/Workspace panel on narrow 72-col window!
+	// Ctrl+B opens compact Bot/Swarm panel on narrow 72-col window!
 	press(m, tea.KeyCtrlB)
 	view = m.View()
-	if !m.panelOpen || !strings.Contains(view, "BOTS · SWARM · WORKSPACES") || !strings.Contains(view, "语言设计") {
+	if !m.panelOpen || !strings.Contains(view, "BOTS · SWARM") || !strings.Contains(view, "语言设计") {
 		t.Fatalf("Ctrl+B failed to open narrow panel on 72-col window:\n%s", view)
 	}
 
@@ -369,7 +369,8 @@ func TestHerdrUnreadDoneBadgeAndPrioritySort(t *testing.T) {
 			workerOrder = append(workerOrder, it.worker.id)
 		}
 	}
-	wantBots := []string{"bot_blk", "bot_work", "bot_done", "bot_main"}
+	// Primary Bot (LysenBot) is always pinned strictly first; peer bots follow blocked > working > unread done > idle.
+	wantBots := []string{"bot_main", "bot_blk", "bot_work", "bot_done"}
 	if strings.Join(botOrder, ",") != strings.Join(wantBots, ",") {
 		t.Fatalf("bot priority order = %v, want %v", botOrder, wantBots)
 	}
@@ -525,22 +526,22 @@ func TestWideScreenCtrlBTogglesDetailedLeftPane(t *testing.T) {
 		t.Fatalf("1st Ctrl+B did not open detailed left pane:\n%s", view)
 	}
 
-	// Clicking CLOUD workspace row in left pane switches workspace
-	cloudRow := -1
+	// Clicking peer bot row in left pane dispatches /bot use (and sidebar has NO Workspace rows)
+	secRow := -1
 	items := m.targets()
 	for y, idx := range m.sideRowMap {
-		if idx >= 0 && idx < len(items) && items[idx].mode == "CLOUD" {
-			cloudRow = y
+		if idx >= 0 && idx < len(items) && items[idx].bot == "bot_sec" {
+			secRow = y
 			break
 		}
 	}
-	if cloudRow < 0 {
-		t.Fatalf("CLOUD row missing in sideRowMap: %v", m.sideRowMap)
+	if secRow < 0 {
+		t.Fatalf("bot_sec row missing in sideRowMap: %v", m.sideRowMap)
 	}
-	_, cmd := m.Update(tea.MouseMsg{X: 5, Y: cloudRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, cmd := m.Update(tea.MouseMsg{X: 5, Y: secRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	run(m, cmd)
-	if m.Workspace.Mode != "CLOUD" {
-		t.Fatalf("clicking CLOUD in left pane failed: mode=%q", m.Workspace.Mode)
+	if len(fb.slashLines) == 0 || fb.slashLines[len(fb.slashLines)-1] != "/bot use bot_sec" {
+		t.Fatalf("clicking bot_sec in left pane failed: slashLines=%v", fb.slashLines)
 	}
 
 	// 2nd Ctrl+B hides the left pane completely
@@ -713,5 +714,55 @@ func TestWideScreenCtrlBFocusesSidebarAndSelectsBotAndFailedCollabMark(t *testin
 	loader := m.renderCollabLoader()
 	if !strings.Contains(loader, "@lauren-tan-twitter-watch ✗") || strings.Contains(loader, "✓") {
 		t.Fatalf("expected failed bot pill with ✗ and no ✓, got: %q", loader)
+	}
+}
+
+func TestLysenBotAlwaysTopNoSidebarWorkspaceAndYoloToggle(t *testing.T) {
+	m, fb := app(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	// Peer bot is RUNNING (higher priority than IDLE), yet Primary Bot (LysenBot) MUST remain strictly #1!
+	m.Bots = []BotItem{
+		{ID: "bot_peer", Slug: "researcher", ThreadID: "th_peer", IsPrimary: false, Status: "RUNNING"},
+		{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE"},
+	}
+
+	press(m, tea.KeyCtrlB)
+	items := m.targets()
+	if len(items) < 2 || items[0].bot != "bot_main" || !strings.Contains(items[0].label, "★ LysenBot") {
+		t.Fatalf("expected Primary Bot '★ LysenBot' pinned first even when peer is RUNNING, got: %+v", items)
+	}
+	for _, it := range items {
+		if strings.Contains(it.label, "Workspace:") {
+			t.Fatalf("unexpected Workspace row in left sidebar: %+v", it)
+		}
+	}
+
+	// Shift+Tab toggles AutoApprove (skip-permissions) ON and shows ⚡ yolo badge.
+	press(m, tea.KeyShiftTab)
+	if !m.AutoApprove || !strings.Contains(m.View(), "⚡ yolo") {
+		t.Fatalf("expected Shift+Tab to enable AutoApprove and show ⚡ yolo badge, auto=%v", m.AutoApprove)
+	}
+	// /yolo off disables it cleanly.
+	run(m, m.slash("/yolo off"))
+	if m.AutoApprove {
+		t.Fatalf("expected /yolo off to disable AutoApprove")
+	}
+
+	// Rule 4 check: /yolo on auto-resolves APPROVAL (AutoAllowed) but NEVER BOT_CREATE_PROPOSAL.
+	fb.inbox = []InboxItem{
+		{ItemID: "inb_prop", Kind: "BOT_CREATE_PROPOSAL", ThreadID: "th_main", AutoAllowed: false},
+	}
+	m.Inbox = fb.inbox
+	run(m, m.slash("/yolo on"))
+	if fb.resolvedID != "" {
+		t.Fatalf("SECURITY VIOLATION: /yolo auto-resolved BOT_CREATE_PROPOSAL: %q", fb.resolvedID)
+	}
+	fb.inbox = []InboxItem{
+		{ItemID: "inb_exec", Kind: "APPROVAL", ThreadID: "th_main", AutoAllowed: true},
+	}
+	m.Inbox = fb.inbox
+	run(m, m.toggleAutoApprove("on"))
+	if fb.resolvedID != "inb_exec" || fb.resolvedDecision != "ALLOW_ONCE" {
+		t.Fatalf("expected /yolo on to auto-resolve APPROVAL item, got id=%q dec=%q", fb.resolvedID, fb.resolvedDecision)
 	}
 }

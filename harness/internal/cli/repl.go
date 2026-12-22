@@ -155,6 +155,7 @@ func (r *REPL) slashCommands() []ui.SlashCommand {
 		{Name: "/account", Description: "Show current signed-in user & linked identities"},
 		{Name: "/logout", Description: "Sign out, revoke token, and stop local ws-daemon"},
 		{Name: "/workspace", Aliases: []string{"/ws"}, Description: "Choose auto, local or cloud"},
+		{Name: "/yolo", Aliases: []string{"/auto-approve", "/skip-permissions"}, Description: "Toggle skip-permissions (auto-approve exec) [Shift+Tab]"},
 		{Name: "/cloud", Description: "Wake cloud computer or check status"},
 		{Name: "/local", Description: "Use local workspace [dir]"},
 		{Name: "/bot", Description: "Manage bots: list|new|use|rm|progress|hide|unhide|primary"},

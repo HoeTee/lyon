@@ -130,7 +130,7 @@ func RunApp(ctx context.Context, b Backend) error {
 }
 
 func NewAppModel(ctx context.Context, b Backend, s InitSnapshot) *AppModel {
-	in := newComposer("› ", "Message @"+clean(s.Slug)+"  ·  / commands  ·  Shift+Enter 换行")
+	in := newComposer("› ", "Message "+botDisplayName(s.Slug, strings.EqualFold(clean(s.Slug), "main"))+"  ·  / commands  ·  Shift+Enter 换行")
 
 	ans := textinput.New()
 	ans.Prompt = "› "
@@ -485,6 +485,8 @@ func (m *AppModel) copyLastReply() {
 func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
 	switch key {
+	case "shift+tab":
+		return m.toggleAutoApprove("")
 	case "ctrl+y":
 		m.panelOpen = false
 		return m.drawer()
@@ -592,7 +594,7 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		if m.peek != nil {
 			role := m.workerRole
 			m.leavePeek()
-			m.notice = "已退出围观 " + clean(role) + "，回到 @" + clean(m.Slug)
+			m.notice = "已退出围观 " + clean(role) + "，回到 " + m.activeBotLabel()
 			return m.setFocus(FocusInput)
 		}
 		if len(m.menu()) > 0 {
