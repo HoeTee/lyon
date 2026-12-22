@@ -11,12 +11,18 @@ servers:
     description: Local lyon-core gateway (or Ingress / NodePort on cluster)
 security:
   - bearerAuth: []
+  - cookieAuth: []
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       description: User or Admin Bearer token (zero LLM/WebSearch keys on client)
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: lyon_session
+      description: HttpOnly SameSite=Lax browser session cookie (state-changing requests require same-origin CSRF validation)
   schemas:
     APIError:
       type: object
@@ -43,6 +49,10 @@ components:
         runtime_version: { type: string }
         features:
           type: object
+          properties:
+            cookie_auth:
+              type: boolean
+              description: Server supports HttpOnly lyon_session cookie authentication and optional cookie_only login/register
           additionalProperties: { type: boolean }
         routing:
           type: object
@@ -397,6 +407,21 @@ paths:
       responses:
         "200": { description: Saved webhook }
 
+  /v1/workspaces:
+    get:
+      summary: List all workspaces belonging to the authenticated user with live online status projection
+      responses:
+        "200": { description: Workspace list }
+
+  /v1/workspaces/{wid}:
+    get:
+      summary: Get workspace details with live tunnel connection status
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Workspace detail }
+        "404": { description: Workspace not found }
+
   /v1/workspaces/local/pair:
     post:
       summary: Issue short-lived pairing token for local ws-daemon
@@ -475,11 +500,20 @@ paths:
 
   /v1/artifacts/{artifact_id}/download:
     get:
-      summary: Issue 15m scoped-prefix S3/OSS presigned GET URL
+      summary: Issue 15m scoped-prefix S3/OSS presigned GET URL, stream raw attachment (?raw=1), or serve safe allowlisted inline preview (?inline=1, max 20MiB)
       parameters:
         - { name: artifact_id, in: path, required: true, schema: { type: string } }
+        - name: raw
+          in: query
+          description: Set to 1 to stream artifact bytes directly as an attachment
+          schema: { type: string, enum: ["1"] }
+        - name: inline
+          in: query
+          description: Set to 1 to serve safe allowlisted MIME types inline up to 20MiB with sandbox CSP and nosniff (unsafe types such as HTML/SVG/JS are downgraded to attachment)
+          schema: { type: string, enum: ["1"] }
       responses:
-        "200": { description: Presigned URL }
+        "200": { description: Presigned URL JSON or streamed artifact bytes }
+        "413": { description: Artifact exceeds 20MiB inline preview limit }
 
   /v1/skills:
     get:
@@ -602,19 +636,52 @@ paths:
 
   /v1/auth/register:
     post:
-      summary: Self-register a new user account with username and password
+      security: []
+      summary: Self-register a new user account with username and password (sets HttpOnly lyon_session cookie)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                email: { type: string }
+                display_name: { type: string }
+                invite_code: { type: string }
+                device_name: { type: string }
+                cookie_only:
+                  type: boolean
+                  description: Optional; when true, omits the raw token from the JSON body and relies on the Set-Cookie header
       responses:
-        "201": { description: Registered user and issued session token }
+        "201": { description: Registered user and issued session token / cookie }
 
   /v1/auth/login:
     post:
-      summary: Authenticate with username and password and issue a revocable device token
+      security: []
+      summary: Authenticate with username and password and issue a revocable device token (sets HttpOnly lyon_session cookie)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                device_name: { type: string }
+                cookie_only:
+                  type: boolean
+                  description: Optional; when true, omits the raw token from the JSON body and relies on the Set-Cookie header
       responses:
-        "200": { description: Logged in user and issued session token }
+        "200": { description: Logged in user and issued session token / cookie }
 
   /v1/auth/logout:
     post:
-      summary: Revoke the current caller device token
+      summary: Revoke the current caller device token (Bearer or lyon_session cookie) and clear the session cookie
       responses:
         "204": { description: Logged out }
 

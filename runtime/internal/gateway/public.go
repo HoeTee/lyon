@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +39,8 @@ const (
 	defaultPairTokenTTL         = 120 * time.Second
 	defaultPresignTTL           = 15 * time.Minute
 	defaultUploadMaxBytes       = 100 << 20 // 100 MiB
+	sessionCookieName           = "lyon_session"
+	spaIndexCSP                 = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 )
 
 type ctxKey string
@@ -67,6 +71,8 @@ type PublicConfig struct {
 	SecretBox            *secretbox.Box
 	PluginRegistry       *pluginbus.Registry
 	PluginsDir           string
+	WebDir               string
+	CORSAllowedOrigins   []string
 	TunnelEndpoint       string
 	MaxBotsPerSession    int
 	SSEPollInterval      time.Duration
@@ -96,6 +102,8 @@ type PublicServer struct {
 	secretBox            *secretbox.Box
 	pluginRegistry       *pluginbus.Registry
 	pluginsDir           string
+	webDir               string
+	corsAllowedOrigins   map[string]bool
 	market               *market.Service
 	tunnelEndpoint       string
 	maxBotsPerSession    int
@@ -147,6 +155,22 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		}
 		sbox, _ = secretbox.New(master)
 	}
+	webDir := strings.TrimSpace(cfg.WebDir)
+	if webDir != "" {
+		if abs, err := filepath.Abs(webDir); err == nil {
+			webDir = abs
+		}
+	}
+	corsOrigins := make(map[string]bool, len(cfg.CORSAllowedOrigins))
+	for _, raw := range cfg.CORSAllowedOrigins {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" || trimmed == "*" {
+			continue
+		}
+		if safe, ok := sanitizeExactOrigin(trimmed); ok {
+			corsOrigins[safe] = true
+		}
+	}
 	srv := &PublicServer{
 		repo:                 cfg.Repo,
 		auth:                 cfg.Auth,
@@ -161,6 +185,8 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		secretBox:            sbox,
 		pluginRegistry:       cfg.PluginRegistry,
 		pluginsDir:           market.ResolvePluginsDir(cfg.PluginsDir),
+		webDir:               webDir,
+		corsAllowedOrigins:   corsOrigins,
 		tunnelEndpoint:       tunnelEP,
 		maxBotsPerSession:    maxBots,
 		ssePollInterval:      pollInterval,
@@ -272,6 +298,7 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("POST /v1/inbox/{item_id}/resolve", s.handleResolveInbox)
 
 	// Dual Execution Plane & Worktrees
+	authed.HandleFunc("GET /v1/workspaces", s.handleListWorkspaces)
 	authed.HandleFunc("POST /v1/workspaces/local/pair", s.handlePairLocalWorkspace)
 	authed.HandleFunc("POST /v1/sessions/{sid}/workspaces/cloud/wake", s.handleWakeCloudWorkspace)
 	authed.HandleFunc("GET /v1/workspaces/{wid}", s.handleGetWorkspace)
@@ -331,11 +358,20 @@ func (s *PublicServer) Handler() http.Handler {
 	// Privileged Admin Reconcile
 	authed.HandleFunc("POST /admin/threads/{tid}/steps/{step_id}/reconcile", s.handleAdminReconcile)
 
+	// Ensure unknown /v1/* and /admin/* routes always return structured 404 JSON (never HTML fallback).
+	authed.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "route not found")
+	})
+
 	authHandler := s.authMiddleware(authed)
 	root.Handle("/v1/", authHandler)
 	root.Handle("/admin/", authHandler)
 
-	return traceMiddleware(root)
+	if s.webDir != "" {
+		root.Handle("/", s.spaHandler())
+	}
+
+	return traceMiddleware(s.corsMiddleware(root))
 }
 
 func (s *PublicServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -423,6 +459,239 @@ func generateTraceID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func sanitizeExactOrigin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.User != nil || !isSafeOriginHost(u.Host) {
+		return "", false
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return scheme + "://" + u.Host, true
+}
+
+func (s *PublicServer) isAllowedCORSOrigin(origin string) bool {
+	if len(s.corsAllowedOrigins) == 0 || origin == "" {
+		return false
+	}
+	return s.corsAllowedOrigins[origin]
+}
+
+func (s *PublicServer) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(s.corsAllowedOrigins) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Origin")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		allowed := origin != "" && s.isAllowedCORSOrigin(origin)
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Trace-Id, Content-Disposition")
+		}
+		if r.Method == http.MethodOptions {
+			w.Header().Add("Vary", "Access-Control-Request-Method")
+			w.Header().Add("Vary", "Access-Control-Request-Headers")
+			if !allowed {
+				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Trace-Id")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isReservedNonSPAPath(p string) bool {
+	return p == "/v1" || strings.HasPrefix(p, "/v1/") ||
+		p == "/admin" || strings.HasPrefix(p, "/admin/") ||
+		p == "/healthz" || p == "/readyz" ||
+		p == "/install.sh" || p == "/install.ps1" ||
+		p == "/downloads" || strings.HasPrefix(p, "/downloads/")
+}
+
+func hasDotDotSegment(p string) bool {
+	if p == "" {
+		return false
+	}
+	if unesc, err := url.PathUnescape(p); err == nil {
+		p = unesc
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func openSafeFileInDir(baseDir, candidate string) (*os.File, os.FileInfo, bool) {
+	cleanBase := filepath.Clean(baseDir)
+	cleanCand := filepath.Clean(candidate)
+	rel, err := filepath.Rel(cleanBase, cleanCand)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, nil, false
+	}
+	resolved, err := filepath.EvalSymlinks(cleanCand)
+	if err != nil {
+		return nil, nil, false
+	}
+	relResolved, err := filepath.Rel(cleanBase, resolved)
+	if err != nil || relResolved == "." || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(filepath.Separator)) {
+		return nil, nil, false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() {
+		return nil, nil, false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, nil, false
+	}
+	return f, info, true
+}
+
+func (s *PublicServer) spaHandler() http.Handler {
+	baseDir := s.webDir
+	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+		baseDir = resolved
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawPath := r.URL.Path
+		if isReservedNonSPAPath(rawPath) {
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "route not found")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+			return
+		}
+		if strings.ContainsAny(rawPath, "\\\x00") || strings.ContainsAny(r.URL.RawPath, "\\\x00") ||
+			hasDotDotSegment(rawPath) || hasDotDotSegment(r.URL.RawPath) {
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "not found")
+			return
+		}
+		cleanURLPath := path.Clean("/" + rawPath)
+		if isReservedNonSPAPath(cleanURLPath) {
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "route not found")
+			return
+		}
+
+		serveIndex := func() {
+			indexPath := filepath.Join(baseDir, "index.html")
+			f, info, ok := openSafeFileInDir(baseDir, indexPath)
+			if !ok {
+				writeError(w, r, http.StatusNotFound, "NOT_FOUND", "SPA index.html not found")
+				return
+			}
+			defer f.Close()
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			w.Header().Set("Content-Security-Policy", spaIndexCSP)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			http.ServeContent(w, r, "index.html", info.ModTime(), f)
+		}
+
+		if cleanURLPath == "/" || cleanURLPath == "/index.html" {
+			serveIndex()
+			return
+		}
+
+		rel := strings.TrimPrefix(cleanURLPath, "/")
+		candidate := filepath.Join(baseDir, filepath.FromSlash(rel))
+		if f, info, ok := openSafeFileInDir(baseDir, candidate); ok {
+			defer f.Close()
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			if strings.HasPrefix(cleanURLPath, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if strings.HasSuffix(strings.ToLower(info.Name()), ".html") {
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-Frame-Options", "DENY")
+				w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+				w.Header().Set("Content-Security-Policy", spaIndexCSP)
+			} else {
+				w.Header().Set("Cache-Control", "public, max-age=3600")
+			}
+			http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+			return
+		}
+
+		if strings.HasPrefix(cleanURLPath, "/assets/") {
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "asset not found")
+			return
+		}
+		serveIndex()
+	})
+}
+
+func isSafeHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+func extractOriginFromReferer(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	return scheme + "://" + u.Host, true
+}
+
+func (s *PublicServer) isAllowedOriginForRequest(r *http.Request, origin string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(origin), "/")
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
+		return false
+	}
+	if strings.EqualFold(trimmed, requestOrigin(r)) {
+		return true
+	}
+	return s.isAllowedCORSOrigin(trimmed)
+}
+
+func (s *PublicServer) validateCookieCSRF(r *http.Request) bool {
+	secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	originHeader := strings.TrimSpace(r.Header.Get("Origin"))
+	refererHeader := strings.TrimSpace(r.Header.Get("Referer"))
+
+	if originHeader == "" && secFetchSite == "" {
+		return false
+	}
+	if secFetchSite != "" && secFetchSite != "same-origin" && secFetchSite != "none" {
+		return false
+	}
+	if originHeader != "" {
+		return s.isAllowedOriginForRequest(r, originHeader)
+	}
+	if refererHeader != "" {
+		refOrigin, ok := extractOriginFromReferer(refererHeader)
+		if !ok {
+			return false
+		}
+		return s.isAllowedOriginForRequest(r, refOrigin)
+	}
+	return true
+}
+
 func (s *PublicServer) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.auth == nil {
@@ -430,13 +699,20 @@ func (s *PublicServer) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		if authHeader == "" {
-			writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing Authorization header")
-			return
-		}
-		if !strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authorization header must use Bearer scheme")
-			return
+		viaCookie := false
+		if authHeader != "" {
+			if !strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
+				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authorization header must use Bearer scheme")
+				return
+			}
+		} else {
+			c, err := r.Cookie(sessionCookieName)
+			if err != nil || strings.TrimSpace(c.Value) == "" {
+				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing Authorization header")
+				return
+			}
+			authHeader = "Bearer " + strings.TrimSpace(c.Value)
+			viaCookie = true
 		}
 		p, err := s.auth.Authenticate(r.Context(), authHeader)
 		if err != nil {
@@ -445,6 +721,10 @@ func (s *PublicServer) authMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "invalid or expired token")
+			return
+		}
+		if viaCookie && !isSafeHTTPMethod(r.Method) && !s.validateCookieCSRF(r) {
+			writeError(w, r, http.StatusForbidden, "FORBIDDEN", "CSRF check failed for cookie-authenticated request")
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxKeyPrincipal, p)

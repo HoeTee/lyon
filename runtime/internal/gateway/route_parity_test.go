@@ -23,11 +23,10 @@ import (
 // contracts/v1/openapi.yaml. New /v1/ routes MUST be added to openapi.yaml first
 // (never append new product routes here).
 var legacyUnlistedV1Routes = map[string]bool{
-	"/v1/models/default":   true,
-	"/v1/tunnel/connect":   true,
-	"/v1/tunnel/poll":      true,
-	"/v1/tunnel/reply":     true,
-	"/v1/workspaces/{wid}": true,
+	"/v1/models/default": true,
+	"/v1/tunnel/connect": true,
+	"/v1/tunnel/poll":    true,
+	"/v1/tunnel/reply":   true,
 }
 
 func extractPublicServerV1Routes(t *testing.T, filePath string) map[string]bool {

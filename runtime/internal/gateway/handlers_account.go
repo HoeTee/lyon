@@ -51,7 +51,7 @@ func (s *PublicServer) handleCapabilities(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, 200, map[string]any{
 		"api_major": 1, "contract_version": "1.1.0", "runtime_version": "4.6.0",
-		"features": map[string]bool{"peer_bots": true, "swarm": true, "local": true, "cloud": true, "inbox": true, "project_threads": true, "user_feed": true, "memories": true, "schedules": true, "webhooks": true, "history": true, "turn_options": true, "session_delete": true},
+		"features": map[string]bool{"peer_bots": true, "swarm": true, "local": true, "cloud": true, "inbox": true, "project_threads": true, "user_feed": true, "memories": true, "schedules": true, "webhooks": true, "history": true, "turn_options": true, "session_delete": true, "cookie_auth": true},
 		"routing":  map[string]string{"default_model": cmp.Or(strings.TrimSpace(os.Getenv("LLM_DEFAULT_MODEL")), "lyon-mock-1"), "vision": "unknown", "web_search": search},
 		"budgets":  map[string]int{"max_steps": core.DefaultMaxStepsPerTurn, "max_tool_calls": 256},
 		"streams":  map[string]any{"user_feed": true, "delta_resume": true, "usage_counters": 5},

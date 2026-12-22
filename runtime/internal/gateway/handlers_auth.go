@@ -133,6 +133,45 @@ func (s *PublicServer) clearAuthFailure(r *http.Request, key string) {
 	s.mu.Unlock()
 }
 
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPSRequest(r),
+		MaxAge:   int(userTokenTTL.Seconds()),
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPSRequest(r),
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+	})
+}
+
 func (s *PublicServer) mintUserSessionToken(ctx context.Context, ps seams.PlatformStore, u *seams.User, deviceName string) (string, *seams.UserToken, error) {
 	rawTok, err := secretbox.GenerateToken("lyon_u_")
 	if err != nil {
@@ -200,6 +239,7 @@ func (s *PublicServer) handleAuthRegister(w http.ResponseWriter, r *http.Request
 		DisplayName string `json:"display_name"`
 		InviteCode  string `json:"invite_code"`
 		DeviceName  string `json:"device_name"`
+		CookieOnly  bool   `json:"cookie_only"`
 	}
 	if err := decodeStrictJSON(r, &req, false); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
@@ -246,12 +286,16 @@ func (s *PublicServer) handleAuthRegister(w http.ResponseWriter, r *http.Request
 		mapError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"token":      tok,
+	setSessionCookie(w, r, tok)
+	resp := map[string]any{
 		"token_id":   ut.TokenID,
 		"expires_at": ut.ExpiresAt,
 		"user":       u,
-	})
+	}
+	if !req.CookieOnly {
+		resp["token"] = tok
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 // POST /v1/auth/login (public)
@@ -265,6 +309,7 @@ func (s *PublicServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Username   string `json:"username"`
 		Password   string `json:"password"`
 		DeviceName string `json:"device_name"`
+		CookieOnly bool   `json:"cookie_only"`
 	}
 	if err := decodeStrictJSON(r, &req, false); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
@@ -295,12 +340,16 @@ func (s *PublicServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		mapError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"token":      tok,
+	setSessionCookie(w, r, tok)
+	resp := map[string]any{
 		"token_id":   ut.TokenID,
 		"expires_at": ut.ExpiresAt,
 		"user":       u,
-	})
+	}
+	if !req.CookieOnly {
+		resp["token"] = tok
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // GET /v1/auth/me (authenticated)
@@ -338,6 +387,7 @@ func (s *PublicServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 
 // POST /v1/auth/logout (authenticated)
 func (s *PublicServer) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w, r)
 	ps, ok := s.platformStore()
 	if !ok {
 		w.WriteHeader(http.StatusNoContent)
@@ -346,6 +396,13 @@ func (s *PublicServer) handleAuthLogout(w http.ResponseWriter, r *http.Request) 
 	tok := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(tok) >= 7 && strings.EqualFold(tok[:7], "bearer ") {
 		tok = strings.TrimSpace(tok[7:])
+	} else {
+		tok = ""
+	}
+	if tok == "" {
+		if c, err := r.Cookie(sessionCookieName); err == nil {
+			tok = strings.TrimSpace(c.Value)
+		}
 	}
 	if tok != "" {
 		_ = ps.RevokeUserToken(r.Context(), secretbox.HashToken(tok))
@@ -662,6 +719,7 @@ func (s *PublicServer) handleAuthGitHubPoll(w http.ResponseWriter, r *http.Reque
 		mapError(w, r, err)
 		return
 	}
+	setSessionCookie(w, r, tok)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     "completed",
 		"token":      tok,
@@ -972,6 +1030,18 @@ func (s *PublicServer) handleAuthOAuthCallback(w http.ResponseWriter, r *http.Re
 		fail(err.Error())
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(st.Device), "web") {
+		s.mu.Lock()
+		delete(s.oauthStates, state)
+		s.mu.Unlock()
+		if s.cacheExt != nil {
+			_ = s.cacheExt.DeleteRoute(r.Context(), "lyon:oauth:state:"+state)
+		}
+		setSessionCookie(w, r, rawTok)
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+
 	st.Status = "completed"
 	st.Token = rawTok
 	st.User = user
@@ -997,6 +1067,7 @@ func (s *PublicServer) handleAuthOAuthPoll(w http.ResponseWriter, r *http.Reques
 		if s.cacheExt != nil {
 			_ = s.cacheExt.DeleteRoute(r.Context(), "lyon:oauth:state:"+state)
 		}
+		setSessionCookie(w, r, st.Token)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": "completed",
 			"token":  st.Token,
