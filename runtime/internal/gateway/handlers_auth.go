@@ -217,6 +217,7 @@ func (s *PublicServer) handleAuthMethods(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"allow_register": s.authAllowRegister(),
+		"cookie_auth":    true,
 		"methods":        methods,
 	})
 }
@@ -903,6 +904,7 @@ func (s *PublicServer) handleAuthOAuthStart(w http.ResponseWriter, r *http.Reque
 	}
 	var req struct {
 		DeviceName string `json:"device_name"`
+		Device     string `json:"device"`
 	}
 	_ = decodeStrictJSON(r, &req, true)
 
@@ -919,7 +921,7 @@ func (s *PublicServer) handleAuthOAuthStart(w http.ResponseWriter, r *http.Reque
 	}
 	s.saveOAuthState(state, oauthPendingState{
 		Provider:  provider,
-		Device:    cmp.Or(strings.TrimSpace(req.DeviceName), "cli"),
+		Device:    cmp.Or(strings.TrimSpace(req.DeviceName), strings.TrimSpace(req.Device), "cli"),
 		Status:    "pending",
 		ExpiresAt: time.Now().UTC().Add(oauthStateTTL),
 	})

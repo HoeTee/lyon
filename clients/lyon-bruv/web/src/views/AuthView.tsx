@@ -38,7 +38,7 @@ export function AuthView({ onAuthenticated }: { onAuthenticated: () => void }) {
   }, [t.auth.tabLogin]);
 
   const oauthMethods = methods.filter(
-    (m) => m.enabled && m.id !== 'password' && m.id !== 'register',
+    (m) => m.enabled && m.flow === 'oauth_poll' && m.id !== 'password' && m.id !== 'register',
   );
 
   const handleSubmit = async (e: React.FormEvent) => {

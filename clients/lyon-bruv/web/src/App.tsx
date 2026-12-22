@@ -55,6 +55,10 @@ export function App() {
           <AuthView
             onAuthenticated={() => {
               void api
+                .getCapabilities()
+                .then((caps) => setCapabilities(caps))
+                .catch(() => {});
+              void api
                 .getMe()
                 .then((me) => setAuthState(me, true))
                 .catch(() => {});

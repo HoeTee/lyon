@@ -246,6 +246,9 @@ func (b *Brain) Start(parentCtx context.Context) error {
 	go b.runUnknownReconciler(b.ctx)
 	b.startRoutineLoop(b.ctx)
 	b.startWebhookLoop(b.ctx)
+	if b.PluginRegistry != nil {
+		b.PluginRegistry.StartSyncLoop(b.ctx, 3*time.Second)
+	}
 
 	return nil
 }

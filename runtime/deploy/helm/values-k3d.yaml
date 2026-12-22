@@ -91,6 +91,7 @@ secrets:
   minioAccessKey: "lyonminio"
   minioSecretKey: "lyonminiosecret123"
   jwtSecret: "lyon-k3d-dev-jwt-secret-change-in-prod"
+  credentialKey: "lyon-k3d-dev-credential-key-change-in-prod"
   internalAiToken: "lyon-k3d-dev-internal-ai-token-change-in-prod"
   userApiKey: "lyon_user_dev_key"
   adminApiKey: "lyon_admin_dev_key"

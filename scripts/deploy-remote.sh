@@ -64,6 +64,15 @@ ssh "${REMOTE_HOST}" "bash -lc '
   done
   (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o ../runtime/dist/windows-amd64/lyonbruv-skydive.exe ./cmd/lyonbruv-skydive)
 
+  # Build independent Lyon Bruv Web SPA into runtime/web/ (keeps Dockerfile.core Node-free).
+  if [ -f clients/lyon-bruv/web/package.json ] && command -v npm >/dev/null 2>&1; then
+    echo "Building Lyon Bruv Web SPA into runtime/web/..."
+    (cd clients/lyon-bruv/web && npm install --no-audit --no-fund && npm run build)
+    rm -rf runtime/web/*
+    cp -r clients/lyon-bruv/web/dist/* runtime/web/
+    touch runtime/web/.keep
+  fi
+
   # Build heavy Debian Bookworm + Chromium/Playwright workspace base image only when missing or requested.
   if [ \"${REBUILD_BASE}\" = \"1\" ] || ! docker image inspect \"${WORKSPACE_BASE_IMAGE}\" >/dev/null 2>&1; then
     echo \"Building workspace base image ${WORKSPACE_BASE_IMAGE}...\"

@@ -63,6 +63,7 @@ type ControlPlane struct {
 
 	mu          sync.Mutex
 	started     bool
+	syncCancel  context.CancelFunc
 	publicSrv   *http.Server
 	internalSrv *http.Server
 	tunnelGRPC  *grpc.Server
@@ -256,6 +257,12 @@ func (cp *ControlPlane) Start(ctx context.Context) error {
 		}(cp.relayGRPC, ln)
 	}
 
+	if cp.PluginRegistry != nil {
+		syncCtx, syncCancel := context.WithCancel(context.Background())
+		cp.syncCancel = syncCancel
+		cp.PluginRegistry.StartSyncLoop(syncCtx, 3*time.Second)
+	}
+
 	cp.started = true
 	return nil
 }
@@ -274,8 +281,14 @@ func (cp *ControlPlane) Shutdown(ctx context.Context) error {
 	intSrv := cp.internalSrv
 	tunGRPC := cp.tunnelGRPC
 	relGRPC := cp.relayGRPC
+	syncCancel := cp.syncCancel
+	cp.syncCancel = nil
 	cp.started = false
 	cp.mu.Unlock()
+
+	if syncCancel != nil {
+		syncCancel()
+	}
 
 	var errs []error
 	if cp.Public != nil {

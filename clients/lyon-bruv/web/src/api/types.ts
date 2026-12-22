@@ -48,6 +48,7 @@ export interface AuthMethodItem {
 
 export interface AuthMethodsResp {
   allow_register: boolean;
+  cookie_auth?: boolean;
   methods: AuthMethodItem[];
 }
 

@@ -74,6 +74,8 @@ spec:
               value: {{ .Values.controlPlane.publicTunnelEndpoint | default "http://127.0.0.1:8080" | quote }}
             - name: MIGRATIONS_DIR
               value: "/app/migrations"
+            - name: LYON_WEB_DIR
+              value: "/app/web"
           envFrom:
             - secretRef:
                 name: lyon-infra-secrets

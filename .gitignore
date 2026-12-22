@@ -22,3 +22,5 @@ runtime/deploy/helm/values-k3d-local.yaml
 .shipwright/
 runtime/dist/*
 !runtime/dist/.keep
+runtime/web/*
+!runtime/web/.keep

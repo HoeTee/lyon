@@ -50,6 +50,7 @@ export class LyonClient {
   private baseUrl: string;
   private bearerToken: string | null;
   private capabilities: CapabilitiesResp | null = null;
+  private cookieAuthSupported = false;
 
   constructor(config: ClientConfig = {}) {
     this.baseUrl = (config.baseUrl || '').replace(/\/+$/, '');
@@ -146,11 +147,16 @@ export class LyonClient {
   }
 
   async getAuthMethods(): Promise<AuthMethodsResp> {
-    return this.request<AuthMethodsResp>('GET', '/v1/auth/methods');
+    const res = await this.request<AuthMethodsResp>('GET', '/v1/auth/methods');
+    if (typeof res.cookie_auth === 'boolean') {
+      this.cookieAuthSupported = res.cookie_auth;
+    }
+    return res;
   }
 
   async login(input: { username: string; password: string; device_name?: string }): Promise<AuthLoginResp> {
-    const useCookieOnly = Boolean(this.capabilities?.features?.cookie_auth) && !this.bearerToken;
+    const useCookieOnly =
+      (this.cookieAuthSupported || Boolean(this.capabilities?.features?.cookie_auth)) && !this.bearerToken;
     const body: Record<string, unknown> = {
       username: input.username,
       password: input.password,
@@ -169,7 +175,8 @@ export class LyonClient {
     email?: string;
     invite_code?: string;
   }): Promise<AuthLoginResp> {
-    const useCookieOnly = Boolean(this.capabilities?.features?.cookie_auth) && !this.bearerToken;
+    const useCookieOnly =
+      (this.cookieAuthSupported || Boolean(this.capabilities?.features?.cookie_auth)) && !this.bearerToken;
     const body: Record<string, unknown> = {
       username: input.username,
       password: input.password,
@@ -195,7 +202,7 @@ export class LyonClient {
 
   async startOAuth(provider: string): Promise<{ auth_url?: string; authorize_url?: string; state?: string }> {
     return this.request('POST', `/v1/auth/oauth/${encodeURIComponent(provider)}/start`, {
-      body: { device: 'web' },
+      body: { device_name: 'web' },
     });
   }
 
