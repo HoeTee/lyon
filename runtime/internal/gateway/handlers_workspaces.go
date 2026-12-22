@@ -92,6 +92,29 @@ func (s *PublicServer) workspaceOnline(wid string) bool {
 	return online
 }
 
+func (s *PublicServer) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	ps, ok := s.repo.(seams.PackageStore)
+	if !ok || ps == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"workspaces": []seams.Workspace{}})
+		return
+	}
+	workspaces, err := ps.ListWorkspacesByUser(r.Context(), p.UserID)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if workspaces == nil {
+		workspaces = []seams.Workspace{}
+	}
+	for i := range workspaces {
+		if s.workspaceOnline(workspaces[i].WorkspaceID) {
+			workspaces[i].Status = "RUNNING"
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": workspaces})
+}
+
 func (s *PublicServer) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
 	ws, err := s.repo.GetWorkspace(r.Context(), p.UserID, r.PathValue("wid"))

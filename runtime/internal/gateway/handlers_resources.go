@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -87,6 +89,76 @@ func (s *PublicServer) handlePresignUpload(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+const (
+	maxInlineArtifactBytes = 20 << 20 // 20 MiB
+	artifactSandboxCSP     = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+)
+
+var safeInlineMIMETypes = map[string]bool{
+	"image/png":        true,
+	"image/jpeg":       true,
+	"image/webp":       true,
+	"image/gif":        true,
+	"application/pdf":  true,
+	"text/plain":       true,
+	"text/markdown":    true,
+	"text/csv":         true,
+	"application/json": true,
+}
+
+func resolveArtifactMediaType(mimeType, filename string, data []byte) string {
+	if raw := strings.TrimSpace(mimeType); raw != "" {
+		if mt, _, err := mime.ParseMediaType(raw); err == nil && mt != "" {
+			return strings.ToLower(mt)
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".csv":
+		return "text/csv"
+	case ".json":
+		return "application/json"
+	case ".svg":
+		return "image/svg+xml"
+	case ".html", ".htm":
+		return "text/html"
+	case ".xhtml":
+		return "application/xhtml+xml"
+	case ".js", ".mjs":
+		return "application/javascript"
+	}
+	if ext != "" {
+		if byExt := mime.TypeByExtension(ext); byExt != "" {
+			if mt, _, err := mime.ParseMediaType(byExt); err == nil && mt != "" {
+				return strings.ToLower(mt)
+			}
+		}
+	}
+	if len(data) > 0 {
+		if mt, _, err := mime.ParseMediaType(http.DetectContentType(data)); err == nil && mt != "" {
+			return strings.ToLower(mt)
+		}
+	}
+	return "application/octet-stream"
+}
+
+func safeContentDispositionFilename(name string) string {
+	cleaned := strings.NewReplacer("\r", "", "\n", "", `"`, "", "\\", "").Replace(strings.TrimSpace(name))
+	if cleaned == "" {
+		return "artifact"
+	}
+	return cleaned
+}
+
+func setArtifactSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", artifactSandboxCSP)
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+}
+
 type artifactObjectReader interface {
 	GetObject(ctx context.Context, userID, key string) ([]byte, error)
 }
@@ -104,21 +176,53 @@ func (s *PublicServer) handleDownloadArtifact(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if r.URL.Query().Get("raw") == "1" {
+	wantInline := r.URL.Query().Get("inline") == "1"
+	wantRaw := r.URL.Query().Get("raw") == "1"
+
+	if wantInline || wantRaw {
+		if wantInline && art.SizeBytes > maxInlineArtifactBytes {
+			writeError(w, r, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "artifact exceeds 20MiB inline preview limit")
+			return
+		}
 		if reader, ok := s.artifacts.(artifactObjectReader); ok {
 			data, err := reader.GetObject(r.Context(), p.UserID, art.OSSKey)
 			if err != nil {
 				mapError(w, r, err)
 				return
 			}
-			ct := art.MimeType
-			if ct == "" {
-				ct = "application/octet-stream"
+			if wantInline && int64(len(data)) > maxInlineArtifactBytes {
+				writeError(w, r, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "artifact exceeds 20MiB inline preview limit")
+				return
 			}
-			w.Header().Set("Content-Type", ct)
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", art.Filename))
+			setArtifactSecurityHeaders(w)
+			dispName := safeContentDispositionFilename(art.Filename)
+			if wantInline {
+				mediaType := resolveArtifactMediaType(art.MimeType, art.Filename, data)
+				if safeInlineMIMETypes[mediaType] {
+					ct := mediaType
+					if strings.HasPrefix(mediaType, "text/") || mediaType == "application/json" {
+						ct = mediaType + "; charset=utf-8"
+					}
+					w.Header().Set("Content-Type", ct)
+					w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", dispName))
+				} else {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dispName))
+				}
+			} else {
+				ct := strings.TrimSpace(art.MimeType)
+				if ct == "" {
+					ct = "application/octet-stream"
+				}
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dispName))
+			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
+			return
+		}
+		if wantInline {
+			writeError(w, r, http.StatusNotImplemented, "UNAVAILABLE", "inline artifact streaming not supported by artifact store")
 			return
 		}
 	}

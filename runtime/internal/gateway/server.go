@@ -30,6 +30,8 @@ type Config struct {
 	SelfRelayAddr        string // advertised in Redis rt:ws:tunnel:{wid}
 	TunnelEndpoint       string // external tunnel endpoint returned by /v1/workspaces/local/pair
 	PluginsDir           string // plugins/ directory containing index.yaml
+	WebDir               string // optional static SPA directory served on :8080
+	CORSAllowedOrigins   []string
 	InternalToken        string
 	MaxBotsPerSession    int
 	SSEPollInterval      time.Duration
@@ -115,6 +117,8 @@ func NewControlPlane(cfg Config) *ControlPlane {
 		Policy:               cfg.Policy,
 		SecretBox:            sbox,
 		PluginsDir:           cfg.PluginsDir,
+		WebDir:               cfg.WebDir,
+		CORSAllowedOrigins:   cfg.CORSAllowedOrigins,
 		TunnelEndpoint:       cfg.TunnelEndpoint,
 		MaxBotsPerSession:    cfg.MaxBotsPerSession,
 		SSEPollInterval:      cfg.SSEPollInterval,

@@ -44,23 +44,25 @@ func startControlPlane(
 	selfRelay := buildSelfRelayAddr(opts.RelayAddr)
 	publicTunnelEP := envOr("PUBLIC_TUNNEL_ENDPOINT", "http://127.0.0.1:8080")
 	cp := gateway.NewControlPlane(gateway.Config{
-		PublicAddr:       opts.PublicAddr,
-		InternalAIAddr:   opts.InternalAddr,
-		TunnelGRPCAddr:   opts.TunnelAddr,
-		RelayGRPCAddr:    opts.RelayAddr,
-		SelfRelayAddr:    selfRelay,
-		TunnelEndpoint:   publicTunnelEP,
-		PluginsDir:       os.Getenv("LYON_PLUGINS_DIR"),
-		InternalToken:    internalTok,
-		Repo:             repo,
-		Auth:             authProv,
-		Cache:            cache,
-		Artifacts:        artifacts,
-		Models:           modelsProv,
-		WebSearch:        wsProv,
-		CloudProvisioner: cloudProv,
-		Policy:           policyEng,
-		Audit:            repo,
+		PublicAddr:         opts.PublicAddr,
+		InternalAIAddr:     opts.InternalAddr,
+		TunnelGRPCAddr:     opts.TunnelAddr,
+		RelayGRPCAddr:      opts.RelayAddr,
+		SelfRelayAddr:      selfRelay,
+		TunnelEndpoint:     publicTunnelEP,
+		PluginsDir:         os.Getenv("LYON_PLUGINS_DIR"),
+		WebDir:             strings.TrimSpace(opts.WebDir),
+		CORSAllowedOrigins: splitCSVOrigins(opts.CORSOrigins),
+		InternalToken:      internalTok,
+		Repo:               repo,
+		Auth:               authProv,
+		Cache:              cache,
+		Artifacts:          artifacts,
+		Models:             modelsProv,
+		WebSearch:          wsProv,
+		CloudProvisioner:   cloudProv,
+		Policy:             policyEng,
+		Audit:              repo,
 	})
 	if err := cp.Start(ctx); err != nil {
 		return nil, nil, err
@@ -276,4 +278,17 @@ func buildSelfRelayAddr(relayListen string) string {
 		return podIP + ":" + port
 	}
 	return "127.0.0.1:" + port
+}
+
+func splitCSVOrigins(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

@@ -33,6 +33,8 @@ type Options struct {
 	InternalAddr string
 	TunnelAddr   string
 	RelayAddr    string
+	WebDir       string
+	CORSOrigins  string
 }
 
 // Run parses CLI arguments and executes the requested lyon-core process role.
@@ -46,6 +48,8 @@ func Run(args []string) int {
 	fs.StringVar(&opts.InternalAddr, "internal-addr", envOr("INTERNAL_AI_ADDR", ":8081"), "Control Plane internal AI/WebSearch listen address")
 	fs.StringVar(&opts.TunnelAddr, "tunnel-addr", envOr("TUNNEL_GRPC_ADDR", ":9090"), "Control Plane gRPC WorkspaceTunnel listen address")
 	fs.StringVar(&opts.RelayAddr, "relay-addr", envOr("RELAY_GRPC_ADDR", ":9091"), "Control Plane gRPC TunnelRelay listen address")
+	fs.StringVar(&opts.WebDir, "web-dir", envOr("LYON_WEB_DIR", ""), "optional directory of static SPA assets hosted on the public listener")
+	fs.StringVar(&opts.CORSOrigins, "cors-origins", envOr("LYON_CORS_ORIGINS", ""), "optional comma-separated list of exact allowed CORS origins")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
