@@ -341,14 +341,15 @@ SELECT user_id, COALESCE(tenant_scope, 'USER')
 				continue
 			}
 			if _, err := tx.Exec(ctx, `
-INSERT INTO mcp_tool_cache (server_id, tool_name, description, input_schema_json, annotations_json, fetched_at)
-VALUES ($1,$2,$3,$4,$5,now())
+INSERT INTO mcp_tool_cache (server_id, tool_name, description, input_schema_json, output_schema_json, annotations_json, fetched_at)
+VALUES ($1,$2,$3,$4,$5,$6,now())
 ON CONFLICT (server_id, tool_name) DO UPDATE SET
   description = EXCLUDED.description,
   input_schema_json = EXCLUDED.input_schema_json,
+  output_schema_json = EXCLUDED.output_schema_json,
   annotations_json = EXCLUDED.annotations_json,
   fetched_at = now()`,
-				serverID, t.ToolName, t.Description, jsonOrEmptyObj(t.InputSchemaJSON), jsonOrEmptyObj(t.AnnotationsJSON),
+				serverID, t.ToolName, t.Description, jsonOrEmptyObj(t.InputSchemaJSON), jsonOrEmptyObj(t.OutputSchemaJSON), jsonOrEmptyObj(t.AnnotationsJSON),
 			); err != nil {
 				return mapPGErr(err)
 			}
@@ -364,7 +365,7 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET
 
 func (s *Store) ListMCPToolCache(ctx context.Context, userID, serverID string) ([]seams.MCPToolCacheEntry, error) {
 	return list[seams.MCPToolCacheEntry](ctx, s.account(userID), `
-SELECT c.server_id, c.tool_name, c.description, c.input_schema_json, c.annotations_json, c.fetched_at
+SELECT c.server_id, c.tool_name, c.description, c.input_schema_json, c.output_schema_json, c.annotations_json, c.fetched_at
   FROM mcp_tool_cache c
   JOIN mcp_servers m ON m.server_id = c.server_id
  WHERE (m.tenant_scope = 'GLOBAL' OR m.user_id = $1) AND ($2 = '' OR c.server_id = $2)

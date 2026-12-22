@@ -32,6 +32,7 @@ var FixedBuiltinToolNames = []string{
 	"memory_recall",
 	"skill_load",
 	"skill_propose",
+	"plugin_invoke",
 }
 
 // FixedBuiltinToolDefs returns the immutable built-in tool schemas placed in the prompt prefix.
@@ -151,6 +152,11 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 			Name:        "skill_propose",
 			Description: "Propose a reusable Skill draft (saved as DRAFT) for human review and approval in the Needs You inbox.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body_md":{"type":"string"},"scope":{"type":"string","enum":["BOT","GLOBAL"]}},"required":["name","body_md"]}`),
+		},
+		{
+			Name:        "plugin_invoke",
+			Description: "Invoke a registered MCP or out-of-process plugin capability through the unified schema-validated plugin bus.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"},"arguments":{"type":"object"},"workspace":{"type":"string","enum":["AUTO","LOCAL","CLOUD"]}},"required":["target"]}`),
 		},
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/market"
+	"github.com/king-ly01/lyon-core/internal/pluginbus"
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
 	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -64,6 +65,7 @@ type PublicConfig struct {
 	CloudProvisioner     seams.WorkspaceProvisioner
 	Policy               seams.PolicyAndApproval
 	SecretBox            *secretbox.Box
+	PluginRegistry       *pluginbus.Registry
 	PluginsDir           string
 	TunnelEndpoint       string
 	MaxBotsPerSession    int
@@ -92,6 +94,7 @@ type PublicServer struct {
 	cloudProvisioner     seams.WorkspaceProvisioner
 	policy               seams.PolicyAndApproval
 	secretBox            *secretbox.Box
+	pluginRegistry       *pluginbus.Registry
 	pluginsDir           string
 	market               *market.Service
 	tunnelEndpoint       string
@@ -156,6 +159,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		cloudProvisioner:     cfg.CloudProvisioner,
 		policy:               cfg.Policy,
 		secretBox:            sbox,
+		pluginRegistry:       cfg.PluginRegistry,
 		pluginsDir:           market.ResolvePluginsDir(cfg.PluginsDir),
 		tunnelEndpoint:       tunnelEP,
 		maxBotsPerSession:    maxBots,
@@ -172,6 +176,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		Artifacts:  srv.artifacts,
 		SecretBox:  srv.secretBox,
 		Dispatcher: &gatewayMarketDispatcher{s: srv},
+		Registry:   srv.pluginRegistry,
 	}
 	return srv
 }

@@ -35,6 +35,9 @@ const (
 
 	// GitMetaLockKey is the virtual mutex key used by FileMutationQueue for git/worktree operations.
 	GitMetaLockKey = "__git_meta__"
+
+	// DefaultToolBulkheadLimit is the default max concurrent invocations per plugin/tool key.
+	DefaultToolBulkheadLimit = 8
 )
 
 // ErrStepOutcomeUnknown indicates a non-idempotent tool call lost connectivity or timed out
@@ -857,4 +860,254 @@ func CanonicalArgsDigest(raw json.RawMessage) string {
 	}
 	sum := sha256.Sum256(canon)
 	return hex.EncodeToString(sum[:])
+}
+
+// ToolPluginKey extracts a normalized isolation key (plugin / MCP server name, or builtin tool name)
+// from a ToolReq for ToolKeyedCircuitBreaker and ToolBulkhead.
+func ToolPluginKey(req *ToolReq) string {
+	if req == nil {
+		return "default"
+	}
+	name := strings.TrimSpace(req.ToolName)
+	if name == "" {
+		return "default"
+	}
+	if name == "plugin_invoke" && len(bytes.TrimSpace(req.ArgsJSON)) > 0 {
+		var a struct {
+			Target   string `json:"target"`
+			PluginID string `json:"plugin_id"`
+		}
+		if json.Unmarshal(req.ArgsJSON, &a) == nil {
+			if p := strings.TrimSpace(a.PluginID); p != "" {
+				return strings.ToLower(p)
+			}
+			t := strings.TrimPrefix(strings.TrimSpace(a.Target), "mcp.")
+			if idx := strings.IndexAny(t, ".:/"); idx > 0 {
+				return strings.ToLower(strings.TrimSpace(t[:idx]))
+			}
+			if t != "" {
+				return strings.ToLower(t)
+			}
+		}
+		return "plugin_invoke"
+	}
+	trimmed := strings.TrimPrefix(name, "mcp.")
+	if idx := strings.IndexAny(trimmed, ".:/"); idx > 0 {
+		return strings.ToLower(strings.TrimSpace(trimmed[:idx]))
+	}
+	return strings.ToLower(name)
+}
+
+func isBreakerTrippingToolResp(resp *ToolResp) bool {
+	if resp == nil || !resp.IsError {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(resp.ErrorCode)) {
+	case "MCP_CALL_ERROR", "PLUGIN_DISPATCH_FAILED", "PLUGIN_OUTPUT_INVALID",
+		"MCP_UNAVAILABLE", "WEBSEARCH_ERROR", "WEBFETCH_ERROR", "TIMEOUT", "INTERNAL":
+		return true
+	default:
+		return false
+	}
+}
+
+// ToolKeyedCircuitBreaker isolates 3-state circuit breakers per plugin/MCP server key
+// so a failing external plugin cannot degrade healthy plugins or built-in tools.
+type ToolKeyedCircuitBreaker struct {
+	mu               sync.Mutex
+	failureThreshold int
+	cooldown         time.Duration
+	keyFn            func(*ToolReq) string
+	now              func() time.Time
+	breakers         map[string]*CircuitBreaker
+}
+
+// NewToolKeyedCircuitBreaker creates a per-plugin/tool circuit breaker registry.
+func NewToolKeyedCircuitBreaker(failureThreshold int, cooldown time.Duration, keyFn func(*ToolReq) string) *ToolKeyedCircuitBreaker {
+	if failureThreshold <= 0 {
+		failureThreshold = 5
+	}
+	if cooldown <= 0 {
+		cooldown = 30 * time.Second
+	}
+	if keyFn == nil {
+		keyFn = ToolPluginKey
+	}
+	return &ToolKeyedCircuitBreaker{
+		failureThreshold: failureThreshold,
+		cooldown:         cooldown,
+		keyFn:            keyFn,
+		now:              time.Now,
+		breakers:         make(map[string]*CircuitBreaker),
+	}
+}
+
+// SetClock overrides the clock used by existing and future per-key breakers.
+func (k *ToolKeyedCircuitBreaker) SetClock(now func() time.Time) {
+	if now == nil {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.now = now
+	for _, cb := range k.breakers {
+		cb.SetClock(now)
+	}
+}
+
+// Breaker returns (or lazily creates) the CircuitBreaker for key.
+func (k *ToolKeyedCircuitBreaker) Breaker(key string) *CircuitBreaker {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		key = "default"
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	cb, ok := k.breakers[key]
+	if !ok {
+		cb = NewCircuitBreaker(k.failureThreshold, k.cooldown)
+		if k.now != nil {
+			cb.SetClock(k.now)
+		}
+		k.breakers[key] = cb
+	}
+	return cb
+}
+
+// State returns the effective CircuitState for key (CircuitClosed if unseen).
+func (k *ToolKeyedCircuitBreaker) State(key string) CircuitState {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		key = "default"
+	}
+	k.mu.Lock()
+	cb, ok := k.breakers[key]
+	k.mu.Unlock()
+	if !ok {
+		return CircuitClosed
+	}
+	return cb.State()
+}
+
+// Middleware wraps a ToolHandler with per-plugin circuit breaking.
+func (k *ToolKeyedCircuitBreaker) Middleware() ToolMiddleware {
+	return func(next ToolHandler) ToolHandler {
+		return func(ctx context.Context, req *ToolReq) (*ToolResp, error) {
+			if k == nil || req == nil {
+				return next(ctx, req)
+			}
+			key := k.keyFn(req)
+			cb := k.Breaker(key)
+			isProbe, err := cb.allow()
+			if err != nil {
+				return &ToolResp{
+					IsError:   true,
+					ErrorCode: "CIRCUIT_OPEN",
+					Output:    fmt.Sprintf("CIRCUIT_OPEN: tool/plugin %q temporarily tripped due to consecutive failures", key),
+				}, nil
+			}
+			resp, callErr := next(ctx, req)
+			if callErr != nil {
+				if errors.Is(callErr, seams.ErrParked) || errors.Is(callErr, context.Canceled) {
+					if isProbe {
+						cb.mu.Lock()
+						cb.halfOpenInFlight = false
+						cb.mu.Unlock()
+					}
+					return resp, callErr
+				}
+				cb.onFailure(isProbe)
+				return resp, callErr
+			}
+			if isBreakerTrippingToolResp(resp) {
+				cb.onFailure(isProbe)
+				return resp, nil
+			}
+			cb.onSuccess(isProbe)
+			return resp, nil
+		}
+	}
+}
+
+// ToolBulkhead bounds concurrent in-flight tool executions per plugin/server key
+// via a semaphore (default 8) to prevent one slow plugin from exhausting worker goroutines.
+type ToolBulkhead struct {
+	mu            sync.Mutex
+	maxConcurrent int
+	failFast      bool
+	keyFn         func(*ToolReq) string
+	sems          map[string]chan struct{}
+}
+
+// NewToolBulkhead creates a per-key concurrency bulkhead (default limit 8).
+func NewToolBulkhead(maxConcurrent int, keyFn func(*ToolReq) string) *ToolBulkhead {
+	if maxConcurrent <= 0 {
+		maxConcurrent = DefaultToolBulkheadLimit
+	}
+	if keyFn == nil {
+		keyFn = ToolPluginKey
+	}
+	return &ToolBulkhead{
+		maxConcurrent: maxConcurrent,
+		keyFn:         keyFn,
+		sems:          make(map[string]chan struct{}),
+	}
+}
+
+// SetFailFast configures whether saturated bulkhead keys immediately reject instead of waiting for ctx.
+func (b *ToolBulkhead) SetFailFast(failFast bool) {
+	b.mu.Lock()
+	b.failFast = failFast
+	b.mu.Unlock()
+}
+
+func (b *ToolBulkhead) semFor(key string) (chan struct{}, bool) {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		key = "default"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sem, ok := b.sems[key]
+	if !ok {
+		sem = make(chan struct{}, b.maxConcurrent)
+		b.sems[key] = sem
+	}
+	return sem, b.failFast
+}
+
+// Middleware wraps a ToolHandler with per-key bounded concurrency.
+func (b *ToolBulkhead) Middleware() ToolMiddleware {
+	return func(next ToolHandler) ToolHandler {
+		return func(ctx context.Context, req *ToolReq) (*ToolResp, error) {
+			if b == nil || req == nil {
+				return next(ctx, req)
+			}
+			key := b.keyFn(req)
+			sem, failFast := b.semFor(key)
+			if failFast {
+				select {
+				case sem <- struct{}{}:
+				default:
+					return &ToolResp{
+						IsError:   true,
+						ErrorCode: "BULKHEAD_REJECTED",
+						Output:    fmt.Sprintf("BULKHEAD_REJECTED: concurrency limit (%d) reached for %q", b.maxConcurrent, key),
+					}, nil
+				}
+			} else {
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return &ToolResp{
+						IsError:   true,
+						ErrorCode: "BULKHEAD_REJECTED",
+						Output:    fmt.Sprintf("BULKHEAD_REJECTED: timed out waiting for concurrency slot on %q", key),
+					}, ctx.Err()
+				}
+			}
+			defer func() { <-sem }()
+			return next(ctx, req)
+		}
+	}
 }

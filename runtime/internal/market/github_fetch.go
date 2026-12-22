@@ -111,6 +111,8 @@ type FetchedBundle struct {
 	Kind        string // SKILL_PACK | TOOL_PACK
 	Version     string
 	SourceRef   string
+	Entrypoint  string
+	Manager     string // "" | "npm"
 	ArchiveTar  []byte
 	ChecksumSHA string
 	Manifest    *pluginv1.PluginManifest
@@ -350,21 +352,53 @@ func buildBundleFromFiles(
 	}
 
 	// Discover optional .mcp.json (or manifest.MCPServers).
+	var entrypoint string
+	if manifest != nil && strings.TrimSpace(manifest.Entrypoint) != "" {
+		entrypoint = strings.TrimSpace(manifest.Entrypoint)
+		if cleanEP, epErr := cleanArchiveMember(entrypoint); epErr == nil && cleanEP != "" {
+			if _, exists := files[cleanEP]; exists {
+				if modes == nil {
+					modes = make(map[string]int64)
+				}
+				modes[cleanEP] = 0o755
+			}
+			entrypoint = cleanEP
+		}
+	}
+
+	var manager string
+	if _, hasPackageJSON := files["package.json"]; hasPackageJSON {
+		manager = "npm"
+	}
+
 	var mcpServers []pluginv1.MCPServerSpec
 	var mcpSpecJSON string
 	if rawMCP, ok := files[".mcp.json"]; ok && len(bytes.TrimSpace(rawMCP)) > 0 {
 		mcpServers = parseMCPJSONSpecs(rawMCP, pkgID)
-		if len(mcpServers) > 0 {
-			if b, err := json.Marshal(mcpServers); err == nil {
-				mcpSpecJSON = string(b)
-			}
-		}
 	}
 	if manifest != nil && len(manifest.MCPServers) > 0 {
 		for _, srv := range manifest.MCPServers {
 			srv.PackageID = pkgID
+			if strings.TrimSpace(srv.Command) == "" && strings.TrimSpace(srv.URL) == "" && entrypoint != "" {
+				cmd, args := entrypointCommand(entrypoint)
+				srv.Command = cmd
+				srv.Args = append(args, srv.Args...)
+			}
 			mcpServers = append(mcpServers, srv)
 		}
+	}
+	if len(mcpServers) == 0 && entrypoint != "" && kind == pluginv1.PackageKindToolPack && len(skills) == 0 {
+		cmd, args := entrypointCommand(entrypoint)
+		mcpServers = append(mcpServers, pluginv1.MCPServerSpec{
+			Name:      pkgID,
+			Transport: "stdio",
+			Command:   cmd,
+			Args:      args,
+			PackageID: pkgID,
+			Enabled:   true,
+		})
+	}
+	if len(mcpServers) > 0 {
 		if b, err := json.Marshal(mcpServers); err == nil {
 			mcpSpecJSON = string(b)
 		}
@@ -384,6 +418,8 @@ func buildBundleFromFiles(
 		Kind:        kind,
 		Version:     version,
 		SourceRef:   sourceRef,
+		Entrypoint:  entrypoint,
+		Manager:     manager,
 		ArchiveTar:  archiveBytes,
 		ChecksumSHA: shaHex,
 		Manifest:    manifest,
@@ -391,6 +427,45 @@ func buildBundleFromFiles(
 		MCPSpecJSON: mcpSpecJSON,
 		MCPServers:  mcpServers,
 	}, nil
+}
+
+func entrypointCommand(entrypoint string) (string, []string) {
+	lower := strings.ToLower(strings.TrimSpace(entrypoint))
+	switch {
+	case strings.HasSuffix(lower, ".js"), strings.HasSuffix(lower, ".mjs"), strings.HasSuffix(lower, ".cjs"):
+		return "node", []string{entrypoint}
+	case strings.HasSuffix(lower, ".py"):
+		return "python3", []string{entrypoint}
+	case strings.HasSuffix(lower, ".sh"):
+		return "sh", []string{entrypoint}
+	default:
+		if strings.HasPrefix(entrypoint, "./") || strings.HasPrefix(entrypoint, "/") {
+			return entrypoint, nil
+		}
+		return "./" + entrypoint, nil
+	}
+}
+
+func archiveHasPackageJSON(archiveBytes []byte) bool {
+	if len(archiveBytes) < 2 || archiveBytes[0] != 0x1f || archiveBytes[1] != 0x8b {
+		return false
+	}
+	gzr, err := gzip.NewReader(bytes.NewReader(archiveBytes))
+	if err != nil {
+		return false
+	}
+	defer gzr.Close()
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			return false
+		}
+		clean, cErr := cleanArchiveMember(hdr.Name)
+		if cErr == nil && clean == "package.json" {
+			return true
+		}
+	}
 }
 
 func parseMCPJSONSpecs(raw []byte, pkgID string) []pluginv1.MCPServerSpec {

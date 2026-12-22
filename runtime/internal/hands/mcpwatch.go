@@ -33,10 +33,80 @@ const (
 	defaultMcpTimeout    = 30 * time.Second
 	defaultMcpIdleTTL    = 15 * time.Minute
 	mcpProtocolVersion   = "2024-11-05"
-	mcpMaxScannerBytes   = 8 * 1024 * 1024
-	mcpMaxListPages      = 20
-	mcpGracefulCloseWait = 50 * time.Millisecond
+	mcpMaxScannerBytes     = 8 * 1024 * 1024
+	mcpMaxListPages        = 20
+	mcpGracefulCloseWait   = 50 * time.Millisecond
+	mcpStderrRingBytes     = 16 * 1024
+	mcpDiscoverConcurrency = 4
 )
+
+// stderrRingBuffer is a thread-safe fixed-capacity circular buffer (16 KiB) capturing
+// the tail of an MCP subprocess's stderr so crash & handshake failures surface diagnostics.
+type stderrRingBuffer struct {
+	mu   sync.Mutex
+	buf  []byte
+	pos  int
+	full bool
+}
+
+func newStderrRingBuffer(capacity int) *stderrRingBuffer {
+	if capacity <= 0 {
+		capacity = mcpStderrRingBytes
+	}
+	return &stderrRingBuffer{
+		buf: make([]byte, capacity),
+	}
+}
+
+func (b *stderrRingBuffer) Write(p []byte) (int, error) {
+	if b == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	capLen := len(b.buf)
+	if n >= capLen {
+		copy(b.buf, p[n-capLen:])
+		b.pos = 0
+		b.full = true
+		return n, nil
+	}
+	first := capLen - b.pos
+	if n <= first {
+		copy(b.buf[b.pos:], p)
+		b.pos += n
+		if b.pos == capLen {
+			b.pos = 0
+			b.full = true
+		}
+	} else {
+		copy(b.buf[b.pos:], p[:first])
+		rem := n - first
+		copy(b.buf[:rem], p[first:])
+		b.pos = rem
+		b.full = true
+	}
+	return n, nil
+}
+
+func (b *stderrRingBuffer) String() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	var out []byte
+	if b.full {
+		out = make([]byte, len(b.buf))
+		n := copy(out, b.buf[b.pos:])
+		copy(out[n:], b.buf[:b.pos])
+	} else {
+		out = make([]byte, b.pos)
+		copy(out, b.buf[:b.pos])
+	}
+	b.mu.Unlock()
+	return strings.TrimSpace(redact.Text(string(out)))
+}
 
 // McpServerConfig describes one MCP server declared in root .mcp.json or managed_mcp.json.
 type McpServerConfig struct {
@@ -145,6 +215,7 @@ type mcpStdioSession struct {
 	configFP   string
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
+	stderr     *stderrRingBuffer
 	linesCh    chan mcpReadLine
 	readerDone chan struct{}
 	waitDone   chan struct{}
@@ -156,6 +227,23 @@ type mcpStdioSession struct {
 	metaMu   sync.Mutex
 	lastUsed time.Time
 	dead     bool
+}
+
+func (s *mcpStdioSession) stderrSuffix(waitForExit bool) string {
+	if s == nil || s.stderr == nil {
+		return ""
+	}
+	if waitForExit && s.waitDone != nil {
+		select {
+		case <-s.waitDone:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	tail := s.stderr.String()
+	if tail == "" {
+		return ""
+	}
+	return "; stderr: " + tail
 }
 
 func (s *mcpStdioSession) markDead() {
@@ -225,16 +313,16 @@ func (s *mcpStdioSession) readResponseForID(ctx context.Context, wantID int64) (
 			if !ok {
 				s.markDead()
 				if ctx.Err() != nil {
-					return nil, newHandsError(CodeTimeout, "mcp proxy request timed out", ctx.Err())
+					return nil, newHandsError(CodeTimeout, "mcp proxy request timed out"+s.stderrSuffix(false), ctx.Err())
 				}
 				return nil, &mcpTransportError{
-					err: newHandsError(CodeInternal, "mcp server closed stdout before responding", io.EOF),
+					err: newHandsError(CodeInternal, "mcp server closed stdout before responding"+s.stderrSuffix(true), io.EOF),
 				}
 			}
 			if rl.err != nil {
 				s.markDead()
 				return nil, &mcpTransportError{
-					err: newHandsError(CodeInternal, "read mcp stdout", rl.err),
+					err: newHandsError(CodeInternal, "read mcp stdout"+s.stderrSuffix(true), rl.err),
 				}
 			}
 			var envelope mcpRPCEnvelope
@@ -923,7 +1011,8 @@ func (p *McpSessionPool) startStdioSession(
 	} else {
 		cmd.Env = buildExecEnv(srv.Env)
 	}
-	cmd.Stderr = io.Discard
+	stderrBuf := newStderrRingBuffer(mcpStderrRingBytes)
+	cmd.Stderr = stderrBuf
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -944,6 +1033,7 @@ func (p *McpSessionPool) startStdioSession(
 		configFP:   configFP,
 		cmd:        cmd,
 		stdin:      stdin,
+		stderr:     stderrBuf,
 		linesCh:    make(chan mcpReadLine, 32),
 		readerDone: make(chan struct{}),
 		waitDone:   make(chan struct{}),
@@ -1519,12 +1609,21 @@ func (m *McpManager) ScanManaged() (bool, error) {
 // ReloadManaged rescans managed_mcp.json immediately, invalidating removed/changed sessions
 // and signaling Watch() (if running) to broadcast the updated catalog.
 func (m *McpManager) ReloadManaged() *handsv1.McpCatalogEvt {
-	_, _ = m.ScanManaged()
+	evt, _ := m.ReloadManagedChecked()
+	return evt
+}
+
+// ReloadManagedChecked rescans managed_mcp.json and returns any parse/validation error
+// so workspace_pkg installs can atomically roll back on broken managed MCP configs.
+func (m *McpManager) ReloadManagedChecked() (*handsv1.McpCatalogEvt, error) {
+	if _, err := m.ScanManaged(); err != nil {
+		return nil, err
+	}
 	select {
 	case m.managedNotifyCh <- struct{}{}:
 	default:
 	}
-	return m.CurrentCatalog()
+	return m.CurrentCatalog(), nil
 }
 
 // rebuildMergedCatalogLocked refreshes m.catalogJSON from repo servers + managed servers.
@@ -1678,18 +1777,37 @@ func (m *McpManager) DiscoverTools(ctx context.Context) ([]McpDiscoveredTool, er
 	catalog := buildBaseCatalogMap(serversCopy)
 	discovered := make([]McpDiscoveredTool, 0)
 
-	for _, name := range names {
-		callCtx := ctx
-		var cancel context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			callCtx, cancel = context.WithTimeout(ctx, defaultMcpTimeout)
-		}
-		tools, err := m.ListServerTools(callCtx, name)
-		if cancel != nil {
-			cancel()
-		}
-		if err != nil {
-			errMsg := err.Error()
+	type discoverSlot struct {
+		tools []McpDiscoveredTool
+		err   error
+	}
+	results := make([]discoverSlot, len(names))
+	sem := make(chan struct{}, mcpDiscoverConcurrency)
+	var wg sync.WaitGroup
+
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, serverName string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = discoverSlot{err: ctx.Err()}
+				return
+			}
+			callCtx, cancel := context.WithTimeout(ctx, defaultMcpTimeout)
+			defer cancel()
+			tools, err := m.ListServerTools(callCtx, serverName)
+			results[idx] = discoverSlot{tools: tools, err: err}
+		}(i, name)
+	}
+	wg.Wait()
+
+	for i, name := range names {
+		res := results[i]
+		if res.err != nil {
+			errMsg := res.err.Error()
 			catalog[name]["error"] = errMsg
 			discovered = append(discovered, McpDiscoveredTool{
 				Server: name,
@@ -1697,6 +1815,7 @@ func (m *McpManager) DiscoverTools(ctx context.Context) ([]McpDiscoveredTool, er
 			})
 			continue
 		}
+		tools := res.tools
 		if tools == nil {
 			tools = []McpDiscoveredTool{}
 		}

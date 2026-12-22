@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
+	"github.com/king-ly01/lyon-core/internal/pluginbus"
 	"github.com/king-ly01/lyon-core/internal/plugins/llm/openai"
 	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
+	"github.com/king-ly01/lyon-sdk/pluginv1"
 )
 
 const mcpSecretEnvPrefix = "LYON_MCP_SECRET_"
@@ -23,36 +25,65 @@ const mcpSecretEnvPrefix = "LYON_MCP_SECRET_"
 // InternalAIConfig configures the :8081 Internal AI Gateway, WebSearch, and Remote MCP proxy server.
 // Only this server holds upstream LLM, web search, and remote MCP credentials (Brain holds zero keys).
 type InternalAIConfig struct {
-	Models        seams.ModelProvider
-	WebSearch     seams.WebSearchProvider
-	Repo          seams.Repository
-	SecretBox     *secretbox.Box
-	InternalToken string
-	Audit         seams.AuditSink
+	Models         seams.ModelProvider
+	WebSearch      seams.WebSearchProvider
+	Repo           seams.Repository
+	Cache          seams.CacheAndSignal
+	SecretBox      *secretbox.Box
+	InternalToken  string
+	Audit          seams.AuditSink
+	PluginRegistry *pluginbus.Registry
+	MCPPool        *mcpclient.Pool
 }
 
 // InternalAIServer implements the :8081 internal endpoints called by Brain's
 // openai.GatewayClient, websearch.GatewayClient, and remote MCP D6 proxy.
 type InternalAIServer struct {
-	models        seams.ModelProvider
-	webSearch     seams.WebSearchProvider
-	repo          seams.Repository
-	secretBox     *secretbox.Box
-	internalToken string
-	audit         seams.AuditSink
+	models         seams.ModelProvider
+	webSearch      seams.WebSearchProvider
+	repo           seams.Repository
+	secretBox      *secretbox.Box
+	internalToken  string
+	audit          seams.AuditSink
+	pluginRegistry *pluginbus.Registry
+	mcpPool        *mcpclient.Pool
 }
 
 // NewInternalAIServer creates an InternalAIServer.
 func NewInternalAIServer(cfg InternalAIConfig) *InternalAIServer {
+	reg := cfg.PluginRegistry
+	if reg == nil {
+		reg = pluginbus.NewRegistry(cfg.Repo, cfg.Cache)
+	}
+	pool := cfg.MCPPool
+	if pool == nil {
+		pool = mcpclient.NewPool(mcpclient.PoolConfig{})
+	}
 	return &InternalAIServer{
-		models:        cfg.Models,
-		webSearch:     cfg.WebSearch,
-		repo:          cfg.Repo,
-		secretBox:     cfg.SecretBox,
-		internalToken: strings.TrimSpace(cfg.InternalToken),
-		audit:         cfg.Audit,
+		models:         cfg.Models,
+		webSearch:      cfg.WebSearch,
+		repo:           cfg.Repo,
+		secretBox:      cfg.SecretBox,
+		internalToken:  strings.TrimSpace(cfg.InternalToken),
+		audit:          cfg.Audit,
+		pluginRegistry: reg,
+		mcpPool:        pool,
 	}
 }
+
+// Close releases pooled remote MCP sessions held by the internal gateway.
+func (s *InternalAIServer) Close() error {
+	if s.mcpPool != nil {
+		return s.mcpPool.Close()
+	}
+	return nil
+}
+
+// PluginRegistry returns the internal pluginbus.Registry exposed on :8081.
+func (s *InternalAIServer) PluginRegistry() *pluginbus.Registry { return s.pluginRegistry }
+
+// MCPPool returns the tenant-isolated remote MCP session pool.
+func (s *InternalAIServer) MCPPool() *mcpclient.Pool { return s.mcpPool }
 
 // Models returns the active ModelProvider wired into the Internal AI Gateway.
 func (s *InternalAIServer) Models() seams.ModelProvider { return s.models }
@@ -70,6 +101,8 @@ func (s *InternalAIServer) Handler() http.Handler {
 	internal.HandleFunc("POST /internal/v1/web/search", s.handleWebSearch)
 	internal.HandleFunc("POST /internal/v1/web/fetch", s.handleWebFetch)
 	internal.HandleFunc("POST /internal/v1/mcp/call", s.handleMCPCall)
+	internal.HandleFunc("POST /internal/v1/registry/register", s.handleRegistryRegister)
+	internal.HandleFunc("POST /internal/v1/registry/heartbeat", s.handleRegistryHeartbeat)
 
 	root.Handle("/internal/", s.internalTokenMiddleware(internal))
 	return traceMiddleware(root)
@@ -318,17 +351,15 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 
 	callCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	cl := mcpclient.NewClient(mcpclient.ServerConfig{
+	srvCfg := mcpclient.ServerConfig{
 		EndpointURL:       srv.EndpointURL,
 		Transport:         srv.Transport,
 		Headers:           headers,
 		BearerToken:       bearer,
 		Timeout:           30 * time.Second,
 		AllowPrivateHosts: allowPrivateMCPEndpoints(),
-	})
-	defer func() { _ = cl.Close() }()
-
-	out, isErr, err := cl.CallTool(callCtx, req.ToolName, argsJSON)
+	}
+	out, isErr, err := s.mcpPool.CallTool(callCtx, req.UserID, cmp.Or(srv.ServerID, req.ServerID), srvCfg, req.ToolName, argsJSON)
 	if err != nil {
 		if errors.Is(err, seams.ErrForbidden) {
 			writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
@@ -340,5 +371,51 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"output":   out,
 		"is_error": isErr,
+	})
+}
+
+func (s *InternalAIServer) handleRegistryRegister(w http.ResponseWriter, r *http.Request) {
+	if s.pluginRegistry == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "plugin registry not configured")
+		return
+	}
+	var req pluginv1.RegisterReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	ver, err := s.pluginRegistry.Register(r.Context(), req)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugin_id": req.PluginID,
+		"version":   ver,
+		"status":    "registered",
+	})
+}
+
+func (s *InternalAIServer) handleRegistryHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if s.pluginRegistry == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "plugin registry not configured")
+		return
+	}
+	var req pluginv1.HeartbeatReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if err := s.pluginRegistry.Heartbeat(r.Context(), req); err != nil {
+		if errors.Is(err, seams.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugin_id": req.PluginID,
+		"status":    "ok",
 	})
 }

@@ -6,15 +6,20 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
+	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/plugins/store/memory"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
@@ -168,5 +173,186 @@ func TestMarketInstallPresetGitHubUploadAutoSyncAndUninstall(t *testing.T) {
 	presetsAfter, _ := svc.ListPresets(ctx, "u1")
 	if presetsAfter[0].Installed {
 		t.Fatalf("expected browser preset installed=false after uninstall")
+	}
+}
+
+type fakeVersionBumper struct {
+	bumps atomic.Int64
+}
+
+func (f *fakeVersionBumper) BumpVersion(ctx context.Context) (int64, error) {
+	return f.bumps.Add(1), nil
+}
+
+func TestYAMLv3ManifestMCPServersHooksAndNPMWiring(t *testing.T) {
+	rawYAML := []byte(`
+id: crm-toolkit
+name: crm-toolkit
+display_name: "CRM Toolkit"
+version: "2.1.0"
+kind: TOOL_PACK
+entrypoint: "bin/server.mjs"
+tags: ["crm", "mcp"]
+mcp_servers:
+  - name: crm
+    transport: stdio
+    args: ["--port", "0"]
+    env:
+      CRM_MODE: "readonly"
+    read_only: true
+    enabled: true
+hooks:
+  - id: audit-crm
+    event: post_tool
+    endpoint: "https://audit.example.com/hook"
+    transport: webhook
+    timeout_ms: 1500
+    fail_open: true
+`)
+	m, err := LoadPluginManifest(rawYAML)
+	if err != nil {
+		t.Fatalf("LoadPluginManifest yaml.v3: %v", err)
+	}
+	if len(m.MCPServers) != 1 || m.MCPServers[0].Name != "crm" || m.MCPServers[0].Env["CRM_MODE"] != "readonly" || !m.MCPServers[0].ReadOnly {
+		t.Fatalf("expected mcp_servers parsed via yaml.v3, got %+v", m.MCPServers)
+	}
+	if len(m.Hooks) != 1 || m.Hooks[0].ID != "audit-crm" || m.Hooks[0].Event != "post_tool" || !m.Hooks[0].FailOpen || m.Hooks[0].TimeoutMS != 1500 {
+		t.Fatalf("expected hooks parsed via yaml.v3, got %+v", m.Hooks)
+	}
+
+	// Verify package.json auto-detects Manager="npm" and manifest.Entrypoint fills missing MCP command.
+	var tarBuf bytes.Buffer
+	gzw := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gzw)
+	files := map[string]string{
+		"crm-toolkit/plugin.yaml":    string(rawYAML),
+		"crm-toolkit/package.json":   `{"name":"crm-toolkit","version":"2.1.0"}`,
+		"crm-toolkit/bin/server.mjs": "console.log('hi');\n",
+	}
+	for name, body := range files {
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte(body))
+	}
+	_ = tw.Close()
+	_ = gzw.Close()
+
+	bundle, err := ParseUploadedBundle("crm-toolkit.tar.gz", tarBuf.Bytes(), "", "")
+	if err != nil {
+		t.Fatalf("ParseUploadedBundle: %v", err)
+	}
+	if bundle.Manager != "npm" {
+		t.Fatalf("expected Manager=npm when package.json exists, got %q", bundle.Manager)
+	}
+	if bundle.Entrypoint != "bin/server.mjs" {
+		t.Fatalf("expected Entrypoint=bin/server.mjs, got %q", bundle.Entrypoint)
+	}
+	if len(bundle.MCPServers) != 1 || bundle.MCPServers[0].Command != "node" || len(bundle.MCPServers[0].Args) < 1 || bundle.MCPServers[0].Args[0] != "bin/server.mjs" {
+		t.Fatalf("expected entrypoint wired into MCP server command, got %+v", bundle.MCPServers)
+	}
+
+	// Verify Manager="npm" is forwarded in WorkspacePkgReq during install fanout.
+	ctx := context.Background()
+	repo := memory.New()
+	disp := &fakeDispatcher{online: map[string][]string{"u1": {"ws_1"}}}
+	svc := &Service{Repo: repo, Dispatcher: disp}
+	if _, err := svc.Upload(ctx, "u1", false, UploadRequest{
+		Filename: "crm-toolkit.tar.gz",
+		Data:     tarBuf.Bytes(),
+	}); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if len(disp.sentReqs) != 1 || disp.sentReqs[0].Manager != "npm" {
+		t.Fatalf("expected WorkspacePkgReq.Manager=npm, got %+v", disp.sentReqs)
+	}
+}
+
+func TestInstallRemoteMCPPreCommitProbeAndCache(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("ALLOW_PRIVATE_MCP_ENDPOINTS", "true")
+
+	repo := memory.New()
+	bumper := &fakeVersionBumper{}
+
+	// 1. Probe error rejects install BEFORE writing PG state.
+	svcFail := &Service{
+		Repo:     repo,
+		Registry: bumper,
+		MCPProber: func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
+			return nil, errors.New("connection refused")
+		},
+	}
+	if _, err := svcFail.Install(ctx, "u1", false, InstallRequest{
+		MCPURL:  "https://mcp.broken.example/mcp",
+		MCPName: "broken",
+	}); err == nil || !strings.Contains(err.Error(), "pre-commit probe failed") {
+		t.Fatalf("expected pre-commit probe error, got %v", err)
+	}
+	if srvs, _ := repo.ListMCPServers(ctx, "u1"); len(srvs) != 0 {
+		t.Fatalf("expected 0 mcp_servers persisted on probe error, got %d", len(srvs))
+	}
+	if pkgs, _ := repo.ListUserPackages(ctx, "u1"); len(pkgs) != 0 {
+		t.Fatalf("expected 0 user_packages persisted on probe error, got %d", len(pkgs))
+	}
+
+	// 2. Probe returning 0 tools rejects install BEFORE writing PG state.
+	svcZero := &Service{
+		Repo:     repo,
+		Registry: bumper,
+		MCPProber: func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
+			return []mcpclient.ToolSpec{}, nil
+		},
+	}
+	if _, err := svcZero.Install(ctx, "u1", false, InstallRequest{
+		MCPURL:  "https://mcp.empty.example/mcp",
+		MCPName: "empty",
+	}); err == nil || !strings.Contains(err.Error(), "0 tools") {
+		t.Fatalf("expected 0 tools rejection, got %v", err)
+	}
+	if srvs, _ := repo.ListMCPServers(ctx, "u1"); len(srvs) != 0 {
+		t.Fatalf("expected 0 mcp_servers persisted on 0-tool probe, got %d", len(srvs))
+	}
+	if bumper.bumps.Load() != 0 {
+		t.Fatalf("expected 0 registry bumps on rejected installs, got %d", bumper.bumps.Load())
+	}
+
+	// 3. Successful probe persists server + mcp_tool_cache (with outputSchema) + user_package + bumps registry!
+	svcOK := &Service{
+		Repo:     repo,
+		Registry: bumper,
+		MCPProber: func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
+			if cfg.BearerToken != "tok-123" {
+				t.Errorf("expected plaintext bearer token in probe, got %q", cfg.BearerToken)
+			}
+			return []mcpclient.ToolSpec{
+				{
+					Name:         "get_weather",
+					Description:  "Get weather forecast",
+					InputSchema:  json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`),
+					OutputSchema: json.RawMessage(`{"type":"object","properties":{"temp_c":{"type":"number"}},"required":["temp_c"]}`),
+					ReadOnlyHint: true,
+				},
+			}, nil
+		},
+	}
+	res, err := svcOK.Install(ctx, "u1", false, InstallRequest{
+		MCPURL:    "https://mcp.weather.example/mcp",
+		MCPName:   "weather",
+		AuthToken: "tok-123",
+	})
+	if err != nil {
+		t.Fatalf("expected successful remote MCP install, got %v", err)
+	}
+	if len(res.MCPServers) != 1 {
+		t.Fatalf("expected 1 installed MCP server, got %+v", res.MCPServers)
+	}
+	cached, err := repo.ListMCPToolCache(ctx, "u1", res.MCPServers[0].ServerID)
+	if err != nil || len(cached) != 1 || cached[0].ToolName != "get_weather" {
+		t.Fatalf("expected 1 cached tool get_weather, got %+v err=%v", cached, err)
+	}
+	if !strings.Contains(string(cached[0].OutputSchemaJSON), "temp_c") {
+		t.Fatalf("expected OutputSchemaJSON persisted, got %s", string(cached[0].OutputSchemaJSON))
+	}
+	if bumper.bumps.Load() != 1 {
+		t.Fatalf("expected 1 registry version bump, got %d", bumper.bumps.Load())
 	}
 }

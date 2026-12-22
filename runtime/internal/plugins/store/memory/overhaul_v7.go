@@ -61,6 +61,7 @@ func cloneBotMCPBinding(b seams.BotMCPBinding) seams.BotMCPBinding {
 
 func cloneMCPToolCache(e seams.MCPToolCacheEntry) seams.MCPToolCacheEntry {
 	e.InputSchemaJSON = cloneBytes(e.InputSchemaJSON)
+	e.OutputSchemaJSON = cloneBytes(e.OutputSchemaJSON)
 	e.AnnotationsJSON = cloneBytes(e.AnnotationsJSON)
 	return e
 }

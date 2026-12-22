@@ -13,9 +13,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/king-ly01/lyon-sdk/pluginv1"
 )
@@ -91,7 +92,7 @@ func ResolvePluginsDir(explicit string) string {
 	return "./plugins"
 }
 
-// LoadIndex reads plugins/index.yaml into pluginv1.MarketIndex without external YAML deps.
+// LoadIndex reads plugins/index.yaml (YAML or JSON) into pluginv1.MarketIndex using yaml.v3.
 func LoadIndex(pluginsDir string) (*pluginv1.MarketIndex, error) {
 	dir := ResolvePluginsDir(pluginsDir)
 	raw, err := os.ReadFile(filepath.Join(dir, "index.yaml"))
@@ -99,44 +100,39 @@ func LoadIndex(pluginsDir string) (*pluginv1.MarketIndex, error) {
 		return nil, fmt.Errorf("read market index: %w", err)
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
+	if len(trimmed) == 0 {
+		return &pluginv1.MarketIndex{}, nil
+	}
+	if trimmed[0] == '{' {
 		var idx pluginv1.MarketIndex
 		if err := json.Unmarshal(trimmed, &idx); err != nil {
 			return nil, fmt.Errorf("parse json market index: %w", err)
 		}
 		return &idx, nil
 	}
-	return parseMarketIndexYAML(string(raw))
+	var idx pluginv1.MarketIndex
+	if err := yaml.Unmarshal(raw, &idx); err != nil {
+		return nil, fmt.Errorf("parse yaml market index: %w", err)
+	}
+	return &idx, nil
 }
 
-// LoadPluginManifest reads plugin.json or plugin.yaml from raw bytes.
+// LoadPluginManifest reads plugin.json or plugin.yaml from raw bytes using yaml.v3,
+// preserving nested structures such as mcp_servers and hooks.
 func LoadPluginManifest(raw []byte) (*pluginv1.PluginManifest, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, fmt.Errorf("empty plugin manifest")
 	}
+	var m pluginv1.PluginManifest
 	if trimmed[0] == '{' {
-		var m pluginv1.PluginManifest
 		if err := json.Unmarshal(trimmed, &m); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("parse json plugin manifest: %w", err)
 		}
-		return &m, nil
-	}
-	kv, lists := parseSimpleYAMLMap(string(raw))
-	m := &pluginv1.PluginManifest{
-		ID:          kv["id"],
-		Name:        kv["name"],
-		DisplayName: kv["display_name"],
-		Version:     kv["version"],
-		Kind:        kv["kind"],
-		Description: kv["description"],
-		Author:      kv["author"],
-		Homepage:    kv["homepage"],
-		License:     kv["license"],
-		SourceRef:   kv["source_ref"],
-		Entrypoint:  kv["entrypoint"],
-		Tags:        lists["tags"],
-		Skills:      lists["skills"],
+	} else {
+		if err := yaml.Unmarshal(raw, &m); err != nil {
+			return nil, fmt.Errorf("parse yaml plugin manifest: %w", err)
+		}
 	}
 	if m.ID == "" {
 		m.ID = m.Name
@@ -144,7 +140,7 @@ func LoadPluginManifest(raw []byte) (*pluginv1.PluginManifest, error) {
 	if m.Name == "" {
 		m.Name = m.ID
 	}
-	return m, nil
+	return &m, nil
 }
 
 // ParsedSkill represents a discovered SKILL.md entry inside a package bundle.
@@ -154,7 +150,7 @@ type ParsedSkill struct {
 	LocalRelPath string
 }
 
-// ParseSkillMarkdown parses YAML frontmatter (--- ... ---) and body from SKILL.md.
+// ParseSkillMarkdown parses YAML frontmatter (--- ... ---) via yaml.v3 and body from SKILL.md.
 func ParseSkillMarkdown(raw []byte, relPath, fallbackName string) ParsedSkill {
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	var fm pluginv1.SkillFrontmatter
@@ -163,21 +159,20 @@ func ParseSkillMarkdown(raw []byte, relPath, fallbackName string) ParsedSkill {
 	if strings.HasPrefix(text, "---\n") {
 		rest := text[4:]
 		endIdx := strings.Index(rest, "\n---\n")
+		delimiterLen := 5
 		if endIdx < 0 && strings.HasSuffix(rest, "\n---") {
 			endIdx = len(rest) - 4
+			delimiterLen = 4
 		}
 		if endIdx >= 0 {
 			fmText := rest[:endIdx]
-			after := rest[endIdx+4:]
+			after := rest[endIdx+delimiterLen:]
 			body = strings.TrimLeft(after, "\n")
-			kv, lists := parseSimpleYAMLMap(fmText)
-			fm.Name = strings.TrimSpace(kv["name"])
-			fm.Description = strings.TrimSpace(kv["description"])
-			fm.Version = strings.TrimSpace(kv["version"])
-			fm.Trigger = strings.TrimSpace(kv["trigger"])
-			fm.Tags = lists["tags"]
-			fm.AllowedTools = lists["allowed_tools"]
-			fm.ReadOnly = strings.EqualFold(strings.TrimSpace(kv["read_only"]), "true")
+			_ = yaml.Unmarshal([]byte(fmText), &fm)
+			fm.Name = strings.TrimSpace(fm.Name)
+			fm.Description = strings.TrimSpace(fm.Description)
+			fm.Version = strings.TrimSpace(fm.Version)
+			fm.Trigger = strings.TrimSpace(fm.Trigger)
 		}
 	}
 
@@ -298,229 +293,4 @@ func packFilesTarGz(files map[string][]byte, modes map[string]int64) ([]byte, st
 	raw := buf.Bytes()
 	sum := sha256.Sum256(raw)
 	return raw, hex.EncodeToString(sum[:]), nil
-}
-
-// --- Lightweight stdlib-only YAML subset parsers (zero external YAML deps) ---
-
-func unquoteYAML(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if s[0] == '"' && s[len(s)-1] == '"' {
-			if u, err := strconv.Unquote(s); err == nil {
-				return u
-			}
-			return s[1 : len(s)-1]
-		}
-		if s[0] == '\'' && s[len(s)-1] == '\'' {
-			return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
-		}
-	}
-	// Strip trailing inline comment for unquoted values.
-	if idx := strings.Index(s, " #"); idx >= 0 {
-		s = strings.TrimSpace(s[:idx])
-	}
-	return s
-}
-
-func parseInlineYAMLList(s string) []string {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
-		return nil
-	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return nil
-	}
-	parts := strings.Split(inner, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		v := unquoteYAML(p)
-		if v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-func parseSimpleYAMLMap(raw string) (map[string]string, map[string][]string) {
-	kv := make(map[string]string)
-	lists := make(map[string][]string)
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-
-	var curListKey string
-	var curBlockKey string
-	var curBlockFold bool
-	var curBlockIndent int
-	var blockBuf []string
-
-	flushBlock := func() {
-		if curBlockKey == "" {
-			return
-		}
-		if curBlockFold {
-			kv[curBlockKey] = strings.TrimSpace(strings.Join(blockBuf, " "))
-		} else {
-			kv[curBlockKey] = strings.TrimSpace(strings.Join(blockBuf, "\n"))
-		}
-		curBlockKey = ""
-		blockBuf = nil
-	}
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-
-		if curBlockKey != "" {
-			if trimmed == "" {
-				blockBuf = append(blockBuf, "")
-				continue
-			}
-			if indent > curBlockIndent {
-				blockBuf = append(blockBuf, trimmed)
-				continue
-			}
-			flushBlock()
-		}
-
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- ") && curListKey != "" {
-			v := unquoteYAML(strings.TrimPrefix(trimmed, "- "))
-			if v != "" {
-				lists[curListKey] = append(lists[curListKey], v)
-			}
-			continue
-		}
-		curListKey = ""
-
-		colon := strings.IndexByte(trimmed, ':')
-		if colon <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(trimmed[:colon])
-		val := strings.TrimSpace(trimmed[colon+1:])
-		if val == ">" || val == ">-" || val == "|" || val == "|-" {
-			curBlockKey = key
-			curBlockFold = strings.HasPrefix(val, ">")
-			curBlockIndent = indent
-			blockBuf = nil
-			continue
-		}
-		if val == "" {
-			curListKey = key
-			continue
-		}
-		if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
-			lists[key] = parseInlineYAMLList(val)
-			continue
-		}
-		kv[key] = unquoteYAML(val)
-	}
-	flushBlock()
-	return kv, lists
-}
-
-func parseMarketIndexYAML(raw string) (*pluginv1.MarketIndex, error) {
-	idx := &pluginv1.MarketIndex{}
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-
-	inPresets := false
-	var cur *pluginv1.MarketPreset
-	var curListField string
-
-	applyPresetKV := func(p *pluginv1.MarketPreset, k, v string) {
-		switch k {
-		case "id":
-			p.ID = unquoteYAML(v)
-		case "name":
-			p.Name = unquoteYAML(v)
-		case "display_name":
-			p.DisplayName = unquoteYAML(v)
-		case "kind":
-			p.Kind = unquoteYAML(v)
-		case "description":
-			p.Description = unquoteYAML(v)
-		case "source_ref":
-			p.SourceRef = unquoteYAML(v)
-		case "version":
-			p.Version = unquoteYAML(v)
-		case "plugin_file":
-			p.PluginFile = unquoteYAML(v)
-		case "tags":
-			if strings.HasPrefix(strings.TrimSpace(v), "[") {
-				p.Tags = parseInlineYAMLList(v)
-			} else if v == "" {
-				curListField = "tags"
-			}
-		case "featured":
-			p.Featured = strings.EqualFold(unquoteYAML(v), "true")
-		case "builtin":
-			p.Builtin = strings.EqualFold(unquoteYAML(v), "true")
-		}
-	}
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		if indent == 0 {
-			if cur != nil {
-				idx.Presets = append(idx.Presets, *cur)
-				cur = nil
-			}
-			curListField = ""
-			inPresets = false
-			if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
-				k := strings.TrimSpace(trimmed[:colon])
-				v := strings.TrimSpace(trimmed[colon+1:])
-				switch k {
-				case "version":
-					idx.Version = unquoteYAML(v)
-				case "updated_at":
-					idx.UpdatedAt = unquoteYAML(v)
-				case "presets":
-					inPresets = true
-				}
-			}
-			continue
-		}
-
-		if !inPresets {
-			continue
-		}
-
-		if strings.HasPrefix(trimmed, "- ") && indent <= 4 {
-			if cur != nil {
-				idx.Presets = append(idx.Presets, *cur)
-			}
-			cur = &pluginv1.MarketPreset{}
-			curListField = ""
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			if colon := strings.IndexByte(rest, ':'); colon > 0 {
-				applyPresetKV(cur, strings.TrimSpace(rest[:colon]), strings.TrimSpace(rest[colon+1:]))
-			}
-			continue
-		}
-
-		if cur == nil {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- ") && curListField == "tags" {
-			if v := unquoteYAML(strings.TrimPrefix(trimmed, "- ")); v != "" {
-				cur.Tags = append(cur.Tags, v)
-			}
-			continue
-		}
-		curListField = ""
-		if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
-			applyPresetKV(cur, strings.TrimSpace(trimmed[:colon]), strings.TrimSpace(trimmed[colon+1:]))
-		}
-	}
-	if cur != nil {
-		idx.Presets = append(idx.Presets, *cur)
-	}
-	return idx, nil
 }

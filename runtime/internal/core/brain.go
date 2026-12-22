@@ -21,6 +21,7 @@ import (
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/codemode"
 	"github.com/king-ly01/lyon-core/internal/middleware"
+	"github.com/king-ly01/lyon-core/internal/pluginbus"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
@@ -89,16 +90,17 @@ func (c *BrainConfig) applyDefaults() {
 
 // BrainDeps holds all seam dependencies injected into a Brain instance.
 type BrainDeps struct {
-	Repo      seams.Repository
-	Cache     seams.CacheAndSignal
-	Model     seams.ModelProvider
-	WebSearch seams.WebSearchProvider
-	ExecHost  seams.ExecHost
-	Policy    seams.PolicyAndApproval
-	Artifacts seams.ArtifactStore
-	Codemode  *codemode.Supervisor
-	Audit     seams.AuditSink
-	Logger    *slog.Logger
+	Repo           seams.Repository
+	Cache          seams.CacheAndSignal
+	Model          seams.ModelProvider
+	WebSearch      seams.WebSearchProvider
+	ExecHost       seams.ExecHost
+	Policy         seams.PolicyAndApproval
+	Artifacts      seams.ArtifactStore
+	Codemode       *codemode.Supervisor
+	Audit          seams.AuditSink
+	Logger         *slog.Logger
+	PluginRegistry *pluginbus.Registry
 }
 
 // Brain is the stateless reasoning & orchestration runtime (`lyon-core --role=brain`).
@@ -123,12 +125,16 @@ type Brain struct {
 	Audit     seams.AuditSink
 	Logger    *slog.Logger
 
-	ActiveRuns      *ActiveRunRegistry
-	Coalescer       *SwarmBatchCoalescer
-	mutationQueue   *middleware.FileMutationQueue
-	circuitBreakers *middleware.KeyedCircuitBreaker
-	modelChain      middleware.ModelHandler
-	toolChain       middleware.ToolHandler
+	ActiveRuns          *ActiveRunRegistry
+	Coalescer           *SwarmBatchCoalescer
+	PluginRegistry      *pluginbus.Registry
+	PluginInvoker       *pluginbus.Invoker
+	mutationQueue       *middleware.FileMutationQueue
+	circuitBreakers     *middleware.KeyedCircuitBreaker
+	toolCircuitBreakers *middleware.ToolKeyedCircuitBreaker
+	toolBulkhead        *middleware.ToolBulkhead
+	modelChain          middleware.ModelHandler
+	toolChain           middleware.ToolHandler
 
 	runningCount  atomic.Int64
 	pollTriggerCh chan struct{}
@@ -159,24 +165,37 @@ func NewBrain(cfg BrainConfig, deps BrainDeps) *Brain {
 		audit = deps.Repo
 	}
 
-	b := &Brain{
-		cfg:             cfg,
-		Repo:            deps.Repo,
-		Cache:           deps.Cache,
-		Model:           deps.Model,
-		WebSearch:       deps.WebSearch,
-		ExecHost:        deps.ExecHost,
-		Policy:          policy,
-		Artifacts:       deps.Artifacts,
-		Codemode:        deps.Codemode,
-		Audit:           audit,
-		Logger:          logger,
-		ActiveRuns:      NewActiveRunRegistry(deps.ExecHost),
-		mutationQueue:   middleware.NewFileMutationQueue(),
-		circuitBreakers: middleware.NewKeyedCircuitBreaker(5, 30*time.Second, nil),
-		pollTriggerCh:   make(chan struct{}, 1),
-		stopAcquireCh:   make(chan struct{}),
+	pluginReg := deps.PluginRegistry
+	if pluginReg == nil {
+		pluginReg = pluginbus.NewRegistry(deps.Repo, deps.Cache)
 	}
+
+	b := &Brain{
+		cfg:                 cfg,
+		Repo:                deps.Repo,
+		Cache:               deps.Cache,
+		Model:               deps.Model,
+		WebSearch:           deps.WebSearch,
+		ExecHost:            deps.ExecHost,
+		Policy:              policy,
+		Artifacts:           deps.Artifacts,
+		Codemode:            deps.Codemode,
+		Audit:               audit,
+		Logger:              logger,
+		ActiveRuns:          NewActiveRunRegistry(deps.ExecHost),
+		PluginRegistry:      pluginReg,
+		mutationQueue:       middleware.NewFileMutationQueue(),
+		circuitBreakers:     middleware.NewKeyedCircuitBreaker(5, 30*time.Second, nil),
+		toolCircuitBreakers: middleware.NewToolKeyedCircuitBreaker(5, 30*time.Second, nil),
+		toolBulkhead:        middleware.NewToolBulkhead(middleware.DefaultToolBulkheadLimit, nil),
+		pollTriggerCh:       make(chan struct{}, 1),
+		stopAcquireCh:       make(chan struct{}),
+	}
+	b.PluginInvoker = pluginbus.NewInvoker(pluginbus.InvokerConfig{
+		Registry: b.PluginRegistry,
+		Dispatch: b.dispatchPluginBusTool,
+		Audit:    b.Audit,
+	})
 
 	b.Coalescer = NewSwarmBatchCoalescer(cfg.SwarmCoalesceWindow, func(threadID string) {
 		if b.Repo != nil && !b.draining.Load() {
