@@ -24,6 +24,7 @@ func (b *Brain) progress(ctx context.Context, turn *seams.Turn, status, summary 
 	fields["bot_id"], fields["thread_id"] = bot.BotID, turn.ThreadID
 	data, _ = json.Marshal(fields)
 	_, _ = b.Repo.AppendUserFeed(ctx, turn.UserID, "bot.progress", data)
+	b.publishWake(ctx, seams.WakeFeedChannel(turn.UserID))
 }
 
 func (b *Brain) walkEvents(ctx context.Context, tid string, visit func(seams.ThreadEvent)) error {
@@ -131,6 +132,7 @@ func (b *Brain) cancelTurn(ctx context.Context, guard *seams.LeaseGuard, tid, id
 	data, _ := json.Marshal(map[string]any{"revision": turn.Revision, "usage": meter.Usage})
 	_, err = b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{ThreadID: tid, TurnID: id, UserID: turn.UserID, Kind: "turn.cancelled", Status: "COMMITTED", Payload: data})
 	if err == nil {
+		b.publishWake(ctx, seams.WakeThreadChannel(tid))
 		b.progress(ctx, turn, "IDLE", "Cancelled")
 	}
 	return err
@@ -144,6 +146,7 @@ func (b *Brain) recordFailure(ctx context.Context, guard *seams.LeaseGuard, turn
 	}
 	data, _ := json.Marshal(fields)
 	if _, err := b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{ThreadID: turn.ThreadID, UserID: turn.UserID, TurnID: turn.TurnID, Kind: "turn.failed", Status: "COMMITTED", Payload: data}); err == nil {
+		b.publishWake(ctx, seams.WakeThreadChannel(turn.ThreadID))
 		b.progress(ctx, turn, "FAILED", reason)
 	}
 }

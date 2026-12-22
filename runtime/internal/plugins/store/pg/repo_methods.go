@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -1558,7 +1559,7 @@ SELECT item_id, user_id, session_id, thread_id, COALESCE(bot_id,''), kind, prior
 			q += ` AND status = $2`
 			args = append(args, status)
 		}
-		q += ` ORDER BY priority DESC, created_at ASC`
+		q += ` ORDER BY priority DESC, created_at ASC, item_id ASC`
 		rows, err := tx.Query(ctx, q, args...)
 		if err != nil {
 			return mapPGErr(err)
@@ -1577,6 +1578,98 @@ SELECT item_id, user_id, session_id, thread_id, COALESCE(bot_id,''), kind, prior
 		return mapPGErr(rows.Err())
 	})
 	return out, err
+}
+
+func (s *Store) ListUserInboxItemsPage(ctx context.Context, userID, status string, after *seams.InboxCursor, limit int) ([]seams.UserInboxItem, *seams.InboxCursor, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var out []seams.UserInboxItem
+	err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
+		q := `
+SELECT item_id, user_id, session_id, thread_id, COALESCE(bot_id,''), kind, priority, dedup_key,
+       title, payload_json, lineage_json, status, COALESCE(resolved_by,''), created_at, resolved_at
+  FROM user_inbox_items
+ WHERE user_id = $1`
+		args := []any{userID}
+		idx := 2
+		if status != "" {
+			q += fmt.Sprintf(` AND status = $%d`, idx)
+			args = append(args, status)
+			idx++
+		}
+		if after != nil {
+			q += fmt.Sprintf(` AND (priority < $%d OR (priority = $%d AND created_at > $%d) OR (priority = $%d AND created_at = $%d AND item_id > $%d))`,
+				idx, idx, idx+1, idx, idx+1, idx+2)
+			args = append(args, after.Priority, after.CreatedAt, after.ItemID)
+			idx += 3
+		}
+		q += fmt.Sprintf(` ORDER BY priority DESC, created_at ASC, item_id ASC LIMIT $%d`, idx)
+		args = append(args, limit+1)
+
+		rows, err := tx.Query(ctx, q, args...)
+		if err != nil {
+			return mapPGErr(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var it seams.UserInboxItem
+			if err := rows.Scan(
+				&it.ItemID, &it.UserID, &it.SessionID, &it.ThreadID, &it.BotID, &it.Kind, &it.Priority, &it.DedupKey,
+				&it.Title, &it.PayloadJSON, &it.LineageJSON, &it.Status, &it.ResolvedBy, &it.CreatedAt, &it.ResolvedAt,
+			); err != nil {
+				return mapPGErr(err)
+			}
+			out = append(out, it)
+		}
+		return mapPGErr(rows.Err())
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	var next *seams.InboxCursor
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[limit-1]
+		next = &seams.InboxCursor{
+			Priority:  last.Priority,
+			CreatedAt: last.CreatedAt,
+			ItemID:    last.ItemID,
+		}
+	}
+	return out, next, nil
+}
+
+func (s *Store) HasSessionAlwaysAllow(ctx context.Context, userID, sessionID, botID, workspaceID, toolName string) (bool, error) {
+	if userID == "" || sessionID == "" || toolName == "" {
+		return false, nil
+	}
+	var exists bool
+	err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
+		return mapPGErr(tx.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1
+      FROM user_inbox_items it
+      JOIN interactions inter
+        ON inter.interaction_id = it.payload_json->>'interaction_id'
+       AND inter.user_id = $1
+     WHERE it.user_id = $1
+       AND it.session_id = $2
+       AND it.kind = 'APPROVAL'
+       AND it.status = 'RESOLVED'
+       AND LOWER(COALESCE(it.payload_json->>'tool_name', '')) = LOWER($5)
+       AND (COALESCE(it.bot_id, '') = '' OR it.bot_id = $3)
+       AND (COALESCE(inter.prompt_json->>'bot_id', '') = '' OR inter.prompt_json->>'bot_id' = $3)
+       AND (COALESCE(inter.prompt_json->>'workspace_id', '') = '' OR inter.prompt_json->>'workspace_id' = $4)
+       AND COALESCE(NULLIF(it.payload_json->>'bot_id', ''), NULLIF(it.bot_id, ''), NULLIF(inter.prompt_json->>'bot_id', ''), '') = $3
+       AND COALESCE(NULLIF(it.payload_json->>'workspace_id', ''), NULLIF(inter.prompt_json->>'workspace_id', ''), '') = $4
+       AND UPPER(BTRIM(COALESCE(inter.decision_json->>'decision', ''))) = 'ALWAYS_ALLOW_IN_SESSION'
+)`, userID, sessionID, botID, workspaceID, toolName).Scan(&exists))
+	})
+	return exists, err
 }
 
 func (s *Store) ResolveUserInboxItem(ctx context.Context, userID, itemID, status, resolvedBy string) (*seams.UserInboxItem, error) {

@@ -230,6 +230,7 @@ func (s *PublicServer) handleDeleteSession(w http.ResponseWriter, r *http.Reques
 	}
 	if payload, err := json.Marshal(map[string]any{"session_id": sid}); err == nil {
 		_, _ = s.repo.AppendUserFeed(r.Context(), p.UserID, "session.deleted", payload)
+		s.publishWake(r.Context(), seams.WakeFeedChannel(p.UserID))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -646,6 +647,7 @@ func (s *PublicServer) cancelBotWork(ctx context.Context, b *seams.Bot) error {
 			if err := s.repo.CancelOpenInboxItemsForThread(ctx, th.ThreadID); err != nil {
 				return err
 			}
+			s.publishWake(ctx, seams.WakeInboxChannel(th.UserID))
 			var target string
 			active, err := s.repo.GetActiveTurn(ctx, th.ThreadID)
 			if err == nil {

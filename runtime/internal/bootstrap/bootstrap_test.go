@@ -1,11 +1,14 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -356,4 +359,132 @@ func TestIdleWorkspaceReaper(t *testing.T) {
 	if err != nil || wsFail.Status != "RUNNING" {
 		t.Fatalf("expected ws-cloud-fail to remain RUNNING on error, got %+v err=%v", wsFail, err)
 	}
+}
+
+func TestPR4_FailClosedSecretsAndDevModeOptIn(t *testing.T) {
+	clearSecretEnvs := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"LYON_DEV_MODE",
+			"JWT_SECRET",
+			"LYON_CREDENTIAL_KEY",
+			"INTERNAL_AI_TOKEN",
+			"USER_API_KEY",
+			"ADMIN_API_KEY",
+			"MINIO_ENDPOINT",
+			"OSS_ENDPOINT",
+			"MINIO_ROOT_USER",
+			"OSS_ACCESS_KEY_ID",
+			"MINIO_ROOT_PASSWORD",
+			"OSS_ACCESS_KEY_SECRET",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("production mode refuses missing JWT_SECRET and LYON_CREDENTIAL_KEY", func(t *testing.T) {
+		clearSecretEnvs(t)
+		if IsDevMode() {
+			t.Fatal("expected IsDevMode() == false when unset")
+		}
+		if err := ValidateSecrets("all"); err == nil || !strings.Contains(err.Error(), "JWT_SECRET") || !strings.Contains(err.Error(), "LYON_CREDENTIAL_KEY") {
+			t.Fatalf("expected error mentioning JWT_SECRET and LYON_CREDENTIAL_KEY, got %v", err)
+		}
+		if _, err := ResolveJWTSecret(nil); err == nil {
+			t.Fatal("expected ResolveJWTSecret to fail closed outside dev mode")
+		}
+		if _, err := ResolveCredentialKey(nil); err == nil {
+			t.Fatal("expected ResolveCredentialKey to fail closed outside dev mode")
+		}
+		// Static dev keys must NEVER be registered outside dev mode.
+		keys := ResolveStaticAPIKeys(nil)
+		if len(keys) != 0 {
+			t.Fatalf("expected 0 static keys in prod when USER_API_KEY/ADMIN_API_KEY unset, got %+v", keys)
+		}
+	})
+
+	t.Run("production split roles require INTERNAL_AI_TOKEN", func(t *testing.T) {
+		clearSecretEnvs(t)
+		t.Setenv("JWT_SECRET", "prod-jwt-secret")
+		t.Setenv("LYON_CREDENTIAL_KEY", "prod-cred-key")
+
+		if err := ValidateSecrets("control"); err == nil || !strings.Contains(err.Error(), "INTERNAL_AI_TOKEN") {
+			t.Fatalf("expected control role to require INTERNAL_AI_TOKEN, got %v", err)
+		}
+		if err := ValidateSecrets("brain"); err == nil || !strings.Contains(err.Error(), "INTERNAL_AI_TOKEN") {
+			t.Fatalf("expected brain role to require INTERNAL_AI_TOKEN, got %v", err)
+		}
+		if _, err := ResolveInternalToken("control", nil); err == nil {
+			t.Fatal("expected ResolveInternalToken(control) to fail closed")
+		}
+		// Combined role "all" generates ephemeral random token cleanly.
+		if err := ValidateSecrets("all"); err != nil {
+			t.Fatalf("expected role=all with explicit JWT+CRED to pass, got %v", err)
+		}
+		tok, err := ResolveInternalToken("all", nil)
+		if err != nil || !strings.HasPrefix(tok, "int_") {
+			t.Fatalf("expected role=all to generate ephemeral internal token, got (%q, %v)", tok, err)
+		}
+	})
+
+	t.Run("production mode refuses MINIO_ENDPOINT without explicit credentials", func(t *testing.T) {
+		clearSecretEnvs(t)
+		t.Setenv("JWT_SECRET", "prod-jwt-secret")
+		t.Setenv("LYON_CREDENTIAL_KEY", "prod-cred-key")
+		t.Setenv("MINIO_ENDPOINT", "http://minio.lyon-core.svc:9000")
+
+		if err := ValidateSecrets("all"); err == nil || !strings.Contains(err.Error(), "MINIO_ROOT_USER") {
+			t.Fatalf("expected error for missing MinIO credentials, got %v", err)
+		}
+		if _, _, err := ResolveMinIOCredentials(nil); err == nil {
+			t.Fatal("expected ResolveMinIOCredentials to fail closed outside dev mode")
+		}
+		t.Setenv("MINIO_ROOT_USER", "prod-minio-user")
+		t.Setenv("MINIO_ROOT_PASSWORD", "prod-minio-pass")
+		if err := ValidateSecrets("all"); err != nil {
+			t.Fatalf("expected ValidateSecrets to pass with explicit MinIO creds, got %v", err)
+		}
+		u, p, err := ResolveMinIOCredentials(nil)
+		if err != nil || u != "prod-minio-user" || p != "prod-minio-pass" {
+			t.Fatalf("unexpected MinIO creds: (%q, %q, %v)", u, p, err)
+		}
+	})
+
+	t.Run("LYON_DEV_MODE=true allows dev fallbacks and emits WARN logs", func(t *testing.T) {
+		clearSecretEnvs(t)
+		t.Setenv("LYON_DEV_MODE", "true")
+		t.Setenv("MINIO_ENDPOINT", "http://127.0.0.1:9000")
+
+		if !IsDevMode() {
+			t.Fatal("expected IsDevMode() == true")
+		}
+		if err := ValidateSecrets("control"); err != nil {
+			t.Fatalf("expected ValidateSecrets to succeed in dev mode, got %v", err)
+		}
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		jwt, err := ResolveJWTSecret(logger)
+		if err != nil || jwt != devJWTSecret {
+			t.Fatalf("expected dev JWT fallback, got (%q, %v)", jwt, err)
+		}
+		cred, err := ResolveCredentialKey(logger)
+		if err != nil || cred != devCredentialKey {
+			t.Fatalf("expected dev cred fallback, got (%q, %v)", cred, err)
+		}
+		mu, mp, err := ResolveMinIOCredentials(logger)
+		if err != nil || mu != devMinIOAccessKey || mp != devMinIOSecretKey {
+			t.Fatalf("expected dev MinIO fallback, got (%q, %q, %v)", mu, mp, err)
+		}
+		keys := ResolveStaticAPIKeys(logger)
+		if _, ok := keys[devUserAPIKey]; !ok {
+			t.Fatalf("expected dev user static key in dev mode, got %+v", keys)
+		}
+		if _, ok := keys[devAdminAPIKey]; !ok {
+			t.Fatalf("expected dev admin static key in dev mode, got %+v", keys)
+		}
+		if !strings.Contains(logBuf.String(), "level=WARN") {
+			t.Fatalf("expected WARN logs for dev secret fallbacks, got %q", logBuf.String())
+		}
+	})
 }

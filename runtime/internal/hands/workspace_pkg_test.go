@@ -139,6 +139,7 @@ func TestWorkspacePkgInstallStatusListUninstallAndRetry(t *testing.T) {
 		_, _ = w.Write(archive)
 	}))
 	defer srv.Close()
+	t.Setenv("LYON_ARTIFACT_TRUSTED_HOSTS", srv.Listener.Addr().String())
 
 	frame := &handsv1.HostFrame{
 		ReqID:  1,

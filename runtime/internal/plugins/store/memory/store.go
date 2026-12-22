@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -1931,6 +1932,105 @@ func (s *Store) ListUserInboxItems(ctx context.Context, userID, status string) (
 		return out[i].ItemID < out[j].ItemID
 	})
 	return out, nil
+}
+
+func (s *Store) ListUserInboxItemsPage(ctx context.Context, userID, status string, after *seams.InboxCursor, limit int) ([]seams.UserInboxItem, *seams.InboxCursor, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	all, err := s.ListUserInboxItems(ctx, userID, status)
+	if err != nil {
+		return nil, nil, err
+	}
+	filtered := all
+	if after != nil {
+		filtered = make([]seams.UserInboxItem, 0, len(all))
+		for _, it := range all {
+			if it.Priority < after.Priority ||
+				(it.Priority == after.Priority && it.CreatedAt.After(after.CreatedAt)) ||
+				(it.Priority == after.Priority && it.CreatedAt.Equal(after.CreatedAt) && it.ItemID > after.ItemID) {
+				filtered = append(filtered, it)
+			}
+		}
+	}
+	var next *seams.InboxCursor
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+		last := filtered[limit-1]
+		next = &seams.InboxCursor{
+			Priority:  last.Priority,
+			CreatedAt: last.CreatedAt,
+			ItemID:    last.ItemID,
+		}
+	}
+	return filtered, next, nil
+}
+
+func (s *Store) HasSessionAlwaysAllow(ctx context.Context, userID, sessionID, botID, workspaceID, toolName string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if userID == "" || sessionID == "" || toolName == "" {
+		return false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, it := range s.userInbox {
+		if it.UserID != userID || it.SessionID != sessionID || it.Kind != "APPROVAL" || it.Status != "RESOLVED" {
+			continue
+		}
+		var payload struct {
+			InteractionID string `json:"interaction_id"`
+			ToolName      string `json:"tool_name"`
+			BotID         string `json:"bot_id"`
+			WorkspaceID   string `json:"workspace_id"`
+		}
+		if json.Unmarshal(it.PayloadJSON, &payload) != nil {
+			continue
+		}
+		if !strings.EqualFold(payload.ToolName, toolName) || payload.InteractionID == "" {
+			continue
+		}
+		inter, ok := s.interactions[payload.InteractionID]
+		if !ok || inter == nil || (inter.UserID != "" && inter.UserID != userID) {
+			continue
+		}
+		var prompt struct {
+			BotID       string `json:"bot_id"`
+			WorkspaceID string `json:"workspace_id"`
+		}
+		if len(inter.PromptJSON) > 0 && json.Unmarshal(inter.PromptJSON, &prompt) != nil {
+			continue
+		}
+		if (it.BotID != "" && it.BotID != botID) || (prompt.BotID != "" && prompt.BotID != botID) || (prompt.WorkspaceID != "" && prompt.WorkspaceID != workspaceID) {
+			continue
+		}
+		effBot := payload.BotID
+		if effBot == "" {
+			effBot = it.BotID
+		}
+		if effBot == "" {
+			effBot = prompt.BotID
+		}
+		effWS := payload.WorkspaceID
+		if effWS == "" {
+			effWS = prompt.WorkspaceID
+		}
+		if effBot != botID || effWS != workspaceID {
+			continue
+		}
+		var res struct {
+			Decision string `json:"decision"`
+		}
+		if json.Unmarshal(inter.DecisionJSON, &res) == nil &&
+			strings.EqualFold(strings.TrimSpace(res.Decision), "ALWAYS_ALLOW_IN_SESSION") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Store) ResolveUserInboxItem(ctx context.Context, userID, itemID, status, resolvedBy string) (*seams.UserInboxItem, error) {

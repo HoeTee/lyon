@@ -10,6 +10,7 @@ import (
 	"time"
 
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
+	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
 func prepareSSE(w http.ResponseWriter) http.Flusher {
@@ -103,6 +104,8 @@ func (s *PublicServer) handleFeedSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fl := prepareSSE(w)
+	wakeCh, unsubWake := s.subscribeWake(ctx, seams.WakeFeedChannel(p.UserID))
+	defer unsubWake()
 
 	sendNew := func() error {
 		if sid == "" {
@@ -152,6 +155,12 @@ func (s *PublicServer) handleFeedSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.shutdownCh:
+			return
+		case <-wakeCh:
+			if err := sendNew(); err != nil {
+				return
+			}
 		case <-pollTicker.C:
 			if err := sendNew(); err != nil {
 				return
@@ -199,6 +208,8 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 	}
 
 	fl := prepareSSE(w)
+	wakeCh, unsubWake := s.subscribeWake(ctx, seams.WakeThreadChannel(tid))
+	defer unsubWake()
 
 	terminalTurns := map[string]bool{}
 	if turns, tErr := s.repo.ListTurnsByThread(ctx, tid); tErr == nil {
@@ -257,6 +268,15 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 	deltaCh := make(chan rediscache.DeltaStreamEntry, 64)
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
+	if s.shutdownCh != nil {
+		go func() {
+			select {
+			case <-s.shutdownCh:
+				cancelStream()
+			case <-streamCtx.Done():
+			}
+		}()
+	}
 
 	if s.cacheExt != nil {
 		deltaCursor := strings.TrimSpace(r.URL.Query().Get("delta_cursor"))
@@ -312,6 +332,13 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.shutdownCh:
+			return
+		case <-wakeCh:
+			if err := sendDurable(); err != nil {
+				return
+			}
+			lastDurableCheck = time.Now()
 		case <-pollTicker.C:
 			if err := sendDurable(); err != nil {
 				return
@@ -354,6 +381,8 @@ func (s *PublicServer) handleInboxEventsSSE(w http.ResponseWriter, r *http.Reque
 	ctx := r.Context()
 
 	fl := prepareSSE(w)
+	wakeCh, unsubWake := s.subscribeWake(ctx, seams.WakeInboxChannel(p.UserID))
+	defer unsubWake()
 	seen := make(map[string]string) // item_id -> status
 
 	sendUpdates := func(initial bool) error {
@@ -400,6 +429,12 @@ func (s *PublicServer) handleInboxEventsSSE(w http.ResponseWriter, r *http.Reque
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.shutdownCh:
+			return
+		case <-wakeCh:
+			if err := sendUpdates(false); err != nil {
+				return
+			}
 		case <-pollTicker.C:
 			if err := sendUpdates(false); err != nil {
 				return

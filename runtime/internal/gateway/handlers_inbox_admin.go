@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +21,29 @@ func (s *PublicServer) handleListInbox(w http.ResponseWriter, r *http.Request) {
 	if status == "ALL" || status == "*" {
 		status = ""
 	}
-	items, err := s.repo.ListUserInboxItems(r.Context(), p.UserID, status)
+	limit := 50
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n <= 0 {
+			writeError(w, r, http.StatusBadRequest, "INVALID", "limit must be a positive integer")
+			return
+		}
+		if n > 200 {
+			n = 200
+		}
+		limit = n
+	}
+	var cursor *seams.InboxCursor
+	if rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCursor != "" {
+		c, err := seams.DecodeInboxCursor(rawCursor)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+			return
+		}
+		cursor = c
+	}
+
+	items, nextCursor, err := s.repo.ListUserInboxItemsPage(r.Context(), p.UserID, status, cursor, limit)
 	if err != nil {
 		mapError(w, r, err)
 		return
@@ -28,7 +51,11 @@ func (s *PublicServer) handleListInbox(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []seams.UserInboxItem{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	resp := map[string]any{"items": items}
+	if nextCursor != nil {
+		resp["next_cursor"] = nextCursor.Encode()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type resolveInboxReq struct {
@@ -181,7 +208,9 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	s.publishWake(ctx, seams.WakeInboxChannel(item.UserID))
 	if item.ThreadID != "" {
+		s.publishWake(ctx, seams.WakeThreadChannel(item.ThreadID))
 		s.wakeThread(ctx, item.UserID, item.SessionID, item.ThreadID, itemPayload.TurnID, "APPROVAL_RESOLVED", 0, traceIDFromContext(ctx))
 	}
 	writeJSON(w, 200, map[string]any{"item_id": item.ItemID, "kind": item.Kind, "status": "RESOLVED", "resolved_by": p.UserID})
@@ -269,6 +298,8 @@ func (s *PublicServer) handleAdminReconcile(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Always publish RECONCILED doorbell if an owner Brain node is listening.
+	s.publishWake(ctx, seams.WakeInboxChannel(th.UserID))
+	s.publishWake(ctx, seams.WakeThreadChannel(tid))
 	s.publishBrainCtrl(ctx, th.UserID, th.SessionID, tid, "", "RECONCILED", 0, traceIDFromContext(ctx))
 	s.appendSessionFeed(ctx, th.UserID, th.SessionID, "step.reconciled", map[string]any{
 		"thread_id":         tid,

@@ -2,9 +2,41 @@ package seams
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"time"
 )
+
+// InboxCursor is the keyset pagination cursor for user_inbox_items ordered by
+// (priority DESC, created_at ASC, item_id ASC).
+type InboxCursor struct {
+	Priority  int       `json:"priority"`
+	CreatedAt time.Time `json:"created_at"`
+	ItemID    string    `json:"item_id"`
+}
+
+// Encode encodes an InboxCursor as an opaque URL-safe base64 token.
+func (c InboxCursor) Encode() string {
+	raw, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// DecodeInboxCursor decodes an opaque base64url inbox keyset cursor.
+func DecodeInboxCursor(raw string) (*InboxCursor, error) {
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, errors.New("invalid inbox cursor encoding")
+	}
+	var c InboxCursor
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, errors.New("invalid inbox cursor payload")
+	}
+	if c.ItemID == "" || c.CreatedAt.IsZero() {
+		return nil, errors.New("incomplete inbox cursor")
+	}
+	return &c, nil
+}
 
 // Domain entities matching the runtime migrations.
 
@@ -603,6 +635,8 @@ type Repository interface {
 	OpenUserInboxItem(ctx context.Context, item UserInboxItem) (*UserInboxItem, error)
 	GetUserInboxItem(ctx context.Context, userID, itemID string) (*UserInboxItem, error)
 	ListUserInboxItems(ctx context.Context, userID, status string) ([]UserInboxItem, error)
+	ListUserInboxItemsPage(ctx context.Context, userID, status string, after *InboxCursor, limit int) ([]UserInboxItem, *InboxCursor, error)
+	HasSessionAlwaysAllow(ctx context.Context, userID, sessionID, botID, workspaceID, toolName string) (bool, error)
 	ResolveUserInboxItem(ctx context.Context, userID, itemID, status, resolvedBy string) (*UserInboxItem, error)
 	CancelOpenInboxItemsForThread(ctx context.Context, threadID string) error
 

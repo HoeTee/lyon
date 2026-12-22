@@ -17,6 +17,7 @@ import (
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/gateway"
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	authdefault "github.com/king-ly01/lyon-core/internal/plugins/auth/default"
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
 	"github.com/king-ly01/lyon-core/internal/plugins/store/memory"
@@ -34,6 +35,10 @@ func newWebPrereqTestServer(t *testing.T, webDir string, corsOrigins []string) (
 		JWTSecret: "test-web-prereqs-jwt-secret",
 		Repo:      repo,
 	})
+	sbox, err := secretbox.New("test-web-prereqs-credential-key")
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
 	cp := gateway.NewControlPlane(gateway.Config{
 		PublicAddr:           "disabled",
 		InternalAIAddr:       "disabled",
@@ -42,6 +47,7 @@ func newWebPrereqTestServer(t *testing.T, webDir string, corsOrigins []string) (
 		WebDir:               webDir,
 		CORSAllowedOrigins:   corsOrigins,
 		AllowUnpairedForTest: true,
+		SecretBox:            sbox,
 		Repo:                 repo,
 		Auth:                 authProv,
 		Cache:                cache,

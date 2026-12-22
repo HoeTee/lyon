@@ -179,74 +179,23 @@ func (p *PolicyEngine) Evaluate(ctx context.Context, req seams.PolicyEvalReq) (s
 }
 
 // hasSessionAlwaysAllow checks durable RESOLVED APPROVAL inbox items for the same
-// session and tool so ALWAYS_ALLOW_IN_SESSION survives Brain restarts & multi-replica routing.
+// session, bot, workspace, and tool via a single SQL EXISTS query so
+// ALWAYS_ALLOW_IN_SESSION survives Brain restarts & multi-replica routing without N+1 queries.
 func (p *PolicyEngine) hasSessionAlwaysAllow(ctx context.Context, userID, sessionID, toolName string) bool {
 	if p == nil || p.Repo == nil || userID == "" || sessionID == "" || toolName == "" {
 		return false
 	}
 	tc := getToolExecCtx(ctx)
-	var workspace string
+	var botID, workspace string
 	if tc != nil {
 		workspace = tc.workspaceID
-		if workspace == "" || tc.botID() == "" {
+		botID = tc.botID()
+		if workspace == "" || botID == "" {
 			return false
 		}
 	}
-	items, err := p.Repo.ListUserInboxItems(ctx, userID, "RESOLVED")
-	if err != nil {
-		return false
-	}
-	for _, it := range items {
-		if it.SessionID != sessionID || it.Kind != "APPROVAL" {
-			continue
-		}
-		var payload struct {
-			InteractionID string `json:"interaction_id"`
-			ToolName      string `json:"tool_name"`
-			BotID         string `json:"bot_id"`
-			WorkspaceID   string `json:"workspace_id"`
-		}
-		if json.Unmarshal(it.PayloadJSON, &payload) != nil {
-			continue
-		}
-		if !strings.EqualFold(payload.ToolName, toolName) || payload.InteractionID == "" {
-			continue
-		}
-		inter, err := p.Repo.GetInteraction(ctx, payload.InteractionID)
-		if err != nil || inter == nil {
-			continue
-		}
-		var prompt struct {
-			BotID       string `json:"bot_id"`
-			WorkspaceID string `json:"workspace_id"`
-		}
-		if len(inter.PromptJSON) > 0 && json.Unmarshal(inter.PromptJSON, &prompt) != nil {
-			continue
-		}
-		if (it.BotID != "" && it.BotID != tc.botID()) || (prompt.BotID != "" && prompt.BotID != tc.botID()) || (prompt.WorkspaceID != "" && prompt.WorkspaceID != workspace) {
-			continue
-		}
-		if payload.BotID == "" {
-			payload.BotID = it.BotID
-		}
-		if payload.BotID == "" {
-			payload.BotID = prompt.BotID
-		}
-		if payload.WorkspaceID == "" {
-			payload.WorkspaceID = prompt.WorkspaceID
-		}
-		if payload.BotID != tc.botID() || payload.WorkspaceID != workspace {
-			continue
-		}
-		var res struct {
-			Decision string `json:"decision"`
-		}
-		if json.Unmarshal(inter.DecisionJSON, &res) == nil &&
-			strings.EqualFold(strings.TrimSpace(res.Decision), "ALWAYS_ALLOW_IN_SESSION") {
-			return true
-		}
-	}
-	return false
+	ok, err := p.Repo.HasSessionAlwaysAllow(ctx, userID, sessionID, botID, workspace, toolName)
+	return err == nil && ok
 }
 
 func (p *PolicyEngine) evalExec(req seams.PolicyEvalReq) seams.PolicyDecision {

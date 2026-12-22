@@ -313,15 +313,14 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 	var authEnc, authHint string
 	if tok := strings.TrimSpace(req.AuthToken); tok != "" {
 		authHint = secretbox.MaskSecret(tok)
-		if s.SecretBox != nil {
-			enc, err := s.SecretBox.Encrypt(tok)
-			if err != nil {
-				return nil, fmt.Errorf("encrypt mcp auth_token: %w", err)
-			}
-			authEnc = enc
-		} else {
-			authEnc = tok
+		if s.SecretBox == nil {
+			return nil, errors.New("secret box unavailable: refusing to store mcp auth_token in plaintext")
 		}
+		enc, err := s.SecretBox.Encrypt(tok)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt mcp auth_token: %w", err)
+		}
+		authEnc = enc
 	}
 
 	plainHeaders := make(map[string]string, len(req.Headers))
@@ -332,7 +331,10 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 			continue
 		}
 		plainHeaders[k] = v
-		if s.SecretBox != nil && isSensitiveHeaderName(k) && strings.TrimSpace(v) != "" {
+		if isSensitiveHeaderName(k) && strings.TrimSpace(v) != "" {
+			if s.SecretBox == nil {
+				return nil, fmt.Errorf("secret box unavailable: refusing to store sensitive header %q in plaintext", k)
+			}
 			enc, err := s.SecretBox.Encrypt(v)
 			if err != nil {
 				return nil, fmt.Errorf("encrypt header %s: %w", k, err)

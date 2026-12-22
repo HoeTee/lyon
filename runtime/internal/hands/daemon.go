@@ -391,6 +391,8 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		}
 		_ = os.MkdirAll(stateDir, 0o700)
 	}
+	mcpMgr := NewMcpManager(absRoot, stateDir)
+	mcpMgr.SetSandboxPolicy(mode, cfg.SandboxCmd)
 	return &Daemon{
 		cfg:           cfg,
 		mode:          mode,
@@ -403,7 +405,7 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		approvals:     NewPersistentApprovalLedger(stateDir),
 		procs:         NewProcessRegistry(stateDir),
 		steps:         NewStepIndex(stateDir),
-		mcp:           NewMcpManager(absRoot, stateDir),
+		mcp:           mcpMgr,
 		leaseEpochs:   make(map[string]int64),
 		uploadGrants:  make(map[string]*handsv1.UploadGrant),
 		grantWaiters:  make(map[string]chan *handsv1.UploadGrant),

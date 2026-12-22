@@ -136,6 +136,9 @@ func (s *PublicServer) commitResolution(ctx context.Context, res inboxResolution
 			return err
 		}
 	}
+	if len(res.events()) > 0 {
+		s.publishWake(ctx, seams.WakeFeedChannel(it.UserID))
+	}
 	return nil
 }
 

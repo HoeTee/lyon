@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -217,6 +218,42 @@ func (s *InternalAIServer) handleChatStream(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+func (s *InternalAIServer) writeInternalAudit(ctx context.Context, userID, kind string, fields map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return
+	}
+	_ = s.audit.WriteRedacted(ctx, seams.AuditRecord{
+		UserID:       userID,
+		TraceID:      traceIDFromContext(ctx),
+		Kind:         kind,
+		RedactedJSON: raw,
+	})
+}
+
+func auditErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, seams.ErrForbidden):
+		return "FORBIDDEN"
+	case errors.Is(err, seams.ErrNotFound):
+		return "NOT_FOUND"
+	case errors.Is(err, seams.ErrConflict):
+		return "CONFLICT"
+	case errors.Is(err, seams.ErrQuotaExceeded):
+		return "QUOTA_EXCEEDED"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "TIMEOUT"
+	default:
+		return "INTERNAL"
+	}
+}
+
 func (s *InternalAIServer) handleWebSearch(w http.ResponseWriter, r *http.Request) {
 	if s.webSearch == nil {
 		writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "web search provider not configured")
@@ -227,14 +264,33 @@ func (s *InternalAIServer) handleWebSearch(w http.ResponseWriter, r *http.Reques
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	start := time.Now()
+	userID := strings.TrimSpace(r.Header.Get("X-User-ID"))
 	hits, err := s.webSearch.SearchWithOptions(r.Context(), req)
+	latencyMS := time.Since(start).Milliseconds()
 	if err != nil {
+		s.writeInternalAudit(r.Context(), userID, "web.search", map[string]any{
+			"query":      redact.Text(req.Query),
+			"topic":      req.Topic,
+			"time_range": req.TimeRange,
+			"latency_ms": latencyMS,
+			"error_code": auditErrorCode(err),
+			"error":      redact.Text(err.Error()),
+		})
 		mapError(w, r, err)
 		return
 	}
 	if hits == nil {
 		hits = []seams.WebSearchHit{}
 	}
+	s.writeInternalAudit(r.Context(), userID, "web.search", map[string]any{
+		"query":      redact.Text(req.Query),
+		"topic":      req.Topic,
+		"time_range": req.TimeRange,
+		"hits_count": len(hits),
+		"latency_ms": latencyMS,
+		"error_code": "",
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"hits": hits})
 }
 
@@ -248,8 +304,18 @@ func (s *InternalAIServer) handleWebFetch(w http.ResponseWriter, r *http.Request
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	start := time.Now()
+	userID := strings.TrimSpace(r.Header.Get("X-User-ID"))
 	res, err := s.webSearch.FetchPage(r.Context(), req.URL, req.MaxBytes)
+	latencyMS := time.Since(start).Milliseconds()
 	if err != nil {
+		errCode := auditErrorCode(err)
+		s.writeInternalAudit(r.Context(), userID, "web.fetch", map[string]any{
+			"url":        redact.Text(req.URL),
+			"latency_ms": latencyMS,
+			"error_code": errCode,
+			"error":      redact.Text(err.Error()),
+		})
 		if errors.Is(err, seams.ErrForbidden) {
 			writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
 			return
@@ -257,32 +323,50 @@ func (s *InternalAIServer) handleWebFetch(w http.ResponseWriter, r *http.Request
 		mapError(w, r, err)
 		return
 	}
+	statusCode := 0
+	bodyBytes := 0
+	truncated := false
+	if res != nil {
+		statusCode = res.StatusCode
+		bodyBytes = len(res.Body)
+		truncated = res.Truncated
+	}
+	s.writeInternalAudit(r.Context(), userID, "web.fetch", map[string]any{
+		"url":         redact.Text(req.URL),
+		"status_code": statusCode,
+		"bytes":       bodyBytes,
+		"truncated":   truncated,
+		"latency_ms":  latencyMS,
+		"error_code":  "",
+	})
 	writeJSON(w, http.StatusOK, res)
 }
 
-func resolveMCPSecret(box *secretbox.Box, secretRef string) string {
+func resolveMCPSecret(box *secretbox.Box, secretRef string) (string, error) {
 	ref := strings.TrimSpace(secretRef)
 	if ref == "" {
-		return ""
+		return "", nil
 	}
 	if strings.HasPrefix(ref, "v1:") {
-		if box != nil {
-			if pt, err := box.Decrypt(ref); err == nil {
-				return strings.TrimSpace(pt)
-			}
+		if box == nil {
+			return "", errors.New("secret box unavailable to decrypt v1: mcp secret")
 		}
-		return ""
+		pt, err := box.Decrypt(ref)
+		if err != nil {
+			return "", fmt.Errorf("decrypt v1: mcp secret: %w", err)
+		}
+		return strings.TrimSpace(pt), nil
 	}
 	if strings.HasPrefix(ref, "env:") {
 		envKey := strings.TrimSpace(strings.TrimPrefix(ref, "env:"))
 		// Strictly allowlist LYON_MCP_SECRET_* so internal Control Plane secrets
 		// (LLM_API_KEY, INTERNAL_AI_TOKEN, JWT_SECRET, PG_ADMIN_DSN, etc.) can never be exfiltrated.
 		if !strings.HasPrefix(envKey, mcpSecretEnvPrefix) {
-			return ""
+			return "", fmt.Errorf("mcp secret env %q is outside %s* allowlist", envKey, mcpSecretEnvPrefix)
 		}
-		return strings.TrimSpace(os.Getenv(envKey))
+		return strings.TrimSpace(os.Getenv(envKey)), nil
 	}
-	return ref
+	return "", errors.New("plaintext mcp secret_ref is forbidden; expected v1: ciphertext or env:LYON_MCP_SECRET_*")
 }
 
 func resolveMCPHeaders(box *secretbox.Box, raw json.RawMessage) map[string]string {
@@ -328,22 +412,56 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	start := time.Now()
 	srv, err := s.repo.GetMCPServer(r.Context(), req.UserID, req.ServerID)
 	if err != nil {
+		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
+			"server_id":  req.ServerID,
+			"tool_name":  req.ToolName,
+			"latency_ms": time.Since(start).Milliseconds(),
+			"error_code": auditErrorCode(err),
+			"error":      redact.Text(err.Error()),
+		})
 		mapError(w, r, err)
 		return
 	}
 	if !srv.Enabled {
+		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
+			"server_id":  req.ServerID,
+			"tool_name":  req.ToolName,
+			"latency_ms": time.Since(start).Milliseconds(),
+			"error_code": "FORBIDDEN",
+			"error":      "mcp server is disabled",
+		})
 		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "mcp server is disabled")
 		return
 	}
 	if strings.TrimSpace(srv.EndpointURL) == "" {
+		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
+			"server_id":  req.ServerID,
+			"tool_name":  req.ToolName,
+			"latency_ms": time.Since(start).Milliseconds(),
+			"error_code": "INVALID",
+			"error":      "mcp server has no endpoint_url",
+		})
 		writeError(w, r, http.StatusBadRequest, "INVALID", "mcp server has no endpoint_url")
 		return
 	}
 
 	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
-	bearer := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
+	bearer, secretErr := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
+	if secretErr != nil {
+		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
+			"server_id":  req.ServerID,
+			"tool_name":  req.ToolName,
+			"endpoint":   redact.Text(srv.EndpointURL),
+			"latency_ms": time.Since(start).Milliseconds(),
+			"error_code": "FORBIDDEN",
+			"error":      redact.Text(secretErr.Error()),
+		})
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", secretErr.Error())
+		return
+	}
 	argsJSON := req.ArgsJSON
 	if len(argsJSON) == 0 {
 		argsJSON = json.RawMessage(`{}`)
@@ -360,7 +478,20 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 		AllowPrivateHosts: allowPrivateMCPEndpoints(),
 	}
 	out, isErr, err := s.mcpPool.CallTool(callCtx, req.UserID, cmp.Or(srv.ServerID, req.ServerID), srvCfg, req.ToolName, argsJSON)
+	latencyMS := time.Since(start).Milliseconds()
 	if err != nil {
+		errCode := "MCP_CALL_ERROR"
+		if errors.Is(err, seams.ErrForbidden) {
+			errCode = "FORBIDDEN"
+		}
+		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
+			"server_id":  req.ServerID,
+			"tool_name":  req.ToolName,
+			"endpoint":   redact.Text(srv.EndpointURL),
+			"latency_ms": latencyMS,
+			"error_code": errCode,
+			"error":      redact.Text(err.Error()),
+		})
 		if errors.Is(err, seams.ErrForbidden) {
 			writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
 			return
@@ -368,6 +499,15 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, http.StatusBadGateway, "MCP_CALL_ERROR", err.Error())
 		return
 	}
+	s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
+		"server_id":  req.ServerID,
+		"tool_name":  req.ToolName,
+		"endpoint":   redact.Text(srv.EndpointURL),
+		"is_error":   isErr,
+		"latency_ms": latencyMS,
+		"error_code": "",
+		"output":     redact.Text(out),
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"output":   out,
 		"is_error": isErr,

@@ -1876,6 +1876,7 @@ func (b *Brain) finishTurnSucceeded(
 		Status:   "COMMITTED",
 		Payload:  donePayload,
 	})
+	b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
 
 	if th.Kind == "SWARM_WORKER" {
 		b.finalizeSwarmWorker(ctx, lt, th, "SUCCEEDED", resp.Text, "")
@@ -1908,6 +1909,7 @@ func (b *Brain) parkTurnWaiting(ctx context.Context, guard *seams.LeaseGuard, lt
 		Status:   "COMMITTED",
 		Payload:  waitPayload,
 	})
+	b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
 	// Guard against lost wakeup: if a SWARM_WAIT job finished or RESPOND arrived
 	// concurrently while parking, re-arm next_ready_at immediately.
 	var nextReady *time.Time
@@ -1961,6 +1963,7 @@ func (b *Brain) markTurnUnknown(ctx context.Context, guard *seams.LeaseGuard, lt
 		Status:   "COMMITTED",
 		Payload:  waitPayload,
 	})
+	b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
 	_ = b.Repo.ReleaseLease(ctx, lt.ThreadID, b.cfg.NodeID, lt.LeaseEpoch, nil)
 }
 
@@ -1987,6 +1990,7 @@ func (b *Brain) recordFailureWithSettlement(ctx context.Context, guard *seams.Le
 		Status:   "COMMITTED",
 		Payload:  data,
 	}); err == nil {
+		b.publishWake(ctx, seams.WakeThreadChannel(turn.ThreadID))
 		b.progress(ctx, turn, "FAILED", reason)
 	}
 }
@@ -2214,6 +2218,17 @@ func computeSwarmJobStatus(workers []seams.SwarmWorker) string {
 
 // --- Event & Inbox Helpers ---
 
+func (b *Brain) publishWake(ctx context.Context, channel string) {
+	if b == nil || b.Cache == nil || strings.TrimSpace(channel) == "" {
+		return
+	}
+	wp, ok := b.Cache.(seams.WakePubSub)
+	if !ok || wp == nil {
+		return
+	}
+	_ = wp.PublishWake(ctx, channel)
+}
+
 func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, kind, content string, hopCount int) error {
 	payload, _ := json.Marshal(ThreadEventPayload{
 		Role:     "user",
@@ -2228,6 +2243,9 @@ func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGu
 		Status:   "COMMITTED",
 		Payload:  payload,
 	})
+	if err == nil {
+		b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
+	}
 	return err
 }
 
@@ -2244,7 +2262,7 @@ func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.Le
 		ReasoningSource: resp.ReasoningSource,
 		ToolCalls:       resp.ToolCalls,
 	})
-	return b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
+	seq, err := b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
 		ThreadID: lt.ThreadID,
 		UserID:   lt.UserID,
 		TurnID:   turnID,
@@ -2253,6 +2271,10 @@ func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.Le
 		Status:   "COMMITTED",
 		Payload:  payload,
 	})
+	if err == nil {
+		b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
+	}
+	return seq, err
 }
 
 func (b *Brain) appendToolResultEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID, stepID, toolCallID, toolName, content string, isError bool) error {
@@ -2273,6 +2295,9 @@ func (b *Brain) appendToolResultEvent(ctx context.Context, guard *seams.LeaseGua
 		Status:   "COMMITTED",
 		Payload:  payload,
 	})
+	if err == nil {
+		b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
+	}
 	return err
 }
 
