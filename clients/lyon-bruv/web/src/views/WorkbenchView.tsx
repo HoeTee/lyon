@@ -1,0 +1,459 @@
+import React, { Suspense, useEffect, useRef, useState } from 'react';
+import { useLocation, useRoute } from 'wouter';
+import { Menu, PanelRight, ArrowLeftRight, ChevronLeft, Loader2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../api/client';
+import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
+import { startPlane1Leader } from '../sse/plane1Leader';
+import { startSSEStream } from '../sse/stream';
+import { createEmptyThreadProjection, useAppStore } from '../state/store';
+import { RafDeltaBatcher } from '../state/rafBatcher';
+import { getMessages } from '../i18n';
+import { ErrorBoundary } from '../components/common/ErrorBoundary';
+import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
+import { LeftSidebar } from '../components/sidebar/LeftSidebar';
+import { MessageStream } from '../components/chat/MessageStream';
+import { Composer } from '../components/chat/Composer';
+import { OnboardingModal } from './OnboardingModal';
+import { NeedsYouModal } from './NeedsYouModal';
+import { CreateAssistantModal } from './CreateAssistantModal';
+
+const DetailsDrawer = React.lazy(() =>
+  import('../components/drawer/DetailsDrawer').then((m) => ({ default: m.DetailsDrawer })),
+);
+const MarketplaceModal = React.lazy(() =>
+  import('./MarketplaceModal').then((m) => ({ default: m.MarketplaceModal })),
+);
+
+export function WorkbenchView() {
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [, setLocation] = useLocation();
+  const [matchAssistant, params] = useRoute('/assistant/:botId');
+
+  const bots = useAppStore((s) => s.bots);
+  const selectedBotId = useAppStore((s) => s.selectedBotId);
+  const delegation = useAppStore((s) => s.delegation);
+  const threads = useAppStore((s) => s.threads);
+  const inboxItems = useAppStore((s) => s.inboxItems);
+  const drawerOpen = useAppStore((s) => s.drawerOpen);
+  const mobileSidebarOpen = useAppStore((s) => s.mobileSidebarOpen);
+  const onboardingDismissed = useAppStore((s) => s.onboardingDismissed);
+  const locale = useAppStore((s) => s.locale);
+
+  const setSession = useAppStore((s) => s.setSession);
+  const setBots = useAppStore((s) => s.setBots);
+  const setWorkspaces = useAppStore((s) => s.setWorkspaces);
+  const setInboxItems = useAppStore((s) => s.setInboxItems);
+  const setModels = useAppStore((s) => s.setModels);
+  const setMarketData = useAppStore((s) => s.setMarketData);
+  const selectBot = useAppStore((s) => s.selectBot);
+  const setDrawerOpen = useAppStore((s) => s.setDrawerOpen);
+  const setMobileSidebarOpen = useAppStore((s) => s.setMobileSidebarOpen);
+  const hydrateThreadHistory = useAppStore((s) => s.hydrateThreadHistory);
+  const applyThreadSnapshot = useAppStore((s) => s.applyThreadSnapshot);
+  const applyPlane1Event = useAppStore((s) => s.applyPlane1Event);
+  const applyPlane2Durable = useAppStore((s) => s.applyPlane2Durable);
+  const applyPlane2Delta = useAppStore((s) => s.applyPlane2Delta);
+  const flushStreamingDelta = useAppStore((s) => s.flushStreamingDelta);
+  const appendOptimisticUserMessage = useAppStore((s) => s.appendOptimisticUserMessage);
+  const resetSessionState = useAppStore((s) => s.resetSessionState);
+
+  const t = getMessages(locale);
+
+  // rAF 16ms token batcher
+  const batcherRef = useRef<RafDeltaBatcher | null>(null);
+  if (!batcherRef.current) {
+    batcherRef.current = new RafDeltaBatcher((tid, payload) => {
+      useAppStore.getState().flushStreamingDelta(tid, payload.text, payload.thinking);
+    });
+  }
+
+  // Bootstrap account session, bots, workspaces, inbox, models, marketplace
+  useEffect(() => {
+    let cancelled = false;
+    const boot = async () => {
+      try {
+        let sessions = await api.listSessions();
+        let activeSession = sessions.find((s) => s.status === 'OPEN') || sessions[0];
+        if (!activeSession) {
+          // Web explicitly requests CLOUD execution_kind
+          const created = await api.createSession({ wake_cloud: false });
+          activeSession = created.session;
+        }
+        if (cancelled) return;
+        setSession(activeSession);
+
+        const [botList, wsList, inbox, modelList, presetList, pkgList] = await Promise.all([
+          api.listBots().catch(() => []),
+          api.listWorkspaces().catch(() => []),
+          api.listInbox('OPEN').catch(() => []),
+          api.listModels().catch(() => []),
+          api.listMarketPresets().catch(() => []),
+          api.listMarketPackages().catch(() => []),
+        ]);
+        if (cancelled) return;
+
+        setBots(botList);
+        setWorkspaces(wsList);
+        setInboxItems(inbox);
+        setModels(modelList);
+        setMarketData(presetList, pkgList);
+      } catch (err) {
+        if (!cancelled) {
+          toast.error(err instanceof Error ? err.message : t.common.unknownError);
+        }
+      } finally {
+        if (!cancelled) setBootstrapping(false);
+      }
+    };
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Sync wouter URL param -> selectedBotId
+  useEffect(() => {
+    if (!matchAssistant || !params?.botId || !bots.length) return;
+    if (bots.some((b) => b.bot_id === params.botId) && selectedBotId !== params.botId) {
+      selectBot(params.botId);
+    }
+  }, [matchAssistant, params?.botId, bots, selectedBotId, selectBot]);
+
+  // Plane-1 multi-tab leader stream
+  useEffect(() => {
+    const stop = startPlane1Leader({
+      client: api,
+      onEvent: (evt) => {
+        applyPlane1Event(evt);
+        if (evt.kind === 'bot.created' || evt.kind === 'bot.updated') {
+          void api.listBots().then(setBots).catch(() => {});
+        }
+        if (evt.kind === 'workspace.status') {
+          void api.listWorkspaces().then(setWorkspaces).catch(() => {});
+        }
+      },
+      onTerminalError: (status) => {
+        if (status === 401 || status === 403) {
+          toast.error(t.auth.sessionExpired);
+          resetSessionState();
+        }
+      },
+    });
+    return () => stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const activeBot: Bot | undefined =
+    bots.find((b) => b.bot_id === selectedBotId) || bots[0];
+  const activeThreadId = activeBot ? activeBot.main_thread_id || activeBot.thread_id : '';
+  const activeThread = activeThreadId
+    ? threads[activeThreadId] || createEmptyThreadProjection(activeThreadId)
+    : null;
+
+  // Plane-2 active thread hydration + SSE subscription
+  useEffect(() => {
+    if (!activeThreadId) return;
+    let disposed = false;
+    let stopPlane2: (() => void) | null = null;
+    const batcher = batcherRef.current!;
+
+    const connect = async () => {
+      let startCursor = useAppStore.getState().threads[activeThreadId]?.appliedSeq || 0;
+      let startDelta = useAppStore.getState().threads[activeThreadId]?.deltaCursor || '0-0';
+
+      try {
+        const [hist, snap] = await Promise.all([
+          api.getThreadHistory(activeThreadId, { limit: 60 }),
+          api.getThreadSnapshot(activeThreadId),
+        ]);
+        if (disposed) return;
+        hydrateThreadHistory(activeThreadId, hist.items || [], hist.next_before_seq || 0);
+        applyThreadSnapshot(activeThreadId, snap);
+        startCursor = snap.applied_seq ?? snap.last_seq ?? 0;
+        startDelta = snap.delta_cursor || '0-0';
+      } catch {
+        if (disposed) return;
+      }
+
+      stopPlane2 = startSSEStream({
+        initialCursor: startCursor,
+        initialDeltaCursor: startDelta,
+        buildUrl: ({ cursor, deltaCursor }) => {
+          const qs = new URLSearchParams();
+          if (cursor > 0) qs.set('cursor', String(cursor));
+          if (deltaCursor) qs.set('delta_cursor', deltaCursor);
+          const suffix = qs.toString() ? `?${qs.toString()}` : '';
+          return api.buildUrl(`/v1/threads/${encodeURIComponent(activeThreadId)}/events${suffix}`);
+        },
+        headers: () => api.buildAuthHeaders(),
+        onResync: () => api.getThreadSnapshot(activeThreadId),
+        onSnapshotApplied: (snap) => {
+          batcher.clear(activeThreadId);
+          applyThreadSnapshot(activeThreadId, snap);
+          void api
+            .getThreadHistory(activeThreadId, { limit: 60 })
+            .then((h) => hydrateThreadHistory(activeThreadId, h.items || [], h.next_before_seq || 0))
+            .catch(() => {});
+        },
+        onEvent: (msg) => {
+          if (msg.event === 'durable') {
+            batcher.flushNow();
+            try {
+              const frame = JSON.parse(msg.data) as Plane2DurableFrame;
+              applyPlane2Durable(frame);
+            } catch {
+              // Ignore malformed durable frame
+            }
+          } else if (msg.event === 'delta') {
+            try {
+              const delta = JSON.parse(msg.data) as Plane2DeltaFrame;
+              applyPlane2Delta(activeThreadId, delta);
+              const chunk =
+                delta.text ||
+                delta.content ||
+                (typeof delta.payload?.text === 'string' ? delta.payload.text : '') ||
+                (typeof delta.payload?.content === 'string' ? delta.payload.content : '');
+              if (delta.kind === 'assistant.text.delta' && chunk) {
+                batcher.push(activeThreadId, 'text', chunk);
+              } else if (delta.kind === 'assistant.thinking.delta' && chunk) {
+                batcher.push(activeThreadId, 'thinking', chunk);
+              }
+            } catch {
+              // Ignore malformed delta frame
+            }
+          }
+        },
+        onTerminalError: (status) => {
+          if (status === 401 || status === 403) {
+            toast.error(t.auth.sessionExpired);
+            resetSessionState();
+          }
+        },
+      });
+    };
+
+    void connect();
+    return () => {
+      disposed = true;
+      batcher.flushNow();
+      stopPlane2?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeThreadId]);
+
+  const handleSelectAssistant = (bot: Bot) => {
+    selectBot(bot.bot_id, null);
+    setLocation(`/assistant/${encodeURIComponent(bot.bot_id)}`);
+  };
+
+  const handleLoadOlder = async () => {
+    if (!activeThreadId || !activeThread || activeThread.nextBeforeSeq <= 0) return;
+    try {
+      const res = await api.getThreadHistory(activeThreadId, {
+        beforeSeq: activeThread.nextBeforeSeq,
+        limit: 50,
+      });
+      hydrateThreadHistory(activeThreadId, res.items || [], res.next_before_seq || 0, true);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleStarterClick = async (prompt: string) => {
+    if (!activeThreadId) return;
+    appendOptimisticUserMessage(activeThreadId, prompt);
+    try {
+      await api.submitTurn(activeThreadId, {
+        text: prompt,
+        executionHint: 'CLOUD',
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t.common.unknownError);
+    }
+  };
+
+  const primaryBot = bots.find((b) => b.is_primary) || bots[0];
+  const showOnboarding =
+    !bootstrapping &&
+    !onboardingDismissed &&
+    bots.length <= 1 &&
+    Boolean(activeThread?.historyLoaded) &&
+    (activeThread?.messages.length ?? 0) === 0;
+
+  const threadInboxItems = inboxItems.filter(
+    (i) =>
+      i.status === 'OPEN' &&
+      (i.thread_id === activeThreadId || (activeBot && i.bot_id === activeBot.bot_id)),
+  );
+
+  // Keep reference to flushStreamingDelta used by batcher callback
+  void flushStreamingDelta;
+
+  if (bootstrapping) {
+    return (
+      <div className="flex h-full items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--text-secondary)]">
+        <Loader2 className="mr-2.5 h-5 w-5 animate-spin text-amber-500" />
+        <span>{t.common.loading}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full overflow-hidden bg-[var(--bg-canvas)]">
+      {/* Desktop Left Sidebar */}
+      <div className="hidden h-full lg:block">
+        <ErrorBoundary regionName="sidebar">
+          <LeftSidebar onSelectAssistant={handleSelectAssistant} />
+        </ErrorBoundary>
+      </div>
+
+      {/* Mobile Slide-Over Sidebar */}
+      {mobileSidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 flex bg-black/40 backdrop-blur-xs lg:hidden"
+          onClick={() => setMobileSidebarOpen(false)}
+        >
+          <div className="h-full" onClick={(e) => e.stopPropagation()}>
+            <ErrorBoundary regionName="sidebar-mobile">
+              <LeftSidebar onSelectAssistant={handleSelectAssistant} />
+            </ErrorBoundary>
+          </div>
+        </div>
+      )}
+
+      {/* Center Clean Chat Column */}
+      <main className="flex min-w-0 flex-1 flex-col">
+        {/* Minimal Header */}
+        <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/90 px-3 backdrop-blur-sm sm:px-5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              className="rounded-xl p-2 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] lg:hidden"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+
+            {delegation && primaryBot && (
+              <button
+                type="button"
+                onClick={() => handleSelectAssistant(primaryBot)}
+                className="inline-flex items-center gap-1 rounded-xl px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                <span>{t.chat.delegationBack}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Centered Assistant Identity Pill (turns into Lyon Bruv ↔ @助手 on delegation) */}
+          {activeBot && (
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(!drawerOpen)}
+              className="inline-flex max-w-[65%] items-center gap-2 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-2xs transition hover:bg-[var(--bg-subtle)]"
+            >
+              {delegation && primaryBot && activeBot.bot_id !== primaryBot.bot_id ? (
+                <>
+                  <span className="truncate font-semibold">{botDisplayName(primaryBot)}</span>
+                  <ArrowLeftRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate text-amber-600 dark:text-amber-400">
+                    @{activeBot.slug}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <AssistantAvatar bot={activeBot} size="sm" />
+                  <span className="truncate font-semibold">{botDisplayName(activeBot)}</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {/* Right Drawer Toggle */}
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(!drawerOpen)}
+            title={t.chat.openDetails}
+            className={`rounded-xl p-2 transition ${
+              drawerOpen
+                ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            <PanelRight className="h-4.5 w-4.5" />
+          </button>
+        </header>
+
+        {/* Chat Stream + Composer wrapped in ErrorBoundary */}
+        <ErrorBoundary regionName="chat">
+          {activeBot && activeThread ? (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <MessageStream
+                bot={activeBot}
+                thread={activeThread}
+                threadInboxItems={threadInboxItems}
+                onLoadOlder={handleLoadOlder}
+                onStarterClick={handleStarterClick}
+              />
+              <Composer
+                bot={activeBot}
+                threadId={activeThreadId}
+                activeTurnId={activeThread.activeTurnId}
+                activeTurnRevision={activeThread.activeTurnRevision}
+                activeTurnStatus={activeThread.activeTurnStatus}
+              />
+            </div>
+          ) : (
+            <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+              {t.common.empty}
+            </div>
+          )}
+        </ErrorBoundary>
+      </main>
+
+      {/* Right Collapsible Details Drawer */}
+      {drawerOpen && activeBot && (
+        <div className="hidden h-full xl:block">
+          <ErrorBoundary regionName="drawer">
+            <Suspense
+              fallback={
+                <div className="flex h-full w-88 items-center justify-center border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                </div>
+              }
+            >
+              <DetailsDrawer bot={activeBot} />
+            </Suspense>
+          </ErrorBoundary>
+        </div>
+      )}
+
+      {/* Drawer overlay on smaller screens (< xl) */}
+      {drawerOpen && activeBot && (
+        <div
+          className="fixed inset-0 z-40 flex justify-end bg-black/40 backdrop-blur-xs xl:hidden"
+          onClick={() => setDrawerOpen(false)}
+        >
+          <div className="h-full" onClick={(e) => e.stopPropagation()}>
+            <ErrorBoundary regionName="drawer-overlay">
+              <Suspense fallback={null}>
+                <DetailsDrawer bot={activeBot} />
+              </Suspense>
+            </ErrorBoundary>
+          </div>
+        </div>
+      )}
+
+      {/* Modals */}
+      {showOnboarding && <OnboardingModal onCompleted={() => {}} />}
+      <Suspense fallback={null}>
+        <MarketplaceModal />
+      </Suspense>
+      <NeedsYouModal />
+      <CreateAssistantModal />
+    </div>
+  );
+}

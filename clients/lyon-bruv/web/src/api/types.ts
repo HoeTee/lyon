@@ -1,0 +1,355 @@
+export interface APIErrorBody {
+  code: string;
+  message: string;
+  trace_id?: string;
+  field?: string;
+}
+
+export interface CapabilitiesResp {
+  api_major: number;
+  contract_version: string;
+  runtime_version?: string;
+  features: {
+    cookie_auth?: boolean;
+    session_delete?: boolean;
+    peer_bots?: boolean;
+    swarm?: boolean;
+    cloud?: boolean;
+    local?: boolean;
+    inbox?: boolean;
+    memories?: boolean;
+    schedules?: boolean;
+    history?: boolean;
+    turn_options?: boolean;
+    [key: string]: boolean | undefined;
+  };
+  routing?: {
+    default_model?: string;
+    vision?: string;
+    web_search?: string;
+  };
+  budgets?: {
+    max_steps?: number;
+    max_tool_calls?: number;
+  };
+  streams?: {
+    user_feed?: boolean;
+    delta_resume?: boolean;
+    usage_counters?: number;
+  };
+}
+
+export interface AuthMethodItem {
+  id: 'password' | 'register' | 'github' | 'google' | 'oidc' | string;
+  label: string;
+  flow: 'password' | 'device' | 'oauth_poll' | string;
+  enabled: boolean;
+}
+
+export interface AuthMethodsResp {
+  allow_register: boolean;
+  methods: AuthMethodItem[];
+}
+
+export interface UserProfile {
+  user_id: string;
+  username: string;
+  display_name?: string;
+  email?: string;
+  role: string;
+  status?: string;
+  identities?: Array<{ provider: string; username?: string; email?: string }>;
+}
+
+export interface AuthLoginResp {
+  token_id?: string;
+  token?: string;
+  expires_at?: string;
+  user: UserProfile;
+}
+
+export interface Session {
+  session_id: string;
+  user_id: string;
+  default_workspace_id?: string;
+  cloud_workspace_id?: string;
+  status: string;
+  last_feed_seq: number;
+  created_at: string;
+}
+
+export interface Workspace {
+  workspace_id: string;
+  user_id: string;
+  session_id?: string;
+  execution_kind: 'LOCAL' | 'CLOUD' | string;
+  provisioner: string;
+  status: 'CREATING' | 'RUNNING' | 'DRAINING' | 'SLEEPING' | 'OFFLINE' | 'DELETED' | string;
+  local_root_hint?: string;
+  os_arch?: string;
+  policy_profile?: string;
+  last_seen_at?: string;
+  created_at: string;
+}
+
+export interface BotProfile {
+  model?: string;
+  reasoning_effort?: string;
+  instructions?: string;
+  system_prompt?: string;
+  display_name?: string;
+  [key: string]: unknown;
+}
+
+export interface BotProgress {
+  status?: string;
+  summary?: string;
+  current_action?: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export interface Bot {
+  bot_id: string;
+  user_id: string;
+  session_id: string;
+  thread_id: string;
+  main_thread_id: string;
+  slug: string;
+  is_primary: boolean;
+  hidden: boolean;
+  lifecycle_status: string;
+  profile_json?: BotProfile | null;
+  progress_json?: BotProgress | null;
+  budget_micros?: number | null;
+  created_at: string;
+}
+
+export interface CreateSessionResp {
+  session_id: string;
+  bot_id: string;
+  thread_id: string;
+  workspace_id?: string;
+  session: Session;
+  bot: Bot;
+  workspace?: Workspace;
+}
+
+export interface UsageSnapshot {
+  prompt_tokens?: number;
+  cached_tokens?: number;
+  completion_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+}
+
+export interface HistoryMessage {
+  seq: number;
+  role: 'user' | 'assistant' | 'bot' | string;
+  content: string;
+}
+
+export interface HistoryResp {
+  thread_id: string;
+  items: HistoryMessage[];
+  next_before_seq: number;
+}
+
+export interface ThreadSnapshotResp {
+  thread_id: string;
+  session_id: string;
+  applied_seq: number;
+  last_seq: number;
+  turn_id?: string;
+  revision?: number;
+  status: string;
+  turn_status?: string;
+  lifecycle_status?: string;
+  blocked_unknown?: boolean;
+  delta_cursor: string;
+  snapshot?: Record<string, unknown>;
+}
+
+export interface CreateTurnResp {
+  turn_id: string;
+  thread_id: string;
+  status: string;
+  cursor: number;
+}
+
+export interface ControlTurnResp {
+  turn_id: string;
+  thread_id: string;
+  kind: string;
+  status: string;
+  revision: number;
+  serial: number;
+}
+
+export interface InboxItem {
+  item_id: string;
+  user_id: string;
+  session_id: string;
+  thread_id: string;
+  bot_id?: string;
+  kind:
+    | 'APPROVAL'
+    | 'QUESTION'
+    | 'MCP_TRUST'
+    | 'UNKNOWN_RECONCILE'
+    | 'BOT_ESCALATION'
+    | 'BOT_CREATE_PROPOSAL'
+    | 'ROUTINE_CREATE_PROPOSAL'
+    | 'SKILL_CREATE_PROPOSAL'
+    | string;
+  priority: number;
+  title: string;
+  payload_json?: Record<string, unknown>;
+  lineage_json?: Record<string, unknown>;
+  status: 'OPEN' | 'RESOLVED' | 'CANCELLED' | string;
+  resolved_by?: string;
+  created_at: string;
+  resolved_at?: string;
+}
+
+export interface UserMemory {
+  memory_id: string;
+  user_id: string;
+  scope: 'USER' | 'BOT' | string;
+  bot_id?: string;
+  key: string;
+  content: string;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RoutineSchedule {
+  routine_id: string;
+  user_id: string;
+  bot_id: string;
+  cron_expr: string;
+  timezone: string;
+  execution_hint: string;
+  prompt: string;
+  enabled: boolean;
+  next_fire_at: string;
+  last_fire_at?: string;
+  revision: number;
+  created_at: string;
+}
+
+export interface ModelInfo {
+  id: string;
+  provider: string;
+  display_name?: string;
+  provider_name?: string;
+  is_default?: boolean;
+  context_window?: number;
+}
+
+export interface MarketPreset {
+  id: string;
+  name: string;
+  display_name?: string;
+  kind: 'SKILL_PACK' | 'TOOL_PACK' | string;
+  description?: string;
+  source_ref?: string;
+  version?: string;
+  tags?: string[];
+  featured?: boolean;
+  builtin?: boolean;
+  installed: boolean;
+  installed_version?: string;
+  skill_count?: number;
+  sync_status?: string;
+}
+
+export interface WorkspacePackageSync {
+  workspace_id: string;
+  user_id: string;
+  package_id: string;
+  status: 'PENDING' | 'SYNCING' | 'SYNCED' | 'FAILED' | string;
+  last_error?: string;
+  updated_at: string;
+}
+
+export interface InstalledPackage {
+  package_id: string;
+  kind: string;
+  scope: string;
+  display_name: string;
+  source_ref: string;
+  version: string;
+  skill_count: number;
+  created_at: string;
+  updated_at: string;
+  workspace_syncs?: WorkspacePackageSync[];
+}
+
+export interface FSTreeEntry {
+  name: string;
+  path: string;
+  is_dir?: boolean;
+  type?: 'file' | 'dir' | string;
+  size?: number;
+}
+
+export interface FSReadResp {
+  path: string;
+  content: string;
+  etag?: string;
+  size?: number;
+  truncated?: boolean;
+}
+
+export interface PresignUploadResp {
+  artifact_id: string;
+  oss_key: string;
+  upload_url: string;
+  method: string;
+  expires_in_seconds: number;
+}
+
+export interface LocalPairResp {
+  workspace_id: string;
+  tunnel_endpoint: string;
+  pair_token: string;
+  expires_in_seconds: number;
+}
+
+export interface Plane1Event {
+  feed_seq: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at?: string;
+  occurred_at?: string;
+  session_id?: string;
+}
+
+export interface Plane2DurableFrame {
+  seq: number;
+  thread_id: string;
+  turn_id?: string;
+  run_id?: string;
+  step_id?: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  occurred_at?: string;
+}
+
+export interface Plane2DeltaFrame {
+  delta_id?: string;
+  turn_id?: string;
+  step_id?: string;
+  kind: string;
+  payload?: Record<string, unknown>;
+  text?: string;
+  content?: string;
+  usage?: UsageSnapshot;
+}
+
+export interface ResyncFrame {
+  reason: string;
+  snapshot_url: string;
+}

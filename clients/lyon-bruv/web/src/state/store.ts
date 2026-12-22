@@ -1,0 +1,833 @@
+import { create } from 'zustand';
+import type {
+  Bot,
+  CapabilitiesResp,
+  HistoryMessage,
+  InboxItem,
+  InstalledPackage,
+  MarketPreset,
+  ModelInfo,
+  Plane1Event,
+  Plane2DeltaFrame,
+  Plane2DurableFrame,
+  RoutineSchedule,
+  Session,
+  ThreadSnapshotResp,
+  UsageSnapshot,
+  UserMemory,
+  UserProfile,
+  Workspace,
+} from '../api/types';
+import type { Locale } from '../i18n';
+
+export interface ChatArtifactRef {
+  artifactId: string;
+  filename: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+export interface ToolStepView {
+  stepId: string;
+  toolName: string;
+  status: 'running' | 'completed' | 'failed';
+  args?: Record<string, unknown>;
+  summary?: string;
+  artifact?: ChatArtifactRef;
+}
+
+export interface ChatMessage {
+  id: string;
+  seq: number;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  thinking?: string;
+  createdAt?: string;
+  optimistic?: boolean;
+  tools?: ToolStepView[];
+  artifacts?: ChatArtifactRef[];
+}
+
+export interface SwarmWorkerView {
+  workerId: string;
+  roleDesc: string;
+  status: string;
+  summaryText?: string;
+  reportArtifactId?: string;
+}
+
+export interface ThreadProjection {
+  threadId: string;
+  appliedSeq: number;
+  deltaCursor: string;
+  messages: ChatMessage[];
+  streamingText: string;
+  streamingThinking: string;
+  activeTurnId: string | null;
+  activeTurnRevision: number;
+  activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
+  activeTools: ToolStepView[];
+  swarmWorkers: SwarmWorkerView[];
+  usage: UsageSnapshot | null;
+  historyLoaded: boolean;
+  nextBeforeSeq: number;
+}
+
+export interface PackageSyncState {
+  status: 'PENDING' | 'SYNCING' | 'SYNCED' | 'FAILED' | string;
+  error?: string;
+  workspaceId?: string;
+  updatedAt: number;
+}
+
+export type DrawerTab = 'overview' | 'files' | 'schedules' | 'computer';
+export type ThemeMode = 'light' | 'dark';
+
+export interface DelegationContext {
+  fromBotId: string;
+  toBotId: string;
+}
+
+export function createEmptyThreadProjection(threadId: string): ThreadProjection {
+  return {
+    threadId,
+    appliedSeq: 0,
+    deltaCursor: '0-0',
+    messages: [],
+    streamingText: '',
+    streamingThinking: '',
+    activeTurnId: null,
+    activeTurnRevision: 0,
+    activeTurnStatus: 'IDLE',
+    activeTools: [],
+    swarmWorkers: [],
+    usage: null,
+    historyLoaded: false,
+    nextBeforeSeq: 0,
+  };
+}
+
+function readStorage<T>(key: string, fallback: T): T {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = localStorage.getItem(key);
+    if (raw === null) return fallback;
+    if (typeof fallback === 'boolean') return (raw === 'true') as unknown as T;
+    if (typeof fallback === 'string') return raw as unknown as T;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorage(key: string, value: unknown): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private mode failures
+  }
+}
+
+function extractText(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return '';
+  if (typeof payload.content === 'string') return payload.content;
+  if (typeof payload.text === 'string') return payload.text;
+  if (typeof payload.message === 'string') return payload.message;
+  return '';
+}
+
+function extractArtifact(payload: Record<string, unknown> | undefined): ChatArtifactRef | undefined {
+  if (!payload) return undefined;
+  const id =
+    (typeof payload.artifact_id === 'string' && payload.artifact_id) ||
+    (typeof payload.report_artifact_id === 'string' && payload.report_artifact_id) ||
+    '';
+  if (!id) return undefined;
+  return {
+    artifactId: id,
+    filename:
+      (typeof payload.filename === 'string' && payload.filename) ||
+      (typeof payload.file_name === 'string' && payload.file_name) ||
+      `${id}.txt`,
+    mimeType: typeof payload.mime_type === 'string' ? payload.mime_type : undefined,
+    sizeBytes: typeof payload.size_bytes === 'number' ? payload.size_bytes : undefined,
+  };
+}
+
+export interface AppState {
+  // Auth & Capabilities
+  authChecked: boolean;
+  user: UserProfile | null;
+  capabilities: CapabilitiesResp | null;
+  session: Session | null;
+
+  // Server Projections
+  bots: Bot[];
+  workspaces: Workspace[];
+  inboxItems: InboxItem[];
+  models: ModelInfo[];
+  presets: MarketPreset[];
+  packages: InstalledPackage[];
+  packageSyncMap: Record<string, PackageSyncState>;
+  memories: UserMemory[];
+  schedulesByBot: Record<string, RoutineSchedule[]>;
+  threads: Record<string, ThreadProjection>;
+
+  // Navigation & UI Preferences
+  selectedBotId: string | null;
+  delegation: DelegationContext | null;
+  simpleMode: boolean;
+  theme: ThemeMode;
+  locale: Locale;
+  drawerOpen: boolean;
+  drawerTab: DrawerTab;
+  marketplaceOpen: boolean;
+  needsYouOpen: boolean;
+  createAssistantOpen: boolean;
+  mobileSidebarOpen: boolean;
+  onboardingDismissed: boolean;
+  starterPrompts: string[];
+  selectedModelOverride: string;
+  reasoningEffort: 'low' | 'medium' | 'high';
+
+  // Actions
+  setAuthState: (user: UserProfile | null, checked?: boolean) => void;
+  setCapabilities: (caps: CapabilitiesResp | null) => void;
+  setSession: (session: Session | null) => void;
+  setBots: (bots: Bot[]) => void;
+  upsertBot: (bot: Bot) => void;
+  setWorkspaces: (workspaces: Workspace[]) => void;
+  setInboxItems: (items: InboxItem[]) => void;
+  removeInboxItem: (itemId: string) => void;
+  setModels: (models: ModelInfo[]) => void;
+  setMarketData: (presets: MarketPreset[], packages: InstalledPackage[]) => void;
+  setMemories: (memories: UserMemory[]) => void;
+  setBotSchedules: (botId: string, schedules: RoutineSchedule[]) => void;
+
+  selectBot: (botId: string | null, delegation?: DelegationContext | null) => void;
+  setSimpleMode: (v: boolean) => void;
+  setTheme: (theme: ThemeMode) => void;
+  setLocale: (locale: Locale) => void;
+  setDrawerOpen: (open: boolean, tab?: DrawerTab) => void;
+  setDrawerTab: (tab: DrawerTab) => void;
+  setMarketplaceOpen: (open: boolean) => void;
+  setNeedsYouOpen: (open: boolean) => void;
+  setCreateAssistantOpen: (open: boolean) => void;
+  setMobileSidebarOpen: (open: boolean) => void;
+  dismissOnboarding: (starters?: string[]) => void;
+  setSelectedModelOverride: (model: string) => void;
+  setReasoningEffort: (effort: 'low' | 'medium' | 'high') => void;
+
+  // Thread projection actions
+  hydrateThreadHistory: (threadId: string, items: HistoryMessage[], nextBeforeSeq: number, prepend?: boolean) => void;
+  appendOptimisticUserMessage: (threadId: string, content: string, turnId?: string) => void;
+  flushStreamingDelta: (threadId: string, textDelta: string, thinkingDelta: string) => void;
+  applyThreadSnapshot: (threadId: string, snap: ThreadSnapshotResp) => void;
+  applyPlane2Durable: (frame: Plane2DurableFrame) => void;
+  applyPlane2Delta: (threadId: string, delta: Plane2DeltaFrame) => void;
+  applyPlane1Event: (event: Plane1Event) => void;
+  resetSessionState: () => void;
+}
+
+const initialTheme: ThemeMode = (() => {
+  const saved = readStorage<string>('lyon-bruv:theme', '');
+  if (saved === 'dark' || saved === 'light') return saved;
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'light';
+})();
+
+const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') === 'en-US' ? 'en-US' : 'zh-CN';
+
+export const useAppStore = create<AppState>((set) => ({
+  authChecked: false,
+  user: null,
+  capabilities: null,
+  session: null,
+
+  bots: [],
+  workspaces: [],
+  inboxItems: [],
+  models: [],
+  presets: [],
+  packages: [],
+  packageSyncMap: {},
+  memories: [],
+  schedulesByBot: {},
+  threads: {},
+
+  selectedBotId: null,
+  delegation: null,
+  simpleMode: readStorage<boolean>('lyon-bruv:simpleMode', true),
+  theme: initialTheme,
+  locale: initialLocale,
+  drawerOpen: false,
+  drawerTab: 'overview',
+  marketplaceOpen: false,
+  needsYouOpen: false,
+  createAssistantOpen: false,
+  mobileSidebarOpen: false,
+  onboardingDismissed: readStorage<boolean>('lyon-bruv:onboardingDone', false),
+  starterPrompts: readStorage<string[]>('lyon-bruv:starters', []),
+  selectedModelOverride: '',
+  reasoningEffort: 'medium',
+
+  setAuthState: (user, checked = true) => set({ user, authChecked: checked }),
+  setCapabilities: (capabilities) => set({ capabilities }),
+  setSession: (session) => set({ session }),
+
+  setBots: (bots) =>
+    set((state) => {
+      const sorted = [...bots].sort((a, b) => {
+        if (a.is_primary !== b.is_primary) return a.is_primary ? -1 : 1;
+        return a.created_at.localeCompare(b.created_at);
+      });
+      const currentValid = sorted.some((b) => b.bot_id === state.selectedBotId);
+      const selectedBotId = currentValid ? state.selectedBotId : sorted[0]?.bot_id ?? null;
+      return { bots: sorted, selectedBotId };
+    }),
+
+  upsertBot: (bot) =>
+    set((state) => {
+      const idx = state.bots.findIndex((b) => b.bot_id === bot.bot_id);
+      const next = idx >= 0 ? state.bots.map((b, i) => (i === idx ? bot : b)) : [...state.bots, bot];
+      next.sort((a, b) => (a.is_primary === b.is_primary ? 0 : a.is_primary ? -1 : 1));
+      return { bots: next };
+    }),
+
+  setWorkspaces: (workspaces) => set({ workspaces }),
+  setInboxItems: (inboxItems) => set({ inboxItems }),
+  removeInboxItem: (itemId) =>
+    set((state) => ({ inboxItems: state.inboxItems.filter((i) => i.item_id !== itemId) })),
+  setModels: (models) => set({ models }),
+
+  setMarketData: (presets, packages) =>
+    set((state) => {
+      const syncMap = { ...state.packageSyncMap };
+      for (const pkg of packages) {
+        const latestSync = pkg.workspace_syncs?.[0];
+        if (latestSync) {
+          syncMap[pkg.package_id] = {
+            status: latestSync.status,
+            error: latestSync.last_error,
+            workspaceId: latestSync.workspace_id,
+            updatedAt: Date.now(),
+          };
+        }
+      }
+      return { presets, packages, packageSyncMap: syncMap };
+    }),
+
+  setMemories: (memories) => set({ memories }),
+  setBotSchedules: (botId, schedules) =>
+    set((state) => ({ schedulesByBot: { ...state.schedulesByBot, [botId]: schedules } })),
+
+  selectBot: (selectedBotId, delegation = null) =>
+    set({ selectedBotId, delegation, mobileSidebarOpen: false }),
+
+  setSimpleMode: (simpleMode) => {
+    writeStorage('lyon-bruv:simpleMode', simpleMode);
+    set({ simpleMode });
+  },
+
+  setTheme: (theme) => {
+    writeStorage('lyon-bruv:theme', theme);
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+    }
+    set({ theme });
+  },
+
+  setLocale: (locale) => {
+    writeStorage('lyon-bruv:locale', locale);
+    set({ locale });
+  },
+
+  setDrawerOpen: (drawerOpen, tab) =>
+    set((state) => ({ drawerOpen, drawerTab: tab ?? state.drawerTab })),
+  setDrawerTab: (drawerTab) => set({ drawerTab, drawerOpen: true }),
+  setMarketplaceOpen: (marketplaceOpen) => set({ marketplaceOpen }),
+  setNeedsYouOpen: (needsYouOpen) => set({ needsYouOpen }),
+  setCreateAssistantOpen: (createAssistantOpen) => set({ createAssistantOpen }),
+  setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
+
+  dismissOnboarding: (starters) => {
+    writeStorage('lyon-bruv:onboardingDone', true);
+    if (starters?.length) writeStorage('lyon-bruv:starters', starters);
+    set((state) => ({
+      onboardingDismissed: true,
+      starterPrompts: starters?.length ? starters : state.starterPrompts,
+    }));
+  },
+
+  setSelectedModelOverride: (selectedModelOverride) => set({ selectedModelOverride }),
+  setReasoningEffort: (reasoningEffort) => set({ reasoningEffort }),
+
+  hydrateThreadHistory: (threadId, items, nextBeforeSeq, prepend = false) =>
+    set((state) => {
+      const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      const mapped: ChatMessage[] = items.map((m) => ({
+        id: `seq-${m.seq}`,
+        seq: m.seq,
+        role: m.role === 'user' ? 'user' : 'assistant',
+        content: m.content,
+      }));
+      const combined = prepend ? [...mapped, ...existing.messages] : [...mapped, ...existing.messages];
+      const bySeq = new Map<number, ChatMessage>();
+      const optimistic: ChatMessage[] = [];
+      for (const msg of combined) {
+        if (msg.optimistic && msg.seq <= 0) {
+          optimistic.push(msg);
+        } else {
+          bySeq.set(msg.seq, msg);
+        }
+      }
+      const deduped = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      const maxSeq = deduped.length ? deduped[deduped.length - 1]!.seq : existing.appliedSeq;
+      return {
+        threads: {
+          ...state.threads,
+          [threadId]: {
+            ...existing,
+            appliedSeq: Math.max(existing.appliedSeq, maxSeq),
+            messages: [...deduped, ...optimistic],
+            historyLoaded: true,
+            nextBeforeSeq,
+          },
+        },
+      };
+    }),
+
+  appendOptimisticUserMessage: (threadId, content, turnId) =>
+    set((state) => {
+      const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      const msg: ChatMessage = {
+        id: `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        seq: 0,
+        role: 'user',
+        content,
+        optimistic: true,
+        createdAt: new Date().toISOString(),
+      };
+      return {
+        threads: {
+          ...state.threads,
+          [threadId]: {
+            ...existing,
+            messages: [...existing.messages, msg],
+            activeTurnId: turnId ?? existing.activeTurnId,
+            activeTurnStatus: 'QUEUED',
+            streamingText: '',
+            streamingThinking: '',
+          },
+        },
+      };
+    }),
+
+  flushStreamingDelta: (threadId, textDelta, thinkingDelta) =>
+    set((state) => {
+      if (!textDelta && !thinkingDelta) return state;
+      const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      return {
+        threads: {
+          ...state.threads,
+          [threadId]: {
+            ...existing,
+            streamingText: existing.streamingText + textDelta,
+            streamingThinking: existing.streamingThinking + thinkingDelta,
+            activeTurnStatus:
+              existing.activeTurnStatus === 'IDLE' || existing.activeTurnStatus === 'QUEUED'
+                ? 'RUNNING'
+                : existing.activeTurnStatus,
+          },
+        },
+      };
+    }),
+
+  applyThreadSnapshot: (threadId, snap) =>
+    set((state) => {
+      const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      const statusUpper = (snap.turn_status || snap.status || 'IDLE').toUpperCase();
+      const mappedStatus: ThreadProjection['activeTurnStatus'] =
+        statusUpper === 'RUNNING' || statusUpper === 'QUEUED' || statusUpper === 'WAITING' || statusUpper === 'PAUSED'
+          ? (statusUpper as ThreadProjection['activeTurnStatus'])
+          : statusUpper === 'FAILED'
+            ? 'FAILED'
+            : 'IDLE';
+      const nextSeq = typeof snap.applied_seq === 'number' ? snap.applied_seq : snap.last_seq ?? 0;
+      return {
+        threads: {
+          ...state.threads,
+          [threadId]: {
+            ...existing,
+            // Rule 5: unconditionally replace cursor with applied_seq (even downward!)
+            appliedSeq: nextSeq,
+            deltaCursor: snap.delta_cursor || '0-0',
+            activeTurnId: mappedStatus === 'IDLE' ? null : snap.turn_id || existing.activeTurnId,
+            activeTurnRevision: snap.revision ?? existing.activeTurnRevision,
+            activeTurnStatus: mappedStatus,
+            streamingText: mappedStatus === 'IDLE' ? '' : existing.streamingText,
+            streamingThinking: mappedStatus === 'IDLE' ? '' : existing.streamingThinking,
+          },
+        },
+      };
+    }),
+
+  applyPlane2Durable: (frame) =>
+    set((state) => {
+      const tid = frame.thread_id;
+      const existing = state.threads[tid] || createEmptyThreadProjection(tid);
+      const nextSeq = Math.max(existing.appliedSeq, frame.seq || 0);
+      const payload = frame.payload || {};
+      const kind = frame.kind;
+
+      let messages = existing.messages;
+      let streamingText = existing.streamingText;
+      let streamingThinking = existing.streamingThinking;
+      let activeTurnId = existing.activeTurnId;
+      let activeTurnRevision = existing.activeTurnRevision;
+      let activeTurnStatus = existing.activeTurnStatus;
+      let activeTools = existing.activeTools;
+      let usage = existing.usage;
+
+      if (kind === 'user.message' || kind === 'user_message') {
+        const text = extractText(payload);
+        if (text && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
+          // Drop matching optimistic bubble if present
+          const optIdx = messages.findIndex((m) => m.optimistic && m.role === 'user' && m.content === text);
+          const nextMsgs = optIdx >= 0 ? messages.filter((_, i) => i !== optIdx) : [...messages];
+          nextMsgs.push({
+            id: `seq-${frame.seq}`,
+            seq: frame.seq,
+            role: 'user',
+            content: text,
+            createdAt: frame.occurred_at,
+          });
+          messages = nextMsgs;
+        }
+      } else if (
+        kind === 'assistant.message' ||
+        kind === 'assistant_message' ||
+        kind === 'bot.message' ||
+        kind === 'bot_message'
+      ) {
+        const text = extractText(payload) || streamingText;
+        const thinking =
+          (typeof payload.reasoning_content === 'string' && payload.reasoning_content) ||
+          streamingThinking ||
+          undefined;
+        const art = extractArtifact(payload);
+        const toolArts = activeTools
+          .map((t) => t.artifact)
+          .filter((a): a is ChatArtifactRef => Boolean(a));
+        const allArts = [...toolArts, ...(art ? [art] : [])];
+
+        if ((text || allArts.length > 0) && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
+          messages = [
+            ...messages,
+            {
+              id: `seq-${frame.seq}`,
+              seq: frame.seq,
+              role: 'assistant',
+              content: text,
+              thinking,
+              createdAt: frame.occurred_at,
+              tools: activeTools.length ? [...activeTools] : undefined,
+              artifacts: allArts.length ? allArts : undefined,
+            },
+          ];
+        }
+        streamingText = '';
+        streamingThinking = '';
+        activeTools = [];
+      } else if (kind === 'tool.started' || kind === 'tool_started') {
+        const stepId = frame.step_id || String(payload.step_id || `step-${frame.seq}`);
+        const toolName = String(payload.tool_name || payload.tool || payload.name || 'generic');
+        const args =
+          payload.args && typeof payload.args === 'object'
+            ? (payload.args as Record<string, unknown>)
+            : undefined;
+        activeTools = [
+          ...activeTools.filter((t) => t.stepId !== stepId),
+          { stepId, toolName, status: 'running', args },
+        ];
+      } else if (kind === 'tool.completed' || kind === 'tool_result' || kind === 'tool.failed') {
+        const stepId = frame.step_id || String(payload.step_id || '');
+        const failed = kind === 'tool.failed' || payload.status === 'FAILED' || Boolean(payload.error);
+        const summary =
+          typeof payload.summary === 'string'
+            ? payload.summary
+            : typeof payload.result_summary === 'string'
+              ? payload.result_summary
+              : undefined;
+        const artifact = extractArtifact(payload);
+        const matched = activeTools.some((t) => t.stepId === stepId);
+        if (matched) {
+          activeTools = activeTools.map((t) =>
+            t.stepId === stepId
+              ? { ...t, status: failed ? 'failed' : 'completed', summary, artifact: artifact ?? t.artifact }
+              : t,
+          );
+        } else {
+          activeTools = [
+            ...activeTools,
+            {
+              stepId: stepId || `step-${frame.seq}`,
+              toolName: String(payload.tool_name || payload.tool || 'generic'),
+              status: failed ? 'failed' : 'completed',
+              summary,
+              artifact,
+            },
+          ];
+        }
+      } else if (kind === 'turn.started') {
+        activeTurnId = frame.turn_id || activeTurnId;
+        activeTurnStatus = 'RUNNING';
+        if (typeof payload.revision === 'number') activeTurnRevision = payload.revision;
+      } else if (kind === 'turn.waiting') {
+        activeTurnId = frame.turn_id || activeTurnId;
+        activeTurnStatus = 'WAITING';
+      } else if (kind === 'turn.paused') {
+        activeTurnId = frame.turn_id || activeTurnId;
+        activeTurnStatus = 'PAUSED';
+      } else if (
+        kind === 'turn.succeeded' ||
+        kind === 'turn.completed' ||
+        kind === 'turn.done' ||
+        kind === 'turn.cancelled' ||
+        kind === 'turn.canceled' ||
+        kind === 'turn.failed' ||
+        kind === 'turn_failed'
+      ) {
+        if (streamingText.trim()) {
+          messages = [
+            ...messages,
+            {
+              id: `seq-${frame.seq}-flush`,
+              seq: frame.seq,
+              role: 'assistant',
+              content: streamingText,
+              thinking: streamingThinking || undefined,
+              tools: activeTools.length ? [...activeTools] : undefined,
+            },
+          ];
+        }
+        if (payload.usage && typeof payload.usage === 'object') {
+          usage = payload.usage as UsageSnapshot;
+        }
+        streamingText = '';
+        streamingThinking = '';
+        activeTools = [];
+        activeTurnId = null;
+        activeTurnStatus = kind === 'turn.failed' || kind === 'turn_failed' ? 'FAILED' : 'IDLE';
+      }
+
+      return {
+        threads: {
+          ...state.threads,
+          [tid]: {
+            ...existing,
+            appliedSeq: nextSeq,
+            messages,
+            streamingText,
+            streamingThinking,
+            activeTurnId,
+            activeTurnRevision,
+            activeTurnStatus,
+            activeTools,
+            usage,
+          },
+        },
+      };
+    }),
+
+  applyPlane2Delta: (threadId, delta) =>
+    set((state) => {
+      const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      const nextDeltaCursor = delta.delta_id || existing.deltaCursor;
+      let usage = existing.usage;
+      if (delta.kind === 'turn.usage') {
+        const u = (delta.usage || delta.payload) as UsageSnapshot | undefined;
+        if (u) usage = u;
+      }
+      return {
+        threads: {
+          ...state.threads,
+          [threadId]: {
+            ...existing,
+            deltaCursor: nextDeltaCursor,
+            usage,
+          },
+        },
+      };
+    }),
+
+  applyPlane1Event: (event) =>
+    set((state) => {
+      const kind = event.kind;
+      const p = event.payload || {};
+
+      if (kind === 'bot.progress' && typeof p.bot_id === 'string') {
+        const bots = state.bots.map((b) =>
+          b.bot_id === p.bot_id
+            ? {
+                ...b,
+                progress_json: {
+                  ...(b.progress_json || {}),
+                  status: typeof p.status === 'string' ? p.status : b.progress_json?.status,
+                  summary: typeof p.summary === 'string' ? p.summary : b.progress_json?.summary,
+                  current_action:
+                    typeof p.current_action === 'string' ? p.current_action : b.progress_json?.current_action,
+                },
+              }
+            : b,
+        );
+        return { bots };
+      }
+
+      if (kind === 'bot.removed' && typeof p.bot_id === 'string') {
+        const bots = state.bots.filter((b) => b.bot_id !== p.bot_id);
+        const selectedBotId =
+          state.selectedBotId === p.bot_id ? bots[0]?.bot_id ?? null : state.selectedBotId;
+        return { bots, selectedBotId };
+      }
+
+      if (kind === 'workspace.status' && typeof p.workspace_id === 'string') {
+        const exists = state.workspaces.some((w) => w.workspace_id === p.workspace_id);
+        const workspaces = exists
+          ? state.workspaces.map((w) =>
+              w.workspace_id === p.workspace_id
+                ? { ...w, status: typeof p.status === 'string' ? p.status : w.status }
+                : w,
+            )
+          : state.workspaces;
+        return { workspaces };
+      }
+
+      if (kind === 'workspace.package.sync' && typeof p.package_id === 'string') {
+        const pkgId = p.package_id;
+        const status = typeof p.status === 'string' ? p.status : 'SYNCING';
+        const error = typeof p.error === 'string' ? p.error : undefined;
+        const workspaceId = typeof p.workspace_id === 'string' ? p.workspace_id : undefined;
+        const packageSyncMap = {
+          ...state.packageSyncMap,
+          [pkgId]: { status, error, workspaceId, updatedAt: Date.now() },
+        };
+        const presets = state.presets.map((pr) =>
+          pr.id === pkgId || pr.name === pkgId ? { ...pr, sync_status: status } : pr,
+        );
+        return { packageSyncMap, presets };
+      }
+
+      if (kind === 'inbox.opened' && typeof p.item_id === 'string') {
+        if (state.inboxItems.some((i) => i.item_id === p.item_id)) return state;
+        const item: InboxItem = {
+          item_id: p.item_id,
+          user_id: typeof p.user_id === 'string' ? p.user_id : state.user?.user_id || '',
+          session_id: typeof p.session_id === 'string' ? p.session_id : event.session_id || '',
+          thread_id: typeof p.thread_id === 'string' ? p.thread_id : '',
+          bot_id: typeof p.bot_id === 'string' ? p.bot_id : undefined,
+          kind: typeof p.kind === 'string' ? p.kind : 'APPROVAL',
+          priority: typeof p.priority === 'number' ? p.priority : 0,
+          title: typeof p.title === 'string' ? p.title : '',
+          payload_json:
+            p.payload_json && typeof p.payload_json === 'object'
+              ? (p.payload_json as Record<string, unknown>)
+              : p,
+          status: 'OPEN',
+          created_at: event.created_at || event.occurred_at || new Date().toISOString(),
+        };
+        return { inboxItems: [item, ...state.inboxItems] };
+      }
+
+      if ((kind === 'inbox.resolved' || kind === 'inbox.cancelled') && typeof p.item_id === 'string') {
+        return { inboxItems: state.inboxItems.filter((i) => i.item_id !== p.item_id) };
+      }
+
+      if (kind === 'swarm.updated') {
+        const parentTid =
+          (typeof p.parent_thread_id === 'string' && p.parent_thread_id) ||
+          (typeof p.thread_id === 'string' && p.thread_id) ||
+          '';
+        const targetTid =
+          parentTid ||
+          (state.selectedBotId
+            ? state.bots.find((b) => b.bot_id === state.selectedBotId)?.main_thread_id || ''
+            : '');
+        if (!targetTid) return state;
+
+        const existing = state.threads[targetTid] || createEmptyThreadProjection(targetTid);
+        let workers = [...existing.swarmWorkers];
+
+        if (Array.isArray(p.workers)) {
+          for (const raw of p.workers) {
+            if (!raw || typeof raw !== 'object') continue;
+            const w = raw as Record<string, unknown>;
+            const wid = String(w.worker_id || w.id || '');
+            if (!wid) continue;
+            const view: SwarmWorkerView = {
+              workerId: wid,
+              roleDesc: String(w.role_desc || w.role || '协作助手'),
+              status: String(w.status || 'RUNNING'),
+              summaryText: typeof w.summary_text === 'string' ? w.summary_text : undefined,
+              reportArtifactId: typeof w.report_artifact_id === 'string' ? w.report_artifact_id : undefined,
+            };
+            const idx = workers.findIndex((x) => x.workerId === wid);
+            if (idx >= 0) workers[idx] = view;
+            else workers.push(view);
+          }
+        } else if (typeof p.worker_id === 'string') {
+          const wid = p.worker_id;
+          const status = typeof p.status === 'string' ? p.status : 'RUNNING';
+          const summaryText = typeof p.summary_text === 'string' ? p.summary_text : undefined;
+          const idx = workers.findIndex((x) => x.workerId === wid);
+          if (idx >= 0) {
+            workers[idx] = { ...workers[idx]!, status, summaryText: summaryText ?? workers[idx]!.summaryText };
+          } else {
+            workers.push({
+              workerId: wid,
+              roleDesc: typeof p.role_desc === 'string' ? p.role_desc : '协作助手',
+              status,
+              summaryText,
+            });
+          }
+        }
+
+        return {
+          threads: {
+            ...state.threads,
+            [targetTid]: {
+              ...existing,
+              swarmWorkers: workers,
+            },
+          },
+        };
+      }
+
+      // Rule 2: Unknown Plane-1 event kinds MUST be ignored gracefully
+      return state;
+    }),
+
+  resetSessionState: () =>
+    set({
+      user: null,
+      session: null,
+      bots: [],
+      workspaces: [],
+      inboxItems: [],
+      models: [],
+      presets: [],
+      packages: [],
+      packageSyncMap: {},
+      memories: [],
+      schedulesByBot: {},
+      threads: {},
+      selectedBotId: null,
+      delegation: null,
+      drawerOpen: false,
+      marketplaceOpen: false,
+      needsYouOpen: false,
+    }),
+}));

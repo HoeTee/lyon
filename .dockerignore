@@ -1,9 +1,11 @@
-# Ignore VCS, docs, local secrets, harness, and build/temp artifacts to preserve Docker layer cache.
+# Ignore VCS, docs, local secrets, harness, client dev deps, and build/temp artifacts to preserve Docker layer cache.
 .git/
 .github/
 .shipwright/
 .agents/
 harness/
+clients/lyon-bruv/web/node_modules/
+clients/lyon-bruv/desktop/
 docs/
 spec/
 scripts/
