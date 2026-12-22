@@ -75,6 +75,7 @@ func coreToolSchemas() map[string]middleware.RequiredFields {
 		"swarm_wait":     {Required: []string{"job_id"}},
 		"swarm_cancel":   {}, // accepts "job_id" or "worker_id" (checked in executor)
 		"bot_dispatch":   {Required: []string{"action"}},
+		"plugin_invoke":  {Required: []string{"target"}},
 	}
 }
 
@@ -115,7 +116,8 @@ func (p *approvalAwarePolicy) ResolveInboxItem(ctx context.Context, pr seams.Pri
 
 // buildToolChain constructs the full onion chain:
 // ToolOtelMiddleware -> PolicyAndHitl -> JsonSchemaValidate -> EffectSandwich ->
-// FileMutationQueue -> SpillPolicy -> SecretRedaction -> executor
+// FileMutationQueue -> ToolKeyedCircuitBreaker -> ToolBulkhead -> SpillPolicy ->
+// SecretRedaction -> executor
 // SecretRedaction is strictly INNER to SpillPolicy so >64 KiB outputs are fully
 // redacted BEFORE spilling to COS/MinIO.
 func (b *Brain) buildToolChain() middleware.ToolHandler {
@@ -132,6 +134,8 @@ func (b *Brain) buildToolChain() middleware.ToolHandler {
 		middleware.JsonSchemaValidate(coreToolSchemas()),
 		middleware.EffectSandwich(b.Repo),
 		b.mutationQueue.Middleware(),
+		b.toolCircuitBreakers.Middleware(),
+		b.toolBulkhead.Middleware(),
 		middleware.SpillPolicy(b.Repo, b.Artifacts, middleware.DefaultMaxInlineBytes),
 		middleware.SecretRedaction(),
 	)
@@ -271,7 +275,7 @@ func (b *Brain) dispatchToolCall(
 		switch toolName {
 		case "fs_read", "fs_tree", "fs_search":
 			return workspaceOfflineResponse(), nil
-		case "swarm_spawn", "web_search", "web_fetch", "brain.bot_read_history", "brain.recall_memory", "brain.load_skill":
+		case "swarm_spawn", "web_search", "web_fetch", "plugin_invoke", "brain.bot_read_history", "brain.recall_memory", "brain.load_skill":
 			// Control-plane tools do not require a workspace.
 			err = nil
 		}
@@ -376,6 +380,8 @@ func (b *Brain) executeToolFinal(ctx context.Context, req *middleware.ToolReq) (
 		return b.execBrainTool(ctx, req)
 	case "bot_dispatch":
 		return b.execBotDispatch(ctx, req)
+	case "plugin_invoke":
+		return b.execPluginInvoke(ctx, req)
 	default:
 		return b.execDynamicMCPTool(ctx, req)
 	}

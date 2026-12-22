@@ -15,6 +15,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
+	"github.com/king-ly01/lyon-core/internal/pluginbus"
 	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
 	"github.com/king-ly01/lyon-core/internal/plugins/llm/openai"
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -50,10 +51,11 @@ type Config struct {
 
 // ControlPlane owns and wires the 4 listeners of the lyon-core Control Plane.
 type ControlPlane struct {
-	cfg        Config
-	Public     *PublicServer
-	InternalAI *InternalAIServer
-	Hub        *tunnel.Hub
+	cfg            Config
+	Public         *PublicServer
+	InternalAI     *InternalAIServer
+	Hub            *tunnel.Hub
+	PluginRegistry *pluginbus.Registry
 
 	mu          sync.Mutex
 	started     bool
@@ -104,6 +106,8 @@ func NewControlPlane(cfg Config) *ControlPlane {
 		modelsProv = openai.NewDynamicRegistry(modelsProv, cfg.Repo, sbox, cfg.Cache)
 	}
 
+	pluginReg := pluginbus.NewRegistry(cfg.Repo, cfg.Cache)
+
 	pub := NewPublicServer(PublicConfig{
 		Repo:                 cfg.Repo,
 		Auth:                 cfg.Auth,
@@ -114,6 +118,7 @@ func NewControlPlane(cfg Config) *ControlPlane {
 		CloudProvisioner:     cfg.CloudProvisioner,
 		Policy:               cfg.Policy,
 		SecretBox:            sbox,
+		PluginRegistry:       pluginReg,
 		PluginsDir:           cfg.PluginsDir,
 		TunnelEndpoint:       cfg.TunnelEndpoint,
 		MaxBotsPerSession:    cfg.MaxBotsPerSession,
@@ -134,19 +139,22 @@ func NewControlPlane(cfg Config) *ControlPlane {
 	pub.SetHub(hub)
 
 	ai := NewInternalAIServer(InternalAIConfig{
-		Models:        modelsProv,
-		WebSearch:     cfg.WebSearch,
-		Repo:          cfg.Repo,
-		SecretBox:     sbox,
-		InternalToken: cfg.InternalToken,
-		Audit:         auditSink,
+		Models:         modelsProv,
+		WebSearch:      cfg.WebSearch,
+		Repo:           cfg.Repo,
+		Cache:          cfg.Cache,
+		SecretBox:      sbox,
+		InternalToken:  cfg.InternalToken,
+		Audit:          auditSink,
+		PluginRegistry: pluginReg,
 	})
 
 	return &ControlPlane{
-		cfg:        cfg,
-		Public:     pub,
-		InternalAI: ai,
-		Hub:        hub,
+		cfg:            cfg,
+		Public:         pub,
+		InternalAI:     ai,
+		Hub:            hub,
+		PluginRegistry: pluginReg,
 	}
 }
 
@@ -272,6 +280,11 @@ func (cp *ControlPlane) Shutdown(ctx context.Context) error {
 	}
 	if intSrv != nil {
 		if err := intSrv.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if cp.InternalAI != nil {
+		if err := cp.InternalAI.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

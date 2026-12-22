@@ -440,12 +440,13 @@ type BotMCPBinding struct {
 }
 
 type MCPToolCacheEntry struct {
-	ServerID        string          `json:"server_id" db:"server_id"`
-	ToolName        string          `json:"tool_name" db:"tool_name"`
-	Description     string          `json:"description,omitempty" db:"description"`
-	InputSchemaJSON json.RawMessage `json:"input_schema_json,omitempty" db:"input_schema_json"`
-	AnnotationsJSON json.RawMessage `json:"annotations_json,omitempty" db:"annotations_json"`
-	FetchedAt       time.Time       `json:"fetched_at" db:"fetched_at"`
+	ServerID         string          `json:"server_id" db:"server_id"`
+	ToolName         string          `json:"tool_name" db:"tool_name"`
+	Description      string          `json:"description,omitempty" db:"description"`
+	InputSchemaJSON  json.RawMessage `json:"input_schema_json,omitempty" db:"input_schema_json"`
+	OutputSchemaJSON json.RawMessage `json:"output_schema_json,omitempty" db:"output_schema_json"`
+	AnnotationsJSON  json.RawMessage `json:"annotations_json,omitempty" db:"annotations_json"`
+	FetchedAt        time.Time       `json:"fetched_at" db:"fetched_at"`
 }
 
 type MCPBinding struct {

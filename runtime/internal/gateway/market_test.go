@@ -18,6 +18,7 @@ import (
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/market"
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
+	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/plugins/store/memory"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
@@ -95,6 +96,9 @@ func TestMarketGatewayEndToEnd(t *testing.T) {
 		Artifacts:  arts,
 		SecretBox:  box,
 		HTTPClient: ghSrv.Client(),
+		MCPProber: func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
+			return []mcpclient.ToolSpec{{Name: "corp_query", Description: "Query corporate data"}}, nil
+		},
 	})
 	h := pub.Handler()
 

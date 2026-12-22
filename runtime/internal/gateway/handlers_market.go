@@ -114,6 +114,7 @@ func (s *PublicServer) marketService() *market.Service {
 		Artifacts:  s.artifacts,
 		SecretBox:  s.secretBox,
 		Dispatcher: &gatewayMarketDispatcher{s: s},
+		Registry:   s.pluginRegistry,
 	}
 }
 

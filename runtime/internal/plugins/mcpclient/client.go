@@ -42,6 +42,7 @@ type ToolSpec struct {
 	Name            string          `json:"name"`
 	Description     string          `json:"description,omitempty"`
 	InputSchema     json.RawMessage `json:"inputSchema,omitempty"`
+	OutputSchema    json.RawMessage `json:"outputSchema,omitempty"`
 	ReadOnlyHint    bool            `json:"readOnlyHint,omitempty"`
 	DestructiveHint bool            `json:"destructiveHint,omitempty"`
 	Annotations     json.RawMessage `json:"annotations,omitempty"`
@@ -311,10 +312,11 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolSpec, error) {
 
 		var listResp struct {
 			Tools []struct {
-				Name        string          `json:"name"`
-				Description string          `json:"description"`
-				InputSchema json.RawMessage `json:"inputSchema"`
-				Annotations json.RawMessage `json:"annotations"`
+				Name         string          `json:"name"`
+				Description  string          `json:"description"`
+				InputSchema  json.RawMessage `json:"inputSchema"`
+				OutputSchema json.RawMessage `json:"outputSchema"`
+				Annotations  json.RawMessage `json:"annotations"`
 			} `json:"tools"`
 			NextCursor string `json:"nextCursor"`
 		}
@@ -333,6 +335,11 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolSpec, error) {
 				spec.InputSchema = append(json.RawMessage(nil), trimmedSchema...)
 			} else {
 				spec.InputSchema = json.RawMessage(`{"type":"object"}`)
+			}
+
+			trimmedOut := bytes.TrimSpace(t.OutputSchema)
+			if len(trimmedOut) > 0 && !bytes.Equal(trimmedOut, []byte("null")) {
+				spec.OutputSchema = append(json.RawMessage(nil), trimmedOut...)
 			}
 
 			trimmedAnn := bytes.TrimSpace(t.Annotations)

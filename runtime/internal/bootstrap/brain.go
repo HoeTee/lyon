@@ -10,6 +10,7 @@ import (
 	"github.com/king-ly01/lyon-core/internal/codemode"
 	"github.com/king-ly01/lyon-core/internal/core"
 	"github.com/king-ly01/lyon-core/internal/gateway"
+	"github.com/king-ly01/lyon-core/internal/pluginbus"
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
 	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
 	"github.com/king-ly01/lyon-core/internal/plugins/llm/openai"
@@ -55,6 +56,11 @@ func startBrain(
 	policyEng := core.NewPolicyEngine(repo, nil)
 	nodeID := envOr("POD_NAME", fmt.Sprintf("brain-%d", os.Getpid()))
 
+	var pluginReg *pluginbus.Registry
+	if cp != nil {
+		pluginReg = cp.PluginRegistry
+	}
+
 	brain := core.NewBrain(core.BrainConfig{
 		NodeID:            nodeID,
 		PollInterval:      250 * time.Millisecond,
@@ -62,16 +68,17 @@ func startBrain(
 		InternalAIBaseURL: internalURL,
 		InternalAIToken:   internalTok,
 	}, core.BrainDeps{
-		Repo:      repo,
-		Cache:     cache,
-		Model:     modelClient,
-		WebSearch: webClient,
-		ExecHost:  execHost,
-		Policy:    policyEng,
-		Artifacts: artifacts,
-		Codemode:  cmSup,
-		Audit:     repo,
-		Logger:    logger,
+		Repo:           repo,
+		Cache:          cache,
+		Model:          modelClient,
+		WebSearch:      webClient,
+		ExecHost:       execHost,
+		Policy:         policyEng,
+		Artifacts:      artifacts,
+		Codemode:       cmSup,
+		Audit:          repo,
+		Logger:         logger,
+		PluginRegistry: pluginReg,
 	})
 	if err := brain.Start(ctx); err != nil {
 		return nil, err

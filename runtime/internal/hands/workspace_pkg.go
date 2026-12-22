@@ -153,38 +153,64 @@ func (d *Daemon) installWorkspacePkg(ctx context.Context, req *handsv1.Workspace
 		return nil, newHandsError(CodeInternal, "write package metadata", err)
 	}
 
+	managedPath := filepath.Join(d.stateDir, managedMCPFileName)
+	prevManagedRaw, prevManagedErr := os.ReadFile(managedPath)
+	hadPrevManaged := prevManagedErr == nil
+
 	dstDir := filepath.Join(pkgsRoot, req.PackageID)
-	backupDir := ""
+	prevDir := filepath.Join(pkgsRoot, req.PackageID+".prev")
+	hasPrevDir := false
 	if _, statErr := os.Stat(dstDir); statErr == nil {
-		backupDir = filepath.Join(pkgsRoot, fmt.Sprintf(".old-%s-%s", req.PackageID, randomHex(6)))
-		if err := os.Rename(dstDir, backupDir); err != nil {
+		_ = os.RemoveAll(prevDir)
+		if err := os.Rename(dstDir, prevDir); err != nil {
 			return nil, newHandsError(CodeInternal, "backup previous package dir", err)
 		}
+		hasPrevDir = true
 	}
 	if err := os.Rename(stageDir, dstDir); err != nil {
-		if backupDir != "" {
-			_ = os.Rename(backupDir, dstDir)
+		if hasPrevDir {
+			_ = os.Rename(prevDir, dstDir)
 		}
 		return nil, newHandsError(CodeInternal, "swap staged package into place", err)
 	}
 	cleanupStage = false
-	if backupDir != "" {
-		_ = os.RemoveAll(backupDir)
+
+	rollbackInstall := func() {
+		if hadPrevManaged {
+			_ = d.writeManagedMCPRaw(prevManagedRaw)
+		} else {
+			_ = os.Remove(managedPath)
+		}
+		_ = os.RemoveAll(dstDir)
+		if hasPrevDir {
+			_ = os.Rename(prevDir, dstDir)
+		}
+		if d.mcp != nil {
+			d.mcp.ReloadManaged()
+		}
 	}
 
 	if len(bytes.TrimSpace(req.MCPSpecJSON)) > 0 {
 		if err := d.upsertManagedMCPForPackage(req.PackageID, req.MCPSpecJSON, req.Env); err != nil {
+			rollbackInstall()
 			return nil, err
 		}
 		if d.mcp != nil {
-			d.mcp.ReloadManaged()
+			if _, err := d.mcp.ReloadManagedChecked(); err != nil {
+				rollbackInstall()
+				return nil, err
+			}
 		}
 	} else {
 		if err := d.removeManagedMCPForPackage(req.PackageID); err != nil {
+			rollbackInstall()
 			return nil, err
 		}
 		if d.mcp != nil {
-			d.mcp.ReloadManaged()
+			if _, err := d.mcp.ReloadManagedChecked(); err != nil {
+				rollbackInstall()
+				return nil, err
+			}
 		}
 	}
 
@@ -222,6 +248,7 @@ func (d *Daemon) uninstallWorkspacePkg(req *handsv1.WorkspacePkgReq) (*handsv1.R
 	if err := os.RemoveAll(dstDir); err != nil {
 		return nil, newHandsError(CodeInternal, "remove package directory", err)
 	}
+	_ = os.RemoveAll(dstDir + ".prev")
 
 	state := wirev1.WorkspacePkgState{
 		PackageID: req.PackageID,
@@ -272,7 +299,7 @@ func (d *Daemon) listWorkspacePkgs() (*handsv1.ResultFrame, error) {
 	var list []wirev1.WorkspacePkgState
 	if err == nil {
 		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || !validPackageID(e.Name()) {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasSuffix(e.Name(), ".prev") || !validPackageID(e.Name()) {
 				continue
 			}
 			dir := filepath.Join(pkgsRoot, e.Name())
@@ -627,13 +654,9 @@ func (d *Daemon) readManagedMCPConfig() mcpConfigFile {
 	return cfg
 }
 
-func (d *Daemon) writeManagedMCPConfig(cfg mcpConfigFile) error {
+func (d *Daemon) writeManagedMCPRaw(data []byte) error {
 	if err := os.MkdirAll(d.stateDir, 0o700); err != nil {
 		return newHandsError(CodeInternal, "create state_dir for managed_mcp.json", err)
-	}
-	data, err := json.MarshalIndent(mcpConfigFile{MCPServers: cfg.MCPServers}, "", "  ")
-	if err != nil {
-		return newHandsError(CodeInternal, "marshal managed_mcp.json", err)
 	}
 	dst := filepath.Join(d.stateDir, managedMCPFileName)
 	tmpFile, err := os.CreateTemp(d.stateDir, "managed_mcp-*.tmp")
@@ -664,17 +687,32 @@ func (d *Daemon) writeManagedMCPConfig(cfg mcpConfigFile) error {
 	return nil
 }
 
+func (d *Daemon) writeManagedMCPConfig(cfg mcpConfigFile) error {
+	data, err := json.MarshalIndent(mcpConfigFile{MCPServers: cfg.MCPServers}, "", "  ")
+	if err != nil {
+		return newHandsError(CodeInternal, "marshal managed_mcp.json", err)
+	}
+	return d.writeManagedMCPRaw(data)
+}
+
 func (d *Daemon) upsertManagedMCPForPackage(pkgID string, specJSON []byte, extraEnv map[string]string) error {
+	trimmed := bytes.TrimSpace(specJSON)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if !json.Valid(trimmed) {
+		return newHandsError(CodeInvalidArg, fmt.Sprintf("invalid mcp_spec_json for package %q", pkgID), nil)
+	}
 	servers := make(map[string]McpServerConfig)
 
 	// Format 1: {"mcpServers": {...}} or {"servers": {...}}
 	var cfgFile mcpConfigFile
-	if json.Unmarshal(specJSON, &cfgFile) == nil && (len(cfgFile.MCPServers) > 0 || len(cfgFile.Servers) > 0) {
+	if json.Unmarshal(trimmed, &cfgFile) == nil && (len(cfgFile.MCPServers) > 0 || len(cfgFile.Servers) > 0) {
 		servers = cfgFile.allServers()
 	} else {
 		// Format 2: []pluginv1.MCPServerSpec
 		var specs []pluginv1.MCPServerSpec
-		if json.Unmarshal(specJSON, &specs) == nil && len(specs) > 0 {
+		if json.Unmarshal(trimmed, &specs) == nil && len(specs) > 0 {
 			for _, sp := range specs {
 				if strings.TrimSpace(sp.Name) == "" {
 					continue
@@ -692,7 +730,7 @@ func (d *Daemon) upsertManagedMCPForPackage(pkgID string, specJSON []byte, extra
 		} else {
 			// Format 3: single pluginv1.MCPServerSpec
 			var sp pluginv1.MCPServerSpec
-			if json.Unmarshal(specJSON, &sp) == nil && (sp.Command != "" || sp.URL != "") {
+			if json.Unmarshal(trimmed, &sp) == nil && (sp.Command != "" || sp.URL != "") {
 				name := strings.TrimSpace(sp.Name)
 				if name == "" {
 					name = pkgID
@@ -712,6 +750,11 @@ func (d *Daemon) upsertManagedMCPForPackage(pkgID string, specJSON []byte, extra
 
 	if len(servers) == 0 {
 		return nil
+	}
+	for name, srv := range servers {
+		if !srv.isHTTP() && strings.TrimSpace(srv.Command) == "" {
+			return newHandsError(CodeInvalidArg, fmt.Sprintf("managed mcp server %q in package %q missing command/url", name, pkgID), nil)
+		}
 	}
 
 	existing := d.readManagedMCPConfig()

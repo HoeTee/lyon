@@ -17,6 +17,7 @@ import (
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/netguard"
+	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-sdk/pluginv1"
 )
@@ -24,7 +25,22 @@ import (
 const (
 	inlineArchiveThreshold = 512 * 1024 // 512 KiB
 	packagePresignTTL      = 15 * time.Minute
+	remoteMCPProbeTimeout  = 10 * time.Second
 )
+
+// RemoteMCPProber probes a remote MCP endpoint via tools/list before committing an install.
+type RemoteMCPProber func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error)
+
+// RegistryVersionBumper notifies the pluginbus registry that capability metadata changed.
+type RegistryVersionBumper interface {
+	BumpVersion(ctx context.Context) (int64, error)
+}
+
+func defaultRemoteMCPProber(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
+	cl := mcpclient.NewClient(cfg)
+	defer func() { _ = cl.Close() }()
+	return cl.ListTools(ctx)
+}
 
 // WorkspaceDispatcher abstracts tunnel dispatch and Plane-1 SSE emission implemented by Control Plane.
 type WorkspaceDispatcher interface {
@@ -41,7 +57,9 @@ type Service struct {
 	Artifacts  seams.ArtifactStore
 	SecretBox  *secretbox.Box
 	Dispatcher WorkspaceDispatcher
-	HTTPClient *http.Client // optional override for tests; nil uses netguard.NewSSRFProtectedClient
+	HTTPClient *http.Client          // optional override for tests; nil uses netguard.NewSSRFProtectedClient
+	MCPProber  RemoteMCPProber       // optional override for tests; nil uses SSRF-protected mcpclient.ListTools
+	Registry   RegistryVersionBumper // optional; notified on install/uninstall to trigger snapshot rebuild
 }
 
 // PresetView enriches a curated MarketPreset with live installation and sync state.
@@ -306,12 +324,14 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 		}
 	}
 
+	plainHeaders := make(map[string]string, len(req.Headers))
 	encHeaders := make(map[string]string, len(req.Headers))
 	for k, v := range req.Headers {
 		k = strings.TrimSpace(k)
 		if k == "" {
 			continue
 		}
+		plainHeaders[k] = v
 		if s.SecretBox != nil && isSensitiveHeaderName(k) && strings.TrimSpace(v) != "" {
 			enc, err := s.SecretBox.Encrypt(v)
 			if err != nil {
@@ -323,6 +343,28 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 		}
 	}
 	headersJSON, _ := json.Marshal(encHeaders)
+
+	// Pre-commit 10s SSRF-protected MCP tools/list probe before writing PG state.
+	probeCtx, cancelProbe := context.WithTimeout(ctx, remoteMCPProbeTimeout)
+	defer cancelProbe()
+	prober := s.MCPProber
+	if prober == nil {
+		prober = defaultRemoteMCPProber
+	}
+	discoveredTools, err := prober(probeCtx, mcpclient.ServerConfig{
+		EndpointURL:       rawURL,
+		Transport:         transport,
+		Headers:           plainHeaders,
+		BearerToken:       strings.TrimSpace(req.AuthToken),
+		Timeout:           remoteMCPProbeTimeout,
+		AllowPrivateHosts: strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_MCP_ENDPOINTS")), "true"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("remote MCP pre-commit probe failed for %q: %w", rawURL, err)
+	}
+	if len(discoveredTools) == 0 {
+		return nil, fmt.Errorf("remote MCP pre-commit probe rejected %q: server advertised 0 tools", rawURL)
+	}
 
 	srv, err := s.Repo.UpsertMCPServer(ctx, seams.MCPServer{
 		UserID:       userID,
@@ -342,6 +384,33 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 		return nil, err
 	}
 
+	now := time.Now().UTC()
+	cacheRows := make([]seams.MCPToolCacheEntry, 0, len(discoveredTools))
+	for _, spec := range discoveredTools {
+		if strings.TrimSpace(spec.Name) == "" {
+			continue
+		}
+		annJSON := spec.Annotations
+		if len(bytes.TrimSpace(annJSON)) == 0 {
+			annJSON, _ = json.Marshal(map[string]any{
+				"readOnlyHint":    spec.ReadOnlyHint,
+				"destructiveHint": spec.DestructiveHint,
+			})
+		}
+		cacheRows = append(cacheRows, seams.MCPToolCacheEntry{
+			ServerID:         srv.ServerID,
+			ToolName:         spec.Name,
+			Description:      spec.Description,
+			InputSchemaJSON:  spec.InputSchema,
+			OutputSchemaJSON: spec.OutputSchema,
+			AnnotationsJSON:  annJSON,
+			FetchedAt:        now,
+		})
+	}
+	if err := s.Repo.ReplaceMCPToolCache(ctx, userID, srv.ServerID, cacheRows); err != nil {
+		return nil, fmt.Errorf("persist probed mcp tools: %w", err)
+	}
+
 	pkg, err := ps.UpsertUserPackage(ctx, seams.UserPackage{
 		UserID:      userID,
 		PackageID:   pkgID,
@@ -354,6 +423,10 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	if s.Registry != nil {
+		_, _ = s.Registry.BumpVersion(ctx)
 	}
 
 	return &InstallResult{
@@ -490,7 +563,11 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 	}
 
 	// Fanout HostFrame=22 (INSTALL) to user's online workspaces.
-	syncs := s.fanoutInstall(ctx, userID, *pkg, bundle.ArchiveTar)
+	syncs := s.fanoutInstall(ctx, userID, *pkg, bundle.ArchiveTar, bundle.Manager)
+
+	if s.Registry != nil {
+		_, _ = s.Registry.BumpVersion(ctx)
+	}
 
 	return &InstallResult{
 		Package:        pkg,
@@ -539,6 +616,9 @@ func (s *Service) Uninstall(ctx context.Context, userID string, isAdmin bool, pk
 			cancel()
 		}
 	}
+	if s.Registry != nil {
+		_, _ = s.Registry.BumpVersion(ctx)
+	}
 	return nil
 }
 
@@ -576,11 +656,15 @@ func (s *Service) SyncWorkspaceOnHello(ctx context.Context, userID, wsID string)
 			continue
 		}
 		archiveBytes := s.loadPackageArchiveForSync(ctx, pkg)
-		s.syncSingleWorkspacePackage(ctx, userID, wsID, pkg, archiveBytes)
+		manager := ""
+		if archiveHasPackageJSON(archiveBytes) {
+			manager = "npm"
+		}
+		s.syncSingleWorkspacePackage(ctx, userID, wsID, pkg, archiveBytes, manager)
 	}
 }
 
-func (s *Service) fanoutInstall(ctx context.Context, userID string, pkg seams.UserPackage, archiveBytes []byte) []seams.WorkspacePackageSync {
+func (s *Service) fanoutInstall(ctx context.Context, userID string, pkg seams.UserPackage, archiveBytes []byte, manager string) []seams.WorkspacePackageSync {
 	if s.Dispatcher == nil {
 		return nil
 	}
@@ -590,14 +674,14 @@ func (s *Service) fanoutInstall(ctx context.Context, userID string, pkg seams.Us
 	}
 	out := make([]seams.WorkspacePackageSync, 0, len(wsIDs))
 	for _, wsID := range wsIDs {
-		if st := s.syncSingleWorkspacePackage(ctx, userID, wsID, pkg, archiveBytes); st != nil {
+		if st := s.syncSingleWorkspacePackage(ctx, userID, wsID, pkg, archiveBytes, manager); st != nil {
 			out = append(out, *st)
 		}
 	}
 	return out
 }
 
-func (s *Service) syncSingleWorkspacePackage(ctx context.Context, userID, wsID string, pkg seams.UserPackage, archiveBytes []byte) *seams.WorkspacePackageSync {
+func (s *Service) syncSingleWorkspacePackage(ctx context.Context, userID, wsID string, pkg seams.UserPackage, archiveBytes []byte, manager string) *seams.WorkspacePackageSync {
 	ps, err := s.pkgStore()
 	if err != nil {
 		return nil
@@ -619,6 +703,7 @@ func (s *Service) syncSingleWorkspacePackage(ctx context.Context, userID, wsID s
 		Version:       pkg.Version,
 		ArchiveFormat: "tar.gz",
 		ChecksumSHA:   pkg.ChecksumSHA,
+		Manager:       manager,
 	}
 	if pkg.MCPSpecJSON != "" {
 		req.MCPSpecJSON = []byte(pkg.MCPSpecJSON)

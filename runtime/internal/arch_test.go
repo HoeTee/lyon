@@ -115,4 +115,18 @@ func TestArchitectureDAG(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("pluginbus never imports gateway or plugins/websearch", func(t *testing.T) {
+		files := collectImports(t, "pluginbus", true)
+		for file, imps := range files {
+			for _, imp := range imps {
+				if imp == "github.com/king-ly01/lyon-core/internal/gateway" ||
+					strings.HasPrefix(imp, "github.com/king-ly01/lyon-core/internal/gateway/") ||
+					imp == "github.com/king-ly01/lyon-core/internal/plugins/websearch" ||
+					strings.HasPrefix(imp, "github.com/king-ly01/lyon-core/internal/plugins/websearch/") {
+					t.Errorf("runtime/internal/pluginbus/%s imports forbidden package %q", file, imp)
+				}
+			}
+		}
+	})
 }
