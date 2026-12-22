@@ -61,7 +61,7 @@ func (m *AppModel) renderWelcome() string {
 	if m.ActiveRepo != "" {
 		wsLabel += " · " + clean(m.ActiveRepo)
 	}
-	userLabel := "lyon-core / v1.1"
+	userLabel := "lysen / v1.1"
 	if m.Username != "" {
 		userLabel = "@" + clean(m.Username)
 		if m.UserRole != "" {
@@ -69,7 +69,7 @@ func (m *AppModel) renderWelcome() string {
 		}
 	}
 	banner := ui.RenderBanner(ui.BannerInfo{
-		Version:    cmp.Or(m.Version, "4.5.0"),
+		Version:    cmp.Or(m.Version, "4.6.0"),
 		Model:      cmp.Or(clean(m.Model), "gateway-managed"),
 		API:        userLabel,
 		Workspace:  wsLabel,

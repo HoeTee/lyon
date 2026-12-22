@@ -13,15 +13,16 @@ import (
 )
 
 func TestLyonCommandVersionAndSkillInstallAndDaemonStatus(t *testing.T) {
-	// 1. Verify `lyon version` prints `lyon <Version>`
+	// 1. Verify `lysen version` prints `lysen <Version>`
 	var out, errOut bytes.Buffer
 	code := Run(context.Background(), []string{"version"}, strings.NewReader(""), &out, &errOut)
-	if code != 0 || !strings.HasPrefix(out.String(), "lyon "+Version) {
-		t.Fatalf("expected lyon %s, got code=%d out=%q err=%q", Version, code, out.String(), errOut.String())
+	if code != 0 || !strings.HasPrefix(out.String(), "lysen "+Version) {
+		t.Fatalf("expected lysen %s, got code=%d out=%q err=%q", Version, code, out.String(), errOut.String())
 	}
 
-	// 2. Verify `lyon daemon status` with isolated LYON_DAEMON_DIR reports stopped cleanly
+	// 2. Verify `lysen daemon status` with isolated LYSEN_DAEMON_DIR / LYON_DAEMON_DIR reports stopped cleanly
 	tmpDir := t.TempDir()
+	t.Setenv("LYSEN_DAEMON_DIR", "")
 	t.Setenv("LYON_DAEMON_DIR", tmpDir)
 
 	var gotSkillBody map[string]any

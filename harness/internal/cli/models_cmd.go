@@ -18,7 +18,7 @@ func cmdModels(ctx context.Context, client *Client, gf globalFlags, args []strin
 			return writeJSON(out, models)
 		}
 		if len(models) == 0 {
-			_, _ = fmt.Fprintln(out, "No models registered. Run 'lyon models connect' or '/connect' inside TUI.")
+			_, _ = fmt.Fprintln(out, "No models registered. Run 'lysen models connect' or '/connect' inside TUI.")
 			return nil
 		}
 		for _, m := range models {
@@ -57,7 +57,7 @@ func cmdModels(ctx context.Context, client *Client, gf globalFlags, args []strin
 			return err
 		}
 		if strings.TrimSpace(*name) == "" || strings.TrimSpace(*baseURL) == "" {
-			return fmt.Errorf("usage: lyon models connect --name <name> --base-url <url> [--api-key <key>] [--model m1,m2] [--global]")
+			return fmt.Errorf("usage: lysen models connect --name <name> --base-url <url> [--api-key <key>] [--model m1,m2] [--global]")
 		}
 		var ids []string
 		for _, s := range strings.Split(*modelList, ",") {
@@ -115,7 +115,7 @@ func cmdModels(ctx context.Context, client *Client, gf globalFlags, args []strin
 
 	case "default":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: lyon models default <model_id>")
+			return fmt.Errorf("usage: lysen models default <model_id>")
 		}
 		if err := client.SetDefaultModel(ctx, args[1]); err != nil {
 			return err
@@ -125,7 +125,7 @@ func cmdModels(ctx context.Context, client *Client, gf globalFlags, args []strin
 
 	case "rm", "delete":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: lyon models rm <model_id>")
+			return fmt.Errorf("usage: lysen models rm <model_id>")
 		}
 		if err := client.DeleteModel(ctx, args[1]); err != nil {
 			return err
@@ -134,6 +134,6 @@ func cmdModels(ctx context.Context, client *Client, gf globalFlags, args []strin
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lyon models [list | connect | default <id> | rm <id>]")
+		return fmt.Errorf("usage: lysen models [list | connect | default <id> | rm <id>]")
 	}
 }

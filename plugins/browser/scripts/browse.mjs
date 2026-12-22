@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Lyon built-in headless browser CLI powered by Playwright Chromium.
+ * Lysen built-in headless browser CLI powered by Playwright Chromium.
  * Works out-of-the-box in the Debian Bookworm workspace image by honoring
  * PLAYWRIGHT_BROWSERS_PATH and NODE_PATH.
  *
@@ -35,7 +35,7 @@ function loadPlaywright() {
   }
   throw new Error(
     `Playwright module not found (NODE_PATH=${process.env.NODE_PATH || '<unset>'}). ` +
-      `Ensure this runs in a Lyon cloud workspace or install playwright: ${lastErr?.message || lastErr}`
+      `Ensure this runs in a Lysen cloud workspace or install playwright: ${lastErr?.message || lastErr}`
   );
 }
 

@@ -94,7 +94,7 @@ func (c *Client) DeleteMCPServer(ctx context.Context, serverID string) error {
 
 func cmdDaemon(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: lyon daemon <start|stop|status|logs>")
+		return fmt.Errorf("usage: lysen daemon <start|stop|status|logs>")
 	}
 	switch args[0] {
 	case "start":
@@ -222,7 +222,7 @@ func cmdDaemon(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lyon daemon <start|stop|status|logs>")
+		return fmt.Errorf("usage: lysen daemon <start|stop|status|logs>")
 	}
 }
 
@@ -239,7 +239,7 @@ func cmdSkillInstall(ctx context.Context, client *Client, gf globalFlags, args [
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: lyon skill install <path|SKILL.md> [--global] [--bot @slug] [--pinned]")
+		return fmt.Errorf("usage: lysen skill install <path|SKILL.md> [--global] [--bot @slug] [--pinned]")
 	}
 	src := fs.Arg(0)
 	info, err := os.Stat(src)
@@ -352,7 +352,7 @@ func cmdMCP(ctx context.Context, client *Client, gf globalFlags, args []string, 
 			return err
 		}
 		if *name == "" {
-			return fmt.Errorf("usage: lyon mcp add --name <name> --transport <STDIO|STREAMABLE_HTTP|HTTP_SSE> [--url <endpoint>]")
+			return fmt.Errorf("usage: lysen mcp add --name <name> --transport <STDIO|STREAMABLE_HTTP|HTTP_SSE> [--url <endpoint>]")
 		}
 		raw, err := client.UpsertMCPServer(ctx, UpsertMCPServerReq{
 			Name:         *name,
@@ -368,7 +368,7 @@ func cmdMCP(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		return nil
 	case "rm":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: lyon mcp rm <server_id_or_name>")
+			return fmt.Errorf("usage: lysen mcp rm <server_id_or_name>")
 		}
 		if err := client.DeleteMCPServer(ctx, args[1]); err != nil {
 			return err
@@ -376,6 +376,6 @@ func cmdMCP(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		_, _ = fmt.Fprintf(out, "deleted mcp server %s\n", args[1])
 		return nil
 	default:
-		return fmt.Errorf("usage: lyon mcp <list|add|rm>")
+		return fmt.Errorf("usage: lysen mcp <list|add|rm>")
 	}
 }

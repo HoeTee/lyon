@@ -54,9 +54,10 @@ type SupervisorState struct {
 	StartedAt      time.Time `json:"started_at"`
 }
 
-// DaemonDir returns ~/.lyon/daemon (creating it on demand when saving state).
+// DaemonDir returns the local daemon state directory (default ~/.lyon/daemon for backward compatibility),
+// honoring LYSEN_DAEMON_DIR with LYON_DAEMON_DIR fallback.
 func DaemonDir() string {
-	if override := strings.TrimSpace(os.Getenv("LYON_DAEMON_DIR")); override != "" {
+	if override := firstEnv("LYSEN_DAEMON_DIR", "LYON_DAEMON_DIR"); override != "" {
 		return override
 	}
 	home, err := os.UserHomeDir()
@@ -121,8 +122,8 @@ func ClearSupervisorState() {
 }
 
 // ResolveWSDaemonBinary locates the ws-daemon executable in priority order:
-// 1) --ws-daemon flag, 2) LYON_WS_DAEMON env, 3) config ws_daemon_bin,
-// 4) sibling of current lyon executable, 5) PATH lookup.
+// 1) --ws-daemon flag, 2) LYSEN_WS_DAEMON / LYON_WS_DAEMON env, 3) config ws_daemon_bin,
+// 4) sibling of current lysen executable, 5) PATH lookup.
 func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 	check := func(p string) (string, bool) {
 		p = strings.TrimSpace(p)
@@ -143,7 +144,7 @@ func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 	if p, ok := check(flagPath); ok {
 		return p, nil
 	}
-	if p, ok := check(os.Getenv("LYON_WS_DAEMON")); ok {
+	if p, ok := check(firstEnv("LYSEN_WS_DAEMON", "LYON_WS_DAEMON")); ok {
 		return p, nil
 	}
 	if p, ok := check(cfgPath); ok {
@@ -169,7 +170,7 @@ func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("ws-daemon binary not found (set --ws-daemon, LYON_WS_DAEMON, or place ws-daemon alongside lyon)")
+	return "", fmt.Errorf("ws-daemon binary not found (set --ws-daemon, LYSEN_WS_DAEMON, or place ws-daemon alongside lysen)")
 }
 
 // PairAndStartLocalDaemon pairs a local workspace and starts (or reuses, when Persistent=true) ws-daemon.
@@ -226,7 +227,7 @@ func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaem
 	}
 
 	tunnelEndpoint := pairResp.TunnelEndpoint
-	if override := strings.TrimSpace(os.Getenv("LYON_TUNNEL_ENDPOINT")); override != "" {
+	if override := firstEnv("LYSEN_TUNNEL_ENDPOINT", "LYON_TUNNEL_ENDPOINT"); override != "" {
 		tunnelEndpoint = override
 	}
 	args := []string{

@@ -19,10 +19,10 @@ import (
 	"github.com/king-ly01/lyonex/internal/ui"
 )
 
-// Version is the thin lyon CLI version matching contracts/v1/openapi.yaml.
-var Version = "4.5.0"
+// Version is the thin lysen CLI version matching contracts/v1/openapi.yaml.
+var Version = "4.6.0"
 
-// Main is the process entrypoint invoked by cmd/lyon/main.go (and legacy cmd/lyonex/main.go).
+// Main is the process entrypoint invoked by cmd/lysen/main.go (and legacy cmd/lyon/main.go, cmd/lyonex/main.go).
 func Main(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
@@ -102,7 +102,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 
 	if subcmd == "version" {
-		_, _ = fmt.Fprintf(out, "lyon %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		_, _ = fmt.Fprintf(out, "lysen %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0
 	}
 	if subcmd == "help" {
@@ -193,7 +193,7 @@ func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, erro
 			if knownSubcommands[a] {
 				return gf, a, args[i+1:], nil
 			}
-			return gf, "", nil, fmt.Errorf("unknown command %q (run 'lyon help')", a)
+			return gf, "", nil, fmt.Errorf("unknown command %q (run 'lysen help')", a)
 		}
 		name, eqVal, hasEq := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		nextVal := func() (string, error) {
@@ -415,7 +415,7 @@ func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf glob
 
 func cmdSession(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: lyon session <create|list>")
+		return fmt.Errorf("usage: lysen session <create|list>")
 	}
 	switch args[0] {
 	case "list":
@@ -492,7 +492,7 @@ func cmdSession(ctx context.Context, client *Client, cfg Config, gf globalFlags,
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lyon session <create|list>")
+		return fmt.Errorf("usage: lysen session <create|list>")
 	}
 }
 
@@ -514,7 +514,7 @@ func cmdAsk(ctx context.Context, client *Client, cfg Config, gf globalFlags, arg
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if prompt == "" {
-		return fmt.Errorf("usage: lyon ask --thread <tid> [--wait] \"<prompt>\"")
+		return fmt.Errorf("usage: lysen ask --thread <tid> [--wait] \"<prompt>\"")
 	}
 	tid := strings.TrimSpace(*threadID)
 	if tid == "" && strings.TrimSpace(*sessionID) != "" {
@@ -616,7 +616,7 @@ func cmdCompact(ctx context.Context, client *Client, gf globalFlags, args []stri
 
 func cmdInbox(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: lyon inbox <list|resolve>")
+		return fmt.Errorf("usage: lysen inbox <list|resolve>")
 	}
 	switch args[0] {
 	case "list":
@@ -648,7 +648,7 @@ func cmdInbox(ctx context.Context, client *Client, gf globalFlags, args []string
 		}
 		pos := fs.Args()
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: lyon inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...]")
+			return fmt.Errorf("usage: lysen inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...]")
 		}
 		itemID := pos[0]
 		req := ResolveInboxReq{
@@ -668,13 +668,13 @@ func cmdInbox(ctx context.Context, client *Client, gf globalFlags, args []string
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lyon inbox <list|resolve>")
+		return fmt.Errorf("usage: lysen inbox <list|resolve>")
 	}
 }
 
 func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: lyon bot <list|new|rm|progress>")
+		return fmt.Errorf("usage: lysen bot <list|new|rm|progress>")
 	}
 	switch args[0] {
 	case "list":
@@ -716,7 +716,7 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 			*prompt = strings.Join(pos, " ")
 		}
 		if *sid == "" || *slug == "" {
-			return fmt.Errorf("usage: lyon bot new --session <sid> --slug <slug> [--prompt <text>]")
+			return fmt.Errorf("usage: lysen bot new --session <sid> --slug <slug> [--prompt <text>]")
 		}
 		bot, err := client.CreateBot(ctx, *sid, CreateBotReq{
 			Slug:         *slug,
@@ -740,7 +740,7 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 			return err
 		}
 		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: lyon bot rm [--session <sid>] <bot_id_or_slug>")
+			return fmt.Errorf("usage: lysen bot rm [--session <sid>] <bot_id_or_slug>")
 		}
 		target := fs.Arg(0)
 		if *sid != "" && !strings.HasPrefix(target, "bot_") {
@@ -761,7 +761,7 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 
 	case "progress":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: lyon bot progress <bot_id>")
+			return fmt.Errorf("usage: lysen bot progress <bot_id>")
 		}
 		prog, err := client.GetBotProgress(ctx, args[1])
 		if err != nil {
@@ -777,13 +777,13 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lyon bot <list|new|rm|progress>")
+		return fmt.Errorf("usage: lysen bot <list|new|rm|progress>")
 	}
 }
 
 func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: lyon swarm <list|merge|discard>")
+		return fmt.Errorf("usage: lysen swarm <list|merge|discard>")
 	}
 	sub := args[0]
 	fs := newFlagSet("swarm " + sub)
@@ -811,7 +811,7 @@ func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string
 	case "merge":
 		pos := fs.Args()
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: lyon swarm merge --workspace <wid> <mount_id>")
+			return fmt.Errorf("usage: lysen swarm merge --workspace <wid> <mount_id>")
 		}
 		resp, err := client.MergeWorktree(ctx, *wid, pos[0])
 		if err != nil {
@@ -825,7 +825,7 @@ func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string
 	case "discard":
 		pos := fs.Args()
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: lyon swarm discard --workspace <wid> <mount_id>")
+			return fmt.Errorf("usage: lysen swarm discard --workspace <wid> <mount_id>")
 		}
 		resp, err := client.DiscardWorktree(ctx, *wid, pos[0])
 		if err != nil {
@@ -837,13 +837,13 @@ func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string
 		_, _ = fmt.Fprintf(out, "mount_id=%s status=%s\n", pos[0], emptyDash(firstNonEmpty(resp.Status, "DISCARDED")))
 		return nil
 	default:
-		return fmt.Errorf("usage: lyon swarm <list|merge|discard>")
+		return fmt.Errorf("usage: lysen swarm <list|merge|discard>")
 	}
 }
 
 func cmdCloud(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 || args[0] != "wake" {
-		return fmt.Errorf("usage: lyon cloud wake --session <sid>")
+		return fmt.Errorf("usage: lysen cloud wake --session <sid>")
 	}
 	fs := newFlagSet("cloud wake")
 	sid := fs.String("session", gf.sessionID, "Session ID")
@@ -887,7 +887,7 @@ func cmdAttach(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 
 func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: lyon admin <bootstrap|user|reconcile> ...")
+		return fmt.Errorf("usage: lysen admin <bootstrap|user|reconcile> ...")
 	}
 	switch args[0] {
 	case "bootstrap":
@@ -954,7 +954,7 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 			return nil
 		case "disable":
 			if len(args) < 3 {
-				return fmt.Errorf("usage: lyon admin user disable <user_id>")
+				return fmt.Errorf("usage: lysen admin user disable <user_id>")
 			}
 			u, err := client.AdminUpsertUser(ctx, map[string]any{"user_id": args[2], "status": "DISABLED"})
 			if err != nil {
@@ -963,7 +963,7 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 			_, _ = fmt.Fprintf(out, "Disabled @%s (%s)\n", u.Username, u.UserID)
 			return nil
 		default:
-			return fmt.Errorf("usage: lyon admin user <list|add|disable>")
+			return fmt.Errorf("usage: lysen admin user <list|add|disable>")
 		}
 
 	case "reconcile":
@@ -995,7 +995,7 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lyon admin <bootstrap|user|reconcile> ...")
+		return fmt.Errorf("usage: lysen admin <bootstrap|user|reconcile> ...")
 	}
 }
 
@@ -1057,12 +1057,12 @@ func cmdSkill(ctx context.Context, client *Client, gf globalFlags, args []string
 	if args[0] == "install" {
 		return cmdSkillInstall(ctx, client, gf, args[1:], out)
 	}
-	return fmt.Errorf("usage: lyon skill <list|publish|install>")
+	return fmt.Errorf("usage: lysen skill <list|publish|install>")
 }
 
 func cmdArtifact(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) < 2 || args[0] != "download" {
-		return fmt.Errorf("usage: lyon artifact download <artifact_id>")
+		return fmt.Errorf("usage: lysen artifact download <artifact_id>")
 	}
 	resp, err := client.DownloadArtifact(ctx, args[1])
 	if err != nil {
@@ -1113,54 +1113,54 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func printRootUsage(out io.Writer) {
-	_, _ = fmt.Fprintf(out, `lyon %s — Thin CLI Client for lyon-core Workspace Agent Runtime
+	_, _ = fmt.Fprintf(out, `lysen %s — Thin CLI Client for Lysen Workspace Agent Runtime
 
 Interactive Usage:
-  lyon [--inline] [--local [dir]] [-c|--continue] [--model ID] [--repo owner/name] [--runtime-url URL] [--api-key KEY]
-  lyon --cloud [--repo owner/name] [--runtime-url URL]
+  lysen [--inline] [--local [dir]] [-c|--continue] [--model ID] [--repo owner/name] [--runtime-url URL] [--api-key KEY]
+  lysen --cloud [--repo owner/name] [--runtime-url URL]
 
 Authentication & Account:
-  lyon login [--github | --google | --oidc | --username <name> | --token <key>]
-  lyon register [--username <name>] [--email <email>]
-  lyon whoami
-  lyon logout
+  lysen login [--github | --google | --oidc | --username <name> | --token <key>]
+  lysen register [--username <name>] [--email <email>]
+  lysen whoami
+  lysen logout
 
 Models, Plugins & Repositories:
-  lyon models [list | connect --name <n> --base-url <url> --api-key <k> [--global] | default <id> | rm <id>]
-  lyon plugin <market | list | install <preset|github:owner/repo> | upload <file> | remove <pkg_id>>
-  lyon repo <connect | list | clone | use | push | pr>
+  lysen models [list | connect --name <n> --base-url <url> --api-key <k> [--global] | default <id> | rm <id>]
+  lysen plugin <market | list | install <preset|github:owner/repo> | upload <file> | remove <pkg_id>>
+  lysen repo <connect | list | clone | use | push | pr>
 
 One-Shot / Headless Usage (CI & Scripting):
-  lyon -p "<prompt>" [--local dir] [-c|--continue] [-y|--yolo|--auto-approve] [--output-format text|json|stream-json]
-  lyon exec [-y|--yolo|--auto-approve] [-c|--continue] [--output-format text|json|stream-json] "<prompt>"
+  lysen -p "<prompt>" [--local dir] [-c|--continue] [-y|--yolo|--auto-approve] [--output-format text|json|stream-json]
+  lysen exec [-y|--yolo|--auto-approve] [-c|--continue] [--output-format text|json|stream-json] "<prompt>"
   -y, --yolo, --auto-approve: allow non-catastrophic exec requests once
-  lyon review [--uncommitted | --base <ref> | --commit <sha>] [--local dir] [--output-format text|json]
-  echo "<prompt>" | lyon -p -
-  lyon doctor
+  lysen review [--uncommitted | --base <ref> | --commit <sha>] [--local dir] [--output-format text|json]
+  echo "<prompt>" | lysen -p -
+  lysen doctor
 
 Daemon & Scripted Subcommands:
-  lyon daemon start|stop|status|logs [--local <dir>]
-  lyon wait [--thread <tid> | --bot <slug>] [--until idle|blocked|done|any] [--timeout 60s] [--json]
-  lyon session create [--local <dir> | --cloud]
-  lyon session list
-  lyon ask --thread <tid> [--session <sid>] [--wait] "<prompt>"
-  lyon steer --thread <tid> --turn <turn_id> "<text>"
-  lyon cancel --thread <tid> --turn <turn_id>
-  lyon pause --thread <tid> --turn <turn_id>
-  lyon resume --thread <tid> --turn <turn_id> --revision <rev>
-  lyon compact --thread <tid>
-  lyon inbox list [--status OPEN]
-  lyon inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...]
-  lyon bot list|new|rm|progress ...
-  lyon swarm list|merge|discard --workspace <wid> [mount_id]
-  lyon cloud wake --session <sid>
-  lyon attach --thread <tid> [--from-cursor <n>]
-  lyon admin reconcile --thread <tid> --step <step_id> --outcome <COMPLETED|FAILED> --evidence "<text>"
-  lyon models
-  lyon snapshot --workspace <wid>
-  lyon skill list|publish|install ...
-  lyon artifact download <artifact_id>
-  lyon version
+  lysen daemon start|stop|status|logs [--local <dir>]
+  lysen wait [--thread <tid> | --bot <slug>] [--until idle|blocked|done|any] [--timeout 60s] [--json]
+  lysen session create [--local <dir> | --cloud]
+  lysen session list
+  lysen ask --thread <tid> [--session <sid>] [--wait] "<prompt>"
+  lysen steer --thread <tid> --turn <turn_id> "<text>"
+  lysen cancel --thread <tid> --turn <turn_id>
+  lysen pause --thread <tid> --turn <turn_id>
+  lysen resume --thread <tid> --turn <turn_id> --revision <rev>
+  lysen compact --thread <tid>
+  lysen inbox list [--status OPEN]
+  lysen inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...]
+  lysen bot list|new|rm|progress ...
+  lysen swarm list|merge|discard --workspace <wid> [mount_id]
+  lysen cloud wake --session <sid>
+  lysen attach --thread <tid> [--from-cursor <n>]
+  lysen admin reconcile --thread <tid> --step <step_id> --outcome <COMPLETED|FAILED> --evidence "<text>"
+  lysen models
+  lysen snapshot --workspace <wid>
+  lysen skill list|publish|install ...
+  lysen artifact download <artifact_id>
+  lysen version
 `, Version)
 }
 

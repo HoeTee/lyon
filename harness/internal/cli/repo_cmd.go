@@ -18,7 +18,7 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 			return writeJSON(out, map[string]any{"connections": conns})
 		}
 		if len(conns) == 0 {
-			_, _ = fmt.Fprintln(out, "No Git connections yet. Run: lyon repo connect --provider github --token <PAT>")
+			_, _ = fmt.Fprintln(out, "No Git connections yet. Run: lysen repo connect --provider github --token <PAT>")
 			return nil
 		}
 		_, _ = fmt.Fprintln(out, "Saved Git Connections:")
@@ -66,7 +66,7 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 			return err
 		}
 		if fs.NArg() == 0 {
-			return fmt.Errorf("usage: lyon repo clone --workspace <wid> <owner/repo|https://...> [--branch main]")
+			return fmt.Errorf("usage: lysen repo clone --workspace <wid> <owner/repo|https://...> [--branch main]")
 		}
 		targetWID := strings.TrimSpace(*wid)
 		if targetWID == "" {
@@ -90,7 +90,7 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 			return err
 		}
 		if *wid == "" || fs.NArg() == 0 {
-			return fmt.Errorf("usage: lyon repo use --workspace <wid> <repo_id|name>")
+			return fmt.Errorf("usage: lysen repo use --workspace <wid> <repo_id|name>")
 		}
 		repos, err := client.SetActiveWorkspaceRepo(ctx, *wid, fs.Arg(0))
 		if err != nil {
@@ -142,7 +142,7 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 			return err
 		}
 		if *wid == "" || strings.TrimSpace(*title) == "" {
-			return fmt.Errorf("usage: lyon repo pr --workspace <wid> --title \"...\" [--head branch] [--base main]")
+			return fmt.Errorf("usage: lysen repo pr --workspace <wid> --title \"...\" [--head branch] [--base main]")
 		}
 		res, err := client.CreateWorkspaceRepoPR(ctx, *wid, *repoID, *title, *body, *head, *base)
 		if err != nil {
@@ -155,7 +155,7 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lyon repo <connect|list|clone|use|push|pr>")
+		return fmt.Errorf("usage: lysen repo <connect|list|clone|use|push|pr>")
 	}
 }
 
@@ -320,6 +320,6 @@ func (r *REPL) handleLogoutCommand(ctx context.Context) error {
 	if err := SaveConfig(r.cfgPath, r.cfg); err != nil {
 		return err
 	}
-	r.printf("已退出登录并停止本地 ws-daemon，下次运行 lyon 将重新登录。\n")
+	r.printf("已退出登录并停止本地 ws-daemon，下次运行 lysen 将重新登录。\n")
 	return nil
 }

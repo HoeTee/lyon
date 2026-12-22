@@ -118,6 +118,7 @@ func TestWaitingTurnStops(t *testing.T) {
 func TestCloudStartupAndFallback(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
+	t.Setenv("LYSEN_WS_DAEMON", "")
 	t.Setenv("LYON_WS_DAEMON", "")
 	for _, cloud := range []bool{true, false} {
 		t.Run(fmt.Sprintf("cloud=%t", cloud), func(t *testing.T) {

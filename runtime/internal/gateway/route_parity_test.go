@@ -135,8 +135,8 @@ func TestCapabilitiesMetadataParity(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode capabilities: %v", err)
 	}
-	if resp.RuntimeVersion != "4.5.0" {
-		t.Fatalf("runtime_version = %q, want %q", resp.RuntimeVersion, "4.5.0")
+	if resp.RuntimeVersion != "4.6.0" {
+		t.Fatalf("runtime_version = %q, want %q", resp.RuntimeVersion, "4.6.0")
 	}
 	if resp.Budgets.MaxSteps != core.DefaultMaxStepsPerTurn {
 		t.Fatalf("budgets.max_steps = %d, want %d (core.DefaultMaxStepsPerTurn)", resp.Budgets.MaxSteps, core.DefaultMaxStepsPerTurn)

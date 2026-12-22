@@ -182,7 +182,7 @@ func (r *REPL) slashCommands() []ui.SlashCommand {
 		{Name: "/steer", Description: "Steer active turn: /steer <text>", TakesArg: true},
 		{Name: "/pause", Description: "Pause active turn"},
 		{Name: "/resume", Description: "Resume paused turn: /resume <rev>"},
-		{Name: "/quit", Aliases: []string{"/exit"}, Description: "Exit lyonex"},
+		{Name: "/quit", Aliases: []string{"/exit"}, Description: "Exit lysen"},
 	}
 }
 
@@ -206,7 +206,7 @@ func (r *REPL) promptLabel() string {
 	if slug == "" {
 		slug = "main"
 	}
-	return fmt.Sprintf("lyonex[%s:%s]> ", slug, mode)
+	return fmt.Sprintf("lysen[%s:%s]> ", slug, mode)
 }
 
 func (r *REPL) printf(format string, args ...any) {
@@ -231,7 +231,7 @@ func (r *REPL) Run(ctx context.Context) error {
 	}
 	cols, _ := r.term.Size()
 	density, theme := r.term.Display()
-	banner := ui.RenderBanner(ui.BannerInfo{Version: Version, Provider: "lyon-core", Model: r.defaultModel, API: "v1.1",
+	banner := ui.RenderBanner(ui.BannerInfo{Version: Version, Provider: "lysen", Model: r.defaultModel, API: "v1.1",
 		Workspace: firstNonEmpty(r.localRootDir, "cloud"), Mode: r.executionMode, Sandbox: r.workspaceSummary(), Lang: r.cfg.Lang,
 		Width: cols, Theme: theme, Density: density, Docked: r.docked(), Configured: true}, r.term.Color())
 	r.printf("%s", banner)
@@ -1109,7 +1109,7 @@ func (r *REPL) handleSkillCommand(ctx context.Context, args []string, rest strin
 		}
 		if len(skills) == 0 {
 			r.printf("%s\n", i18n.T(r.cfg.Lang, "no_skills"))
-			r.printf("Tip: open /market (or run 'lyon plugin market') to install browser, shipwright, grill-me, or GitHub skill packs.\n")
+			r.printf("Tip: open /market (or run 'lysen plugin market') to install browser, shipwright, grill-me, or GitHub skill packs.\n")
 			return nil
 		}
 		for _, s := range skills {

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -292,12 +294,15 @@ func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {
 	if strings.Contains(string(body), "evil.com") || strings.Contains(string(body), "attacker.tld") {
 		t.Fatalf("shell metacharacters interpolated into /install.sh:\n%s", string(body))
 	}
-	if !strings.Contains(string(body), `RUNTIME_URL="${LYON_RUNTIME_URL:-http://127.0.0.1:8080}"`) {
-		t.Fatalf("expected safe default fallback origin in /install.sh")
+	if !strings.Contains(string(body), `RUNTIME_URL="${LYSEN_RUNTIME_URL:-${LYON_RUNTIME_URL:-http://127.0.0.1:8080}}"`) {
+		t.Fatalf("expected safe default fallback origin in /install.sh, got:\n%s", string(body))
+	}
+	if !strings.Contains(string(body), `${BIN_DIR}/lysen`) || strings.Contains(string(body), `${BIN_DIR}/lyon`) || strings.Contains(string(body), `${BIN_DIR}/lyonex`) {
+		t.Fatalf("/install.sh must install lysen only and never touch ${BIN_DIR}/lyon or lyonex:\n%s", string(body))
 	}
 
 	// 2. Explicit PUBLIC_BASE_URL takes precedence when set.
-	t.Setenv("PUBLIC_BASE_URL", "https://lyon.example.com")
+	t.Setenv("PUBLIC_BASE_URL", "https://lysen.example.com")
 	req2, _ := http.NewRequest(http.MethodGet, env.pubURL+"/install.sh", nil)
 	req2.Header.Set("X-Forwarded-Host", "spoofed.example.org")
 	resp2, err := http.DefaultClient.Do(req2)
@@ -306,8 +311,49 @@ func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {
 	}
 	body2, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
-	if !strings.Contains(string(body2), `RUNTIME_URL="${LYON_RUNTIME_URL:-https://lyon.example.com}"`) {
+	if !strings.Contains(string(body2), `RUNTIME_URL="${LYSEN_RUNTIME_URL:-${LYON_RUNTIME_URL:-https://lysen.example.com}}"`) {
 		t.Fatalf("expected PUBLIC_BASE_URL to take precedence, got:\n%s", string(body2))
+	}
+
+	// 2b. PowerShell installer installs lysen.exe and migrates legacy lyonex config without touching lyon.exe.
+	psResp, err := http.Get(env.pubURL + "/install.ps1")
+	if err != nil {
+		t.Fatalf("GET /install.ps1 failed: %v", err)
+	}
+	psBody, _ := io.ReadAll(psResp.Body)
+	psResp.Body.Close()
+	if !strings.Contains(string(psBody), "lysen.exe") || strings.Contains(string(psBody), "lyon.exe") || !strings.Contains(string(psBody), `Ready! Run: lysen`) {
+		t.Fatalf("unexpected /install.ps1 content:\n%s", string(psBody))
+	}
+
+	// 2c. /downloads/{platform}/{file} serves lysen & lysen-skydive.exe while preserving backward-compatible names.
+	dlDir := t.TempDir()
+	t.Setenv("LYON_DOWNLOADS_DIR", dlDir)
+	for _, rel := range []string{"linux-amd64/lysen", "windows-amd64/lysen-skydive.exe", "linux-amd64/lyon"} {
+		full := filepath.Join(dlDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte("bin:"+rel), 0o755); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+		dResp, err := http.Get(env.pubURL + "/downloads/" + rel)
+		if err != nil {
+			t.Fatalf("GET /downloads/%s: %v", rel, err)
+		}
+		got, _ := io.ReadAll(dResp.Body)
+		dResp.Body.Close()
+		if dResp.StatusCode != http.StatusOK || string(got) != "bin:"+rel {
+			t.Fatalf("GET /downloads/%s = %d %q", rel, dResp.StatusCode, string(got))
+		}
+	}
+	badResp, err := http.Get(env.pubURL + "/downloads/linux-amd64/other-bin")
+	if err != nil {
+		t.Fatalf("GET unsupported download: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unsupported binary, got %d", badResp.StatusCode)
 	}
 
 	// 3. GET /readyz returns 200 when dependencies are healthy.

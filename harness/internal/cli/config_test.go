@@ -77,7 +77,10 @@ func TestConfigZeroLLMKeysAndRoundtrip(t *testing.T) {
 	}
 
 	// Clear env vars that might interfere, then load from disk.
-	for _, k := range []string{"LYON_RUNTIME_URL", "LYON_API_KEY", "LYON_ADMIN_API_KEY", "LYON_LANG", "LYON_SHOW_THINKING", "LYON_WS_DAEMON"} {
+	for _, k := range []string{
+		"LYSEN_RUNTIME_URL", "LYSEN_API_KEY", "LYSEN_ADMIN_API_KEY", "LYSEN_LANG", "LYSEN_SHOW_THINKING", "LYSEN_WS_DAEMON",
+		"LYON_RUNTIME_URL", "LYON_API_KEY", "LYON_ADMIN_API_KEY", "LYON_LANG", "LYON_SHOW_THINKING", "LYON_WS_DAEMON",
+	} {
 		t.Setenv(k, "")
 	}
 	loaded, err := LoadConfig(cfgPath)
@@ -90,7 +93,7 @@ func TestConfigZeroLLMKeysAndRoundtrip(t *testing.T) {
 		t.Fatalf("loaded config mismatch: %+v", loaded)
 	}
 
-	// Env overrides disk values.
+	// Legacy LYON_* env overrides disk values when LYSEN_* is unset.
 	t.Setenv("LYON_RUNTIME_URL", "http://127.0.0.1:19999/")
 	t.Setenv("LYON_API_KEY", "env_user_key")
 	t.Setenv("LYON_ADMIN_API_KEY", "env_admin_key")
@@ -102,5 +105,77 @@ func TestConfigZeroLLMKeysAndRoundtrip(t *testing.T) {
 	if overlaid.RuntimeURL != "http://127.0.0.1:19999" || overlaid.UserAPIKey != "env_user_key" ||
 		overlaid.AdminAPIKey != "env_admin_key" || overlaid.ShowThinking {
 		t.Fatalf("env overlay mismatch: %+v", overlaid)
+	}
+
+	// LYSEN_* env takes precedence over LYON_* env.
+	t.Setenv("LYSEN_RUNTIME_URL", "https://lysen.example.test/")
+	t.Setenv("LYSEN_API_KEY", "lysen_user_key")
+	t.Setenv("LYSEN_ADMIN_API_KEY", "lysen_admin_key")
+	t.Setenv("LYSEN_LANG", "zh-CN")
+	t.Setenv("LYSEN_SHOW_THINKING", "true")
+	t.Setenv("LYSEN_WS_DAEMON", "/opt/lysen/ws-daemon")
+	lysenOverlaid, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig LYSEN_* overlay: %v", err)
+	}
+	if lysenOverlaid.RuntimeURL != "https://lysen.example.test" ||
+		lysenOverlaid.UserAPIKey != "lysen_user_key" ||
+		lysenOverlaid.AdminAPIKey != "lysen_admin_key" ||
+		lysenOverlaid.Lang != "zh-CN" ||
+		!lysenOverlaid.ShowThinking ||
+		lysenOverlaid.WSDaemonBin != "/opt/lysen/ws-daemon" {
+		t.Fatalf("LYSEN_* precedence mismatch: %+v", lysenOverlaid)
+	}
+}
+
+func TestConfigDefaultPathAndLegacyLyonexFallback(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	for _, k := range []string{
+		"LYSEN_CONFIG_PATH", "LYON_CONFIG_PATH",
+		"LYSEN_RUNTIME_URL", "LYSEN_API_KEY", "LYSEN_ADMIN_API_KEY", "LYSEN_LANG", "LYSEN_SHOW_THINKING", "LYSEN_WS_DAEMON",
+		"LYON_RUNTIME_URL", "LYON_API_KEY", "LYON_ADMIN_API_KEY", "LYON_LANG", "LYON_SHOW_THINKING", "LYON_WS_DAEMON",
+	} {
+		t.Setenv(k, "")
+	}
+
+	wantDefault := filepath.Join(xdg, "lysen", "config.json")
+	if got := DefaultConfigPath(); got != wantDefault {
+		t.Fatalf("DefaultConfigPath() = %q, want %q", got, wantDefault)
+	}
+
+	// 1. When ~/.config/lysen/config.json is absent, LoadConfig("") falls back to ~/.config/lyonex/config.json.
+	legacyPath := filepath.Join(xdg, "lyonex", "config.json")
+	if err := SaveConfig(legacyPath, Config{RuntimeURL: "https://legacy.example.test", UserAPIKey: "legacy_tok"}); err != nil {
+		t.Fatalf("SaveConfig legacy: %v", err)
+	}
+	gotLegacy, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig fallback: %v", err)
+	}
+	if gotLegacy.RuntimeURL != "https://legacy.example.test" || gotLegacy.UserAPIKey != "legacy_tok" {
+		t.Fatalf("expected legacy lyonex fallback config, got %+v", gotLegacy)
+	}
+
+	// 2. Once ~/.config/lysen/config.json exists, it takes precedence over legacy lyonex.
+	if err := SaveConfig(wantDefault, Config{RuntimeURL: "https://lysen.example.test", UserAPIKey: "lysen_tok"}); err != nil {
+		t.Fatalf("SaveConfig lysen: %v", err)
+	}
+	gotNew, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig lysen: %v", err)
+	}
+	if gotNew.RuntimeURL != "https://lysen.example.test" || gotNew.UserAPIKey != "lysen_tok" {
+		t.Fatalf("expected lysen config to win over legacy, got %+v", gotNew)
+	}
+
+	// 3. LYSEN_CONFIG_PATH takes precedence over LYON_CONFIG_PATH.
+	t.Setenv("LYON_CONFIG_PATH", "/tmp/from-lyon.json")
+	if got := DefaultConfigPath(); got != "/tmp/from-lyon.json" {
+		t.Fatalf("LYON_CONFIG_PATH fallback = %q", got)
+	}
+	t.Setenv("LYSEN_CONFIG_PATH", "/tmp/from-lysen.json")
+	if got := DefaultConfigPath(); got != "/tmp/from-lysen.json" {
+		t.Fatalf("LYSEN_CONFIG_PATH precedence = %q", got)
 	}
 }

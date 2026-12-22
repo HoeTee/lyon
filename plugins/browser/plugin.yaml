@@ -4,7 +4,7 @@ display_name: "无头浏览器 (Headless Browser)"
 version: "1.0.0"
 kind: TOOL_PACK
 description: "开箱即用的云端 Chromium/Playwright 无头浏览器能力包，直接调用沙箱内置 Chromium 完成网页打开、正文提取、中文无乱码截图与 JS 求值。"
-author: "Lyon"
+author: "Lysen"
 license: "MIT"
 source_ref: "builtin:browser"
 entrypoint: "scripts/browse.mjs"

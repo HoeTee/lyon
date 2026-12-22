@@ -120,7 +120,7 @@ func isUnauthorizedErr(err error) bool {
 }
 
 // ensureInteractiveAuth verifies the caller's token before launching a session;
-// if missing or expired on an interactive TTY, opens the iconic LYON TUI Login Gate seamlessly.
+// if missing or expired on an interactive TTY, opens the iconic LYSEN TUI Login Gate seamlessly.
 func ensureInteractiveAuth(ctx context.Context, client *Client, cfg *Config, gf globalFlags, fullScreen bool) error {
 	if strings.TrimSpace(cfg.UserAPIKey) != "" {
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -131,7 +131,7 @@ func ensureInteractiveAuth(ctx context.Context, client *Client, cfg *Config, gf 
 		}
 	}
 	if !fullScreen || gf.inline {
-		return fmt.Errorf("未登录或登录已过期，请先运行 'lyon login'（或使用 --api-key / LYON_API_KEY）")
+		return fmt.Errorf("未登录或登录已过期，请先运行 'lysen login'（或使用 --api-key / LYSEN_API_KEY）")
 	}
 	res, err := tui.RunAuthGate(ctx, &cliAuthGateBackend{client: client})
 	if err != nil {

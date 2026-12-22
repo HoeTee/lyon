@@ -14,12 +14,12 @@ import (
 func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, _ = fmt.Fprintln(out, `Usage:
-  lyon plugin market                                      List curated capability presets
-  lyon plugin list                                        List installed capability packages
-  lyon plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]
-  lyon plugin install --mcp-url <url> [--name <n>] [--auth-token <tok>] [--transport STREAMABLE_HTTP|HTTP_SSE] [--scope USER|GLOBAL]
-  lyon plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>] [--scope USER|GLOBAL]
-  lyon plugin remove <pkg_id>`)
+  lysen plugin market                                      List curated capability presets
+  lysen plugin list                                        List installed capability packages
+  lysen plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]
+  lysen plugin install --mcp-url <url> [--name <n>] [--auth-token <tok>] [--transport STREAMABLE_HTTP|HTTP_SSE] [--scope USER|GLOBAL]
+  lysen plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>] [--scope USER|GLOBAL]
+  lysen plugin remove <pkg_id>`)
 		return nil
 	}
 
@@ -65,7 +65,7 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 			return writeJSONOut(out, map[string]any{"packages": pkgs})
 		}
 		if len(pkgs) == 0 {
-			_, _ = fmt.Fprintln(out, "No packages installed. Run 'lyon plugin market' or open /market in TUI.")
+			_, _ = fmt.Fprintln(out, "No packages installed. Run 'lysen plugin market' or open /market in TUI.")
 			return nil
 		}
 		for _, pkg := range pkgs {
@@ -115,7 +115,7 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 		}
 		if req.MCPURL == "" {
 			if target == "" {
-				return fmt.Errorf("usage: lyon plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]")
+				return fmt.Errorf("usage: lysen plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]")
 			}
 			if strings.HasPrefix(strings.ToLower(target), "github:") || strings.HasPrefix(target, "https://github.com/") || strings.Contains(target, "/") {
 				if !strings.HasPrefix(strings.ToLower(target), "github:") && !strings.HasPrefix(target, "http") {
@@ -160,7 +160,7 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 			}
 		}
 		if filePath == "" {
-			return fmt.Errorf("usage: lyon plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>]")
+			return fmt.Errorf("usage: lysen plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>]")
 		}
 		raw, err := os.ReadFile(filePath)
 		if err != nil {
@@ -186,7 +186,7 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 
 	case "remove", "rm", "uninstall":
 		if len(rest) == 0 || strings.TrimSpace(rest[0]) == "" {
-			return fmt.Errorf("usage: lyon plugin remove <pkg_id>")
+			return fmt.Errorf("usage: lysen plugin remove <pkg_id>")
 		}
 		pkgID := strings.TrimSpace(rest[0])
 		if err := client.RemoveMarketPackage(ctx, pkgID); err != nil {

@@ -25,12 +25,33 @@ type Config struct {
 	WSDaemonBin  string `json:"ws_daemon_bin,omitempty"`
 }
 
-// DefaultConfigPath returns the standard config file path (~/.config/lyonex/config.json),
-// honoring LYON_CONFIG_PATH and XDG_CONFIG_HOME overrides.
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// DefaultConfigPath returns the standard config file path (~/.config/lysen/config.json),
+// honoring LYSEN_CONFIG_PATH (falling back to LYON_CONFIG_PATH) and XDG_CONFIG_HOME overrides.
 func DefaultConfigPath() string {
-	if p := strings.TrimSpace(os.Getenv("LYON_CONFIG_PATH")); p != "" {
+	if p := firstEnv("LYSEN_CONFIG_PATH", "LYON_CONFIG_PATH"); p != "" {
 		return p
 	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "lysen", "config.json")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return filepath.Join(".config", "lysen", "config.json")
+	}
+	return filepath.Join(home, ".config", "lysen", "config.json")
+}
+
+// LegacyConfigPath returns the legacy ~/.config/lyonex/config.json path used before the Lysen rebrand.
+func LegacyConfigPath() string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 		return filepath.Join(xdg, "lyonex", "config.json")
 	}
@@ -42,17 +63,24 @@ func DefaultConfigPath() string {
 }
 
 // LoadConfig loads CLI configuration from disk (if it exists) and overlays
-// environment variables (LYON_RUNTIME_URL, LYON_API_KEY, LYON_ADMIN_API_KEY,
-// LYON_LANG, LYON_SHOW_THINKING, LYON_WS_DAEMON).
+// environment variables (LYSEN_* with backward-compatible LYON_* fallbacks).
+// When path is empty and the default ~/.config/lysen/config.json does not exist,
+// LoadConfig automatically falls back to reading ~/.config/lyonex/config.json if present.
 func LoadConfig(path string) (Config, error) {
 	cfg := Config{
 		RuntimeURL: DefaultRuntimeURL,
 		Lang:       i18n.DefaultLang,
 	}
-	if strings.TrimSpace(path) == "" {
+	useDefault := strings.TrimSpace(path) == ""
+	if useDefault {
 		path = DefaultConfigPath()
 	}
 	data, err := os.ReadFile(path)
+	if err != nil && errors.Is(err, os.ErrNotExist) && useDefault && firstEnv("LYSEN_CONFIG_PATH", "LYON_CONFIG_PATH") == "" {
+		if legacyData, lerr := os.ReadFile(LegacyConfigPath()); lerr == nil {
+			data, err = legacyData, nil
+		}
+	}
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return cfg, err
@@ -64,24 +92,24 @@ func LoadConfig(path string) (Config, error) {
 		}
 	}
 
-	if v := strings.TrimSpace(os.Getenv("LYON_RUNTIME_URL")); v != "" {
+	if v := firstEnv("LYSEN_RUNTIME_URL", "LYON_RUNTIME_URL"); v != "" {
 		cfg.RuntimeURL = v
 	}
-	if v := strings.TrimSpace(os.Getenv("LYON_API_KEY")); v != "" {
+	if v := firstEnv("LYSEN_API_KEY", "LYON_API_KEY"); v != "" {
 		cfg.UserAPIKey = v
 	}
-	if v := strings.TrimSpace(os.Getenv("LYON_ADMIN_API_KEY")); v != "" {
+	if v := firstEnv("LYSEN_ADMIN_API_KEY", "LYON_ADMIN_API_KEY"); v != "" {
 		cfg.AdminAPIKey = v
 	}
-	if v := strings.TrimSpace(os.Getenv("LYON_LANG")); v != "" {
+	if v := firstEnv("LYSEN_LANG", "LYON_LANG"); v != "" {
 		cfg.Lang = v
 	}
-	if v := strings.TrimSpace(os.Getenv("LYON_SHOW_THINKING")); v != "" {
+	if v := firstEnv("LYSEN_SHOW_THINKING", "LYON_SHOW_THINKING"); v != "" {
 		if b, perr := strconv.ParseBool(v); perr == nil {
 			cfg.ShowThinking = b
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("LYON_WS_DAEMON")); v != "" {
+	if v := firstEnv("LYSEN_WS_DAEMON", "LYON_WS_DAEMON"); v != "" {
 		cfg.WSDaemonBin = v
 	}
 

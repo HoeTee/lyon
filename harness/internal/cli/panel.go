@@ -113,7 +113,7 @@ func (r *REPL) preference(ctx context.Context, cmd, value string) error {
 	density, theme := r.term.Display()
 	current := theme
 	choices := []string{"edge", "sigil"}
-	previews := []string{"╱╱ LYON", "◥ ◤  L Y O N"}
+	previews := []string{"╱╱ LYSEN", "◥ ◤  L Y S E N"}
 	var items []ui.SelectItem
 	switch cmd {
 	case "/density":

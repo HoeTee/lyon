@@ -1,114 +1,110 @@
-# Lyonex
+# Lysen
 
-Pure Linux Go CLI AI coding agent (`Lyonex 0.4.2 · Go`), built with the Go standard library only (`CGO_ENABLED=0`, zero external dependencies).
+**Lysen v4.6.0** is a multi-bot durable AI agent platform built in Go 1.24 with strict head/foot decoupling over the versioned `/v1` REST + Dual-Plane SSE contract.
 
-Lyonex is an independent tool with its own identity, configuration and session store: configuration lives under `~/.config/lyonex/`, sessions under `~/.local/share/lyonex/`, and skills in `<workspace>/.lyonex/skills`, `<workspace>/.agents/skills`, `~/.config/lyonex/skills`, `~/.agents/skills`, `~/.codex/skills`, and `~/.claude/skills` (earliest priority wins on duplicate names; `read_file` permits read-only access to global skill directories while Lyonex never writes to other tools' directories).
+```text
+    ╱╱    ╲╲   ╱╱  ╱─────╱  ╱─────╱  ╷╲    ╷
+   ╱╱      ╲╲ ╱╱  ╱╱       ╱╱        │ ╲╲  │
+  ╱╱        ╲╱╱   ╲─────╲  ╱────╱    │  ╲╲ │
+ ╱╱         ╱╱         ╱╱  ╱╱        │   ╲╲│
+ ╰─────╱   ╱╱     ╱─────╱  ╰─────╱   ╵     ╵
+```
 
 ## Highlights
 
-- **Linux Kernel Landlock LSM Sandbox**: Pure-Go `landlock_create_ruleset` / `landlock_add_rule` / `landlock_restrict_self` isolation with thread-safe self-exec (`__sandbox-exec`) for `shell` and `background_run` — no `bwrap` or CGO required. Supports `workspace-write` (default: `/` read-only, `/tmp` & workspace writable), `read-only` (only `/dev/null` writable), and `off`. Fail-closed: when the kernel cannot enforce a non-`off` mode the command is refused before anything is spawned (`sandbox: cannot start shell:`, exit `126`) rather than run unsandboxed — only `--sandbox off` / `sandbox=off` opts out.
-- **Native Terminal UX**: Preserves native terminal scrollback (never uses DECSTBM scroll regions or alternate screen buffers), renders a colored pixel `K` banner, folds throttled thinking streams cleanly, supports subsequence `/` completion (`/mdl` -> `/models `) with `TakesArg` Tab spacing, `↑`/`↓` + `Enter` interactive menus and anti-mispress approval prompts (letters move cursor, `Enter` confirms), full `Esc`/`Ctrl+C` screen & SGR cleanup, and normalized bracketed paste (`1 MiB` cap).
-- **OpenAI-Compatible Streaming**: Supports both Chat Completions (`/chat/completions`) and Responses API (`/responses`) over SSE (handling `\n`, `\r\n`, standalone `\r`, UTF-8 BOM, and HTTP 200 `"error": null` vs error payloads), automatic endpoint suffix normalization, `/v1/models` 404 fallback, and clear quota/restriction diagnostics. Transient failures (`429`/`502`/`503`/`504` responses and transport errors) retry up to 6 times with capped exponential backoff (`0.5s`, `1s`, `2s`, `4s`, `8s`, `16s`, so 7 attempts in total). A `Retry-After` header with delta-seconds or an HTTP date is honored up to `30s` when it exceeds the computed delay. Quota errors never retry, and `Ctrl+C` cancels a pending retry immediately.
-- **Persistent Model Cache & Selection Memory**: Model listings are cached per canonical endpoint in `$XDG_CONFIG_HOME/lyonex/model-cache.json` and merged append-only, so an upstream error or an empty listing never drops a previously cached model. `profiles.json` remembers `last_profile` and `last_model` across restarts (`CLI flags > Profile > Env`). `/models` opens on the cache (no network round trip while it is current), `/models refresh` re-lists every configured profile — deduplicated by canonical base URL — in the foreground within a `15s` budget split evenly across endpoints and prints `Refreshed model cache: N provider(s), M models` (`Ctrl+C` cancels it), and an endpoint without a cache entry is listed live before the picker opens. Stale cache entries refresh silently in the background (`LYONEX_NO_BG_REFRESH=1` disables it).
-- **Cross-Provider Model Picker & Live Runtime Switching**: `/models` (`/model`) lists the active endpoint's cached models first, then the cached models of every other configured profile as `<profile>/<model>` (provider · base URL with any embedded credentials removed), plus *Refresh model cache* and *Custom input*. Picking another provider's model — or `/models <profile>/<model>`, or a bare `/models <model>` that only another configured profile serves — switches the active profile, its client and the model together, so the very next request goes to the endpoint that owns the model. The switch applies to the next model call, including the next step of a multi-step turn, auto-compaction, and `delegate` children created after it, and it is safe under `go test -race`. Session history, background tasks, and the session id stay intact; `profiles.json` (active profile and model) and the session's `index.json` model are updated. `Ctrl+C` aborts a slow or retrying live discovery and keeps the current model.
-- **ReAct Agent Engine (`MaxSteps = 128`, `MaxTurnToolCalls = 256`)**:
-  - **Files & Patches**: `read_file` (text, or multimodal images — `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif` up to 4 MiB, verified by magic bytes), `write_file`, `edit_file`, `apply_patch` (Codex-style and unified diffs with atomic rollback), `list_dir`, `find_files`, `grep_search`
-  - **Shell & Background Tasks**: `shell` (Linux Landlock sandbox, full pipe drain-to-EOF with `[output truncated: …]` header on oversized output, and process-group `SIGKILL` on timeout/cancel), `background_run` (at most 16 concurrent tasks + 32-entry completed history cap + session binding), `manage_task`
-  - **Loop Circuit Breaker**: Injects a steering correction notice after 3 identical failing tool calls or 4 consecutive failing steps in a turn, and aborts cleanly at 5 identical failures or 8 consecutive failing steps to avoid infinite loops.
-  - **Web**: `web_fetch` (HTTPS + SSRF protection) and `web_search` (multi-source automatic fallback; optional `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_URL`)
-  - **Planning, Memory & Skills**: `ask_question`, `update_tasks`, `read_tasks`, `load_skill`, `remember`, `recall_memory`
-  - **Sub-Agents, Custom Agents & Concurrency**: `delegate` (`task` alias) supporting read-only exploration, isolated `git worktree` execution, and named `.lyonex/agents/*.md` agents, plus concurrent read-only tool batches within a step
-  - **Extensions**: MCP stdio JSON-RPC 2.0 client plus Streamable HTTP transport (`url`, `bearer_env`, `headers`; JSON and SSE responses, HTTPS or loopback HTTP only, `Mcp-Session-Id` resumption, credentials never forwarded across redirects), multimodal image outputs, `pre_tool` / `post_tool` hooks (`hooks.json`), custom agents (`agents/*.md`), and `SKILL.md` discovery
-- **3-Scope Permissions, Workspace Trust & 12 Languages**:
-  - `Session > CLI > Global Deny > Project > Global > Default` capability precedence (`read`, `write`, `shell`, `web`, `mcp`) and strictness-preserving `Sandbox` policy (`Session > CLI > Stricter(Global, Project)`), plus read-only `plan` mode.
-  - `/trust`: only workspaces listed in `trusted.json` may let project settings relax permissions; everywhere else project settings can only tighten them. An explicit global `deny` is a floor that no project setting lowers, and a project sandbox setting can only be stricter than the global one.
-  - Fail-closed: an unreadable or malformed `permissions.json` (global or project) stops Lyonex before the prompt with `error: initialize permissions: …` and exit code `1`, rather than running with unknown rules.
-  - Built-in UI and model language switching across 12 languages (`zh-CN`, `zh-TW`, `en`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `ru`, `ar`, `hi`).
-- **Automatic Context Compaction**: `EstimateTokens` estimates the prompt before every step (Han, Hiragana, Katakana, and Hangul runes count as one token, every other rune as a quarter, plus 1000 per image). A history compacts once it exceeds either default budget — `196,608` estimated tokens or `786,432` bytes of message content — and the older messages are summarized by the model first. If the summarizer fails or returns nothing, the oldest bulky tool outputs are pruned (`[pruned earlier tool output …]`) until the history fits, and a deterministic summary is used only when pruning cannot get there. Single tool outputs are trimmed head/tail to `24,000` characters.
-- **Multi-Terminal Live Session Sharing**: When opening a session, Lyonex claims or attaches to `$XDG_DATA_HOME/lyonex/runtime/sessions/<id>.json` (`0700`/`0600` + `flock` election, loopback `127.0.0.1` HTTP/SSE protected by a 256-bit random Bearer token). Additional terminals opening the same session automatically attach to stream thinking, text, tool progress, and interactive approval/question dialogs in real time; any peer can send messages, approve/deny first (canceling peer prompts), or cancel turns, and a peer automatically takes over as host when the original host exits.
-- **Session Replay & Crash-Safe Tool WAL**: Persists `lyon_thinking` (stripped cleanly before sending requests to any model API) and renders full reasoning, tool calls with arguments, and output previews when reopening via `--resume`, `--continue`, or `/resume`. Every tool call is journaled to `<session>.wal.jsonl` and repaired on crash (`Recovered from interrupted session: …`) alongside `syscall.Flock` serialization on `$XDG_DATA_HOME/lyonex/sessions/`. `-c`/`--continue` always resumes the most recently updated session regardless of `pinned.json`.
+- **Multi-Bot Durable Runtime**: Run a Primary Bot alongside parallel Peer Bots and Swarm sub-workers with durable PostgreSQL state, server-side approval inbox (`HUMAN_ORIGIN`), step-boundary `STEER` / `CANCEL` / `PAUSE` / `RESUME`, and Dual-Plane SSE cursor recovery (`Last-Event-ID`, `delta_cursor`, `resync`).
+- **Strict Head / Foot `/v1` Separation**: `harness/` clients (CLI/TUI, Windows SkyDive overlay, or future Web/Mobile/IM frontends) speak exclusively to `/v1` REST + SSE and store **zero LLM or WebSearch API keys** locally.
+- **Managed Cloud Computer + Local `ws-daemon`**: Every user gets a persistent Debian Bookworm cloud workspace pre-equipped with Chromium + Playwright (including CJK fonts), Node.js, Python3, Git, and CLI tooling — or seamlessly pairs their local workstation via `ws-daemon` reverse tunnel.
+- **Hot-Pluggable Capability Market (`/market`)**: One-click installation of built-in tool packs (`browser`), GitHub skill packs (`shipwright`, `grill-me`, or any `github:owner/repo`), uploaded archives/skills, and encrypted remote MCP connectors — synced automatically to user workspaces.
+- **Windows SkyDive Floating Overlay (`lysen-skydive.exe`)**: Pure-Go NDJSON bridge connecting stock `HarnessPanel.exe` (`dsh-skydive-win`, MIT) with SHA-256 integrity verification, native step-boundary `STEER`, Tailscale remote access, and cross-device approval dismissal.
 
-## Build
+## Repository Layout (3 Independent Go Modules)
 
-Requires Go 1.24+ on Linux:
-
-```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/lyonex ./cmd/lyonex
-install -m 0755 bin/lyonex ~/.local/bin/lyonex
+```text
+.
+├── contracts/v1/openapi.yaml   # Single source of truth for /v1 REST + Dual-Plane SSE
+├── sdk/                        # Zero-external-dependency Go stdlib module (redact, pluginv1, wirev1)
+├── runtime/                    # Control Plane, Brain, ws-daemon, K8s/Incus provisioner, Helm & Dockerfiles
+├── harness/                    # Thin CLI/TUI & SkyDive bridge (cmd/lysen, cmd/lysen-skydive)
+└── plugins/                    # Built-in /market presets (browser, shipwright, grill-me, skydive-win)
 ```
 
-## Usage
+## Quickstart
+
+### One-Line Install (macOS / Linux)
 
 ```bash
-# Interactive mode
-lyonex
-
-# Headless single-shot mode
-lyonex -p "Inspect go.mod and summarize dependencies" --auto
-
-# Start in read-only plan mode or custom Landlock sandbox
-lyonex --plan
-lyonex --sandbox read-only
-
-# Show version or help
-lyonex --version
-lyonex --help
+curl -fsSL "<runtime_url>/install.sh" | sh
+lysen
 ```
 
-### Environment Variables (Optional)
+### One-Line Install (Windows PowerShell)
 
-- `LYONEX_BASE_URL`, `LYONEX_MODEL`, `LYONEX_API` (`chat` or `responses`), `LYONEX_API_KEY`
-- Standard provider fallbacks: `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`
-- Optional search backends: `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_URL`
+```powershell
+irm "<runtime_url>/install.ps1" | iex
+lysen
+```
 
-## Interactive Slash Commands
+> Installs `lysen` + `ws-daemon` into `~/.local/bin` and stores thin-client config in `~/.config/lysen/config.json` (automatically migrating `user_api_key` from legacy `~/.config/lyonex/config.json` if present, without touching any existing `lyon` binary).
 
-| Command | Description |
+### Build from Source (Go 1.24+)
+
+```bash
+# Primary CLI & Windows SkyDive bridge
+cd harness
+GOWORK=off go build -trimpath -o ~/.local/bin/lysen ./cmd/lysen
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOWORK=off go build -trimpath -o lysen-skydive.exe ./cmd/lysen-skydive
+```
+
+## Key CLI & TUI Commands
+
+### Interactive TUI (`lysen`)
+
+| Command / Shortcut | Purpose |
 | --- | --- |
-| `/help` (`/?`) | Show available commands |
-| `/connect` | Configure provider connection (`OpenAI`, `DeepSeek`, `OpenRouter`, `Ollama`, `Custom`) |
-| `/models [refresh \| <profile>/<model> \| <model>]` (`/model`) | Open the model picker over the persistent model cache: the active endpoint's models first, then every other configured profile's models as `<profile>/<model>`, plus *Refresh model cache* and *Custom input*. `refresh` re-lists all configured endpoints in the foreground; `<profile>/<model>` switches profile, client and model together; a bare `<model>` that another configured profile serves moves the session there, otherwise the active profile switches model. The switch applies to the next model call, keeps session history, background tasks, and the session id, and updates `profiles.json` and the session's `index.json` model. Stale cache entries are refreshed silently in the background (`LYONEX_NO_BG_REFRESH=1` disables it); `Ctrl+C` aborts a slow or retrying live discovery or refresh and keeps the current model. |
-| `/permissions` (`/perm`) | Edit `Project`, `Global`, or `Session` permissions and Landlock `sandbox` mode |
-| `/trust [allow\|revoke]` | Show workspace trust status, grant trust, or revoke it |
-| `/language` (`/lang`) | Switch UI and assistant language (12 languages) |
-| `/mode` | Switch between `auto` and `plan` modes |
-| `/cd <dir>` | Change workspace directory and reload permissions/hooks/agents/skills (skips MCP restart when effective `.mcp.json` fingerprint is unchanged) |
-| `/mcps` (`/mcp`) | Inspect MCP servers (state, transport, URL with any embedded `user:password` removed), view MCP tools, or reload servers |
-| `/hooks` | View or reload `pre_tool` / `post_tool` hooks (`hooks.json`) |
-| `/agents` | List or inspect custom agents (`agents/*.md`) |
-| `/plugins` | Overview and reload all Lyonex native extensions |
-| `/swarm [goal]` | Launch structured multi-agent coordinator turn |
-| `/memory [query]` | List or search persistent project memories (`.lyonex/memory.json`) |
-| `/remember [key content]` | Save or update a project memory entry |
-| `/forget [key]` | Delete a project memory entry |
-| `/undo` / `/redo` | Undo or redo the previous turn's messages and tracked file changes |
-| `/fork [title]` | Fork the current session into a new session |
-| `/pin [item]` / `/unpin [item]` | Pin or unpin models or custom items (`pinned.json`) |
-| `/export [path]` | Export the current session transcript to Markdown |
-| `/worktrees [prune]` | List or prune `git worktree` checkouts |
-| `/update [apply]` | Check GitHub Releases and verify SHA-256 to self-update non-blockingly in the background (manual only; falls back to GNOME `gsettings` `org.gnome.system.proxy` when `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` env vars are unset) |
-| `/new` | Start a new session |
-| `/resume` | Resume a saved session (replaying interrupted tool calls from its WAL) |
-| `/sessions` | List saved sessions |
-| `/compact` | Compact session conversation context (also triggered automatically near the token budget) |
-| `/diff` | Show workspace `git diff` summary |
-| `/tasks` | Inspect or kill background tasks |
-| `/skills` | List discovered project and global skills |
-| `/clear` | Clear terminal screen and redraw banner |
-| `/status` | Show active provider, model, sandbox, permissions, workspace trust, extensions, and session status |
-| `/exit` (`/quit`, `/q`) | Exit Lyonex cleanly |
+| `/market` | Browse & install Skills, Tool Packs (`browser`, `shipwright`, `grill-me`, `skydive-win`), GitHub repos, or remote MCP servers |
+| `/connect` | Connect OpenAI-compatible model providers (keys encrypted server-side) |
+| `/model` | Switch default or active session model |
+| `/repo` | Connect GitHub/Git providers, clone, switch active repo, push, or open PRs |
+| `Ctrl+B` / `Ctrl+N` / `Ctrl+O` / `Ctrl+Y` | Toggle sidebar / create peer Bot / inspect tool details / open approval inbox |
 
-## Configuration & Storage
-
-- Global config & keys (`0700`/`0600`): `$XDG_CONFIG_HOME/lyonex/` (`profiles.json`, `keys/<name>.key`, `model-cache.json` with its `.model-cache.lock`, `permissions.json`, `trusted.json`, `language`, `mcp.json`, `hooks.json`, `pinned.json`, `agents/`, `skills/`)
-- Session history & runtime sharing: `$XDG_DATA_HOME/lyonex/sessions/` (`index.json`, `<id>.jsonl` transcripts, `<id>.wal.jsonl` tool journals, `.lock` session index lock) and `$XDG_DATA_HOME/lyonex/runtime/sessions/` (`<id>.json` loopback descriptors, `<id>.lock`), guarded by `syscall.Flock`
-- Project config: `<workspace>/.lyonex/` (`permissions.json`, `mcp.json`, `hooks.json`, `agents/`, `skills/`, `memory.json`)
-
-## Verification
+### CLI Subcommands
 
 ```bash
-gofmt -l .
-go vet ./...
-CGO_ENABLED=0 go test ./...
-go test -race ./...
+# Auth & diagnostics
+lysen login
+lysen whoami
+lysen doctor
+lysen version
+
+# Models, Plugins & Repositories
+lysen models list
+lysen models connect --name deepseek --base-url https://api.deepseek.com/v1 --api-key <key>
+lysen plugin market
+lysen plugin install browser
+lysen plugin install github:HoeTee/shipwright
+lysen plugin upload ./my-skill.zip
+lysen repo list
+
+# Headless / CI one-shot execution
+lysen -p "Summarize git status and open TODOs" --local . --output-format json
+lysen review --uncommitted --local .
+
+# Windows SkyDive floating overlay bridge
+lysen-skydive.exe --panel-dir "C:\path\to\dsh-skydive-win"
+```
+
+### Configuration & Environment Variables
+
+- Default config path: `~/.config/lysen/config.json` (auto-falls back to `~/.config/lyonex/config.json` if the new path does not yet exist).
+- Supported env overrides (each falls back to the legacy `LYON_*` name for backward compatibility):
+  - `LYSEN_CONFIG_PATH`, `LYSEN_RUNTIME_URL`, `LYSEN_API_KEY`, `LYSEN_ADMIN_API_KEY`
+  - `LYSEN_LANG`, `LYSEN_SHOW_THINKING`, `LYSEN_WS_DAEMON`, `LYSEN_DAEMON_DIR`
+
+## Verification & Contract Gate
+
+Run the full 7-step contract, module isolation, `go vet`, and `-race` test suite:
+
+```bash
+bash .agents/skills/lyon-v1-protocol/scripts/check_contract.sh
 ```

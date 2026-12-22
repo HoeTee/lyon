@@ -47,23 +47,22 @@ ssh "${REMOTE_HOST}" "bash -lc '
   export GOTOOLCHAIN=local
   cd \"${REMOTE_DIR}\"
 
-  # Build primary CLI (cmd/lyon) and preserve lyonex compatibility symlink.
-  (cd harness && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/lyon ./cmd/lyon)
-  ln -sf /home/linyang/.local/bin/lyon /home/linyang/.local/bin/lyonex
+  # Build primary CLI (cmd/lysen) without touching /home/linyang/.local/bin/lyon.
+  (cd harness && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/lysen ./cmd/lysen)
   (cd runtime && GOWORK=off go build -buildvcs=false -trimpath -o /home/linyang/.local/bin/ws-daemon ./cmd/ws-daemon)
 
-  # Cross-compile all 5 client platforms (plus Windows lyon-skydive.exe) into runtime/dist/ downloads.
+  # Cross-compile all 5 client platforms (plus Windows lysen-skydive.exe) into runtime/dist/ downloads.
   for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
-    os="${pair%/*}"
-    arch="${pair#*/}"
-    ext=""
-    [ "${os}" = "windows" ] && ext=".exe"
-    out="runtime/dist/${os}-${arch}"
-    mkdir -p "${out}"
-    (cd harness && CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" GOWORK=off go build -buildvcs=false -trimpath -o "../${out}/lyon${ext}" ./cmd/lyon)
-    (cd runtime && CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" GOWORK=off go build -buildvcs=false -trimpath -o "dist/${os}-${arch}/ws-daemon${ext}" ./cmd/ws-daemon)
+    os=\"\${pair%/*}\"
+    arch=\"\${pair#*/}\"
+    ext=\"\"
+    [ \"\${os}\" = \"windows\" ] && ext=\".exe\"
+    out=\"runtime/dist/\${os}-\${arch}\"
+    mkdir -p \"\${out}\"
+    (cd harness && CGO_ENABLED=0 GOOS=\"\${os}\" GOARCH=\"\${arch}\" GOWORK=off go build -buildvcs=false -trimpath -o \"../\${out}/lysen\${ext}\" ./cmd/lysen)
+    (cd runtime && CGO_ENABLED=0 GOOS=\"\${os}\" GOARCH=\"\${arch}\" GOWORK=off go build -buildvcs=false -trimpath -o \"dist/\${os}-\${arch}/ws-daemon\${ext}\" ./cmd/ws-daemon)
   done
-  (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o ../runtime/dist/windows-amd64/lyon-skydive.exe ./cmd/lyon-skydive)
+  (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go build -buildvcs=false -trimpath -o ../runtime/dist/windows-amd64/lysen-skydive.exe ./cmd/lysen-skydive)
 
   # Build heavy Debian Bookworm + Chromium/Playwright workspace base image only when missing or requested.
   if [ \"${REBUILD_BASE}\" = \"1\" ] || ! docker image inspect \"${WORKSPACE_BASE_IMAGE}\" >/dev/null 2>&1; then

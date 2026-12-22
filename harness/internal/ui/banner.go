@@ -94,7 +94,7 @@ func RenderBanner(info BannerInfo, color bool) string {
 		return ""
 	}
 	if w < 24 {
-		return fit("LYON", w) + "\n"
+		return fit("LYSEN", w) + "\n"
 	}
 	var path, model string
 	if info.Docked {
@@ -105,18 +105,18 @@ func RenderBanner(info BannerInfo, color bool) string {
 		model = strings.Trim(collapseWhitespace(StripANSI(info.Provider+" / "+info.Model)), " /")
 	}
 	if w < 40 {
-		return "LYON  " + middle(path, w-6) + "\n"
+		return "LYSEN  " + middle(path, w-7) + "\n"
 	}
 	sigil := info.Theme == "sigil"
-	mini := w < 76 || info.Density == "compact"
+	mini := w < 78 || info.Density == "compact"
 	version := info.Version
 	if version == "" {
 		version = "0.12.0"
 	}
-	n := 76
-	title := "Lyonex " + version + " · Go / "
+	n := 78
+	title := "Lysen " + version + " · Go / "
 	if info.Docked {
-		title = "Lyonex " + bannerText(version) + " / "
+		title = "Lysen " + bannerText(version) + " / "
 	}
 	if sigil {
 		title += "SIGIL"
@@ -125,9 +125,9 @@ func RenderBanner(info BannerInfo, color bool) string {
 	}
 	if mini {
 		n = 40
-		title = "╱╱ LYON"
+		title = "╱╱ LYSEN"
 		if sigil {
-			title = "◥ ◤  L Y O N"
+			title = "◥ ◤  L Y S E N"
 		}
 	}
 	rail := func(s string) string { return paint(s, 0, color) }
@@ -152,11 +152,11 @@ func RenderBanner(info BannerInfo, color bool) string {
 					p = palette[3]
 				}
 			} else {
-				p = palette[3+(x*3+20)/41]
-				i := min(x*3/41, 2)
-				t := x*3 - i*41
+				p = palette[3+(x*3+22)/44]
+				i := min(x*3/44, 2)
+				t := x*3 - i*44
 				for j := 0; j < 3; j++ {
-					p[j] = (palette[3+i][j]*(41-t) + palette[4+i][j]*t + 20) / 41
+					p[j] = (palette[3+i][j]*(44-t) + palette[4+i][j]*t + 22) / 44
 				}
 			}
 			b.WriteString(tint(string(c), p, color))
@@ -178,10 +178,16 @@ func RenderBanner(info BannerInfo, color bool) string {
 		row("", "", false)
 		if sigil {
 			for i, a := range []string{"     ╱╲    ╱╲     ", "    ╱  ╲──╱  ╲    ", "    ╲  ◥  ◤  ╱    ", "     ╲  ┬┬  ╱     ", "      ╲─┴┴─╱      "} {
-				row(a, []string{"L Y O N      /   AI Coding Agent", model, middle(path, 53), "/model           /resume", ""}[i], i == 4)
+				row(a, []string{"L Y S E N    /   AI Multi-Bot Agent", model, middle(path, 53), "/model           /resume", ""}[i], i == 4)
 			}
 		} else {
-			art := [...]string{"    ╱╱       ╲╲    ╱╱   ╱─────╲   ╷╲     ╷", "   ╱╱         ╲╲  ╱╱   ╱╱     ╱╱  │ ╲╲   │", "  ╱╱           ╲╲╱╱   ╱╱     ╱╱   │  ╲╲  │", " ╱╱             ╱╱   ╱╱     ╱╱    │   ╲╲ │", " ╰───────╱     ╱╱    ╲─────╱      ╵     ╲╵"}
+			art := [...]string{
+				"    ╱╱    ╲╲   ╱╱  ╱─────╱  ╱─────╱  ╷╲    ╷",
+				"   ╱╱      ╲╲ ╱╱  ╱╱       ╱╱        │ ╲╲  │",
+				"  ╱╱        ╲╱╱   ╲─────╲  ╱────╱    │  ╲╲ │",
+				" ╱╱         ╱╱         ╱╱  ╱╱        │   ╲╲│",
+				" ╰─────╱   ╱╱     ╱─────╱  ╰─────╱   ╵     ╵",
+			}
 			const gap = "     "
 			var lines [5]string
 			if info.Docked {
@@ -191,9 +197,9 @@ func RenderBanner(info BannerInfo, color bool) string {
 				} else if info.Sandbox != "" {
 					detail += " · " + bannerText(info.Sandbox)
 				}
-				lines = [5]string{"AI Coding Agent", model, middle(path, 26), detail, bannerText(info.API)}
+				lines = [5]string{"AI Multi-Bot Agent", model, middle(path, 26), detail, bannerText(info.API)}
 			} else {
-				lines = [5]string{"AI Coding Agent", model, middle(path, 26), "Lyonex · Go", fmt.Sprintf("%s · MCP: %d · Skills: %d", info.API, info.MCPCount, info.SkillCount)}
+				lines = [5]string{"AI Multi-Bot Agent", model, middle(path, 26), "Lysen · Go", fmt.Sprintf("%s · MCP: %d · Skills: %d", info.API, info.MCPCount, info.SkillCount)}
 			}
 			for i, a := range art {
 				row(a, gap+lines[i], false)

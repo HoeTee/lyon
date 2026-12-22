@@ -101,7 +101,7 @@ func NewBridge(api API, in io.Reader, out io.Writer, opts Options) *Bridge {
 	}
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
-		model = "Lyon /v1"
+		model = "Lysen /v1"
 	}
 	execHint := strings.ToUpper(strings.TrimSpace(opts.ExecutionHint))
 	if execHint == "" {

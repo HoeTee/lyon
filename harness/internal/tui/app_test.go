@@ -649,13 +649,13 @@ func TestIconicLyonBannerAndConnectWizard(t *testing.T) {
 		},
 	}
 	m := NewAppModel(context.Background(), fb, InitSnapshot{
-		Session: Session{BotID: "bot_main", Slug: "main", ThreadID: "th_main", Model: "env-model", Theme: ThemeEdge, Density: "rich", Username: "linyang", UserRole: "admin", ActiveRepo: "HoeTee/lyon@main", Version: "4.5.0", Workspace: WorkspaceSummary{Mode: "AUTO"}},
+		Session: Session{BotID: "bot_main", Slug: "main", ThreadID: "th_main", Model: "env-model", Theme: ThemeEdge, Density: "rich", Username: "linyang", UserRole: "admin", ActiveRepo: "HoeTee/lyon@main", Version: "4.6.0", Workspace: WorkspaceSummary{Mode: "AUTO"}},
 		Bots:    []BotItem{{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE"}},
 	})
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	v := m.View()
-	if !strings.Contains(v, "╱╱") || !strings.Contains(v, "╲─────╱") || !strings.Contains(v, "HoeTee/lyon@main") || !strings.Contains(v, "user:linyang") {
-		t.Fatalf("expected iconic LYON ASCII banner, user:linyang, and active repo in welcome view:\n%s", v)
+	if !strings.Contains(v, "Lysen 4.6.0") || !strings.Contains(v, "╱╱") || !strings.Contains(v, "╱─────╱") || !strings.Contains(v, "╰─────╱") || !strings.Contains(v, "HoeTee/lyon@main") || !strings.Contains(v, "user:linyang") {
+		t.Fatalf("expected iconic LYSEN ASCII banner, user:linyang, and active repo in welcome view:\n%s", v)
 	}
 
 	// Open /connect wizard -> choose DeepSeek -> submit probe -> save discovered model

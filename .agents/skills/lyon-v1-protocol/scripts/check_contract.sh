@@ -52,8 +52,8 @@ echo "  sdk/ zero external dependencies: OK"
 echo "[3/7] Checking Harness zero-runtime / zero-engine dependency isolation..."
 (
   cd "${ROOT_DIR}/harness"
-  if GOWORK=off go list -deps ./cmd/lyon ./cmd/lyonex | grep -E 'lyon-core|pgx|redis|goja|grpc|k8s\.io|aws-sdk|mvdan'; then
-    echo "FAIL: harness/cmd/lyon imported forbidden server/heavy package!" >&2
+  if GOWORK=off go list -deps ./cmd/lysen ./cmd/lysen-skydive ./cmd/lyon ./cmd/lyonex | grep -E 'lyon-core|pgx|redis|goja|grpc|k8s\.io|aws-sdk|mvdan'; then
+    echo "FAIL: harness/cmd/lysen imported forbidden server/heavy package!" >&2
     exit 1
   fi
   if grep -rn 'lyonex/internal/\(model\|permissions\|tools\)' internal/ui/ >/dev/null 2>&1; then
