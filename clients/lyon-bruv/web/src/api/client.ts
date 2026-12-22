@@ -1,0 +1,562 @@
+import { uuidv7 } from './uuidv7';
+import type {
+  APIErrorBody,
+  AuthLoginResp,
+  AuthMethodsResp,
+  Bot,
+  CapabilitiesResp,
+  ControlTurnResp,
+  CreateSessionResp,
+  CreateTurnResp,
+  FSReadResp,
+  FSTreeEntry,
+  HistoryResp,
+  InboxItem,
+  InstalledPackage,
+  LocalPairResp,
+  MarketPreset,
+  ModelInfo,
+  PresignUploadResp,
+  RoutineSchedule,
+  Session,
+  ThreadSnapshotResp,
+  UserMemory,
+  UserProfile,
+  Workspace,
+} from './types';
+
+export class APIError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly traceId?: string;
+  readonly field?: string;
+
+  constructor(status: number, body: Partial<APIErrorBody>, fallbackMessage?: string) {
+    super(body.message || fallbackMessage || `HTTP ${status}`);
+    this.name = 'APIError';
+    this.status = status;
+    this.code = body.code || (status === 401 ? 'UNAUTHORIZED' : 'HTTP_ERROR');
+    this.traceId = body.trace_id;
+    this.field = body.field;
+  }
+}
+
+export interface ClientConfig {
+  baseUrl?: string;
+  bearerToken?: string;
+}
+
+export class LyonClient {
+  private baseUrl: string;
+  private bearerToken: string | null;
+  private capabilities: CapabilitiesResp | null = null;
+
+  constructor(config: ClientConfig = {}) {
+    this.baseUrl = (config.baseUrl || '').replace(/\/+$/, '');
+    this.bearerToken = config.bearerToken || null;
+  }
+
+  setBaseUrl(url: string): void {
+    this.baseUrl = url.replace(/\/+$/, '');
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  setBearerToken(token: string | null): void {
+    this.bearerToken = token;
+  }
+
+  getBearerToken(): string | null {
+    return this.bearerToken;
+  }
+
+  getCachedCapabilities(): CapabilitiesResp | null {
+    return this.capabilities;
+  }
+
+  buildUrl(path: string): string {
+    return `${this.baseUrl}${path}`;
+  }
+
+  buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    if (this.bearerToken) {
+      headers['Authorization'] = `Bearer ${this.bearerToken}`;
+    }
+    return headers;
+  }
+
+  private async request<T>(
+    method: string,
+    path: string,
+    options?: {
+      body?: unknown;
+      formData?: FormData;
+      signal?: AbortSignal;
+    },
+  ): Promise<T> {
+    const headers = this.buildAuthHeaders();
+    let payload: BodyInit | undefined;
+
+    if (options?.formData) {
+      payload = options.formData;
+    } else if (options?.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      payload = JSON.stringify(options.body);
+    }
+
+    const res = await fetch(this.buildUrl(path), {
+      method,
+      headers,
+      body: payload,
+      credentials: 'include',
+      signal: options?.signal,
+    });
+
+    if (res.status === 204) {
+      return undefined as T;
+    }
+
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      const errBody = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<APIErrorBody>;
+      throw new APIError(res.status, errBody, text || res.statusText);
+    }
+
+    return parsed as T;
+  }
+
+  // ---- Capabilities & Auth ----
+
+  async getCapabilities(): Promise<CapabilitiesResp> {
+    const caps = await this.request<CapabilitiesResp>('GET', '/v1/capabilities');
+    this.capabilities = caps;
+    return caps;
+  }
+
+  async getAuthMethods(): Promise<AuthMethodsResp> {
+    return this.request<AuthMethodsResp>('GET', '/v1/auth/methods');
+  }
+
+  async login(input: { username: string; password: string; device_name?: string }): Promise<AuthLoginResp> {
+    const useCookieOnly = Boolean(this.capabilities?.features?.cookie_auth) && !this.bearerToken;
+    const body: Record<string, unknown> = {
+      username: input.username,
+      password: input.password,
+      device_name: input.device_name || 'Lyon Bruv Web',
+    };
+    if (useCookieOnly) {
+      body.cookie_only = true;
+    }
+    return this.request<AuthLoginResp>('POST', '/v1/auth/login', { body });
+  }
+
+  async register(input: {
+    username: string;
+    password: string;
+    display_name?: string;
+    email?: string;
+    invite_code?: string;
+  }): Promise<AuthLoginResp> {
+    const useCookieOnly = Boolean(this.capabilities?.features?.cookie_auth) && !this.bearerToken;
+    const body: Record<string, unknown> = {
+      username: input.username,
+      password: input.password,
+      display_name: input.display_name || undefined,
+      email: input.email || undefined,
+      invite_code: input.invite_code || undefined,
+      device_name: 'Lyon Bruv Web',
+    };
+    if (useCookieOnly) {
+      body.cookie_only = true;
+    }
+    return this.request<AuthLoginResp>('POST', '/v1/auth/register', { body });
+  }
+
+  async getMe(): Promise<UserProfile> {
+    return this.request<UserProfile>('GET', '/v1/auth/me');
+  }
+
+  async logout(): Promise<void> {
+    await this.request<void>('POST', '/v1/auth/logout');
+    this.bearerToken = null;
+  }
+
+  async startOAuth(provider: string): Promise<{ auth_url?: string; authorize_url?: string; state?: string }> {
+    return this.request('POST', `/v1/auth/oauth/${encodeURIComponent(provider)}/start`, {
+      body: { device: 'web' },
+    });
+  }
+
+  // ---- Sessions & Assistants ----
+
+  async listSessions(): Promise<Session[]> {
+    const res = await this.request<{ sessions: Session[] }>('GET', '/v1/sessions');
+    return res.sessions || [];
+  }
+
+  /**
+   * Web client ALWAYS creates new sessions with explicit `execution_kind: "CLOUD"`
+   * so browser users never inherit TUI's LOCAL default.
+   */
+  async createSession(opts?: { wake_cloud?: boolean; instructions?: string }): Promise<CreateSessionResp> {
+    return this.request<CreateSessionResp>('POST', '/v1/sessions', {
+      body: {
+        request_id: uuidv7(),
+        execution_kind: 'CLOUD',
+        wake_cloud: opts?.wake_cloud ?? false,
+        instructions: opts?.instructions || undefined,
+      },
+    });
+  }
+
+  async listBots(): Promise<Bot[]> {
+    const res = await this.request<{ bots: Bot[] }>('GET', '/v1/bots');
+    return res.bots || [];
+  }
+
+  async createBot(input: { slug: string; instructions?: string; model?: string }): Promise<Bot> {
+    return this.request<Bot>('POST', '/v1/bots', {
+      body: {
+        request_id: uuidv7(),
+        slug: input.slug,
+        instructions: input.instructions || undefined,
+        model: input.model || undefined,
+      },
+    });
+  }
+
+  async patchBot(
+    botId: string,
+    patch: { instructions?: string; model?: string; reasoning_effort?: string; hidden?: boolean },
+  ): Promise<Bot> {
+    return this.request<Bot>('PATCH', `/v1/bots/${encodeURIComponent(botId)}`, {
+      body: patch,
+    });
+  }
+
+  async deleteBot(botId: string): Promise<void> {
+    await this.request<void>('DELETE', `/v1/bots/${encodeURIComponent(botId)}`);
+  }
+
+  // ---- Conversations & Turns ----
+
+  async getThreadHistory(
+    threadId: string,
+    opts?: { beforeSeq?: number; limit?: number },
+  ): Promise<HistoryResp> {
+    const qs = new URLSearchParams();
+    if (opts?.beforeSeq) qs.set('before_seq', String(opts.beforeSeq));
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<HistoryResp>('GET', `/v1/threads/${encodeURIComponent(threadId)}/history${suffix}`);
+  }
+
+  async getThreadSnapshot(threadId: string): Promise<ThreadSnapshotResp> {
+    return this.request<ThreadSnapshotResp>('GET', `/v1/threads/${encodeURIComponent(threadId)}/snapshot`);
+  }
+
+  async submitTurn(
+    threadId: string,
+    input: {
+      text: string;
+      executionHint?: 'AUTO' | 'CLOUD' | 'LOCAL';
+      targetWorkspaceId?: string;
+      attachmentArtifactIds?: string[];
+      options?: Record<string, unknown>;
+    },
+  ): Promise<CreateTurnResp> {
+    const body: Record<string, unknown> = {
+      request_id: uuidv7(),
+      input: input.text,
+      execution_hint: input.executionHint || 'CLOUD',
+    };
+    if (input.targetWorkspaceId) body.target_workspace_id = input.targetWorkspaceId;
+    if (input.attachmentArtifactIds?.length) {
+      body.attachment_artifact_ids = input.attachmentArtifactIds;
+    }
+    if (input.options && Object.keys(input.options).length > 0) {
+      body.options = input.options;
+    }
+    return this.request<CreateTurnResp>('POST', `/v1/threads/${encodeURIComponent(threadId)}/turns`, {
+      body,
+    });
+  }
+
+  async controlTurn(
+    threadId: string,
+    turnId: string,
+    input: { kind: 'STEER' | 'CANCEL' | 'PAUSE' | 'RESUME'; text?: string; expectedRevision?: number },
+  ): Promise<ControlTurnResp> {
+    const body: Record<string, unknown> = {
+      request_id: uuidv7(),
+      kind: input.kind,
+    };
+    if (input.text !== undefined) body.text = input.text;
+    if (input.expectedRevision !== undefined) body.expected_revision = input.expectedRevision;
+    return this.request<ControlTurnResp>(
+      'POST',
+      `/v1/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/control`,
+      { body },
+    );
+  }
+
+  // ---- Needs-You Inbox (Human-Only Actions) ----
+
+  async listInbox(status: 'OPEN' | 'RESOLVED' | 'ALL' = 'OPEN'): Promise<InboxItem[]> {
+    const res = await this.request<{ items: InboxItem[] }>(
+      'GET',
+      `/v1/inbox?status=${encodeURIComponent(status)}`,
+    );
+    return res.items || [];
+  }
+
+  async resolveInboxItem(
+    itemId: string,
+    resolution: { decision?: string; comment?: string; answer?: string; config_sha256?: string },
+  ): Promise<void> {
+    await this.request('POST', `/v1/inbox/${encodeURIComponent(itemId)}/resolve`, {
+      body: {
+        request_id: uuidv7(),
+        ...resolution,
+      },
+    });
+  }
+
+  // ---- Memories ----
+
+  async listMemories(opts?: { scope?: string; botId?: string; q?: string }): Promise<UserMemory[]> {
+    const qs = new URLSearchParams();
+    if (opts?.scope) qs.set('scope', opts.scope);
+    if (opts?.botId) qs.set('bot_id', opts.botId);
+    if (opts?.q) qs.set('q', opts.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await this.request<{ memories: UserMemory[] }>('GET', `/v1/me/memories${suffix}`);
+    return res.memories || [];
+  }
+
+  async createMemory(input: {
+    key: string;
+    content: string;
+    scope?: 'USER' | 'BOT';
+    botId?: string;
+  }): Promise<UserMemory> {
+    return this.request<UserMemory>('POST', '/v1/me/memories', {
+      body: {
+        request_id: uuidv7(),
+        scope: input.scope || 'USER',
+        bot_id: input.scope === 'BOT' ? input.botId : undefined,
+        key: input.key,
+        content: input.content,
+      },
+    });
+  }
+
+  async updateMemory(
+    memoryId: string,
+    input: { key?: string; content?: string; expectedRevision?: number },
+  ): Promise<UserMemory> {
+    return this.request<UserMemory>('PATCH', `/v1/me/memories/${encodeURIComponent(memoryId)}`, {
+      body: {
+        request_id: uuidv7(),
+        key: input.key,
+        content: input.content,
+        expected_revision: input.expectedRevision,
+      },
+    });
+  }
+
+  async deleteMemory(memoryId: string): Promise<void> {
+    await this.request<void>('DELETE', `/v1/me/memories/${encodeURIComponent(memoryId)}`);
+  }
+
+  // ---- Schedules ----
+
+  async listSchedules(botId: string): Promise<RoutineSchedule[]> {
+    const res = await this.request<{ schedules: RoutineSchedule[] }>(
+      'GET',
+      `/v1/bots/${encodeURIComponent(botId)}/schedules`,
+    );
+    return res.schedules || [];
+  }
+
+  async createSchedule(
+    botId: string,
+    input: { cron_expr: string; timezone: string; prompt: string; execution_hint?: string },
+  ): Promise<RoutineSchedule> {
+    return this.request<RoutineSchedule>('POST', `/v1/bots/${encodeURIComponent(botId)}/schedules`, {
+      body: {
+        request_id: uuidv7(),
+        cron_expr: input.cron_expr,
+        timezone: input.timezone,
+        prompt: input.prompt,
+        execution_hint: input.execution_hint || 'CLOUD',
+        enabled: true,
+      },
+    });
+  }
+
+  async updateSchedule(
+    scheduleId: string,
+    patch: { enabled?: boolean; prompt?: string; cron_expr?: string; expected_revision?: number },
+  ): Promise<RoutineSchedule> {
+    return this.request<RoutineSchedule>('PATCH', `/v1/schedules/${encodeURIComponent(scheduleId)}`, {
+      body: {
+        request_id: uuidv7(),
+        ...patch,
+      },
+    });
+  }
+
+  async deleteSchedule(scheduleId: string): Promise<void> {
+    await this.request<void>('DELETE', `/v1/schedules/${encodeURIComponent(scheduleId)}`);
+  }
+
+  // ---- Workspaces, Cloud Computer & Files ----
+
+  async listWorkspaces(): Promise<Workspace[]> {
+    const res = await this.request<{ workspaces: Workspace[] }>('GET', '/v1/workspaces');
+    return res.workspaces || [];
+  }
+
+  async wakeCloudComputer(sessionId?: string): Promise<Workspace> {
+    return this.request<Workspace>('POST', '/v1/me/computer/wake', {
+      body: {
+        request_id: uuidv7(),
+        session_id: sessionId || undefined,
+      },
+    });
+  }
+
+  async pairLocalComputer(sessionId: string): Promise<LocalPairResp> {
+    return this.request<LocalPairResp>('POST', '/v1/workspaces/local/pair', {
+      body: {
+        request_id: uuidv7(),
+        session_id: sessionId,
+      },
+    });
+  }
+
+  async listWorkspaceTree(workspaceId: string, relPath = ''): Promise<FSTreeEntry[]> {
+    const qs = new URLSearchParams();
+    if (relPath) qs.set('path', relPath);
+    qs.set('limit', '200');
+    const res = await this.request<{ entries?: FSTreeEntry[]; files?: FSTreeEntry[] }>(
+      'GET',
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/fs/tree?${qs.toString()}`,
+    );
+    return res.entries || res.files || [];
+  }
+
+  async readWorkspaceFile(workspaceId: string, relPath: string): Promise<FSReadResp> {
+    const qs = new URLSearchParams({ path: relPath, limit: '262144' });
+    return this.request<FSReadResp>(
+      'GET',
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/fs/read?${qs.toString()}`,
+    );
+  }
+
+  // ---- Uploads & Artifacts ----
+
+  async presignUpload(file: File, sessionId?: string): Promise<PresignUploadResp> {
+    return this.request<PresignUploadResp>('POST', '/v1/uploads/presign', {
+      body: {
+        request_id: uuidv7(),
+        filename: file.name,
+        mime_type: file.type || 'application/octet-stream',
+        size_bytes: file.size,
+        session_id: sessionId || undefined,
+        kind: 'UPLOAD',
+      },
+    });
+  }
+
+  async uploadFile(file: File, sessionId?: string): Promise<string> {
+    const presign = await this.presignUpload(file, sessionId);
+    const putRes = await fetch(presign.upload_url, {
+      method: presign.method || 'PUT',
+      body: file,
+      headers: file.type ? { 'Content-Type': file.type } : undefined,
+    });
+    if (!putRes.ok) {
+      throw new APIError(putRes.status, { code: 'UPLOAD_FAILED', message: putRes.statusText });
+    }
+    return presign.artifact_id;
+  }
+
+  artifactInlineUrl(artifactId: string): string {
+    return this.buildUrl(`/v1/artifacts/${encodeURIComponent(artifactId)}/download?inline=1`);
+  }
+
+  artifactDownloadUrl(artifactId: string): string {
+    return this.buildUrl(`/v1/artifacts/${encodeURIComponent(artifactId)}/download?raw=1`);
+  }
+
+  async fetchArtifactText(artifactId: string): Promise<string> {
+    const res = await fetch(this.artifactDownloadUrl(artifactId), {
+      credentials: 'include',
+      headers: this.buildAuthHeaders(),
+    });
+    if (!res.ok) {
+      throw new APIError(res.status, { code: 'ARTIFACT_FETCH_FAILED', message: res.statusText });
+    }
+    return res.text();
+  }
+
+  // ---- Models ----
+
+  async listModels(): Promise<ModelInfo[]> {
+    const res = await this.request<{ models: ModelInfo[] }>('GET', '/v1/models');
+    return res.models || [];
+  }
+
+  // ---- Plugins / Apps Marketplace ----
+
+  async listMarketPresets(): Promise<MarketPreset[]> {
+    const res = await this.request<{ presets: MarketPreset[] }>('GET', '/v1/market/presets');
+    return res.presets || [];
+  }
+
+  async listMarketPackages(): Promise<InstalledPackage[]> {
+    const res = await this.request<{ packages: InstalledPackage[] }>('GET', '/v1/market/packages');
+    return res.packages || [];
+  }
+
+  async installMarketPreset(presetId: string): Promise<void> {
+    await this.request('POST', '/v1/market/install', {
+      body: {
+        request_id: uuidv7(),
+        preset_id: presetId,
+        scope: 'USER',
+      },
+    });
+  }
+
+  async uploadMarketPackage(file: File, displayName?: string): Promise<void> {
+    const formData = new FormData();
+    formData.append('request_id', uuidv7());
+    formData.append('scope', 'USER');
+    if (displayName?.trim()) {
+      formData.append('display_name', displayName.trim());
+    }
+    formData.append('file', file, file.name);
+    await this.request('POST', '/v1/market/upload', { formData });
+  }
+
+  async uninstallMarketPackage(packageId: string): Promise<void> {
+    await this.request<void>('DELETE', `/v1/market/packages/${encodeURIComponent(packageId)}`);
+  }
+}
+
+export const api = new LyonClient();

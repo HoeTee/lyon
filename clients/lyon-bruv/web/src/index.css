@@ -1,0 +1,178 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg-canvas: #faf9f7;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f3f1ed;
+    --bg-hover: #eceae4;
+    --border-hairline: #e7e4dc;
+    --text-primary: #18181b;
+    --text-secondary: #52525b;
+    --text-muted: #71717a;
+    --accent: #18181b;
+    --accent-fg: #ffffff;
+    --needs-you-bg: #fff7ed;
+    --needs-you-border: #fed7aa;
+    --needs-you-text: #c2410c;
+  }
+
+  .dark {
+    --bg-canvas: #0f1012;
+    --bg-surface: #17181c;
+    --bg-subtle: #1f2026;
+    --bg-hover: #272930;
+    --border-hairline: #2a2c34;
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+    --accent: #f4f4f5;
+    --accent-fg: #111113;
+    --needs-you-bg: rgba(234, 88, 12, 0.14);
+    --needs-you-border: rgba(251, 146, 60, 0.35);
+    --needs-you-text: #fb923c;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family:
+      -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB",
+      "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.45);
+}
+
+/* Clean Markdown Typography inside Chat Bubbles */
+.bruv-md {
+  font-size: 0.9375rem;
+  line-height: 1.7;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.bruv-md p {
+  margin: 0.45em 0;
+}
+
+.bruv-md p:first-child {
+  margin-top: 0;
+}
+
+.bruv-md p:last-child {
+  margin-bottom: 0;
+}
+
+.bruv-md h1,
+.bruv-md h2,
+.bruv-md h3,
+.bruv-md h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1em;
+  margin-bottom: 0.4em;
+}
+
+.bruv-md h1 {
+  font-size: 1.25rem;
+}
+
+.bruv-md h2 {
+  font-size: 1.1rem;
+}
+
+.bruv-md h3 {
+  font-size: 1rem;
+}
+
+.bruv-md ul,
+.bruv-md ol {
+  margin: 0.45em 0;
+  padding-left: 1.4em;
+}
+
+.bruv-md ul {
+  list-style-type: disc;
+}
+
+.bruv-md ol {
+  list-style-type: decimal;
+}
+
+.bruv-md li {
+  margin: 0.2em 0;
+}
+
+.bruv-md a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dark .bruv-md a {
+  color: #60a5fa;
+}
+
+.bruv-md blockquote {
+  border-left: 3px solid var(--border-hairline);
+  padding-left: 0.9em;
+  margin: 0.6em 0;
+  color: var(--text-secondary);
+}
+
+.bruv-md code:not(pre code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85em;
+  padding: 0.12em 0.4em;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+}
+
+.bruv-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.6em 0;
+  font-size: 0.875rem;
+}
+
+.bruv-md th,
+.bruv-md td {
+  border: 1px solid var(--border-hairline);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}
+
+.bruv-md th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+
+.bruv-md hr {
+  border: none;
+  border-top: 1px solid var(--border-hairline);
+  margin: 0.9em 0;
+}
