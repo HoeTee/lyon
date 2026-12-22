@@ -39,9 +39,40 @@ type WorkspaceSummary struct {
 	Local, Cloud   store.Workspace
 }
 type Session struct {
-	BotID, Slug, ThreadID, Model, Theme, Density, Lang string
-	Username, UserRole, ActiveRepo, Version            string
-	Workspace                                          WorkspaceSummary
+	BotID, Slug, ThreadID, Model, Theme, Density, Lang, Effort string
+	ShowThinking                                               bool
+	Username, UserRole, ActiveRepo, Version                    string
+	Workspace                                                  WorkspaceSummary
+}
+
+// SessionItem describes a historical session for the /resume picker modal.
+type SessionItem struct {
+	SessionID          string
+	Status             string
+	DefaultWorkspaceID string
+	CloudWorkspaceID   string
+	CreatedAt          string
+}
+
+// SessionBackend is an optional Backend extension for /new and /resume session switching.
+type SessionBackend interface {
+	CreateNewSession(ctx context.Context) (Session, error)
+	ListSessions(ctx context.Context) ([]SessionItem, error)
+	ResumeSession(ctx context.Context, sessionID string) (Session, error)
+}
+
+// SettingsUpdate carries UI preference updates persisted to ~/.config/lyonbruv/config.json.
+type SettingsUpdate struct {
+	Theme        string
+	Density      string
+	Lang         string
+	ShowThinking bool
+	Effort       string
+}
+
+// SettingsBackend is an optional Backend extension for /settings persistence.
+type SettingsBackend interface {
+	SaveSettings(ctx context.Context, upd SettingsUpdate) error
 }
 
 // ProviderPresetOption describes an OpenAI-compatible model provider preset returned by GET /v1/providers/presets.

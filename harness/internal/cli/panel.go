@@ -96,7 +96,7 @@ func (r *REPL) workspaceSummary() string {
 	return "local"
 }
 func (r *REPL) dockStatusLeft() string {
-	left := fmt.Sprintf("%s · %s · %s", r.activeBotSlug, r.defaultModel, r.workspaceSummary())
+	left := fmt.Sprintf("%s · %s · %s", r.activeBotSlug, firstNonEmpty(r.activeBotModel, r.defaultModel), r.workspaceSummary())
 	if n := len(r.view().OpenInbox); n > 0 {
 		left += fmt.Sprintf(" · Needs You(%d)", n)
 	}
@@ -107,6 +107,18 @@ func (r *REPL) dockStatusRight() string {
 		return "就绪"
 	}
 	return "ready"
+}
+
+func (r *REPL) persistPreferences(mutate func(*Config)) error {
+	if r.cfgPath == "" && firstEnv("LYONBRUV_CONFIG_PATH", "LYON_CONFIG_PATH", "XDG_CONFIG_HOME") == "" {
+		return nil
+	}
+	diskCfg, err := LoadDiskConfig(r.cfgPath)
+	if err != nil {
+		return err
+	}
+	mutate(&diskCfg)
+	return SaveConfig(r.cfgPath, diskCfg)
 }
 
 func (r *REPL) preference(ctx context.Context, cmd, value string) error {
@@ -156,15 +168,36 @@ func (r *REPL) preference(ctx context.Context, cmd, value string) error {
 	}
 	switch cmd {
 	case "/effort":
-		if _, err := r.client.PatchBot(ctx, r.activeBotID, PatchBotReq{ReasoningEffort: value}); err != nil {
-			return err
+		if r.client != nil && r.activeBotID != "" {
+			if _, err := r.client.PatchBot(ctx, r.activeBotID, PatchBotReq{ReasoningEffort: value}); err != nil {
+				return err
+			}
 		}
 		r.effort = value
+		r.cfg.Effort = value
+		if err := r.persistPreferences(func(c *Config) { c.Effort = value }); err != nil {
+			return err
+		}
 	case "/lang":
 		r.cfg.Lang = value
 		r.sp = ui.NewStreamPrinter(r.term, value, r.cfg.ShowThinking)
+		if err := r.persistPreferences(func(c *Config) { c.Lang = value }); err != nil {
+			return err
+		}
 		r.printf("%s\n", i18n.T(value, "lang_switched", value, i18n.Lookup(value).NativeName))
 		return nil
+	case "/theme":
+		r.term.SetDisplay(cmd, value)
+		r.cfg.Theme = value
+		if err := r.persistPreferences(func(c *Config) { c.Theme = value }); err != nil {
+			return err
+		}
+	case "/density":
+		r.term.SetDisplay(cmd, value)
+		r.cfg.Density = value
+		if err := r.persistPreferences(func(c *Config) { c.Density = value }); err != nil {
+			return err
+		}
 	default:
 		r.term.SetDisplay(cmd, value)
 	}
@@ -182,10 +215,10 @@ func (r *REPL) drawer(ctx context.Context) error {
 	cols, rows := r.term.Size()
 	r.reduce(store.SetDimensions{Cols: cols, Rows: min(rows, max(4, len(items)+2))})
 	if !r.term.TTY() {
+		// P0 #1: NEVER call resolveInboxItemsInteractive on a non-TTY reader (EOF would auto-DENY/auto-ALLOW).
 		frame := tui.Render(r.view(), false)
 		r.printf("%s\n", strings.Join(frame.Lines, "\n"))
-		_, err := r.resolveInboxItemsInteractive(ctx, items)
-		return err
+		return nil
 	}
 	rs := ui.NewRenderState(r.term)
 	defer rs.Clear()
@@ -269,6 +302,27 @@ func (r *REPL) accountCommand(ctx context.Context, cmd string, args []string, re
 	case "/drawer":
 		return r.drawer(ctx)
 	case "/memory":
+		if len(args) > 0 {
+			switch strings.ToLower(args[0]) {
+			case "add", "set", "remember":
+				if len(args) < 3 {
+					return errors.New("usage: /memory add <key> <content>")
+				}
+				tail := strings.TrimSpace(strings.TrimPrefix(rest, args[0]))
+				content := strings.TrimSpace(strings.TrimPrefix(tail, args[1]))
+				m, err := r.client.CreateMemory(ctx, args[1], content, "USER", "")
+				if err != nil {
+					return err
+				}
+				r.printf("Remembered %s %s\n", args[1], m.ID)
+				return nil
+			case "rm", "del", "delete", "forget":
+				if len(args) != 2 {
+					return errors.New("usage: /memory rm <memory_id>")
+				}
+				return r.client.DeleteMemory(ctx, args[1])
+			}
+		}
 		memories, err := r.client.ListMemories(ctx, rest)
 		if err != nil {
 			return err

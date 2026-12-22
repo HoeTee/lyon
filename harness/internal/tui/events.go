@@ -315,9 +315,9 @@ func (m *AppModel) fetchInbox(open bool) tea.Cmd {
 					}
 				}
 			}
-			if m.AutoApprove && m.resolving == "" {
+			if m.isAutoApproveActive() && m.resolving == "" && m.main != nil {
 				for _, it := range items {
-					if it.AutoAllowed && it.Kind == "APPROVAL" {
+					if it.ThreadID == m.main.id && it.AutoAllowed && it.Kind == "APPROVAL" {
 						return m.resolve(it, "ALLOW_ONCE", "")
 					}
 				}

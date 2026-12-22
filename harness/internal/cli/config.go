@@ -21,6 +21,9 @@ type Config struct {
 	UserAPIKey   string `json:"user_api_key,omitempty"`
 	AdminAPIKey  string `json:"admin_api_key,omitempty"`
 	Lang         string `json:"lang,omitempty"`
+	Theme        string `json:"theme,omitempty"`
+	Density      string `json:"density,omitempty"`
+	Effort       string `json:"effort,omitempty"`
 	ShowThinking bool   `json:"show_thinking,omitempty"`
 	WSDaemonBin  string `json:"ws_daemon_bin,omitempty"`
 }

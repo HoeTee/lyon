@@ -355,7 +355,7 @@ func TestREPLSlashCommandsAndCtrlCCancel(t *testing.T) {
 			"/models gpt-5.2",
 			"/steer switch to alpine:3.21",
 			"/pause",
-			"/resume 4",
+			"/turn resume 4",
 			"/compact",
 			"/snapshot",
 			"/skill list",

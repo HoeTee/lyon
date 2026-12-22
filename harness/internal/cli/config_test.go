@@ -20,6 +20,9 @@ func TestConfigZeroLLMKeysAndRoundtrip(t *testing.T) {
 		"user_api_key":  true,
 		"admin_api_key": true,
 		"lang":          true,
+		"theme":         true,
+		"density":       true,
+		"effort":        true,
 		"show_thinking": true,
 		"ws_daemon_bin": true,
 	}
@@ -50,6 +53,9 @@ func TestConfigZeroLLMKeysAndRoundtrip(t *testing.T) {
 		UserAPIKey:   "usr_key_123",
 		AdminAPIKey:  "adm_key_456",
 		Lang:         "en",
+		Theme:        "sigil",
+		Density:      "compact",
+		Effort:       "medium",
 		ShowThinking: true,
 		WSDaemonBin:  "/usr/local/bin/ws-daemon",
 	}
@@ -92,8 +98,9 @@ func TestConfigZeroLLMKeysAndRoundtrip(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if loaded.RuntimeURL != "https://runtime.example.test" || loaded.UserAPIKey != "usr_key_123" ||
-		loaded.AdminAPIKey != "adm_key_456" || loaded.Lang != "en" || !loaded.ShowThinking ||
-		loaded.WSDaemonBin != "/usr/local/bin/ws-daemon" {
+		loaded.AdminAPIKey != "adm_key_456" || loaded.Lang != "en" ||
+		loaded.Theme != "sigil" || loaded.Density != "compact" || loaded.Effort != "medium" ||
+		!loaded.ShowThinking || loaded.WSDaemonBin != "/usr/local/bin/ws-daemon" {
 		t.Fatalf("loaded config mismatch: %+v", loaded)
 	}
 

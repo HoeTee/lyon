@@ -88,6 +88,9 @@ type AppModel struct {
 	modal                                  string
 	options                                []PickerOption
 	selected                               int
+	settingsIdx                            int
+	threadAutoApprove                      map[string]bool
+	exitMessage                            string
 	answer                                 textinput.Model
 	newBotSlug                             textinput.Model
 	newBotInstr                            textinput.Model
@@ -126,6 +129,9 @@ func RunApp(ctx context.Context, b Backend) error {
 	p := tea.NewProgram(m, tea.WithContext(ctx), tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(cw))
 	m.send = p.Send
 	_, err = p.Run()
+	if err == nil && strings.TrimSpace(m.exitMessage) != "" {
+		_, _ = fmt.Fprintln(os.Stdout, strings.TrimSpace(m.exitMessage))
+	}
 	return err
 }
 
@@ -152,28 +158,39 @@ func NewAppModel(ctx context.Context, b Backend, s InitSnapshot) *AppModel {
 	vp.MouseWheelEnabled = false // handled explicitly so sidebar & right pane scroll independently
 
 	m := &AppModel{
-		ctx:              ctx,
-		backend:          b,
-		InitSnapshot:     s,
-		width:            108,
-		height:           30,
-		sidebarCollapsed: true, // Wide screen starts clean; Ctrl+B toggles detailed left pane open/closed
-		followBottom:     true,
-		vp:               vp,
-		input:            in,
-		unreadDone:       map[string]bool{},
-		answer:           ans,
-		newBotSlug:       slugIn,
-		newBotInstr:      instrIn,
-		spin:             spinner.New(spinner.WithSpinner(spinner.Dot)),
-		styles:           NewStyles(s.Theme),
-		cursorTarget:     &cursorTarget{},
+		ctx:               ctx,
+		backend:           b,
+		InitSnapshot:      s,
+		width:             108,
+		height:            30,
+		sidebarCollapsed:  true, // Wide screen starts clean; Ctrl+B toggles detailed left pane open/closed
+		followBottom:      true,
+		vp:                vp,
+		input:             in,
+		unreadDone:        map[string]bool{},
+		threadAutoApprove: map[string]bool{},
+		answer:            ans,
+		newBotSlug:        slugIn,
+		newBotInstr:       instrIn,
+		spin:              spinner.New(spinner.WithSpinner(spinner.Dot)),
+		styles:            NewStyles(s.Theme),
+		cursorTarget:      &cursorTarget{},
 	}
 	m.main = &thread{id: s.ThreadID}
+	if s.AutoApprove && s.ThreadID != "" {
+		m.threadAutoApprove[s.ThreadID] = true
+	}
 	m.main.replace(s.History)
 	m.History = nil
 	m.resize(m.width, m.height)
 	return m
+}
+
+func (m *AppModel) isAutoApproveActive() bool {
+	if m.main == nil || m.main.id == "" {
+		return m.AutoApprove
+	}
+	return m.threadAutoApprove[m.main.id]
 }
 
 func (m *AppModel) resize(w, h int) {
@@ -412,6 +429,30 @@ func (m *AppModel) mouse(ev tea.MouseMsg) tea.Cmd {
 	if m.modal != "" {
 		return nil
 	}
+	// P0 #6: Wire narrow-screen Ctrl+B overlay panel mouse scroll & row click via m.panelRowMap.
+	if !m.sidebarVisible() && m.panelOpen {
+		items := m.targets()
+		switch ev.Button {
+		case tea.MouseButtonWheelUp:
+			if len(items) > 0 {
+				m.sideIndex = max(0, m.sideIndex-1)
+			}
+		case tea.MouseButtonWheelDown:
+			if len(items) > 0 {
+				m.sideIndex = min(len(items)-1, m.sideIndex+1)
+			}
+		case tea.MouseButtonLeft:
+			if ev.Action == tea.MouseActionPress {
+				if idx, ok := m.panelRowMap[ev.Y]; ok && idx >= 0 && idx < len(items) {
+					m.sideIndex = idx
+					return m.selectSide()
+				}
+				m.panelOpen = false
+				return m.setFocus(FocusInput)
+			}
+		}
+		return nil
+	}
 	sw := m.sidebarWidth()
 	inSidebar := sw > 0 && ev.X < sw
 	switch ev.Button {
@@ -484,6 +525,30 @@ func (m *AppModel) copyLastReply() {
 
 func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
+	// P0 #2: Only ctrl+c is handled before modal dispatch, and it closes an open modal FIRST.
+	if key == "ctrl+c" {
+		if m.modal != "" {
+			m.modal = ""
+			m.modelTargetBotID = ""
+			return m.setFocus(FocusInput)
+		}
+		if m.turnRunning {
+			return m.cancelTurn()
+		}
+		if m.panelOpen {
+			m.panelOpen = false
+			return m.setFocus(FocusInput)
+		}
+		if m.input.Value() != "" {
+			m.input.Reset()
+			return nil
+		}
+		return tea.Quit
+	}
+	if m.modal != "" {
+		return m.modalKey(k)
+	}
+	// Global shortcuts ONLY run outside modals so Shift+Tab / Ctrl+B / Ctrl+N / Ctrl+Y / Ctrl+O never hijack forms.
 	switch key {
 	case "shift+tab":
 		return m.toggleAutoApprove("")
@@ -494,10 +559,6 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		m.panelOpen = false
 		return m.openNewBotModal()
 	case "ctrl+b":
-		if m.modal == "bots_dashboard" {
-			m.modal = ""
-			return m.setFocus(FocusInput)
-		}
 		if m.width >= 96 {
 			m.panelOpen = false
 			m.sidebarCollapsed = !m.sidebarCollapsed
@@ -537,26 +598,6 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 			m.notice = "工具详情已折叠"
 		}
 		return nil
-	case "ctrl+c":
-		if m.turnRunning {
-			return m.cancelTurn()
-		}
-		if m.modal != "" {
-			m.modal = ""
-			return m.setFocus(FocusInput)
-		}
-		if m.panelOpen {
-			m.panelOpen = false
-			return m.setFocus(FocusInput)
-		}
-		if m.input.Value() != "" {
-			m.input.Reset()
-			return nil
-		}
-		return tea.Quit
-	}
-	if m.modal != "" {
-		return m.modalKey(k)
 	}
 	// Chat viewport scrolling keys (available anytime outside modals)
 	switch key {
@@ -691,7 +732,7 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		if line == "" {
 			return nil
 		}
-		if len(menu) > 0 {
+		if len(menu) > 0 && !strings.EqualFold(line, "/local") && !strings.EqualFold(line, "/cloud") {
 			choice := menu[m.menuIndex]
 			line = choice.Name
 			if choice.TakesArg {
@@ -733,13 +774,24 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 }
 
 func (m *AppModel) menu() []ui.SlashCommand {
-	s := m.input.Value()
+	s := strings.ToLower(m.input.Value())
 	if m.focus != FocusInput || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \t\n") {
 		return nil
 	}
 	var opts []ui.SlashCommand
+	seen := make(map[string]bool, len(m.Commands))
 	for _, c := range m.Commands {
-		if strings.HasPrefix(c.Name, s) {
+		matched := strings.HasPrefix(strings.ToLower(c.Name), s)
+		if !matched {
+			for _, a := range c.Aliases {
+				if strings.HasPrefix(strings.ToLower(a), s) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched && !seen[c.Name] {
+			seen[c.Name] = true
 			opts = append(opts, c)
 		}
 	}

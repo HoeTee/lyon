@@ -2,12 +2,14 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,24 +70,26 @@ type REPL struct {
 	daemon        *LocalDaemon
 	interruptC    <-chan os.Signal
 
-	mu               sync.Mutex
-	sessionID        string
-	username         string
-	userRole         string
-	activeRepo       string
-	activeBotSlug    string
-	activeBotID      string
-	activeThreadID   string
-	localWorkspaceID string
-	cloudWorkspaceID string
-	executionMode    string
-	localRootDir     string
-	activeTurnID     string
-	activeTurnRev    int64
-	lastFeedSeq      int64
-	lastThreadSeq    int64
-	history          []string
-	disablePlane1    bool
+	mu                sync.Mutex
+	sessionID         string
+	username          string
+	userRole          string
+	activeRepo        string
+	activeBotSlug     string
+	activeBotID       string
+	activeBotModel    string
+	activeThreadID    string
+	localWorkspaceID  string
+	cloudWorkspaceID  string
+	executionMode     string
+	localRootDir      string
+	activeTurnID      string
+	activeTurnRev     int64
+	lastFeedSeq       int64
+	lastThreadSeq     int64
+	lastAssistantText string
+	history           []string
+	disablePlane1     bool
 }
 
 func NewREPL(opts REPLOptions) *REPL {
@@ -120,7 +124,7 @@ func NewREPL(opts REPLOptions) *REPL {
 		inline:           opts.Inline,
 		defaultModel:     opts.DefaultModel,
 		modelOverride:    opts.ModelOverride,
-		effort:           "none",
+		effort:           firstNonEmpty(opts.Config.Effort, "none"),
 		wsManual:         opts.WSManual,
 		wsBinary:         opts.WSBinary,
 		autoApprove:      opts.AutoApprove,
@@ -143,49 +147,33 @@ func NewREPL(opts REPLOptions) *REPL {
 		localRootDir:     opts.LocalRootDir,
 		disablePlane1:    opts.DisablePlane1,
 	}
+	if opts.Config.Theme == "edge" || opts.Config.Theme == "sigil" {
+		term.SetDisplay("/theme", opts.Config.Theme)
+	}
+	if opts.Config.Density == "rich" || opts.Config.Density == "compact" || opts.Config.Density == "plain" {
+		term.SetDisplay("/density", opts.Config.Density)
+	}
 	r.seedState()
 	return r
 }
 
 func (r *REPL) slashCommands() []ui.SlashCommand {
 	return []ui.SlashCommand{
-		{Name: "/help", Description: "Show available commands"},
-		{Name: "/copy", Description: "Copy latest reply to clipboard (OSC-52)"},
-		{Name: "/connect", Description: "Connect OpenAI-compatible model provider (probe & discover)"},
-		{Name: "/market", Description: "Capability Market: install browser, Shipwright, Grill-Me, GitHub packs, or remote MCP"},
-		{Name: "/model", Aliases: []string{"/models"}, Description: "List, switch, set default, or manage models"},
-		{Name: "/repo", Description: "Manage GitHub/Git multi-repo: list|connect|clone|use|push|pr"},
-		{Name: "/account", Description: "Show current signed-in user & linked identities"},
-		{Name: "/logout", Description: "Sign out, revoke token, and stop local ws-daemon"},
-		{Name: "/workspace", Aliases: []string{"/ws"}, Description: "Choose auto, local or cloud"},
-		{Name: "/yolo", Aliases: []string{"/auto-approve", "/skip-permissions"}, Description: "Toggle skip-permissions (auto-approve exec) [Shift+Tab]"},
-		{Name: "/cloud", Description: "Wake cloud computer or check status"},
-		{Name: "/local", Description: "Use local workspace [dir]"},
-		{Name: "/bot", Description: "Manage bots: list|new|use|rm|progress|hide|unhide|primary"},
-		{Name: "/inbox", Description: "List or resolve Needs You inbox items"},
-		{Name: "/drawer", Description: "Needs You (Ctrl+Y)"},
-		{Name: "/theme", Description: "edge|sigil"},
-		{Name: "/density", Description: "rich|compact|plain"},
-		{Name: "/effort", Description: "none|low|medium|high"},
-		{Name: "/thinking", Description: "Toggle thinking display: on|off"},
-		{Name: "/lang", Description: "Switch UI language"},
-		{Name: "/memory", Description: "Search memories [query]"},
-		{Name: "/remember", Description: "Save <key> <content>", TakesArg: true},
-		{Name: "/forget", Description: "Delete <memory_id>", TakesArg: true},
-		{Name: "/routine", Description: "list | add <5-field cron> <timezone> [CLOUD|LOCAL|AUTO] <prompt> | pause|resume|rm <id>"},
-		{Name: "/webhook", Description: "list | set <channel> <url>"},
-		{Name: "/history", Description: "Show recent messages [limit, max 200]"},
-		{Name: "/swarm", Description: "Inspect/merge/discard swarm worktrees"},
-		{Name: "/attach", Description: "Queue <filepath> for next turn", TakesArg: true},
-		{Name: "/review", Description: "Code review uncommitted changes, --base <ref>, or --commit <sha>"},
+		{Name: "/new", Aliases: []string{"/clear"}, Description: "Start a clean new session"},
+		{Name: "/resume", Description: "Resume a previous session"},
+		{Name: "/model", Aliases: []string{"/models"}, Description: "Select, list, default, or remove models"},
+		{Name: "/connect", Description: "Connect an OpenAI-compatible model provider"},
+		{Name: "/market", Aliases: []string{"/plugin"}, Description: "Open capability market or manage plugins"},
+		{Name: "/bot", Aliases: []string{"/bots"}, Description: "Manage bots: list|new|use|rm|progress|hide|unhide|primary"},
+		{Name: "/workspace", Aliases: []string{"/ws", "/local", "/cloud"}, Description: "Switch workspace mode: auto|local|cloud|wake-cloud|attach-local"},
+		{Name: "/repo", Description: "Manage GitHub/Git repos: list|connect|clone|use|push|pr"},
+		{Name: "/inbox", Aliases: []string{"/drawer"}, Description: "Open Needs You approval & question drawer [Ctrl+Y]"},
+		{Name: "/permissions", Aliases: []string{"/yolo", "/auto-approve", "/skip-permissions"}, Description: "Toggle thread-scoped auto-approve (non-catastrophic exec) [Shift+Tab]"},
+		{Name: "/settings", Aliases: []string{"/config"}, Description: "Configure theme, density, language, thinking & reasoning effort"},
 		{Name: "/compact", Description: "Compact active thread context"},
-		{Name: "/snapshot", Description: "Trigger manual workspace snapshot"},
-		{Name: "/skill", Description: "List or publish skills: list|publish"},
-		{Name: "/mcp", Description: "Inspect or bind MCP servers: status|bind"},
-		{Name: "/status", Description: "Show session, bot, and workspace status"},
-		{Name: "/steer", Description: "Steer active turn: /steer <text>", TakesArg: true},
-		{Name: "/pause", Description: "Pause active turn"},
-		{Name: "/resume", Description: "Resume paused turn: /resume <rev>"},
+		{Name: "/review", Description: "Trigger read-only code review (--base <ref> | --commit <sha>)"},
+		{Name: "/copy", Description: "Copy latest reply to clipboard (OSC-52)"},
+		{Name: "/logout", Description: "Sign out, revoke token, and stop local ws-daemon"},
 		{Name: "/quit", Aliases: []string{"/exit"}, Description: "Exit lyonbruv"},
 	}
 }
@@ -594,12 +582,24 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	switch cmd {
 	case "/theme", "/density", "/effort", "/lang":
 		return false, r.preference(ctx, cmd, rest)
+	case "/settings", "/config":
+		return false, r.handleSettingsCommand(ctx, args)
+	case "/permissions", "/yolo", "/auto-approve", "/skip-permissions":
+		return false, r.handlePermissionsCommand(args)
+	case "/connect":
+		r.printf("Interactive provider wizard is available in full-screen TUI (/connect).\nIn inline/CLI mode, run: lyonbruv models connect --name <name> --base-url <url> [--api-key <key>] [--model m1,m2]\n")
+		return false, nil
+	case "/copy":
+		return false, r.handleCopyCommand(ctx)
+	case "/new", "/clear":
+		return false, r.createNewSession(ctx)
 	case "/memory", "/remember", "/forget", "/routine", "/webhook", "/history", "/attach", "/drawer":
 		return false, r.accountCommand(ctx, cmd, args, rest)
 	case "/quit", "/exit":
 		return true, nil
 	case "/logout":
-		return true, r.handleLogoutCommand(ctx)
+		err := r.handleLogoutCommand(ctx)
+		return err == nil, err
 	case "/account":
 		return false, r.handleAccountCommand(ctx)
 	case "/repo":
@@ -608,8 +608,9 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	case "/", "/help":
 		r.printf("%s:\n", i18n.T(r.cfg.Lang, "help_title"))
 		for _, sc := range r.slashCommands() {
-			r.printf("  %-12s %s\n", sc.Name, sc.Description)
+			r.printf("  %-14s %s\n", sc.Name, sc.Description)
 		}
+		r.printf("  %-14s %s\n", "/help", "Show this command list (also supports /status, /memory, /turn, /swarm, /attach)")
 		return false, nil
 
 	case "/status":
@@ -628,7 +629,7 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	case "/cloud":
 		return false, r.cloudCommand(ctx, rest)
 
-	case "/bot":
+	case "/bot", "/bots":
 		return false, r.handleBotCommand(ctx, args, rest)
 
 	case "/swarm":
@@ -638,95 +639,22 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 		return false, r.handleInboxCommand(ctx, args, rest)
 
 	case "/model", "/models":
-		models, err := r.client.ListModels(ctx)
-		if err != nil {
-			return false, err
-		}
-		if len(args) == 0 && r.term.TTY() && len(models) > 0 {
-			var items []ui.SelectItem
-			for _, m := range models {
-				items = append(items, ui.SelectItem{Label: m.ID, Value: m.ID, Description: strings.TrimSpace(m.Provider + " " + m.API), Selected: m.ID == r.defaultModel})
-			}
-			_, item, cancel, err := r.term.SelectOne("/model", items, false)
-			if err != nil || cancel {
-				return false, err
-			}
-			args = []string{item.Value}
-		}
-		if len(args) > 0 {
-			if r.activeBotID == "" {
-				return false, errors.New("no active bot")
-			}
-			target := args[0]
-			if _, err := r.client.PatchBot(ctx, r.activeBotID, PatchBotReq{Model: target}); err != nil {
-				return false, err
-			}
-			r.defaultModel = target
-			r.printf("%s\n", i18n.T(r.cfg.Lang, "models_switched", target))
-			return false, nil
-		}
-		if len(models) == 0 {
-			r.printf("No models available.\n")
-			return false, nil
-		}
-		for _, m := range models {
-			r.printf("  - %s (%s / %s)\n", m.ID, emptyDash(m.Provider), emptyDash(m.API))
-		}
-		return false, nil
+		return false, r.handleModelCommand(ctx, args)
+
+	case "/turn":
+		return false, r.handleTurnCommand(ctx, args)
 
 	case "/steer":
 		if rest == "" {
 			return false, fmt.Errorf("usage: /steer <text>")
 		}
-		tid, turnID, err := r.resolveActiveTurn(ctx)
-		if err != nil {
-			return false, fmt.Errorf("no active turn to steer")
-		}
-		resp, err := r.client.ControlTurn(ctx, tid, turnID, ControlTurnReq{Kind: "STEER", Text: rest})
-		if err != nil {
-			return false, err
-		}
-		r.printf("Steer accepted (turn=%s status=%s)\n", turnID, emptyDash(resp.Status))
-		return false, nil
+		return false, r.handleTurnSteer(ctx, rest)
 
 	case "/pause":
-		tid, turnID, err := r.resolveActiveTurn(ctx)
-		if err != nil {
-			return false, fmt.Errorf("no active turn to pause")
-		}
-		resp, err := r.client.ControlTurn(ctx, tid, turnID, ControlTurnReq{Kind: "PAUSE"})
-		if err != nil {
-			return false, err
-		}
-		r.mu.Lock()
-		if resp.Revision > 0 {
-			r.activeTurnRev = resp.Revision
-		}
-		r.mu.Unlock()
-		r.printf("Turn paused (turn=%s revision=%d)\n", turnID, resp.Revision)
-		return false, nil
+		return false, r.handleTurnPause(ctx)
 
 	case "/resume":
-		tid, turnID, err := r.resolveActiveTurn(ctx)
-		if err != nil {
-			return false, fmt.Errorf("no active turn to resume")
-		}
-		r.mu.Lock()
-		rev := r.activeTurnRev
-		r.mu.Unlock()
-		if len(args) > 0 {
-			parsed, err := strconv.ParseInt(args[0], 10, 64)
-			if err != nil {
-				return false, fmt.Errorf("usage: /resume <revision>")
-			}
-			rev = parsed
-		}
-		resp, err := r.client.ControlTurn(ctx, tid, turnID, ControlTurnReq{Kind: "RESUME", ExpectedRevision: rev})
-		if err != nil {
-			return false, err
-		}
-		r.printf("Turn resumed (turn=%s revision=%d status=%s)\n", turnID, resp.Revision, emptyDash(resp.Status))
-		return false, nil
+		return false, r.handleResumeSessionCommand(ctx, args)
 
 	case "/review":
 		prompt := reviewPrompt(args)
@@ -764,7 +692,7 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	case "/mcp":
 		return false, r.handleMCPCommand(ctx, args)
 
-	case "/market":
+	case "/market", "/plugin":
 		return false, r.handleMarketCommand(ctx, args)
 
 	case "/thinking":
@@ -781,6 +709,9 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 			r.cfg.ShowThinking = !r.cfg.ShowThinking
 		}
 		r.sp = ui.NewStreamPrinter(r.term, r.cfg.Lang, r.cfg.ShowThinking)
+		if err := r.persistPreferences(func(c *Config) { c.ShowThinking = r.cfg.ShowThinking }); err != nil {
+			return false, err
+		}
 		if r.cfg.ShowThinking {
 			r.printf("%s\n", i18n.T(r.cfg.Lang, "thinking_switched_on"))
 		} else {
@@ -791,6 +722,409 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	default:
 		return false, fmt.Errorf("unknown command %q (type /help for commands)", cmd)
 	}
+}
+
+func botProfileModel(profileJSON json.RawMessage) string {
+	if len(profileJSON) == 0 {
+		return ""
+	}
+	var prof struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(profileJSON, &prof) == nil {
+		return strings.TrimSpace(prof.Model)
+	}
+	return ""
+}
+
+func (r *REPL) handlePermissionsCommand(args []string) error {
+	if len(args) > 0 {
+		switch strings.ToLower(args[0]) {
+		case "on", "true", "1", "enable":
+			r.autoApprove = true
+		case "off", "false", "0", "disable":
+			r.autoApprove = false
+		default:
+			return fmt.Errorf("usage: /permissions [on|off]")
+		}
+	} else {
+		r.autoApprove = !r.autoApprove
+	}
+	if r.autoApprove {
+		r.printf("Auto-approve (skip-permissions) enabled for current thread (non-catastrophic APPROVAL only).\n")
+	} else {
+		r.printf("Auto-approve (skip-permissions) disabled.\n")
+	}
+	return nil
+}
+
+func (r *REPL) handleSettingsCommand(ctx context.Context, args []string) error {
+	density, theme := r.term.Display()
+	if len(args) == 0 {
+		r.printf("Settings:\n  theme: %s\n  density: %s\n  lang: %s\n  thinking: %t\n  effort: %s\n",
+			theme, density, r.cfg.Lang, r.cfg.ShowThinking, firstNonEmpty(r.effort, "none"))
+		return nil
+	}
+	key := strings.ToLower(args[0])
+	val := ""
+	if len(args) > 1 {
+		val = args[1]
+	}
+	switch key {
+	case "theme", "density", "lang", "effort":
+		return r.preference(ctx, "/"+key, val)
+	case "thinking", "show_thinking":
+		_, err := r.HandleSlashCommand(ctx, strings.TrimSpace("/thinking "+val))
+		return err
+	default:
+		return fmt.Errorf("usage: /settings [theme|density|lang|thinking|effort <value>]")
+	}
+}
+
+func (r *REPL) handleCopyCommand(ctx context.Context) error {
+	r.mu.Lock()
+	text := strings.TrimSpace(r.lastAssistantText)
+	tid := r.activeThreadID
+	r.mu.Unlock()
+	if text == "" && r.client != nil && tid != "" {
+		if msgs, err := r.client.GetThreadHistory(ctx, tid, 0, 30); err == nil {
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if msgs[i].Role == "assistant" {
+					if t := strings.TrimSpace(firstNonEmpty(msgs[i].Text, msgs[i].Content)); t != "" {
+						text = t
+						break
+					}
+				}
+			}
+		}
+	}
+	if text == "" {
+		r.printf("No reply available to copy yet.\n")
+		return nil
+	}
+	seq := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
+	if r.term != nil && r.term.TTY() {
+		r.printf("%s", seq)
+	}
+	r.printf("Copied latest reply (%d chars).\n", len([]rune(text)))
+	return nil
+}
+
+func (r *REPL) handleModelCommand(ctx context.Context, args []string) error {
+	if len(args) > 0 {
+		switch strings.ToLower(args[0]) {
+		case "list":
+			models, err := r.client.ListModels(ctx)
+			if err != nil {
+				return err
+			}
+			if len(models) == 0 {
+				r.printf("No models available.\n")
+				return nil
+			}
+			for _, m := range models {
+				mark := " "
+				if m.IsDefault {
+					mark = "★"
+				}
+				r.printf("  %s %s (%s / %s)\n", mark, m.ID, emptyDash(m.Provider), emptyDash(m.API))
+			}
+			return nil
+		case "default":
+			if len(args) < 2 {
+				return fmt.Errorf("usage: /model default <model_id>")
+			}
+			target := args[1]
+			if err := r.client.SetDefaultModel(ctx, target); err != nil {
+				return err
+			}
+			r.mu.Lock()
+			r.defaultModel = target
+			r.mu.Unlock()
+			r.printf("Default model set to %s\n", target)
+			return nil
+		case "rm", "delete":
+			if len(args) < 2 {
+				return fmt.Errorf("usage: /model rm <model_id>")
+			}
+			target := args[1]
+			if err := r.client.DeleteModel(ctx, target); err != nil {
+				return err
+			}
+			r.printf("Removed model %s\n", target)
+			return nil
+		}
+	}
+
+	models, err := r.client.ListModels(ctx)
+	if err != nil {
+		return err
+	}
+	if len(args) == 0 && r.term.TTY() && len(models) > 0 {
+		var items []ui.SelectItem
+		curModel := firstNonEmpty(r.activeBotModel, r.defaultModel)
+		for _, m := range models {
+			items = append(items, ui.SelectItem{Label: m.ID, Value: m.ID, Description: strings.TrimSpace(m.Provider + " " + m.API), Selected: m.ID == curModel})
+		}
+		_, item, cancel, err := r.term.SelectOne("/model", items, false)
+		if err != nil || cancel {
+			return err
+		}
+		args = []string{item.Value}
+	}
+	if len(args) > 0 {
+		if r.activeBotID == "" {
+			return errors.New("no active bot")
+		}
+		target := args[0]
+		if _, err := r.client.PatchBot(ctx, r.activeBotID, PatchBotReq{Model: target}); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		r.activeBotModel = target
+		r.defaultModel = target
+		r.modelOverride = ""
+		r.mu.Unlock()
+		r.printf("%s\n", i18n.T(r.cfg.Lang, "models_switched", target))
+		return nil
+	}
+	if len(models) == 0 {
+		r.printf("No models available.\n")
+		return nil
+	}
+	for _, m := range models {
+		r.printf("  - %s (%s / %s)\n", m.ID, emptyDash(m.Provider), emptyDash(m.API))
+	}
+	return nil
+}
+
+func (r *REPL) handleTurnCommand(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: /turn resume [revision] | /turn pause | /turn steer <text>")
+	}
+	switch strings.ToLower(args[0]) {
+	case "resume":
+		return r.handleTurnResume(ctx, args[1:])
+	case "pause":
+		return r.handleTurnPause(ctx)
+	case "steer":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: /turn steer <text>")
+		}
+		return r.handleTurnSteer(ctx, strings.Join(args[1:], " "))
+	default:
+		return fmt.Errorf("usage: /turn resume [revision] | /turn pause | /turn steer <text>")
+	}
+}
+
+func (r *REPL) handleTurnSteer(ctx context.Context, text string) error {
+	tid, turnID, err := r.resolveActiveTurn(ctx)
+	if err != nil {
+		return fmt.Errorf("no active turn to steer")
+	}
+	resp, err := r.client.ControlTurn(ctx, tid, turnID, ControlTurnReq{Kind: "STEER", Text: text})
+	if err != nil {
+		return err
+	}
+	r.printf("Steer accepted (turn=%s status=%s)\n", turnID, emptyDash(resp.Status))
+	return nil
+}
+
+func (r *REPL) handleTurnPause(ctx context.Context) error {
+	tid, turnID, err := r.resolveActiveTurn(ctx)
+	if err != nil {
+		return fmt.Errorf("no active turn to pause")
+	}
+	resp, err := r.client.ControlTurn(ctx, tid, turnID, ControlTurnReq{Kind: "PAUSE"})
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if resp.Revision > 0 {
+		r.activeTurnRev = resp.Revision
+	}
+	r.mu.Unlock()
+	r.printf("Turn paused (turn=%s revision=%d)\n", turnID, resp.Revision)
+	return nil
+}
+
+func (r *REPL) handleTurnResume(ctx context.Context, args []string) error {
+	tid, turnID, err := r.resolveActiveTurn(ctx)
+	if err != nil {
+		return fmt.Errorf("no active turn to resume")
+	}
+	r.mu.Lock()
+	rev := r.activeTurnRev
+	r.mu.Unlock()
+	if len(args) > 0 {
+		parsed, err := strconv.ParseInt(args[0], 10, 64)
+		if err != nil {
+			return fmt.Errorf("usage: /turn resume <revision>")
+		}
+		rev = parsed
+	}
+	resp, err := r.client.ControlTurn(ctx, tid, turnID, ControlTurnReq{Kind: "RESUME", ExpectedRevision: rev})
+	if err != nil {
+		return err
+	}
+	r.printf("Turn resumed (turn=%s revision=%d status=%s)\n", turnID, resp.Revision, emptyDash(resp.Status))
+	return nil
+}
+
+func (r *REPL) createNewSession(ctx context.Context) error {
+	r.mu.Lock()
+	mode := r.executionMode
+	localRoot := r.localRootDir
+	modelOverride := r.modelOverride
+	r.mu.Unlock()
+
+	kind := "LOCAL"
+	if mode == "CLOUD" {
+		kind = "CLOUD"
+	}
+	req := CreateSessionReq{
+		ExecutionMode: kind,
+		OSArch:        runtime.GOOS + "/" + runtime.GOARCH,
+		WakeCloud:     kind == "CLOUD",
+		LocalRootHint: localRoot,
+		Model:         modelOverride,
+	}
+	resp, err := r.client.CreateSession(ctx, req)
+	if err != nil {
+		return fmt.Errorf("create new session: %w", err)
+	}
+	sid := resp.GetSessionID()
+	bid := resp.GetBotID()
+	tid := resp.GetThreadID()
+	slug := "main"
+	botModel := ""
+	if (bid == "" || tid == "") && sid != "" {
+		if bots, berr := r.client.ListBots(ctx, sid); berr == nil {
+			for _, b := range bots {
+				if b.IsPrimary || bid == "" {
+					bid, slug, tid = b.BotID, firstNonEmpty(b.Slug, "main"), firstNonEmpty(b.MainThreadID, b.ThreadID)
+					botModel = botProfileModel(b.ProfileJSON)
+					if b.IsPrimary {
+						break
+					}
+				}
+			}
+		}
+	}
+	r.mu.Lock()
+	r.sessionID = sid
+	r.activeBotID = bid
+	r.activeBotSlug = slug
+	r.activeBotModel = botModel
+	r.activeThreadID = tid
+	r.activeTurnID = ""
+	r.activeTurnRev = 0
+	r.lastThreadSeq = 0
+	r.lastAssistantText = ""
+	r.attachments = nil
+	r.autoApprove = false
+	if resp.CloudWorkspaceID != "" {
+		r.cloudWorkspaceID = resp.CloudWorkspaceID
+	} else if resp.Session != nil && resp.Session.CloudWorkspaceID != "" {
+		r.cloudWorkspaceID = resp.Session.CloudWorkspaceID
+	}
+	r.state = store.Store{}
+	r.seedState()
+	wsID := firstNonEmpty(r.localWorkspaceID, r.cloudWorkspaceID)
+	r.mu.Unlock()
+
+	if localRoot != "" && sid != "" {
+		saveWorkspaceSession(localRoot, workspaceSessionEntry{SessionID: sid, BotID: bid, ThreadID: tid, WorkspaceID: wsID})
+	}
+	r.printf("Started new session %s (thread=%s)\n", sid, tid)
+	return nil
+}
+
+func (r *REPL) handleResumeSessionCommand(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		sessions, err := r.client.ListSessions(ctx)
+		if err != nil {
+			return err
+		}
+		if len(sessions) == 0 {
+			r.printf("No historical sessions found. Run /new to start one.\n")
+			return nil
+		}
+		if r.term.TTY() {
+			items := make([]ui.SelectItem, 0, len(sessions))
+			for _, s := range sessions {
+				ts := ""
+				if !s.CreatedAt.IsZero() {
+					ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
+				}
+				items = append(items, ui.SelectItem{
+					Label:       s.SessionID,
+					Description: strings.TrimSpace(emptyDash(s.Status) + "  " + ts),
+					Value:       s.SessionID,
+					Selected:    s.SessionID == r.sessionID,
+				})
+			}
+			_, chosen, cancel, err := r.term.SelectOne("/resume", items, false)
+			if err != nil || cancel {
+				return err
+			}
+			return r.resumeSession(ctx, chosen.Value)
+		}
+		for _, s := range sessions {
+			ts := ""
+			if !s.CreatedAt.IsZero() {
+				ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
+			}
+			r.printf("  - %s (%s) %s\n", s.SessionID, emptyDash(s.Status), ts)
+		}
+		return nil
+	}
+	return r.resumeSession(ctx, args[0])
+}
+
+func (r *REPL) resumeSession(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return fmt.Errorf("usage: /resume <session_id>")
+	}
+	bots, err := r.client.ListBots(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("resume session %s: %w", sessionID, err)
+	}
+	if len(bots) == 0 {
+		return fmt.Errorf("session %s has no bots", sessionID)
+	}
+	chosen := bots[0]
+	for _, b := range bots {
+		if b.IsPrimary {
+			chosen = b
+			break
+		}
+	}
+	tid := firstNonEmpty(chosen.MainThreadID, chosen.ThreadID)
+	r.mu.Lock()
+	r.sessionID = sessionID
+	r.activeBotID = chosen.BotID
+	r.activeBotSlug = firstNonEmpty(chosen.Slug, "main")
+	r.activeBotModel = botProfileModel(chosen.ProfileJSON)
+	r.activeThreadID = tid
+	r.activeTurnID = ""
+	r.activeTurnRev = 0
+	r.lastThreadSeq = 0
+	r.lastAssistantText = ""
+	r.attachments = nil
+	r.autoApprove = false
+	r.state = store.Store{}
+	r.seedState()
+	localRoot := r.localRootDir
+	wsID := firstNonEmpty(r.localWorkspaceID, r.cloudWorkspaceID)
+	r.mu.Unlock()
+
+	if localRoot != "" {
+		saveWorkspaceSession(localRoot, workspaceSessionEntry{SessionID: sessionID, BotID: chosen.BotID, ThreadID: tid, WorkspaceID: wsID})
+	}
+	r.printf("Resumed session %s (bot=%s thread=%s)\n", sessionID, chosen.Slug, tid)
+	return nil
 }
 
 func (r *REPL) switchBot(ctx context.Context, b Bot) error {
@@ -805,13 +1139,21 @@ func (r *REPL) switchBot(ctx context.Context, b Bot) error {
 		}
 	}
 	r.mu.Lock()
+	prevThread := r.activeThreadID
 	r.updateBot(b)
 	r.activeBotSlug = b.Slug
 	r.activeBotID = b.BotID
+	r.activeBotModel = botProfileModel(b.ProfileJSON)
 	r.activeThreadID = b.ThreadID
 	r.state.Reduce(store.SelectBot{BotID: b.BotID})
 	v := r.state.Snapshot()
-	r.activeTurnID, r.activeTurnRev, r.lastThreadSeq = v.ActiveTurnID, v.ActiveTurnRev, v.Cursor
+	r.activeTurnRev, r.lastThreadSeq = v.ActiveTurnRev, v.Cursor
+	if b.ThreadID != prevThread {
+		r.activeTurnID = ""
+		r.autoApprove = false
+	} else {
+		r.activeTurnID = v.ActiveTurnID
+	}
 	r.mu.Unlock()
 	r.printf("Switched active bot to %s (thread=%s)\n", b.Slug, b.ThreadID)
 	return nil
@@ -928,6 +1270,29 @@ func (r *REPL) handleBotCommand(ctx context.Context, args []string, rest string)
 			return err
 		}
 		r.printf("Removal triggered for bot %s (%s)\n", args[1], botID)
+		r.mu.Lock()
+		wasActive := r.activeBotID == botID
+		r.mu.Unlock()
+		if wasActive {
+			if bots, rerr := r.roster(ctx); rerr == nil {
+				var fallback *Bot
+				for i := range bots {
+					if bots[i].BotID == botID {
+						continue
+					}
+					if bots[i].IsPrimary {
+						fallback = &bots[i]
+						break
+					}
+					if fallback == nil {
+						fallback = &bots[i]
+					}
+				}
+				if fallback != nil {
+					_ = r.switchBot(ctx, *fallback)
+				}
+			}
+		}
 		return nil
 
 	case "progress":
@@ -952,7 +1317,7 @@ func (r *REPL) handleBotCommand(ctx context.Context, args []string, rest string)
 		return nil
 
 	default:
-		return fmt.Errorf("usage: /bot list|new|use|rm|progress")
+		return fmt.Errorf("usage: /bot list|new|use|rm|progress|hide|unhide|primary")
 	}
 }
 
@@ -1245,6 +1610,15 @@ func streamAndRenderThread(
 			case "assistant.thinking.delta":
 				sp.OnThinkingDelta(dl.Text)
 			case "assistant.text.delta":
+				if repl != nil {
+					repl.mu.Lock()
+					if !sawTextDelta {
+						repl.lastAssistantText = dl.Text
+					} else {
+						repl.lastAssistantText += dl.Text
+					}
+					repl.mu.Unlock()
+				}
 				sawTextDelta = true
 				sp.OnTextDelta(dl.Text)
 			case "turn.usage":
@@ -1346,6 +1720,11 @@ func streamAndRenderThread(
 				}
 				if !sawTextDelta {
 					if txt := strField(payload, "text", "content"); txt != "" {
+						if repl != nil {
+							repl.mu.Lock()
+							repl.lastAssistantText = txt
+							repl.mu.Unlock()
+						}
 						sawTextDelta = true
 						sp.OnTextDelta(txt)
 						if !strings.HasSuffix(txt, "\n") {

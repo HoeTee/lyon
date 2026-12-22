@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"fmt"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	l "github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/king-ly01/lyon-harness/internal/i18n"
+	"github.com/king-ly01/lyon-harness/internal/store"
 )
 
 func (m *AppModel) drawer() tea.Cmd {
@@ -117,44 +119,239 @@ func (m *AppModel) picker(title string, opts []PickerOption) {
 	m.input.Blur()
 }
 
+func (m *AppModel) openModelPicker() tea.Cmd {
+	ctx, b := m.ctx, m.backend
+	m.picker("/model", nil)
+	return func() tea.Msg {
+		o, err := b.ListModels(ctx)
+		return result(func(m *AppModel) tea.Cmd {
+			if m.modal == "/model" {
+				if err != nil {
+					m.notice = err.Error()
+					m.modal = ""
+					m.setFocus(FocusInput)
+				} else {
+					m.picker("/model", o)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+func (m *AppModel) startNewSession() tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	sb, ok := m.backend.(SessionBackend)
+	if !ok {
+		return m.fallback("/new")
+	}
+	m.busy = true
+	m.notice = "正在创建干净新会话…"
+	ctx := m.ctx
+	return func() tea.Msg {
+		sess, err := sb.CreateNewSession(ctx)
+		return result(func(m *AppModel) tea.Cmd {
+			m.busy = false
+			if err != nil {
+				m.notice = "创建新会话失败: " + err.Error()
+				return nil
+			}
+			m.leavePeek()
+			if m.main != nil && m.main.cancel != nil {
+				m.main.cancel()
+			}
+			if m.main != nil && m.main.id != "" {
+				delete(m.threadAutoApprove, m.main.id)
+			}
+			delete(m.threadAutoApprove, sess.ThreadID)
+			m.AutoApprove = false
+			m.Session = sess
+			m.main = &thread{id: sess.ThreadID}
+			m.turnRunning = false
+			m.cancelPending = false
+			m.synthesizing = false
+			m.synthStarted = time.Time{}
+			m.turnStarted = time.Time{}
+			m.dispatchedBots = nil
+			m.usage = store.UsageSnapshot{}
+			m.followBottom = true
+			m.modal = ""
+			m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
+			m.setFocus(FocusInput)
+			m.notice = "已开启新会话"
+			return tea.Batch(m.fetchBots(), m.fetchInbox(false), m.stream(m.main, false))
+		})
+	}
+}
+
+func (m *AppModel) openResumeModal() tea.Cmd {
+	sb, ok := m.backend.(SessionBackend)
+	if !ok {
+		return m.fallback("/resume")
+	}
+	ctx := m.ctx
+	m.picker("/resume", nil)
+	return func() tea.Msg {
+		sessions, err := sb.ListSessions(ctx)
+		return result(func(m *AppModel) tea.Cmd {
+			if m.modal == "/resume" {
+				if err != nil {
+					m.notice = "加载历史会话失败: " + err.Error()
+					m.modal = ""
+					m.setFocus(FocusInput)
+					return nil
+				}
+				opts := make([]PickerOption, 0, len(sessions))
+				for _, s := range sessions {
+					meta := strings.TrimSpace(cmp.Or(s.Status, "OPEN") + " " + s.CreatedAt)
+					label := fmt.Sprintf("%-26s  [%s]", clip(s.SessionID, 26), meta)
+					opts = append(opts, PickerOption{Label: label, Value: s.SessionID})
+				}
+				m.picker("/resume", opts)
+			}
+			return nil
+		})
+	}
+}
+
+func (m *AppModel) resumeSession(sessionID string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	sb, ok := m.backend.(SessionBackend)
+	if !ok {
+		return m.fallback("/resume " + sessionID)
+	}
+	m.busy = true
+	m.notice = "正在恢复会话 " + clean(sessionID) + "…"
+	ctx := m.ctx
+	return func() tea.Msg {
+		sess, err := sb.ResumeSession(ctx, sessionID)
+		return result(func(m *AppModel) tea.Cmd {
+			m.busy = false
+			if err != nil {
+				m.notice = "恢复会话失败: " + err.Error()
+				return nil
+			}
+			m.leavePeek()
+			if m.main != nil && m.main.id != "" {
+				delete(m.threadAutoApprove, m.main.id)
+			}
+			delete(m.threadAutoApprove, sess.ThreadID)
+			m.AutoApprove = false
+			m.Session = sess
+			m.modal = ""
+			m.setFocus(FocusInput)
+			m.notice = "已恢复会话 " + clean(sessionID)
+			if m.main != nil && m.main.cancel != nil {
+				m.main.cancel()
+			}
+			m.main = &thread{id: sess.ThreadID}
+			m.turnRunning = false
+			m.cancelPending = false
+			m.synthesizing = false
+			m.synthStarted = time.Time{}
+			m.turnStarted = time.Time{}
+			m.dispatchedBots = nil
+			m.usage = store.UsageSnapshot{}
+			m.followBottom = true
+			m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
+			return tea.Batch(m.fetchBots(), m.fetchInbox(false), m.stream(m.main, true))
+		})
+	}
+}
+
+func (m *AppModel) submitReview(line string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	m.busy = true
+	m.turnRunning = true
+	m.turnStarted = time.Now()
+	m.notice = "正在启动只读代码审查…"
+	t := m.main
+	ctx, b := m.ctx, m.backend
+	return func() tea.Msg {
+		out, quit, err := b.RunSlashFallback(ctx, line)
+		return result(func(m *AppModel) tea.Cmd {
+			m.busy = false
+			if t != m.main {
+				return nil
+			}
+			if err != nil {
+				m.turnRunning = false
+				m.turnStarted = time.Time{}
+				m.notice = err.Error()
+				return nil
+			}
+			if quit {
+				return tea.Quit
+			}
+			trimmed := strings.TrimSpace(out)
+			if strings.HasPrefix(trimmed, "Review started:") {
+				tid := strings.TrimSpace(strings.TrimPrefix(trimmed, "Review started:"))
+				if tid != "" && t.lastFinished != tid {
+					t.turn = tid
+				}
+			}
+			if trimmed != "" {
+				m.main.append("notice", trimmed)
+			}
+			return nil
+		})
+	}
+}
+
 func (m *AppModel) slash(line string) tea.Cmd {
 	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return nil
+	}
 	name := strings.ToLower(fields[0])
 	ctx, b := m.ctx, m.backend
+
+	// Commands intercepted regardless of argument count (P0 #1: /inbox & /drawer NEVER fall through).
+	switch name {
+	case "/inbox", "/drawer":
+		return m.drawer()
+	case "/copy":
+		m.copyLastReply()
+		return nil
+	case "/connect":
+		return m.openConnectModal()
+	case "/new", "/clear":
+		return m.startNewSession()
+	case "/review":
+		return m.submitReview(line)
+	case "/permissions", "/yolo", "/auto-approve", "/skip-permissions":
+		arg := ""
+		if len(fields) > 1 {
+			arg = fields[1]
+		}
+		return m.toggleAutoApprove(arg)
+	case "/settings", "/config":
+		if len(fields) == 1 {
+			return m.openSettingsModal()
+		}
+		return m.applySettingsArgs(fields[1:])
+	case "/resume":
+		if len(fields) == 1 {
+			return m.openResumeModal()
+		}
+		return m.resumeSession(fields[1])
+	}
+
 	if len(fields) == 1 {
 		var opts []PickerOption
 		switch name {
-		case "/copy":
-			m.copyLastReply()
-			return nil
-		case "/connect":
-			return m.openConnectModal()
-		case "/market":
+		case "/market", "/plugin":
 			return m.openMarketModal()
-		case "/new":
-			return m.openNewBotModal()
-		case "/drawer", "/inbox":
-			return m.drawer()
 		case "/model", "/models":
-			m.picker("/model", nil)
-			return func() tea.Msg {
-				o, err := b.ListModels(ctx)
-				return result(func(m *AppModel) tea.Cmd {
-					if m.modal == "/model" {
-						if err != nil {
-							m.notice = err.Error()
-							m.modal = ""
-							m.setFocus(FocusInput)
-						} else {
-							m.picker("/model", o)
-						}
-					}
-					return nil
-				})
-			}
-		case "/yolo", "/auto-approve", "/skip-permissions":
-			return m.toggleAutoApprove("")
-		case "/bot":
+			return m.openModelPicker()
+		case "/bot", "/bots":
+			name = "/bot"
 			opts = append(opts, PickerOption{"+ 新建 Bot (Ctrl+N)", "__new__"})
 			for _, bot := range m.Bots {
 				opts = append(opts, PickerOption{botDisplayName(bot.Slug, bot.IsPrimary), bot.ID})
@@ -172,6 +369,10 @@ func (m *AppModel) slash(line string) tea.Cmd {
 				{Label: "动作 · 唤醒云端电脑", Value: "WAKE_CLOUD"},
 				{Label: "动作 · 挂载本地目录", Value: "ATTACH_LOCAL"},
 			}
+		case "/local":
+			return m.workspace("LOCAL")
+		case "/cloud":
+			return m.workspace("CLOUD")
 		case "/theme", "/density", "/effort":
 			for _, v := range strings.Fields(map[string]string{"/theme": "edge sigil", "/density": "rich compact plain", "/effort": "none low medium high"}[name]) {
 				opts = append(opts, PickerOption{v, v})
@@ -182,13 +383,60 @@ func (m *AppModel) slash(line string) tea.Cmd {
 		m.picker(name, opts)
 		return nil
 	}
-	if name == "/yolo" || name == "/auto-approve" || name == "/skip-permissions" {
-		return m.toggleAutoApprove(fields[1])
-	}
 	if name == "/workspace" || name == "/ws" {
 		return m.workspace(strings.ToUpper(strings.ReplaceAll(fields[1], "-", "_")))
 	}
 	if name == "/model" || name == "/models" {
+		sub := strings.ToLower(fields[1])
+		switch sub {
+		case "list":
+			return m.fallback("/model list")
+		case "default":
+			if len(fields) < 3 {
+				m.notice = "用法: /model default <model_id>"
+				return nil
+			}
+			target := fields[2]
+			if pb, ok := b.(PlatformBackend); ok {
+				m.busy = true
+				return func() tea.Msg {
+					err := pb.SetDefaultModel(ctx, target)
+					return result(func(m *AppModel) tea.Cmd {
+						m.busy = false
+						if err != nil {
+							m.notice = "设置默认失败: " + err.Error()
+						} else {
+							m.Model = target
+							m.notice = "已设默认模型为 " + target
+						}
+						return nil
+					})
+				}
+			}
+			return m.fallback("/model default " + target)
+		case "rm", "delete":
+			if len(fields) < 3 {
+				m.notice = "用法: /model rm <model_id>"
+				return nil
+			}
+			target := fields[2]
+			if pb, ok := b.(PlatformBackend); ok {
+				m.busy = true
+				return func() tea.Msg {
+					err := pb.DeleteModel(ctx, target)
+					return result(func(m *AppModel) tea.Cmd {
+						m.busy = false
+						if err != nil {
+							m.notice = "删除失败: " + err.Error()
+						} else {
+							m.notice = "已删除模型 " + target
+						}
+						return nil
+					})
+				}
+			}
+			return m.fallback("/model rm " + target)
+		}
 		id := cmp.Or(m.modelTargetBotID, m.BotID)
 		m.modelTargetBotID = ""
 		v := fields[1]
@@ -232,7 +480,11 @@ func (m *AppModel) workspace(mode string) tea.Cmd {
 				return nil
 			}
 			m.Workspace = ws
-			m.notice = "Workspace 模式已切换为 " + clean(ws.Mode)
+			if mode == "WAKE_CLOUD" {
+				m.notice = "云端电脑已唤醒（当前模式保持 " + clean(ws.Mode) + "）"
+			} else {
+				m.notice = "Workspace 模式已切换为 " + clean(ws.Mode)
+			}
 			return m.changeThread(ws.ThreadID)
 		})
 	}
@@ -246,6 +498,12 @@ func (m *AppModel) changeThread(id string) tea.Cmd {
 	if m.main.cancel != nil {
 		m.main.cancel()
 	}
+	// Thread-scoped YOLO: auto-clear on thread switch.
+	if m.main != nil && m.main.id != "" {
+		delete(m.threadAutoApprove, m.main.id)
+	}
+	delete(m.threadAutoApprove, id)
+	m.AutoApprove = false
 	m.ThreadID = id
 	m.main = &thread{id: id}
 	m.turnRunning = false
@@ -256,23 +514,39 @@ func (m *AppModel) changeThread(id string) tea.Cmd {
 	return m.stream(m.main, true)
 }
 
-// toggleAutoApprove toggles (or explicitly sets "on"/"off") skip-permissions mode for APPROVAL items.
-// Strictly follows lyon-v1-protocol Rule 4: ONLY auto-resolves APPROVAL items (it.AutoAllowed),
-// NEVER auto-resolves BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL, MCP_TRUST, QUESTION, or UNKNOWN_RECONCILE.
+// toggleAutoApprove toggles (or explicitly sets "on"/"off") thread-scoped skip-permissions mode
+// for the current thread (m.main.id) ONLY.
+// Strictly follows lyon-v1-protocol Rule 4: ONLY auto-resolves non-catastrophic APPROVAL items
+// (it.AutoAllowed && it.Kind == "APPROVAL" && it.ThreadID == m.main.id); NEVER auto-resolves
+// BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL, MCP_TRUST, QUESTION, or UNKNOWN_RECONCILE.
 func (m *AppModel) toggleAutoApprove(arg string) tea.Cmd {
+	if m.threadAutoApprove == nil {
+		m.threadAutoApprove = map[string]bool{}
+	}
+	tid := ""
+	if m.main != nil {
+		tid = m.main.id
+	}
+	next := !m.isAutoApproveActive()
 	switch strings.ToLower(strings.TrimSpace(arg)) {
 	case "on", "true", "1", "enable":
-		m.AutoApprove = true
+		next = true
 	case "off", "false", "0", "disable":
-		m.AutoApprove = false
-	default:
-		m.AutoApprove = !m.AutoApprove
+		next = false
 	}
-	if m.AutoApprove {
-		m.notice = "⚡ 已开启自动放行 (skip-permissions：自动允许非灾难性命令，提案/提问仍需确认)"
-		if m.resolving == "" {
+	m.AutoApprove = next
+	if tid != "" {
+		if next {
+			m.threadAutoApprove[tid] = true
+		} else {
+			delete(m.threadAutoApprove, tid)
+		}
+	}
+	if next {
+		m.notice = "⚡ 已为当前线程开启自动放行 (仅放行当前线程非灾难性 APPROVAL，提案/提问仍需确认)"
+		if m.resolving == "" && m.main != nil {
 			for _, it := range m.Inbox {
-				if it.AutoAllowed && it.Kind == "APPROVAL" {
+				if it.ThreadID == m.main.id && it.AutoAllowed && it.Kind == "APPROVAL" {
 					if m.modal == "drawer" {
 						m.modal = ""
 					}
@@ -282,7 +556,7 @@ func (m *AppModel) toggleAutoApprove(arg string) tea.Cmd {
 		}
 		return nil
 	}
-	m.notice = "已关闭自动放行（敏感命令将恢复手动确认）"
+	m.notice = "已关闭当前线程自动放行（敏感命令将恢复手动确认）"
 	return nil
 }
 
@@ -301,35 +575,60 @@ func (m *AppModel) fallback(line string) tea.Cmd {
 		}
 		return result(func(m *AppModel) tea.Cmd {
 			m.busy = false
-			if quit {
-				return tea.Quit
-			}
+			// P0 #4: Check err != nil BEFORE quit so /logout errors are never swallowed!
 			if err != nil {
 				m.notice = err.Error()
 				return nil
+			}
+			if quit {
+				if trimmed := strings.TrimSpace(out); trimmed != "" {
+					m.exitMessage = trimmed
+					m.notice = trimmed
+					m.main.append("notice", trimmed)
+				}
+				return tea.Quit
 			}
 			var cmds []tea.Cmd
 			fields := strings.Fields(line)
 			if state != nil {
 				m.Session = *state
 				delete(m.unreadDone, m.BotID)
-				m.input.SetPlaceholder("Message @" + clean(m.Slug) + "  ·  / commands  ·  Shift+Enter 换行")
+				// P0 #6: Always format placeholder with activeBotLabel() (Lyon Bruv for primary), never "@main".
+				m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
 				cmds = append(cmds, m.changeThread(state.ThreadID))
 			}
-			switch strings.ToLower(fields[0]) {
-			case "/theme":
-				if len(fields) > 1 {
-					m.Theme = fields[1]
+			if len(fields) > 0 {
+				switch strings.ToLower(fields[0]) {
+				case "/theme":
+					if len(fields) > 1 {
+						m.Theme = fields[1]
+					}
+					m.styles = NewStyles(m.Theme)
+				case "/density":
+					if len(fields) > 1 {
+						m.Density = fields[1]
+					}
+				case "/lang":
+					if len(fields) > 1 {
+						m.Lang = i18n.NormalizeLang(fields[1])
+					}
+				case "/effort":
+					if len(fields) > 1 {
+						m.Effort = fields[1]
+					}
+				case "/thinking":
+					if state != nil {
+						m.ShowThinking = state.ShowThinking
+					} else if len(fields) > 1 {
+						m.ShowThinking = strings.EqualFold(fields[1], "on") || strings.EqualFold(fields[1], "true") || fields[1] == "1"
+					} else {
+						m.ShowThinking = !m.ShowThinking
+					}
+				case "/bot", "/bots":
+					cmds = append(cmds, m.fetchBots())
+				case "/inbox", "/drawer":
+					cmds = append(cmds, m.fetchInbox(false))
 				}
-				m.styles = NewStyles(m.Theme)
-			case "/density":
-				if len(fields) > 1 {
-					m.Density = fields[1]
-				}
-			case "/bot":
-				cmds = append(cmds, m.fetchBots())
-			case "/inbox":
-				cmds = append(cmds, m.fetchInbox(false))
 			}
 			if out != "" {
 				trimmed := strings.TrimSpace(out)
@@ -347,8 +646,11 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 	if m.modal == "market" {
 		return m.marketKey(k)
 	}
+	if m.modal == "settings" {
+		return m.settingsKey(k)
+	}
 	key := k.String()
-	if key == "esc" || (key == "tab" && m.modal == "drawer") {
+	if key == "esc" || (key == "tab" && m.modal == "drawer") || (key == "ctrl+b" && m.modal == "bots_dashboard") {
 		m.modal = ""
 		m.modelTargetBotID = ""
 		return m.setFocus(FocusInput)
@@ -414,7 +716,7 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 	}
 	if m.modal == "new_bot" {
 		switch key {
-		case "tab", "down", "up":
+		case "tab", "shift+tab", "down", "up":
 			if m.newBotField == 0 {
 				m.newBotField = 1
 				m.newBotSlug.Blur()
@@ -450,6 +752,11 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 		var cmd tea.Cmd
 		m.answer, cmd = m.answer.Update(k)
 		return cmd
+	}
+	// P0 #3: Allow 'c' to open /connect inside /model modal even when 0 models exist!
+	if m.modal == "/model" && key == "c" {
+		m.modelTargetBotID = ""
+		return m.openConnectModal()
 	}
 	n := len(m.options)
 	if m.modal == "drawer" {
@@ -623,6 +930,8 @@ func (m *AppModel) inlineModalView(avail int) string {
 		title, body, footer = m.renderConnectBody(w)
 	} else if title == "market" {
 		title, body, footer = m.renderMarketBody(w)
+	} else if title == "settings" {
+		title, body, footer = m.renderSettingsBody(w)
 	} else if title == "new_bot" {
 		title = "+ 新建独立 Bot"
 		m.newBotSlug.Width = max(10, w-12)
@@ -672,10 +981,16 @@ func (m *AppModel) inlineModalView(avail int) string {
 			body = append(body, row)
 		}
 		if len(body) == 0 {
-			body = append(body, "暂无可选项")
+			if title == "/resume" {
+				body = append(body, "暂无历史会话（按 Esc 关闭，或运行 /new 创建新会话）")
+			} else {
+				body = append(body, "暂无可选项")
+			}
 		}
 		if title == "/model" {
 			footer = "↑↓ 选择 · Enter 切换 · c 接入供应商 · s 设默认 · d 删除 · Esc 关闭"
+		} else if title == "/resume" {
+			footer = "↑↓ 选择会话 · Enter 恢复会话 · Esc 关闭"
 		}
 	}
 	text := ansi.Hardwrap(strings.Join(body, "\n"), max(12, w-4), true)

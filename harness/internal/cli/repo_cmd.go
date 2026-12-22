@@ -344,7 +344,9 @@ func (r *REPL) handleAccountCommand(ctx context.Context) error {
 }
 
 func (r *REPL) handleLogoutCommand(ctx context.Context) error {
-	_ = r.client.AuthLogout(ctx)
+	if r.client != nil && strings.TrimSpace(r.cfg.UserAPIKey) != "" {
+		_ = r.client.AuthLogout(ctx)
+	}
 	r.daemon.Stop()
 	stopLocalDaemonForAccountChange()
 	r.cfg.UserAPIKey = ""

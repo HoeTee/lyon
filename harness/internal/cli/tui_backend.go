@@ -9,7 +9,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/king-ly01/lyon-harness/internal/i18n"
 	"github.com/king-ly01/lyon-harness/internal/tui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 // Serialize session mutations, never the two long-lived subscriptions.
@@ -22,13 +24,19 @@ type tuiBackend struct {
 
 var _ tui.Backend = (*tuiBackend)(nil)
 var _ tui.PlatformBackend = (*tuiBackend)(nil)
+var _ tui.MarketBackend = (*tuiBackend)(nil)
+var _ tui.SessionBackend = (*tuiBackend)(nil)
+var _ tui.SettingsBackend = (*tuiBackend)(nil)
 
 func newTUIBackend(o REPLOptions) *tuiBackend {
 	b := &tuiBackend{color: o.Term.Color()}
 	// No REPL command may enter raw mode or read the program's stdin.
 	o.Term, o.In, o.Out, o.ErrOut = nil, nil, &b.out, &b.out
 	b.r = NewREPL(o)
-	b.r.term.SetDisplay("/density", "rich")
+	b.r.term.SetDisplay("/density", firstNonEmpty(o.Config.Density, "rich"))
+	if o.Config.Theme == "edge" || o.Config.Theme == "sigil" {
+		b.r.term.SetDisplay("/theme", o.Config.Theme)
+	}
 	return b
 }
 func (b *tuiBackend) close() { b.mu.Lock(); defer b.mu.Unlock(); b.r.daemon.Stop() }
@@ -36,19 +44,34 @@ func (b *tuiBackend) session() tui.Session {
 	r := b.r
 	v := r.view()
 	density, theme := r.term.Display()
+	r.mu.Lock()
+	botID := r.activeBotID
+	slug := r.activeBotSlug
+	threadID := r.activeThreadID
+	model := firstNonEmpty(r.activeBotModel, r.defaultModel)
+	lang := r.cfg.Lang
+	effort := firstNonEmpty(r.effort, r.cfg.Effort, "none")
+	showThinking := r.cfg.ShowThinking
+	username := r.username
+	userRole := r.userRole
+	activeRepo := r.activeRepo
+	mode := r.executionMode
+	r.mu.Unlock()
 	return tui.Session{
-		BotID:      r.activeBotID,
-		Slug:       r.activeBotSlug,
-		ThreadID:   r.activeThreadID,
-		Model:      r.defaultModel,
-		Theme:      theme,
-		Density:    density,
-		Lang:       r.cfg.Lang,
-		Username:   r.username,
-		UserRole:   r.userRole,
-		ActiveRepo: r.activeRepo,
-		Version:    Version,
-		Workspace:  tui.WorkspaceSummary{Mode: r.executionMode, ThreadID: r.activeThreadID, Local: v.LocalWorkspace, Cloud: v.CloudWorkspace},
+		BotID:        botID,
+		Slug:         slug,
+		ThreadID:     threadID,
+		Model:        model,
+		Theme:        theme,
+		Density:      density,
+		Lang:         lang,
+		Effort:       effort,
+		ShowThinking: showThinking,
+		Username:     username,
+		UserRole:     userRole,
+		ActiveRepo:   activeRepo,
+		Version:      Version,
+		Workspace:    tui.WorkspaceSummary{Mode: mode, ThreadID: threadID, Local: v.LocalWorkspace, Cloud: v.CloudWorkspace},
 	}
 }
 func (b *tuiBackend) Session() tui.Session { b.mu.Lock(); defer b.mu.Unlock(); return b.session() }
@@ -78,10 +101,18 @@ func (b *tuiBackend) InitialState(ctx context.Context) (tui.InitSnapshot, error)
 	}
 	s.Capabilities = caps.Features
 	r.defaultModel = firstNonEmpty(r.defaultModel, caps.Routing["default_model"], "gateway-managed")
-	s.Session = b.Session()
 	if s.Bots, err = b.ListBots(ctx); err != nil {
 		return s, err
 	}
+	for _, bot := range s.Bots {
+		if bot.ID == r.activeBotID && bot.Model != "" {
+			r.mu.Lock()
+			r.activeBotModel = bot.Model
+			r.mu.Unlock()
+			break
+		}
+	}
+	s.Session = b.Session()
 	if s.Inbox, err = b.ListInbox(ctx); err != nil {
 		return s, err
 	}
@@ -153,11 +184,18 @@ func (b *tuiBackend) CreateBot(ctx context.Context, slug, instructions string) (
 		return tui.BotItem{}, err
 	}
 	tid := firstNonEmpty(bot.ThreadID, bot.MainThreadID)
+	b.r.mu.Lock()
 	b.r.activeBotID = bot.BotID
 	b.r.activeBotSlug = bot.Slug
+	b.r.activeBotModel = botProfileModel(bot.ProfileJSON)
 	if tid != "" {
 		b.r.activeThreadID = tid
 	}
+	b.r.activeTurnID = ""
+	b.r.activeTurnRev = 0
+	b.r.lastThreadSeq = 0
+	b.r.autoApprove = false
+	b.r.mu.Unlock()
 	return tui.BotItem{
 		ID:        bot.BotID,
 		Slug:      bot.Slug,
@@ -205,6 +243,13 @@ func (b *tuiBackend) StartThreadStream(ctx context.Context, id string, cursor in
 				return err
 			}
 			f.Resync.Snapshot = snap
+			b.r.mu.Lock()
+			if b.r.activeThreadID == id {
+				b.r.activeTurnID = snap.TurnID
+				b.r.activeTurnRev = snap.Revision
+				b.r.lastThreadSeq = snap.LastSeq
+			}
+			b.r.mu.Unlock()
 			m.Kind, m.Seq, m.TurnID, m.Text = "resync", snap.LastSeq, snap.TurnID, snap.Status
 			m.History, err = b.LoadThreadHistory(ctx, id, 100)
 			if err != nil {
@@ -219,6 +264,26 @@ func (b *tuiBackend) StartThreadStream(ctx context.Context, id string, cursor in
 			}
 		case f.Durable != nil:
 			d := f.Durable
+			b.r.mu.Lock()
+			if b.r.activeThreadID == id {
+				if d.Seq > b.r.lastThreadSeq {
+					b.r.lastThreadSeq = d.Seq
+				}
+				if d.Revision > 0 {
+					b.r.activeTurnRev = d.Revision
+				}
+				switch d.Kind {
+				case "turn.started", "turn.running", "turn.waiting", "turn.paused":
+					if d.TurnID != "" {
+						b.r.activeTurnID = d.TurnID
+					}
+				case "turn.succeeded", "turn.completed", "turn.done", "turn.failed", "turn_failed", "turn.cancelled", "turn.canceled":
+					if b.r.activeTurnID == "" || d.TurnID == "" || b.r.activeTurnID == d.TurnID {
+						b.r.activeTurnID = ""
+					}
+				}
+			}
+			b.r.mu.Unlock()
 			m.Kind, m.TurnID, m.StepID, m.Seq, m.Payload, m.Usage = d.Kind, d.TurnID, d.StepID, d.Seq, d.Payload, d.Usage
 		default:
 			return nil
@@ -245,6 +310,14 @@ func (b *tuiBackend) SubmitTurn(ctx context.Context, id, input, mode string) (tu
 		return tui.TurnStarted{}, err
 	}
 	r.attachments = nil
+	r.mu.Lock()
+	if r.activeThreadID == id || r.activeThreadID == "" {
+		r.activeTurnID = res.TurnID
+		if res.Revision > 0 {
+			r.activeTurnRev = res.Revision
+		}
+	}
+	r.mu.Unlock()
 	return tui.TurnStarted{TurnID: res.TurnID, Cursor: res.Cursor}, nil
 }
 func (b *tuiBackend) SteerTurn(ctx context.Context, id, turn, text string) error {
@@ -450,11 +523,103 @@ func (b *tuiBackend) SwitchModel(ctx context.Context, id, model string) error {
 	defer b.mu.Unlock()
 	_, err := b.r.client.PatchBot(ctx, id, PatchBotReq{Model: model})
 	if err == nil {
-		b.r.defaultModel = model
-		b.r.modelOverride = ""
+		b.r.mu.Lock()
+		if id == b.r.activeBotID {
+			b.r.activeBotModel = model
+			b.r.modelOverride = ""
+		}
+		b.r.mu.Unlock()
 	}
 	return err
 }
+
+func (b *tuiBackend) CreateNewSession(ctx context.Context) (tui.Session, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.out.Reset()
+	if err := b.r.createNewSession(ctx); err != nil {
+		return tui.Session{}, err
+	}
+	return b.session(), nil
+}
+
+func (b *tuiBackend) ListSessions(ctx context.Context) ([]tui.SessionItem, error) {
+	sessions, err := b.r.client.ListSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.SessionItem, 0, len(sessions))
+	for _, s := range sessions {
+		ts := ""
+		if !s.CreatedAt.IsZero() {
+			ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
+		}
+		out = append(out, tui.SessionItem{
+			SessionID:          s.SessionID,
+			Status:             s.Status,
+			DefaultWorkspaceID: s.DefaultWorkspaceID,
+			CloudWorkspaceID:   s.CloudWorkspaceID,
+			CreatedAt:          ts,
+		})
+	}
+	return out, nil
+}
+
+func (b *tuiBackend) ResumeSession(ctx context.Context, sessionID string) (tui.Session, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.out.Reset()
+	if err := b.r.resumeSession(ctx, sessionID); err != nil {
+		return tui.Session{}, err
+	}
+	return b.session(), nil
+}
+
+func (b *tuiBackend) SaveSettings(ctx context.Context, upd tui.SettingsUpdate) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r := b.r
+	if upd.Theme == "edge" || upd.Theme == "sigil" {
+		r.term.SetDisplay("/theme", upd.Theme)
+		r.cfg.Theme = upd.Theme
+	}
+	if upd.Density == "rich" || upd.Density == "compact" || upd.Density == "plain" {
+		r.term.SetDisplay("/density", upd.Density)
+		r.cfg.Density = upd.Density
+	}
+	if upd.Lang != "" {
+		r.cfg.Lang = i18n.NormalizeLang(upd.Lang)
+	}
+	r.cfg.ShowThinking = upd.ShowThinking
+	if upd.Effort != "" {
+		if r.client != nil && r.activeBotID != "" && upd.Effort != r.effort {
+			if _, err := r.client.PatchBot(ctx, r.activeBotID, PatchBotReq{ReasoningEffort: upd.Effort}); err != nil {
+				return err
+			}
+		}
+		r.mu.Lock()
+		r.effort = upd.Effort
+		r.cfg.Effort = upd.Effort
+		r.mu.Unlock()
+	}
+	r.sp = ui.NewStreamPrinter(r.term, r.cfg.Lang, r.cfg.ShowThinking)
+	return r.persistPreferences(func(disk *Config) {
+		if upd.Theme != "" {
+			disk.Theme = upd.Theme
+		}
+		if upd.Density != "" {
+			disk.Density = upd.Density
+		}
+		if upd.Lang != "" {
+			disk.Lang = i18n.NormalizeLang(upd.Lang)
+		}
+		disk.ShowThinking = upd.ShowThinking
+		if upd.Effort != "" {
+			disk.Effort = upd.Effort
+		}
+	})
+}
+
 func (b *tuiBackend) SwitchWorkspaceMode(ctx context.Context, mode string) (tui.WorkspaceSummary, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -469,10 +634,14 @@ func (b *tuiBackend) RunSlashFallback(ctx context.Context, line string) (string,
 	r := b.r
 	if f := strings.Fields(line); len(f) > 0 && strings.EqualFold(f[0], "/review") {
 		prompt := reviewPrompt(f[1:])
-		res, err := r.client.SubmitTurn(ctx, r.activeThreadID, SubmitTurnReq{
+		r.mu.Lock()
+		tid := r.activeThreadID
+		mode := r.executionMode
+		r.mu.Unlock()
+		res, err := r.client.SubmitTurn(ctx, tid, SubmitTurnReq{
 			Input:                 prompt,
-			ExecutionHint:         r.executionMode,
-			TargetWorkspaceID:     turnTarget(r.executionMode, r.localWorkspaceID, r.cloudWorkspaceID),
+			ExecutionHint:         mode,
+			TargetWorkspaceID:     turnTarget(mode, r.localWorkspaceID, r.cloudWorkspaceID),
 			Options:               turnOptionsForModel(r.modelOverride),
 			AttachmentArtifactIDs: r.attachments,
 		})
@@ -480,6 +649,12 @@ func (b *tuiBackend) RunSlashFallback(ctx context.Context, line string) (string,
 			return "", false, err
 		}
 		r.attachments = nil
+		r.mu.Lock()
+		r.activeTurnID = res.TurnID
+		if res.Revision > 0 {
+			r.activeTurnRev = res.Revision
+		}
+		r.mu.Unlock()
 		return "Review started: " + res.TurnID, false, nil
 	}
 	quit, err := r.HandleSlashCommand(ctx, line)

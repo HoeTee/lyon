@@ -39,7 +39,7 @@ func turnOptionsForModel(model string) map[string]any {
 // interactive sessions or explicit `-c`/`--session`, false for isolated `-p`/`review` runs).
 func startSession(ctx context.Context, c *Client, cfg Config, gf globalFlags, persistAnchor bool, notices io.Writer) (REPLOptions, error) {
 	o := REPLOptions{
-		Client: c, Config: cfg, ConfigPath: gf.configPath, AutoApprove: gf.autoApprove,
+		Client: c, Config: cfg, ConfigPath: firstNonEmpty(gf.configPath, DefaultConfigPath()), AutoApprove: gf.autoApprove,
 		Inline: gf.inline, DefaultModel: gf.modelID, ModelOverride: gf.modelID, SessionID: gf.sessionID,
 		ExecutionMode: "AUTO", WSManual: gf.noDaemon, WSBinary: gf.wsDaemonBin,
 	}
@@ -253,10 +253,28 @@ func (r *REPL) workspaceCommand(ctx context.Context, arg string) error {
 		return r.useLocal(ctx, "")
 	case "attach-local":
 		return r.useLocal(ctx, ".")
-	case "cloud", "wake-cloud":
-		return r.cloudCommand(ctx, "")
+	case "cloud":
+		return r.wakeCloudWorkspace(ctx, true)
+	case "wake-cloud":
+		return r.wakeCloudWorkspace(ctx, false)
 	}
 	return errors.New("usage: /workspace auto|local|cloud|wake-cloud|attach-local")
+}
+
+func (r *REPL) wakeCloudWorkspace(ctx context.Context, switchMode bool) error {
+	ws, err := r.client.wakeReady(ctx, r.sessionID, r.cloudWorkspaceID, r.out)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if switchMode {
+		r.executionMode = "CLOUD"
+	}
+	r.cloudWorkspaceID = ws.WorkspaceID
+	r.workspace("CLOUD", ws.WorkspaceID, ws.Status)
+	r.mu.Unlock()
+	r.printf("Cloud workspace ready: %s (%s)\n", ws.WorkspaceID, ws.Status)
+	return nil
 }
 
 func (r *REPL) cloudCommand(ctx context.Context, arg string) error {
@@ -273,16 +291,7 @@ func (r *REPL) cloudCommand(ctx context.Context, arg string) error {
 		r.printf("Cloud workspace: %s (%s)\n", ws.WorkspaceID, ws.Status)
 		return nil
 	case "", "wake":
-		ws, err := r.client.wakeReady(ctx, r.sessionID, r.cloudWorkspaceID, r.out)
-		if err != nil {
-			return err
-		}
-		r.mu.Lock()
-		r.executionMode, r.cloudWorkspaceID = "CLOUD", ws.WorkspaceID
-		r.workspace("CLOUD", ws.WorkspaceID, ws.Status)
-		r.mu.Unlock()
-		r.printf("Cloud workspace ready: %s (%s)\n", ws.WorkspaceID, ws.Status)
-		return nil
+		return r.wakeCloudWorkspace(ctx, true)
 	}
 	return errors.New("usage: /cloud [wake|status]")
 }
