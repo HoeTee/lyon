@@ -22,9 +22,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-sdk/pluginv1"
 	"github.com/king-ly01/lyon-sdk/wirev1"
 )
@@ -322,39 +324,243 @@ func (d *Daemon) listWorkspacePkgs() (*handsv1.ResultFrame, error) {
 	return &handsv1.ResultFrame{Status: "COMPLETED", PayloadJSON: payload}, nil
 }
 
-func validatePackageDownloadURL(ctx context.Context, rawURL string) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return newHandsError(CodeInvalidArg, "invalid download_url", err)
+var (
+	awsIPv6IMDSPrefix  = netip.MustParsePrefix("fd00:ec2::254/128")
+	alibabaIMDSPrefix  = netip.MustParsePrefix("100.100.100.200/32")
+	ipv4LinkLocalRange = netip.MustParsePrefix("169.254.0.0/16")
+	ipv6LinkLocalRange = netip.MustParsePrefix("fe80::/10")
+)
+
+func checkNotMetadataIP(addr netip.Addr) error {
+	if !addr.IsValid() {
+		return newHandsError(CodeEACCES, "download_url invalid IP", nil)
 	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "http" && scheme != "https" {
-		return newHandsError(CodeEACCES, fmt.Sprintf("disallowed download_url scheme %q", u.Scheme), nil)
-	}
-	host := strings.TrimSpace(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "" {
-		return newHandsError(CodeInvalidArg, "download_url missing host", nil)
-	}
-	checkAddr := func(addr netip.Addr) error {
-		ip := addr.Unmap()
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.String() == "169.254.169.254" {
-			return newHandsError(CodeEACCES, fmt.Sprintf("download_url blocked restricted link-local/metadata IP %s", ip), nil)
-		}
-		return nil
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return checkAddr(ip)
-	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return newHandsError(CodeInternal, fmt.Sprintf("resolve download_url host %q", host), err)
-	}
-	for _, ip := range ips {
-		if err := checkAddr(ip); err != nil {
-			return err
-		}
+	ip := addr.Unmap()
+	if ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ipv4LinkLocalRange.Contains(ip) ||
+		ipv6LinkLocalRange.Contains(ip) ||
+		awsIPv6IMDSPrefix.Contains(ip) ||
+		alibabaIMDSPrefix.Contains(ip) {
+		return newHandsError(CodeEACCES, fmt.Sprintf("download_url blocked metadata/link-local IP %s", ip), nil)
 	}
 	return nil
+}
+
+func isMetadataHostName(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "metadata.google.internal" || h == "metadata" || h == "instance-data"
+}
+
+func parseTrustedArtifactHosts() []string {
+	raw := strings.TrimSpace(os.Getenv("LYON_ARTIFACT_TRUSTED_HOSTS"))
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isTrustedArtifactTarget(host, port string, trusted []string) bool {
+	cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	cleanPort := strings.TrimSpace(port)
+	if cleanHost == "" || isMetadataHostName(cleanHost) {
+		return false
+	}
+	if ip, err := netip.ParseAddr(cleanHost); err == nil {
+		if checkNotMetadataIP(ip) != nil {
+			return false
+		}
+	}
+	for _, entry := range trusted {
+		e := strings.TrimSpace(entry)
+		if e == "" {
+			continue
+		}
+		if eh, ep, err := net.SplitHostPort(e); err == nil {
+			eh = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(eh), "."))
+			if eh == cleanHost && strings.TrimSpace(ep) == cleanPort {
+				return true
+			}
+			continue
+		}
+		// Allow host-only allowlist entry (e.g. "minio.lyon-core.svc") when no port was specified.
+		eh := strings.ToLower(strings.TrimSuffix(strings.Trim(e, "[]"), "."))
+		if eh == cleanHost {
+			return true
+		}
+	}
+	return false
+}
+
+func resolvePackageTargetIPs(ctx context.Context, resolver *net.Resolver, host, port string, trusted []string) ([]netip.Addr, error) {
+	cleanHost := strings.TrimSpace(strings.TrimSuffix(host, "."))
+	if cleanHost == "" {
+		return nil, newHandsError(CodeInvalidArg, "download_url missing host", nil)
+	}
+	if isMetadataHostName(cleanHost) {
+		return nil, newHandsError(CodeEACCES, fmt.Sprintf("download_url blocked metadata host %q", cleanHost), nil)
+	}
+	if isTrustedArtifactTarget(cleanHost, port, trusted) {
+		if ip, err := netip.ParseAddr(cleanHost); err == nil {
+			if err := checkNotMetadataIP(ip); err != nil {
+				return nil, err
+			}
+			return []netip.Addr{ip.Unmap()}, nil
+		}
+		if resolver == nil {
+			resolver = net.DefaultResolver
+		}
+		ips, err := resolver.LookupNetIP(ctx, "ip", cleanHost)
+		if err != nil {
+			return nil, newHandsError(CodeInternal, fmt.Sprintf("resolve trusted artifact host %q", cleanHost), err)
+		}
+		if len(ips) == 0 {
+			return nil, newHandsError(CodeEACCES, fmt.Sprintf("no DNS records for trusted artifact host %q", cleanHost), nil)
+		}
+		allowed := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			if err := checkNotMetadataIP(ip); err != nil {
+				return nil, err
+			}
+			allowed = append(allowed, ip.Unmap())
+		}
+		return allowed, nil
+	}
+	ips, err := netguard.CheckHostAllowed(ctx, resolver, cleanHost)
+	if err != nil {
+		return nil, newHandsError(CodeEACCES, err.Error(), err)
+	}
+	return ips, nil
+}
+
+func validatePackageDownloadURL(ctx context.Context, rawURL string) error {
+	return validatePackageDownloadURLWithResolver(ctx, nil, rawURL, parseTrustedArtifactHosts())
+}
+
+func validatePackageDownloadURLWithResolver(ctx context.Context, resolver *net.Resolver, rawURL string, trusted []string) error {
+	u, err := netguard.ValidateURL(rawURL)
+	if err != nil {
+		return newHandsError(CodeEACCES, err.Error(), err)
+	}
+	_, err = resolvePackageTargetIPs(ctx, resolver, u.Hostname(), effectiveURLPort(u), trusted)
+	return err
+}
+
+func newPackageDownloadClient(timeout time.Duration, resolver *net.Resolver, trusted []string, baseClient *http.Client) *http.Client {
+	if timeout <= 0 {
+		timeout = pkgDownloadTimeout
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	var baseTLS *http.Transport
+	if baseClient != nil {
+		baseTLS, _ = baseClient.Transport.(*http.Transport)
+	}
+	if len(trusted) == 0 {
+		cl := netguard.NewSSRFProtectedClient(timeout, resolver)
+		if tr, ok := cl.Transport.(*http.Transport); ok && baseTLS != nil && baseTLS.TLSClientConfig != nil {
+			tr.TLSClientConfig = baseTLS.TLSClientConfig.Clone()
+		}
+		return cl
+	}
+
+	trustedDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(network, address string, _ syscall.RawConn) error {
+			h, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return newHandsError(CodeEACCES, fmt.Sprintf("bad dial address %q", address), err)
+			}
+			ip, err := netip.ParseAddr(h)
+			if err != nil {
+				return newHandsError(CodeEACCES, fmt.Sprintf("non-IP dial address %q", address), err)
+			}
+			return checkNotMetadataIP(ip)
+		},
+	}
+	publicDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(network, address string, _ syscall.RawConn) error {
+			h, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("%w: bad dial address %q", netguard.ErrSSRFBlocked, address)
+			}
+			ip, err := netip.ParseAddr(h)
+			if err != nil {
+				return fmt.Errorf("%w: non-IP dial address %q", netguard.ErrSSRFBlocked, address)
+			}
+			return netguard.CheckIPAllowed(ip)
+		},
+	}
+
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, newHandsError(CodeEACCES, fmt.Sprintf("invalid dial target %q", addr), err)
+			}
+			ips, err := resolvePackageTargetIPs(ctx, resolver, host, port, trusted)
+			if err != nil {
+				return nil, err
+			}
+			dialer := publicDialer
+			if isTrustedArtifactTarget(host, port, trusted) {
+				dialer = trustedDialer
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("dial %s failed", addr)
+			}
+			return nil, lastErr
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		DisableKeepAlives:     true,
+	}
+	if baseTLS != nil && baseTLS.TLSClientConfig != nil {
+		tr.TLSClientConfig = baseTLS.TLSClientConfig.Clone()
+	}
+
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return newHandsError(CodeEACCES, "package download exceeded max 5 redirects", nil)
+			}
+			return validatePackageDownloadURLWithResolver(r.Context(), resolver, r.URL.String(), trusted)
+		},
+	}
 }
 
 func (d *Daemon) loadPackageArchive(ctx context.Context, req *handsv1.WorkspacePkgReq) ([]byte, error) {
@@ -370,7 +576,8 @@ func (d *Daemon) loadPackageArchive(ctx context.Context, req *handsv1.WorkspaceP
 	}
 	dlCtx, cancel := context.WithTimeout(ctx, pkgDownloadTimeout)
 	defer cancel()
-	if err := validatePackageDownloadURL(dlCtx, dlURL); err != nil {
+	trusted := parseTrustedArtifactHosts()
+	if err := validatePackageDownloadURLWithResolver(dlCtx, nil, dlURL, trusted); err != nil {
 		return nil, err
 	}
 	httpReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
@@ -381,18 +588,12 @@ func (d *Daemon) loadPackageArchive(ctx context.Context, req *handsv1.WorkspaceP
 	if err != nil {
 		return nil, newHandsError(CodeInternal, "configure package download HTTP client", err)
 	}
-	client := &http.Client{
-		Transport: baseClient.Transport,
-		Timeout:   pkgDownloadTimeout,
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return newHandsError(CodeEACCES, "package download exceeded max 5 redirects", nil)
-			}
-			return validatePackageDownloadURL(r.Context(), r.URL.String())
-		},
-	}
+	client := newPackageDownloadClient(pkgDownloadTimeout, nil, trusted, baseClient)
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		if he, ok := err.(*HandsError); ok {
+			return nil, he
+		}
 		return nil, newHandsError(CodeInternal, "download package archive", err)
 	}
 	defer resp.Body.Close()

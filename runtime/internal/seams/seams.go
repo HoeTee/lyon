@@ -297,6 +297,22 @@ type CacheAndSignal interface {
 	CheckAndConsumeQuota(ctx context.Context, scopeKey string, costMicros int64, limit int64) error
 }
 
+// WakePubSub provides low-latency best-effort SSE wakeup notifications backed by Redis Pub/Sub
+// (or an in-process broadcaster in single-instance / test mode).
+type WakePubSub interface {
+	PublishWake(ctx context.Context, channel string) error
+	SubscribeWake(ctx context.Context, channel string) (ch <-chan struct{}, unsubscribe func(), err error)
+}
+
+// WakeFeedChannel returns the Plane-1 user feed wakeup channel name.
+func WakeFeedChannel(userID string) string { return "rt:wake:feed:" + userID }
+
+// WakeThreadChannel returns the Plane-2 thread event wakeup channel name.
+func WakeThreadChannel(threadID string) string { return "rt:wake:thread:" + threadID }
+
+// WakeInboxChannel returns the unified inbox wakeup channel name.
+func WakeInboxChannel(userID string) string { return "rt:wake:inbox:" + userID }
+
 // 9. ArtifactStore: S3/OSS/MinIO scoped-prefix presigned transfers.
 type ArtifactStore interface {
 	PresignPut(ctx context.Context, userID, key string, maxBytes int64, ttl time.Duration) (string, error)

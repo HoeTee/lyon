@@ -18,6 +18,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
@@ -28,11 +29,13 @@ import (
 )
 
 const (
-	defaultRouteTTL         = 30 * time.Second
-	defaultPairTokenTTL     = 120 * time.Second
-	defaultWorkspaceAuthTTL = 30 * 24 * time.Hour
-	defaultPingInterval     = 10 * time.Second
-	defaultHTTPPollWait     = 20 * time.Second
+	defaultRouteTTL            = 30 * time.Second
+	defaultPairTokenTTL        = 120 * time.Second
+	defaultWorkspaceAuthTTL    = 30 * 24 * time.Hour
+	defaultPingInterval        = 10 * time.Second
+	defaultHTTPPollWait        = 20 * time.Second
+	defaultPeerIdleTTL         = 10 * time.Minute
+	defaultPeerCleanupInterval = 60 * time.Second
 
 	// InternalTokenMetadataKey is the gRPC metadata key carrying INTERNAL_AI_TOKEN on :9091 TunnelRelay.
 	InternalTokenMetadataKey = "x-lyon-internal-token"
@@ -247,19 +250,29 @@ type Config struct {
 	RouteTTL             time.Duration
 	PingInterval         time.Duration
 	Callbacks            Callbacks
+	PeerIdleTTL          time.Duration
+	PeerCleanupInterval  time.Duration
 	AllowUnpairedForTest bool
+}
+
+type peerConnEntry struct {
+	cc       *grpc.ClientConn
+	lastUsed time.Time
 }
 
 // Hub implements handsv1.WorkspaceTunnelServer (:9090), handsv1.TunnelRelayServer (:9091),
 // seams.ExecHost, and HTTP tunnel fallback endpoints for HTTP-only Ingress environments.
 type Hub struct {
-	selfRelayAddr string
-	internalToken string
-	cache         seams.CacheAndSignal
-	routeTTL      time.Duration
-	pingInterval  time.Duration
-	callbacks     Callbacks
-	allowUnpaired bool
+	selfRelayAddr       string
+	internalToken       string
+	cache               seams.CacheAndSignal
+	routeTTL            time.Duration
+	pingInterval        time.Duration
+	peerIdleTTL         time.Duration
+	peerCleanupInterval time.Duration
+	callbacks           Callbacks
+	allowUnpaired       bool
+	now                 func() time.Time
 
 	reqSeq atomic.Uint64
 
@@ -270,8 +283,12 @@ type Hub struct {
 	tokens  map[string]PairTokenInfo
 	wsAuth  map[string]workspaceAuthInfo
 
-	peerMu sync.Mutex
-	peers  map[string]*grpc.ClientConn
+	peerMu        sync.Mutex
+	peers         map[string]*peerConnEntry
+	cleanupOnce   sync.Once
+	closeOnce     sync.Once
+	closeCh       chan struct{}
+	cleanupWG     sync.WaitGroup
 }
 
 var (
@@ -288,18 +305,28 @@ func NewHub(cfg Config) *Hub {
 	if cfg.PingInterval <= 0 {
 		cfg.PingInterval = defaultPingInterval
 	}
+	if cfg.PeerIdleTTL <= 0 {
+		cfg.PeerIdleTTL = defaultPeerIdleTTL
+	}
+	if cfg.PeerCleanupInterval <= 0 {
+		cfg.PeerCleanupInterval = defaultPeerCleanupInterval
+	}
 	return &Hub{
-		selfRelayAddr: strings.TrimSpace(cfg.SelfRelayAddr),
-		internalToken: strings.TrimSpace(cfg.InternalToken),
-		cache:         cfg.Cache,
-		routeTTL:      cfg.RouteTTL,
-		pingInterval:  cfg.PingInterval,
-		callbacks:     cfg.Callbacks,
-		allowUnpaired: cfg.AllowUnpairedForTest,
-		daemons:       make(map[string]*connectedDaemon),
-		tokens:        make(map[string]PairTokenInfo),
-		wsAuth:        make(map[string]workspaceAuthInfo),
-		peers:         make(map[string]*grpc.ClientConn),
+		selfRelayAddr:       strings.TrimSpace(cfg.SelfRelayAddr),
+		internalToken:       strings.TrimSpace(cfg.InternalToken),
+		cache:               cfg.Cache,
+		routeTTL:            cfg.RouteTTL,
+		pingInterval:        cfg.PingInterval,
+		peerIdleTTL:         cfg.PeerIdleTTL,
+		peerCleanupInterval: cfg.PeerCleanupInterval,
+		callbacks:           cfg.Callbacks,
+		allowUnpaired:       cfg.AllowUnpairedForTest,
+		now:                 time.Now,
+		daemons:             make(map[string]*connectedDaemon),
+		tokens:              make(map[string]PairTokenInfo),
+		wsAuth:              make(map[string]workspaceAuthInfo),
+		peers:               make(map[string]*peerConnEntry),
+		closeCh:             make(chan struct{}),
 	}
 }
 
@@ -349,6 +376,13 @@ func RelayAuthServerOptions(internalToken string) []grpc.ServerOption {
 
 // Close disconnects local daemons and closes peer TunnelRelay gRPC connections.
 func (h *Hub) Close() error {
+	h.closeOnce.Do(func() {
+		if h.closeCh != nil {
+			close(h.closeCh)
+		}
+	})
+	h.cleanupWG.Wait()
+
 	h.mu.Lock()
 	for id, d := range h.daemons {
 		d.close()
@@ -357,11 +391,17 @@ func (h *Hub) Close() error {
 	h.mu.Unlock()
 
 	h.peerMu.Lock()
-	for addr, cc := range h.peers {
-		_ = cc.Close()
+	toClose := make([]*grpc.ClientConn, 0, len(h.peers))
+	for addr, entry := range h.peers {
+		if entry != nil && entry.cc != nil {
+			toClose = append(toClose, entry.cc)
+		}
 		delete(h.peers, addr)
 	}
 	h.peerMu.Unlock()
+	for _, cc := range toClose {
+		_ = cc.Close()
+	}
 	return nil
 }
 
@@ -953,6 +993,86 @@ func (h *Hub) RetireApproval(ctx context.Context, workspaceID, approvalID, reaso
 	return err
 }
 
+func isDeadPeerErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Hub) evictPeerConn(peerAddr string, cc *grpc.ClientConn) {
+	if peerAddr == "" || cc == nil {
+		return
+	}
+	var closeTarget *grpc.ClientConn
+	h.peerMu.Lock()
+	if entry, ok := h.peers[peerAddr]; ok && entry != nil && entry.cc == cc {
+		delete(h.peers, peerAddr)
+		closeTarget = entry.cc
+	}
+	h.peerMu.Unlock()
+	if closeTarget != nil {
+		_ = closeTarget.Close()
+	}
+}
+
+func (h *Hub) evictDeadPeers() int {
+	now := time.Now()
+	if h.now != nil {
+		now = h.now()
+	}
+	var toClose []*grpc.ClientConn
+	h.peerMu.Lock()
+	for addr, entry := range h.peers {
+		if entry == nil || entry.cc == nil {
+			delete(h.peers, addr)
+			continue
+		}
+		state := entry.cc.GetState()
+		stale := h.peerIdleTTL > 0 && !entry.lastUsed.IsZero() && now.Sub(entry.lastUsed) >= h.peerIdleTTL
+		if state == connectivity.TransientFailure || state == connectivity.Shutdown || stale {
+			delete(h.peers, addr)
+			toClose = append(toClose, entry.cc)
+		}
+	}
+	h.peerMu.Unlock()
+	for _, cc := range toClose {
+		_ = cc.Close()
+	}
+	return len(toClose)
+}
+
+func (h *Hub) ensurePeerCleanupLoop() {
+	h.cleanupOnce.Do(func() {
+		interval := h.peerCleanupInterval
+		if interval <= 0 {
+			interval = defaultPeerCleanupInterval
+		}
+		h.cleanupWG.Add(1)
+		go func() {
+			defer h.cleanupWG.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-h.closeCh:
+					return
+				case <-ticker.C:
+					h.evictDeadPeers()
+				}
+			}
+		}()
+	})
+}
+
 func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
 	if h.cache == nil {
 		return nil, seams.ErrWorkspaceOffline
@@ -972,6 +1092,9 @@ func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv
 	}
 	stream, err := client.Forward(relayCtx)
 	if err != nil {
+		if isDeadPeerErr(err) {
+			h.evictPeerConn(peerAddr, cc)
+		}
 		return nil, fmt.Errorf("open relay stream to %s: %w", peerAddr, err)
 	}
 	defer func() { _ = stream.CloseSend() }()
@@ -979,20 +1102,37 @@ func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv
 	cp := *frame
 	cp.ReqID = h.reqSeq.Add(1)
 	if err := stream.Send(&cp); err != nil {
+		if isDeadPeerErr(err) {
+			h.evictPeerConn(peerAddr, cc)
+		}
 		return nil, fmt.Errorf("relay send to %s: %w", peerAddr, err)
 	}
 	resp, err := stream.Recv()
 	if err != nil {
+		if isDeadPeerErr(err) {
+			h.evictPeerConn(peerAddr, cc)
+		}
 		return nil, fmt.Errorf("relay recv from %s: %w", peerAddr, err)
 	}
 	return resp, nil
 }
 
 func (h *Hub) getPeerConn(addr string) (*grpc.ClientConn, error) {
+	now := time.Now()
+	if h.now != nil {
+		now = h.now()
+	}
 	h.peerMu.Lock()
 	defer h.peerMu.Unlock()
-	if cc, ok := h.peers[addr]; ok {
-		return cc, nil
+	if entry, ok := h.peers[addr]; ok && entry != nil && entry.cc != nil {
+		state := entry.cc.GetState()
+		if state != connectivity.Shutdown && state != connectivity.TransientFailure {
+			entry.lastUsed = now
+			return entry.cc, nil
+		}
+		dead := entry.cc
+		delete(h.peers, addr)
+		go func() { _ = dead.Close() }()
 	}
 	cc, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -1006,7 +1146,8 @@ func (h *Hub) getPeerConn(addr string) (*grpc.ClientConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	h.peers[addr] = cc
+	h.peers[addr] = &peerConnEntry{cc: cc, lastUsed: now}
+	h.ensurePeerCleanupLoop()
 	return cc, nil
 }
 

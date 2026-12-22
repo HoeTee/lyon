@@ -150,6 +150,7 @@ func (b *Brain) appendFeed(ctx context.Context, userID, sessionID, kind string, 
 	}
 	if userID != "" {
 		_, _ = b.Repo.AppendUserFeed(ctx, userID, kind, payload)
+		b.publishWake(ctx, seams.WakeFeedChannel(userID))
 	}
 }
 
@@ -243,6 +244,7 @@ func (b *Brain) onApprovalPark(ctx context.Context, req *middleware.ToolReq, _ s
 	if err != nil {
 		return err
 	}
+	b.publishWake(ctx, seams.WakeInboxChannel(req.UserID))
 
 	feedPayload, _ := json.Marshal(map[string]any{
 		"item_id":        itemID,

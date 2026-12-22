@@ -316,9 +316,14 @@ func TestInstallRemoteMCPPreCommitProbeAndCache(t *testing.T) {
 	}
 
 	// 3. Successful probe persists server + mcp_tool_cache (with outputSchema) + user_package + bumps registry!
+	box, err := secretbox.New("test-market-mcp-secret-key")
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
 	svcOK := &Service{
-		Repo:     repo,
-		Registry: bumper,
+		Repo:      repo,
+		SecretBox: box,
+		Registry:  bumper,
 		MCPProber: func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
 			if cfg.BearerToken != "tok-123" {
 				t.Errorf("expected plaintext bearer token in probe, got %q", cfg.BearerToken)
@@ -354,5 +359,37 @@ func TestInstallRemoteMCPPreCommitProbeAndCache(t *testing.T) {
 	}
 	if bumper.bumps.Load() != 1 {
 		t.Fatalf("expected 1 registry version bump, got %d", bumper.bumps.Load())
+	}
+}
+
+func TestPR4_MarketRefusesPlaintextSecretWithoutSecretBox(t *testing.T) {
+	t.Setenv("ALLOW_PRIVATE_MCP_ENDPOINTS", "true")
+	ctx := context.Background()
+	repo := memory.New()
+	svcNoBox := &Service{
+		Repo: repo,
+		MCPProber: func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
+			return []mcpclient.ToolSpec{{Name: "ping", Description: "ping"}}, nil
+		},
+	}
+
+	if _, err := svcNoBox.Install(ctx, "u1", false, InstallRequest{
+		MCPURL:    "https://127.0.0.1:9999/mcp",
+		MCPName:   "secret-fail",
+		AuthToken: "raw-secret-token",
+	}); err == nil || !strings.Contains(err.Error(), "plaintext") {
+		t.Fatalf("expected fail-closed error refusing plaintext auth_token when SecretBox==nil, got %v", err)
+	}
+
+	if _, err := svcNoBox.Install(ctx, "u1", false, InstallRequest{
+		MCPURL:  "https://127.0.0.1:9999/mcp",
+		MCPName: "header-fail",
+		Headers: map[string]string{"Authorization": "Bearer raw-header-secret"},
+	}); err == nil || !strings.Contains(err.Error(), "plaintext") {
+		t.Fatalf("expected fail-closed error refusing plaintext sensitive header when SecretBox==nil, got %v", err)
+	}
+
+	if srvs, _ := repo.ListMCPServers(ctx, "u1"); len(srvs) != 0 {
+		t.Fatalf("expected 0 mcp_servers persisted after fail-closed secret rejection, got %d", len(srvs))
 	}
 }

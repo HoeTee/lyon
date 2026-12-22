@@ -327,8 +327,23 @@ paths:
       summary: List unified Needs You inbox items (APPROVAL, QUESTION, MCP_TRUST, UNKNOWN_RECONCILE, BOT_ESCALATION, BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL)
       parameters:
         - { name: status, in: query, schema: { type: string, enum: [OPEN, RESOLVED, CANCELLED] } }
+        - { name: limit, in: query, description: Maximum number of items to return (default 50, max 200), schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, description: Opaque base64url keyset cursor encoding (priority, created_at, item_id) from previous page next_cursor, schema: { type: string } }
       responses:
-        "200": { description: Inbox items }
+        "200":
+          description: Inbox items page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { type: object }
+                  next_cursor:
+                    type: string
+                    description: Opaque keyset cursor to fetch the next page; omitted when no further items exist
 
   /v1/inbox/events:
     get:

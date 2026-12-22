@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/gateway"
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
 	authdefault "github.com/king-ly01/lyon-core/internal/plugins/auth/default"
@@ -119,6 +120,10 @@ func newTestEnvWithCloud(t *testing.T, cloud seams.WorkspaceProvisioner) *testEn
 		},
 	})
 
+	sbox, err := secretbox.New("test-gateway-credential-key")
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
 	cp := gateway.NewControlPlane(gateway.Config{
 		PublicAddr:           "127.0.0.1:0",
 		InternalAIAddr:       "127.0.0.1:0",
@@ -127,6 +132,7 @@ func newTestEnvWithCloud(t *testing.T, cloud seams.WorkspaceProvisioner) *testEn
 		SelfRelayAddr:        "127.0.0.1:9091",
 		TunnelEndpoint:       "grpcs://tunnel.test.local:9090",
 		InternalToken:        "internal-secret-token",
+		SecretBox:            sbox,
 		SSEPollInterval:      15 * time.Millisecond,
 		SSEKeepaliveInterval: 5 * time.Second,
 		Repo:                 repo,

@@ -34,7 +34,7 @@ import (
 const (
 	defaultMaxBotsPerSession    = 8
 	defaultMaxRequestBodyBytes  = 4 << 20 // 4 MiB
-	defaultSSEPollInterval      = 500 * time.Millisecond
+	defaultSSEPollInterval      = 5 * time.Second
 	defaultSSEKeepaliveInterval = 15 * time.Second
 	defaultPairTokenTTL         = 120 * time.Second
 	defaultPresignTTL           = 15 * time.Minute
@@ -110,6 +110,9 @@ type PublicServer struct {
 	ssePollInterval      time.Duration
 	sseKeepaliveInterval time.Duration
 
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+
 	accountLocks [64]sync.Mutex
 	mu           sync.RWMutex
 	connectedWS  map[string]tunnel.ConnectedWorkspace
@@ -146,14 +149,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 	}
 	sbox := cfg.SecretBox
 	if sbox == nil {
-		master := strings.TrimSpace(os.Getenv("LYON_CREDENTIAL_KEY"))
-		if master == "" {
-			master = strings.TrimSpace(os.Getenv("JWT_SECRET"))
-		}
-		if master == "" {
-			master = "lyon-dev-credential-master-key"
-		}
-		sbox, _ = secretbox.New(master)
+		sbox = resolveGatewaySecretBox()
 	}
 	webDir := strings.TrimSpace(cfg.WebDir)
 	if webDir != "" {
@@ -191,6 +187,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		maxBotsPerSession:    maxBots,
 		ssePollInterval:      pollInterval,
 		sseKeepaliveInterval: keepalive,
+		shutdownCh:           make(chan struct{}),
 		connectedWS:          make(map[string]tunnel.ConnectedWorkspace),
 		mcpCatalogs:          make(map[string]mcpCatalogState),
 		oauthStates:          make(map[string]oauthPendingState),
@@ -205,6 +202,48 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		Registry:   srv.pluginRegistry,
 	}
 	return srv
+}
+
+// BeginShutdown signals all active SSE streams to drain and return immediately.
+// Safe to call multiple times.
+func (s *PublicServer) BeginShutdown() {
+	if s == nil {
+		return
+	}
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh != nil {
+			close(s.shutdownCh)
+		}
+	})
+}
+
+func (s *PublicServer) publishWake(ctx context.Context, channel string) {
+	if s == nil || s.cache == nil || strings.TrimSpace(channel) == "" {
+		return
+	}
+	wp, ok := s.cache.(seams.WakePubSub)
+	if !ok || wp == nil {
+		return
+	}
+	_ = wp.PublishWake(ctx, channel)
+}
+
+func (s *PublicServer) subscribeWake(ctx context.Context, channel string) (<-chan struct{}, func()) {
+	if s == nil || s.cache == nil || strings.TrimSpace(channel) == "" {
+		return nil, func() {}
+	}
+	wp, ok := s.cache.(seams.WakePubSub)
+	if !ok || wp == nil {
+		return nil, func() {}
+	}
+	ch, unsub, err := wp.SubscribeWake(ctx, channel)
+	if err != nil {
+		return nil, func() {}
+	}
+	if unsub == nil {
+		unsub = func() {}
+	}
+	return ch, unsub
 }
 
 // SetHub binds a Tunnel Hub after construction (used by ControlPlane wiring).
@@ -961,6 +1000,7 @@ func (s *PublicServer) appendSessionFeed(ctx context.Context, userID, sessionID,
 	}
 	if userID != "" {
 		_, _ = s.repo.AppendUserFeed(ctx, userID, kind, raw)
+		s.publishWake(ctx, seams.WakeFeedChannel(userID))
 	}
 }
 
@@ -1297,6 +1337,7 @@ func (s *PublicServer) onDaemonMcpCatalog(workspaceID string, evt *handsv1.McpCa
 		CreatedAt:   time.Now().UTC(),
 	})
 	if err == nil && item != nil {
+		s.publishWake(ctx, seams.WakeInboxChannel(ws.UserID))
 		s.appendSessionFeed(ctx, ws.UserID, ws.SessionID, "inbox.opened", map[string]any{
 			"item_id":      item.ItemID,
 			"item_kind":    item.Kind,

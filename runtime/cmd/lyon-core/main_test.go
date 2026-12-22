@@ -15,6 +15,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/internal/bootstrap"
 	"github.com/king-ly01/lyon-core/internal/core"
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/gateway"
 	"github.com/king-ly01/lyon-core/internal/hands"
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
@@ -45,6 +46,10 @@ func TestEndToEnd_ControlPlane_Brain_Daemon_ThinCLI(t *testing.T) {
 	policyEng := core.NewPolicyEngine(repo, authProv)
 
 	const testInternalTok = "e2e-internal-token"
+	sbox, err := secretbox.New("e2e-test-credential-key")
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
 	cp := gateway.NewControlPlane(gateway.Config{
 		PublicAddr:     "127.0.0.1:0",
 		InternalAIAddr: "127.0.0.1:0",
@@ -52,6 +57,7 @@ func TestEndToEnd_ControlPlane_Brain_Daemon_ThinCLI(t *testing.T) {
 		RelayGRPCAddr:  "127.0.0.1:0",
 		SelfRelayAddr:  "127.0.0.1:0",
 		InternalToken:  testInternalTok,
+		SecretBox:      sbox,
 		Repo:           repo,
 		Auth:           authProv,
 		Cache:          cache,

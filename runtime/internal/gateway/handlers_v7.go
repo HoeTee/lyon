@@ -311,10 +311,17 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		mapError(w, r, err)
 		return
 	}
-	if secretRef != "" && secretRef != "***" && !strings.HasPrefix(secretRef, "v1:") && !strings.HasPrefix(secretRef, "env:") && s.secretBox != nil {
-		if enc, encErr := s.secretBox.Encrypt(secretRef); encErr == nil {
-			secretRef = enc
+	if secretRef != "" && secretRef != "***" && !strings.HasPrefix(secretRef, "v1:") && !strings.HasPrefix(secretRef, "env:") {
+		if s.secretBox == nil {
+			writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "credential encryption not configured")
+			return
 		}
+		enc, encErr := s.secretBox.Encrypt(secretRef)
+		if encErr != nil {
+			writeError(w, r, http.StatusInternalServerError, "INTERNAL", "encrypt secret_ref failed")
+			return
+		}
+		secretRef = enc
 	}
 	saved, err := s.repo.UpsertMCPServer(r.Context(), seams.MCPServer{
 		ServerID:           strings.TrimSpace(req.ServerID),
@@ -363,7 +370,10 @@ func maskMCPServerSecret(srv seams.MCPServer) seams.MCPServer {
 
 func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
 	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
-	bearer := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
+	bearer, err := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
+	if err != nil {
+		return nil, err.Error()
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cl := mcpclient.NewClient(mcpclient.ServerConfig{
@@ -458,10 +468,17 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		if sr != "" && sr != "***" {
-			if !strings.HasPrefix(sr, "v1:") && !strings.HasPrefix(sr, "env:") && s.secretBox != nil {
-				if enc, encErr := s.secretBox.Encrypt(sr); encErr == nil {
-					sr = enc
+			if !strings.HasPrefix(sr, "v1:") && !strings.HasPrefix(sr, "env:") {
+				if s.secretBox == nil {
+					writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "credential encryption not configured")
+					return
 				}
+				enc, encErr := s.secretBox.Encrypt(sr)
+				if encErr != nil {
+					writeError(w, r, http.StatusInternalServerError, "INTERNAL", "encrypt secret_ref failed")
+					return
+				}
+				sr = enc
 			}
 			srv.SecretRef = sr
 		}

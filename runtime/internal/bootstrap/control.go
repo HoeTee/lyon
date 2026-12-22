@@ -31,7 +31,18 @@ func startControlPlane(
 	logger *slog.Logger,
 ) (*gateway.ControlPlane, func(), error) {
 	bootstrapInitialAdmin(ctx, repo, logger)
-	authProv := initAuth(repo)
+	authProv, err := initAuth(repo, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	credKey, err := ResolveCredentialKey(logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	sbox, err := secretbox.New(credKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("init credential secret box: %w", err)
+	}
 	modelsProv := initUpstreamModels(logger)
 	wsProv := initUpstreamWebSearch()
 	policyEng := core.NewPolicyEngine(repo, authProv)
@@ -54,6 +65,7 @@ func startControlPlane(
 		WebDir:             strings.TrimSpace(opts.WebDir),
 		CORSAllowedOrigins: splitCSVOrigins(opts.CORSOrigins),
 		InternalToken:      internalTok,
+		SecretBox:          sbox,
 		Repo:               repo,
 		Auth:               authProv,
 		Cache:              cache,
@@ -216,23 +228,17 @@ func bootstrapInitialAdmin(ctx context.Context, repo seams.Repository, logger *s
 	logger.Info("bootstrapped initial admin claiming legacy user_id", "username", u.Username, "user_id", u.UserID)
 }
 
-func initAuth(repo seams.Repository) seams.AuthAndRBAC {
-	staticKeys := map[string]authdefault.StaticKey{}
-	if uk := strings.TrimSpace(os.Getenv("USER_API_KEY")); uk != "" {
-		staticKeys[uk] = authdefault.StaticKey{UserID: envOr("DEFAULT_USER_ID", "user-1"), Role: "user"}
-	} else {
-		staticKeys["lyon_user_dev_key"] = authdefault.StaticKey{UserID: "user-1", Role: "user"}
+func initAuth(repo seams.Repository, logger *slog.Logger) (seams.AuthAndRBAC, error) {
+	jwtSecret, err := ResolveJWTSecret(logger)
+	if err != nil {
+		return nil, err
 	}
-	if ak := strings.TrimSpace(os.Getenv("ADMIN_API_KEY")); ak != "" {
-		staticKeys[ak] = authdefault.StaticKey{UserID: envOr("DEFAULT_ADMIN_ID", "admin-1"), Role: "admin"}
-	} else {
-		staticKeys["lyon_admin_dev_key"] = authdefault.StaticKey{UserID: "admin-1", Role: "admin"}
-	}
+	staticKeys := ResolveStaticAPIKeys(logger)
 	return authdefault.New(authdefault.Config{
-		JWTSecret:  envOr("JWT_SECRET", "lyon-dev-jwt-secret"),
+		JWTSecret:  jwtSecret,
 		StaticKeys: staticKeys,
 		Repo:       repo,
-	})
+	}), nil
 }
 
 func initUpstreamModels(logger *slog.Logger) seams.ModelProvider {

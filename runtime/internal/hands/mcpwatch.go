@@ -363,7 +363,7 @@ func (s *mcpStdioSession) handshake(ctx context.Context, now func() time.Time) e
 			"clientInfo":      map[string]any{"name": "ws-daemon", "version": "1.0.0"},
 		},
 	}); err != nil {
-		return newHandsError(CodeInternal, "write mcp initialize", err)
+		return newHandsError(CodeInternal, "write mcp initialize"+s.stderrSuffix(true), err)
 	}
 	if _, err := s.readResponseForID(ctx, 1); err != nil {
 		var te *mcpTransportError
@@ -684,6 +684,8 @@ type McpSessionPool struct {
 	mu            sync.Mutex
 	slots         map[McpSessionKey]*mcpSessionSlot
 	idleTTL       time.Duration
+	mode          string
+	sandboxCmd    string
 	closed        bool
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -692,6 +694,78 @@ type McpSessionPool struct {
 	reaperWake    chan struct{}
 	reaperWG      sync.WaitGroup
 	now           func() time.Time
+}
+
+var (
+	bwrapCheckOnce   sync.Once
+	bwrapCheckResult bool
+	// bwrapProbeFn is overridable in tests to simulate bwrap availability deterministically.
+	bwrapProbeFn = defaultBwrapAvailable
+)
+
+func defaultBwrapAvailable() bool {
+	bwrapCheckOnce.Do(func() {
+		bwrapBin, err := exec.LookPath("bwrap")
+		if err != nil {
+			bwrapCheckResult = false
+			return
+		}
+		trueBin, err := exec.LookPath("true")
+		if err != nil {
+			trueBin = "/bin/true"
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(probeCtx, bwrapBin,
+			"--ro-bind", "/", "/",
+			"--dev", "/dev",
+			"--proc", "/proc",
+			"--unshare-net",
+			"--die-with-parent",
+			"--",
+			trueBin,
+		)
+		bwrapCheckResult = cmd.Run() == nil
+	})
+	return bwrapCheckResult
+}
+
+// SetSandboxPolicy configures the daemon mode ("CLOUD" | "LOCAL") and optional explicit sandbox wrapper
+// used when spawning stdio MCP server subprocesses.
+func (p *McpSessionPool) SetSandboxPolicy(mode, sandboxCmd string) {
+	p.mu.Lock()
+	p.mode = strings.TrimSpace(mode)
+	p.sandboxCmd = strings.TrimSpace(sandboxCmd)
+	p.mu.Unlock()
+}
+
+func resolveMCPSandboxCmd(mode, configuredCmd string) (string, error) {
+	explicit := strings.TrimSpace(configuredCmd)
+	if explicit == "" {
+		explicit = strings.TrimSpace(os.Getenv("LYON_SANDBOX_WRAPPER"))
+	}
+	if strings.EqualFold(strings.TrimSpace(mode), ModeCloud) {
+		if explicit != "" {
+			return explicit, nil
+		}
+		if bwrapProbeFn != nil && bwrapProbeFn() {
+			return "bwrap", nil
+		}
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("LYON_MCP_SANDBOX_REQUIRED")), "true") {
+			return "", newHandsError(CodeEACCES, "cloud MCP sandbox required (LYON_MCP_SANDBOX_REQUIRED=true) but neither LYON_SANDBOX_WRAPPER nor bwrap is available", nil)
+		}
+		return "", nil
+	}
+	// Local mode: activate only when explicitly configured via SandboxCmd or LYON_SANDBOX_WRAPPER.
+	return explicit, nil
+}
+
+func (p *McpSessionPool) effectiveSandboxCmd() (string, error) {
+	p.mu.Lock()
+	mode := p.mode
+	sb := p.sandboxCmd
+	p.mu.Unlock()
+	return resolveMCPSandboxCmd(mode, sb)
 }
 
 // NewMcpSessionPool creates a persistent MCP session pool with the given idle TTL (default 15m).
@@ -1003,7 +1077,19 @@ func (p *McpSessionPool) startStdioSession(
 	cmdDir string,
 	configFP string,
 ) (*mcpStdioSession, error) {
-	cmd := exec.Command(srv.Command, srv.Args...)
+	argv := append([]string{srv.Command}, srv.Args...)
+	sandboxCmd, sbErr := p.effectiveSandboxCmd()
+	if sbErr != nil {
+		return nil, sbErr
+	}
+	if sandboxCmd != "" {
+		var wrapErr error
+		argv, wrapErr = applySandboxWrapper(sandboxCmd, cmdDir, argv)
+		if wrapErr != nil {
+			return nil, wrapErr
+		}
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = cmdDir
 	setMCPCmdSysProcAttr(cmd)
 	if srv.Managed || srv.PackageID != "" {
@@ -1418,6 +1504,13 @@ func (m *McpManager) saveTrusted(shas []string) {
 
 // Pool returns the underlying persistent McpSessionPool.
 func (m *McpManager) Pool() *McpSessionPool { return m.pool }
+
+// SetSandboxPolicy configures the daemon mode and sandbox wrapper policy for stdio MCP launches.
+func (m *McpManager) SetSandboxPolicy(mode, sandboxCmd string) {
+	if m != nil && m.pool != nil {
+		m.pool.SetSandboxPolicy(mode, sandboxCmd)
+	}
+}
 
 // SetIdleTTL configures the idle session TTL for the underlying session pool.
 func (m *McpManager) SetIdleTTL(d time.Duration) {

@@ -15,7 +15,6 @@ import (
 
 	"github.com/king-ly01/lyon-core/internal/codemode"
 	"github.com/king-ly01/lyon-core/internal/core"
-	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/gateway"
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
@@ -80,6 +79,11 @@ func Run(args []string) int {
 		return 2
 	}
 
+	if err := ValidateSecrets(opts.Role); err != nil {
+		logger.Error("startup secret validation failed", "err", err)
+		return 1
+	}
+
 	repo, closeRepo, err := initStore(ctx, opts.Role, logger)
 	if err != nil {
 		logger.Error("store initialization failed", "err", err)
@@ -100,15 +104,10 @@ func Run(args []string) int {
 		return 1
 	}
 
-	internalTok := strings.TrimSpace(os.Getenv("INTERNAL_AI_TOKEN"))
-	if internalTok == "" {
-		if opts.Role == "all" {
-			if gen, gErr := secretbox.GenerateToken("int_"); gErr == nil {
-				internalTok = gen
-			}
-		} else {
-			logger.Warn("INTERNAL_AI_TOKEN is empty; :8081 internal gateway and :9091 tunnel relay will fail closed until INTERNAL_AI_TOKEN is set", "role", opts.Role)
-		}
+	internalTok, err := ResolveInternalToken(opts.Role, logger)
+	if err != nil {
+		logger.Error("internal token configuration failed", "err", err)
+		return 1
 	}
 
 	var cp *gateway.ControlPlane
@@ -228,13 +227,17 @@ func initArtifacts(ctx context.Context, logger *slog.Logger) (seams.ArtifactStor
 	if region == "" {
 		region = "us-east-1"
 	}
+	accessKey, secretKey, err := ResolveMinIOCredentials(logger)
+	if err != nil {
+		return nil, err
+	}
 	store, err := s3.New(s3.Config{
 		Endpoint:  ep,
 		PublicURL: pubURL,
 		Region:    region,
 		Bucket:    bucket,
-		AccessKey: envOr("MINIO_ROOT_USER", envOr("OSS_ACCESS_KEY_ID", "lyonminio")),
-		SecretKey: envOr("MINIO_ROOT_PASSWORD", envOr("OSS_ACCESS_KEY_SECRET", "lyonminiosecret123")),
+		AccessKey: accessKey,
+		SecretKey: secretKey,
 	})
 	if err != nil {
 		return nil, err

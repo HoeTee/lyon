@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -106,6 +107,45 @@ func (f *fakePolicyRepo) GetInteraction(ctx context.Context, interactionID strin
 		return it, nil
 	}
 	return nil, seams.ErrNotFound
+}
+
+func (f *fakePolicyRepo) HasSessionAlwaysAllow(ctx context.Context, userID, sessionID, botID, workspaceID, toolName string) (bool, error) {
+	for _, it := range f.resolved {
+		if it.UserID != userID || it.SessionID != sessionID || it.Kind != "APPROVAL" || it.Status != "RESOLVED" {
+			continue
+		}
+		var payload struct {
+			InteractionID string `json:"interaction_id"`
+			ToolName      string `json:"tool_name"`
+			BotID         string `json:"bot_id"`
+			WorkspaceID   string `json:"workspace_id"`
+		}
+		if json.Unmarshal(it.PayloadJSON, &payload) != nil {
+			continue
+		}
+		if !strings.EqualFold(payload.ToolName, toolName) || payload.InteractionID == "" {
+			continue
+		}
+		inter, ok := f.interactions[payload.InteractionID]
+		if !ok || inter == nil {
+			continue
+		}
+		effBot := payload.BotID
+		if effBot == "" {
+			effBot = it.BotID
+		}
+		if effBot != botID || payload.WorkspaceID != workspaceID {
+			continue
+		}
+		var res struct {
+			Decision string `json:"decision"`
+		}
+		if json.Unmarshal(inter.DecisionJSON, &res) == nil &&
+			strings.EqualFold(strings.TrimSpace(res.Decision), "ALWAYS_ALLOW_IN_SESSION") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func TestPolicyAlwaysAllowInSession(t *testing.T) {

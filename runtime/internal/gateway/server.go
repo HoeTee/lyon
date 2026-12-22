@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -48,6 +49,7 @@ type Config struct {
 	CloudProvisioner seams.WorkspaceProvisioner
 	Policy           seams.PolicyAndApproval
 	Audit            seams.AuditSink
+	SecretBox        *secretbox.Box
 	Hub              *tunnel.Hub // optional; created automatically with callbacks if nil
 }
 
@@ -94,14 +96,10 @@ func NewControlPlane(cfg Config) *ControlPlane {
 		auditSink = cfg.Repo
 	}
 
-	sboxMaster := strings.TrimSpace(os.Getenv("LYON_CREDENTIAL_KEY"))
-	if sboxMaster == "" {
-		sboxMaster = strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	sbox := cfg.SecretBox
+	if sbox == nil {
+		sbox = resolveGatewaySecretBox()
 	}
-	if sboxMaster == "" {
-		sboxMaster = "lyon-dev-credential-master-key"
-	}
-	sbox, _ := secretbox.New(sboxMaster)
 
 	modelsProv := cfg.Models
 	if _, alreadyReloadable := modelsProv.(seams.ReloadableModelProvider); !alreadyReloadable && cfg.Repo != nil {
@@ -168,6 +166,9 @@ func (cp *ControlPlane) Start(ctx context.Context) error {
 	defer cp.mu.Unlock()
 	if cp.started {
 		return errors.New("control plane already started")
+	}
+	if cp.Public != nil && cp.Public.secretBox == nil {
+		return errors.New("LYON_CREDENTIAL_KEY (or Config.SecretBox) is required to start control plane outside LYON_DEV_MODE=true")
 	}
 
 	var listeners []net.Listener
@@ -277,6 +278,9 @@ func (cp *ControlPlane) Shutdown(ctx context.Context) error {
 	cp.mu.Unlock()
 
 	var errs []error
+	if cp.Public != nil {
+		cp.Public.BeginShutdown()
+	}
 	if pubSrv != nil {
 		if err := pubSrv.Shutdown(ctx); err != nil {
 			errs = append(errs, err)
@@ -339,6 +343,19 @@ func (cp *ControlPlane) RelayGRPCAddr() string {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	return cp.relayGRPCAddr
+}
+
+func resolveGatewaySecretBox() *secretbox.Box {
+	if master := strings.TrimSpace(os.Getenv("LYON_CREDENTIAL_KEY")); master != "" {
+		box, _ := secretbox.New(master)
+		return box
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("LYON_DEV_MODE")), "true") {
+		slog.Warn("LYON_DEV_MODE=true: using insecure development credential master key fallback; never use in production")
+		box, _ := secretbox.New("lyon-dev-credential-master-key")
+		return box
+	}
+	return nil
 }
 
 func isEnabledAddr(addr string) bool {

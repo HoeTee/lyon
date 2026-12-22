@@ -27,10 +27,11 @@ type DeltaStreamEntry struct {
 	Payload []byte `json:"payload"`
 }
 
-// CacheExt extends seams.CacheAndSignal with SSE delta reading, tool catalog caching,
+// CacheExt extends seams.CacheAndSignal with SSE delta reading, wake Pub/Sub, tool catalog caching,
 // and route deletion. Both RedisCache and MemoryCache implement CacheExt.
 type CacheExt interface {
 	seams.CacheAndSignal
+	seams.WakePubSub
 	ReadDeltaStream(ctx context.Context, threadID, lastID string, block time.Duration) ([]DeltaStreamEntry, error)
 	SetToolCatalog(ctx context.Context, sessionID string, payload []byte, ttl time.Duration) error
 	GetToolCatalog(ctx context.Context, sessionID string) ([]byte, error)
@@ -230,6 +231,57 @@ func (c *RedisCache) CheckAndConsumeQuota(ctx context.Context, scopeKey string, 
 	return nil
 }
 
+// PublishWake publishes a lightweight wakeup pulse on the given Redis Pub/Sub channel.
+func (c *RedisCache) PublishWake(ctx context.Context, channel string) error {
+	if c == nil || c.client == nil || strings.TrimSpace(channel) == "" {
+		return nil
+	}
+	return c.client.Publish(ctx, channel, "1").Err()
+}
+
+// SubscribeWake subscribes to a Redis Pub/Sub wakeup channel, returning a coalesced
+// buffered(1) signal channel and an idempotent unsubscribe cleanup function.
+func (c *RedisCache) SubscribeWake(ctx context.Context, channel string) (<-chan struct{}, func(), error) {
+	if c == nil || c.client == nil || strings.TrimSpace(channel) == "" {
+		return nil, func() {}, nil
+	}
+	sub := c.client.Subscribe(ctx, channel)
+	if _, err := sub.Receive(ctx); err != nil {
+		_ = sub.Close()
+		return nil, func() {}, err
+	}
+	wakeCh := make(chan struct{}, 1)
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	unsub := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			_ = sub.Close()
+		})
+	}
+	go func() {
+		defer unsub()
+		msgCh := sub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case _, ok := <-msgCh:
+				if !ok {
+					return
+				}
+				select {
+				case wakeCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	return wakeCh, unsub, nil
+}
+
 // --- MemoryCache (standalone & tests without Redis) ---
 
 type routeEntry struct {
@@ -257,13 +309,14 @@ type quotaEntry struct {
 
 // MemoryCache is a complete thread-safe in-memory implementation of CacheExt & seams.CacheAndSignal.
 type MemoryCache struct {
-	mu      sync.RWMutex
-	routes  map[string]routeEntry
-	tools   map[string]blobEntry
-	streams map[string]*memStream
-	subs    map[string]map[int]chan seams.CtrlEnvelope
-	nextSub int
-	quotas  map[string]*quotaEntry
+	mu       sync.RWMutex
+	routes   map[string]routeEntry
+	tools    map[string]blobEntry
+	streams  map[string]*memStream
+	subs     map[string]map[int]chan seams.CtrlEnvelope
+	wakeSubs map[string]map[int]chan struct{}
+	nextSub  int
+	quotas   map[string]*quotaEntry
 }
 
 var _ CacheExt = (*MemoryCache)(nil)
@@ -271,11 +324,12 @@ var _ CacheExt = (*MemoryCache)(nil)
 // NewMemoryCache creates a new in-memory CacheExt.
 func NewMemoryCache() *MemoryCache {
 	return &MemoryCache{
-		routes:  make(map[string]routeEntry),
-		tools:   make(map[string]blobEntry),
-		streams: make(map[string]*memStream),
-		subs:    make(map[string]map[int]chan seams.CtrlEnvelope),
-		quotas:  make(map[string]*quotaEntry),
+		routes:   make(map[string]routeEntry),
+		tools:    make(map[string]blobEntry),
+		streams:  make(map[string]*memStream),
+		subs:     make(map[string]map[int]chan seams.CtrlEnvelope),
+		wakeSubs: make(map[string]map[int]chan struct{}),
+		quotas:   make(map[string]*quotaEntry),
 	}
 }
 
@@ -554,4 +608,59 @@ func (m *MemoryCache) CheckAndConsumeQuota(ctx context.Context, scopeKey string,
 	}
 	q.used += costMicros
 	return nil
+}
+
+// PublishWake signals all active in-memory subscribers on channel without blocking.
+func (m *MemoryCache) PublishWake(ctx context.Context, channel string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(channel) == "" {
+		return nil
+	}
+	m.mu.RLock()
+	targets := make([]chan struct{}, 0, len(m.wakeSubs[channel]))
+	for _, ch := range m.wakeSubs[channel] {
+		targets = append(targets, ch)
+	}
+	m.mu.RUnlock()
+	for _, ch := range targets {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+// SubscribeWake registers an in-memory wakeup channel listener.
+func (m *MemoryCache) SubscribeWake(ctx context.Context, channel string) (<-chan struct{}, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, func() {}, err
+	}
+	if strings.TrimSpace(channel) == "" {
+		return nil, func() {}, nil
+	}
+	ch := make(chan struct{}, 1)
+	m.mu.Lock()
+	m.nextSub++
+	subID := m.nextSub
+	if m.wakeSubs[channel] == nil {
+		m.wakeSubs[channel] = make(map[int]chan struct{})
+	}
+	m.wakeSubs[channel][subID] = ch
+	m.mu.Unlock()
+
+	var unsubOnce sync.Once
+	unsub := func() {
+		unsubOnce.Do(func() {
+			m.mu.Lock()
+			delete(m.wakeSubs[channel], subID)
+			if len(m.wakeSubs[channel]) == 0 {
+				delete(m.wakeSubs, channel)
+			}
+			m.mu.Unlock()
+		})
+	}
+	return ch, unsub, nil
 }

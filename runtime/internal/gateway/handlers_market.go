@@ -93,6 +93,7 @@ func (d *gatewayMarketDispatcher) EmitPackageSyncEvent(ctx context.Context, user
 	}
 	payload, _ := json.Marshal(payloadMap)
 	_, _ = d.s.repo.AppendUserFeed(ctx, userID, "workspace.package.sync", payload)
+	d.s.publishWake(ctx, seams.WakeFeedChannel(userID))
 }
 
 func hasWorkspaceCap(caps []string, want string) bool {
