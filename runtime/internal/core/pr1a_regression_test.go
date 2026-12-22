@@ -434,3 +434,41 @@ func TestLoadDynamicToolCatalogKeyedByWorkspaceWithSessionFallback(t *testing.T)
 		t.Fatalf("expected fallback to sessionID catalog, got %+v", fallbackTools)
 	}
 }
+
+type staticListModel struct {
+	models []seams.ModelInfo
+}
+
+func (s staticListModel) ListModels(context.Context, string) ([]seams.ModelInfo, error) {
+	return s.models, nil
+}
+func (s staticListModel) StreamChat(context.Context, seams.ModelReq, func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+	return &seams.ModelResp{}, nil
+}
+
+func TestResolvePeerBotModelRejectsHallucinatedModelAndInheritsParent(t *testing.T) {
+	b := NewBrain(BrainConfig{NodeID: "brain-model"}, BrainDeps{
+		Repo: memory.New(),
+		Model: staticListModel{models: []seams.ModelInfo{
+			{ID: "ai-union/glm-5.4", IsDefault: true},
+			{ID: "business-gpt-6.3-astra"},
+		}},
+	})
+	parent := &seams.Bot{
+		BotID:       "bot_main",
+		IsPrimary:   true,
+		ProfileJSON: json.RawMessage(`{"model":"ai-union/glm-5.4"}`),
+	}
+	// Hallucinated model like "gpt-5.1-codex" must NOT be stored; inherit parent's valid model.
+	if got := b.resolvePeerBotModel(context.Background(), "u1", "gpt-5.1-codex", parent); got != "ai-union/glm-5.4" {
+		t.Fatalf("expected parent model ai-union/glm-5.4 on hallucinated model, got %q", got)
+	}
+	// Valid explicitly requested model is preserved with canonical ID.
+	if got := b.resolvePeerBotModel(context.Background(), "u1", "BUSINESS-GPT-6.3-ASTRA", parent); got != "business-gpt-6.3-astra" {
+		t.Fatalf("expected canonical business-gpt-6.3-astra, got %q", got)
+	}
+	// Without a parent model, hallucinated model falls back to "" (user default).
+	if got := b.resolvePeerBotModel(context.Background(), "u1", "gpt-5.1-codex", nil); got != "" {
+		t.Fatalf("expected empty fallback to user default, got %q", got)
+	}
+}

@@ -570,6 +570,15 @@ func (b *Brain) buildContextAndCompactForTurn(
 			ctxWindow = prof.ContextWindow
 		}
 	}
+	if modelName != "" && !strings.EqualFold(modelName, "default") && b.Model != nil {
+		if valid, ok, known := b.matchAvailableModel(ctx, lt.UserID, modelName); ok {
+			modelName = valid
+		} else if known && !botIsPrimaryOrNil(bot) {
+			// Peer bots with a stale or LLM-hallucinated model ID (e.g. "gpt-5.1-codex")
+			// safely fall back to the user's active default model instead of failing 3x.
+			modelName = "default"
+		}
+	}
 	if ctxWindow <= 0 {
 		ctxWindow = defaultContextWindowTokens
 	}

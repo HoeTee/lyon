@@ -221,8 +221,12 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 					instr = strings.TrimSpace(sp.RolePrompt)
 				}
 				prof := map[string]any{}
-				if sp.Model != "" {
-					prof["model"] = sp.Model
+				var parentBot *seams.Bot
+				if tc != nil {
+					parentBot = tc.bot
+				}
+				if resolvedModel := b.resolvePeerBotModel(ctx, req.UserID, sp.Model, parentBot); resolvedModel != "" {
+					prof["model"] = resolvedModel
 				}
 				if sp.ReasoningEffort != "" {
 					prof["reasoning_effort"] = sp.ReasoningEffort
@@ -420,4 +424,59 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 			Output:    fmt.Sprintf("INVALID_ARGS: unsupported bot_dispatch action %q", a.Action),
 		}, nil
 	}
+}
+
+func botIsPrimaryOrNil(bot *seams.Bot) bool {
+	return bot == nil || bot.IsPrimary
+}
+
+// matchAvailableModel checks whether requestedModel matches one of the models
+// registered for userID. knownCatalog is true only when ListModels returned at
+// least one model, so minimal test mocks returning empty lists are unaffected.
+func (b *Brain) matchAvailableModel(ctx context.Context, userID, requestedModel string) (canonical string, matched bool, knownCatalog bool) {
+	want := strings.TrimSpace(requestedModel)
+	if want == "" || b.Model == nil {
+		return "", false, false
+	}
+	models, err := b.Model.ListModels(ctx, userID)
+	if err != nil || len(models) == 0 {
+		return "", false, false
+	}
+	for _, m := range models {
+		if m.ID == want {
+			return m.ID, true, true
+		}
+	}
+	for _, m := range models {
+		if strings.EqualFold(m.ID, want) {
+			return m.ID, true, true
+		}
+	}
+	return "", false, true
+}
+
+// resolvePeerBotModel validates an LLM-supplied peer bot model against the user's
+// configured models. If the LLM leaves it blank or hallucinates an unavailable model
+// (e.g. "gpt-5.1-codex"), it inherits the parent bot's valid model or falls back to
+// "" (user's active default model).
+func (b *Brain) resolvePeerBotModel(ctx context.Context, userID, requested string, parentBot *seams.Bot) string {
+	req := strings.TrimSpace(requested)
+	if req != "" && !strings.EqualFold(req, "default") {
+		if canonical, ok, known := b.matchAvailableModel(ctx, userID, req); ok {
+			return canonical
+		} else if !known {
+			return req
+		}
+	}
+	if parentBot != nil {
+		parentModel := strings.TrimSpace(ParseBotProfile(parentBot.ProfileJSON).Model)
+		if parentModel != "" && !strings.EqualFold(parentModel, "default") {
+			if canonical, ok, known := b.matchAvailableModel(ctx, userID, parentModel); ok {
+				return canonical
+			} else if !known {
+				return parentModel
+			}
+		}
+	}
+	return ""
 }

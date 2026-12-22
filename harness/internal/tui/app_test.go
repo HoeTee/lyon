@@ -677,3 +677,41 @@ func TestIconicLyonBannerAndConnectWizard(t *testing.T) {
 		t.Fatalf("expected GLOBAL provider saved & active model updated, got saved=%+v model=%q", fb.saved, m.Model)
 	}
 }
+
+func TestWideScreenCtrlBFocusesSidebarAndSelectsBotAndFailedCollabMark(t *testing.T) {
+	m, fb := app(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	m.Bots = []BotItem{
+		{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE"},
+		{ID: "bot_watch", Slug: "lauren-tan-twitter-watch", ThreadID: "th_watch", Status: "FAILED", ProgressSummary: "model error"},
+	}
+
+	// Wide screen starts with sidebar collapsed; Ctrl+B opens it AND focuses sidebar.
+	press(m, tea.KeyCtrlB)
+	if m.sidebarCollapsed || m.focus != FocusSidebar {
+		t.Fatalf("expected Ctrl+B on wide screen to open and focus sidebar, collapsed=%v focus=%v", m.sidebarCollapsed, m.focus)
+	}
+	v := m.View()
+	if !strings.Contains(v, "▶ BOTS (2) ↑↓/Enter") {
+		t.Fatalf("expected focused sidebar header in view:\n%s", v)
+	}
+
+	// Pressing Down selects the second bot; Enter invokes /bot use bot_watch and returns focus to input!
+	press(m, tea.KeyDown)
+	run(m, press(m, tea.KeyEnter))
+	if len(fb.slashLines) == 0 || fb.slashLines[len(fb.slashLines)-1] != "/bot use bot_watch" {
+		t.Fatalf("expected Enter in sidebar to dispatch '/bot use bot_watch', got slashLines=%v", fb.slashLines)
+	}
+	if m.focus != FocusInput {
+		t.Fatalf("expected focus returned to FocusInput after selecting bot, got %v", m.focus)
+	}
+
+	// Failed dispatched bot must display ✗ (never ✓) in synthesis bar.
+	m.dispatchedBots = []dispatchedBotInfo{{BotID: "bot_watch", Slug: "lauren-tan-twitter-watch"}}
+	m.synthesizing = true
+	m.turnRunning = true
+	loader := m.renderCollabLoader()
+	if !strings.Contains(loader, "@lauren-tan-twitter-watch ✗") || strings.Contains(loader, "✓") {
+		t.Fatalf("expected failed bot pill with ✗ and no ✓, got: %q", loader)
+	}
+}

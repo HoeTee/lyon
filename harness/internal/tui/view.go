@@ -465,10 +465,23 @@ func (m *AppModel) renderCollabLoader() string {
 			elapsed = fmt.Sprintf(" %.0fs", time.Since(m.synthStarted).Seconds())
 		}
 		var pills []string
+		failedCount := 0
 		for _, d := range m.dispatchedBots {
-			pills = append(pills, "@"+clean(d.Slug)+" ✓")
+			mark := "✓"
+			if b := m.findDispatchedBot(d); b != nil {
+				st := strings.ToUpper(clean(b.Status))
+				if st == "FAILED" || st == "ERROR" || st == "CANCELLED" {
+					mark = "✗"
+					failedCount++
+				}
+			}
+			pills = append(pills, "@"+clean(d.Slug)+" "+mark)
 		}
-		line := fmt.Sprintf("%s 协作 Bot 已全部完成 · 正在交叉核对并汇总最终报告%s…", m.spin.View(), elapsed)
+		header := "协作 Bot 已全部完成 · 正在交叉核对并汇总最终报告"
+		if failedCount > 0 {
+			header = fmt.Sprintf("协作 Bot 已结束 (%d 失败) · 正在汇总可用结果", failedCount)
+		}
+		line := fmt.Sprintf("%s %s%s…", m.spin.View(), header, elapsed)
 		if len(pills) > 0 {
 			line += "  (" + strings.Join(pills, " · ") + ")"
 		}
@@ -487,6 +500,9 @@ func (m *AppModel) renderCollabLoader() string {
 					} else {
 						pills = append(pills, fmt.Sprintf("@%s %s", clean(d.Slug), m.spin.View()))
 					}
+				} else if st == "FAILED" || st == "ERROR" || st == "CANCELLED" {
+					done++
+					pills = append(pills, "@"+clean(d.Slug)+" ✗")
 				} else {
 					done++
 					pills = append(pills, "@"+clean(d.Slug)+" ✓")

@@ -506,7 +506,17 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 				m.resize(m.width, m.height)
 				return nil
 			}
-			m.sideIndex = min(m.sideIndex, max(0, len(m.targets())-1))
+			items := m.targets()
+			if m.sideIndex < 0 || m.sideIndex >= len(items) {
+				m.sideIndex = 0
+			}
+			for i, it := range items {
+				if it.bot != "" && it.bot == m.BotID {
+					m.sideIndex = i
+					break
+				}
+			}
+			m.setFocus(FocusSidebar)
 			m.resize(m.width, m.height)
 			return tea.Batch(m.fetchBots(), dashTickCmd())
 		}
