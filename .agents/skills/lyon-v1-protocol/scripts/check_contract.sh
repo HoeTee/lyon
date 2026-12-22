@@ -49,10 +49,16 @@ echo "[2/7] Checking sdk/ ZERO external dependencies (Go stdlib + lyon-sdk only)
 )
 echo "  sdk/ zero external dependencies: OK"
 
-echo "[3/7] Checking Harness zero-runtime / zero-engine dependency isolation..."
+echo "[3/7] Checking Harness zero-runtime / zero-engine dependency isolation & lysen-only entrypoints..."
 (
   cd "${ROOT_DIR}/harness"
-  if GOWORK=off go list -deps ./cmd/lysen ./cmd/lysen-skydive ./cmd/lyon ./cmd/lyonex | grep -E 'lyon-core|pgx|redis|goja|grpc|k8s\.io|aws-sdk|mvdan'; then
+  for forbidden in cmd/lyon cmd/lyonex cmd/lyon-skydive; do
+    if [ -e "${forbidden}" ]; then
+      echo "FAIL: forbidden legacy launcher ${forbidden} exists (project must launch via lysen only)!" >&2
+      exit 1
+    fi
+  done
+  if GOWORK=off go list -deps ./cmd/lysen ./cmd/lysen-skydive | grep -E 'lyon-core|pgx|redis|goja|grpc|k8s\.io|aws-sdk|mvdan'; then
     echo "FAIL: harness/cmd/lysen imported forbidden server/heavy package!" >&2
     exit 1
   fi

@@ -259,8 +259,7 @@ func (s *PublicServer) handleDownloadBinary(w http.ResponseWriter, r *http.Reque
 	}
 	switch file {
 	case "lysen", "lysen.exe", "lysen-skydive", "lysen-skydive.exe",
-		"ws-daemon", "ws-daemon.exe",
-		"lyon", "lyon.exe", "lyon-skydive", "lyon-skydive.exe":
+		"ws-daemon", "ws-daemon.exe":
 	default:
 		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "unsupported binary")
 		return

@@ -22,7 +22,7 @@ import (
 // Version is the thin lysen CLI version matching contracts/v1/openapi.yaml.
 var Version = "4.6.0"
 
-// Main is the process entrypoint invoked by cmd/lysen/main.go (and legacy cmd/lyon/main.go, cmd/lyonex/main.go).
+// Main is the process entrypoint invoked by cmd/lysen/main.go.
 func Main(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()

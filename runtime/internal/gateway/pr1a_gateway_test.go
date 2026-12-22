@@ -326,10 +326,10 @@ func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {
 		t.Fatalf("unexpected /install.ps1 content:\n%s", string(psBody))
 	}
 
-	// 2c. /downloads/{platform}/{file} serves lysen & lysen-skydive.exe while preserving backward-compatible names.
+	// 2c. /downloads/{platform}/{file} serves lysen & lysen-skydive.exe only (rejects legacy lyon/lyonex names).
 	dlDir := t.TempDir()
 	t.Setenv("LYON_DOWNLOADS_DIR", dlDir)
-	for _, rel := range []string{"linux-amd64/lysen", "windows-amd64/lysen-skydive.exe", "linux-amd64/lyon"} {
+	for _, rel := range []string{"linux-amd64/lysen", "windows-amd64/lysen-skydive.exe", "linux-amd64/ws-daemon"} {
 		full := filepath.Join(dlDir, rel)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", full, err)
@@ -347,13 +347,15 @@ func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {
 			t.Fatalf("GET /downloads/%s = %d %q", rel, dResp.StatusCode, string(got))
 		}
 	}
-	badResp, err := http.Get(env.pubURL + "/downloads/linux-amd64/other-bin")
-	if err != nil {
-		t.Fatalf("GET unsupported download: %v", err)
-	}
-	badResp.Body.Close()
-	if badResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for unsupported binary, got %d", badResp.StatusCode)
+	for _, bad := range []string{"linux-amd64/lyon", "linux-amd64/lyonex", "windows-amd64/lyon-skydive.exe", "linux-amd64/other-bin"} {
+		badResp, err := http.Get(env.pubURL + "/downloads/" + bad)
+		if err != nil {
+			t.Fatalf("GET unsupported download %s: %v", bad, err)
+		}
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for unsupported binary %s, got %d", bad, badResp.StatusCode)
+		}
 	}
 
 	// 3. GET /readyz returns 200 when dependencies are healthy.
