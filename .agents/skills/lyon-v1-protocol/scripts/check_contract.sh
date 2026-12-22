@@ -12,6 +12,7 @@ for route in \
   "/healthz:" \
   "/v1/capabilities:" \
   "/v1/events:" \
+  "/v1/sessions/{sid}:" \
   "/v1/bots:" \
   "/v1/me/primary-bot:" \
   "/v1/threads/{tid}/turns:" \
@@ -49,20 +50,20 @@ echo "[2/7] Checking sdk/ ZERO external dependencies (Go stdlib + lyon-sdk only)
 )
 echo "  sdk/ zero external dependencies: OK"
 
-echo "[3/7] Checking Harness zero-runtime / zero-engine dependency isolation & lysen-only entrypoints..."
+echo "[3/7] Checking Harness zero-runtime / zero-engine dependency isolation & lyonbruv-only entrypoints..."
 (
   cd "${ROOT_DIR}/harness"
-  for forbidden in cmd/lyon cmd/lyonex cmd/lyon-skydive; do
+  for forbidden in cmd/lyon cmd/lyonex cmd/lyon-skydive cmd/lysen cmd/lysen-skydive; do
     if [ -e "${forbidden}" ]; then
-      echo "FAIL: forbidden legacy launcher ${forbidden} exists (project must launch via lysen only)!" >&2
+      echo "FAIL: forbidden legacy launcher ${forbidden} exists (project must launch via lyonbruv only)!" >&2
       exit 1
     fi
   done
-  if GOWORK=off go list -deps ./cmd/lysen ./cmd/lysen-skydive | grep -E 'lyon-core|pgx|redis|goja|grpc|k8s\.io|aws-sdk|mvdan'; then
-    echo "FAIL: harness/cmd/lysen imported forbidden server/heavy package!" >&2
+  if GOWORK=off go list -deps ./cmd/lyonbruv ./cmd/lyonbruv-skydive | grep -E 'lyon-core|pgx|redis|goja|grpc|k8s\.io|aws-sdk|mvdan|yaml\.v3|jsonschema'; then
+    echo "FAIL: harness/cmd/lyonbruv imported forbidden server/heavy package!" >&2
     exit 1
   fi
-  if grep -rn 'lyonex/internal/\(model\|permissions\|tools\)' internal/ui/ >/dev/null 2>&1; then
+  if grep -rn 'lyon-harness/internal/\(model\|permissions\|tools\)' internal/ui/ >/dev/null 2>&1; then
     echo "FAIL: harness/internal/ui imported forbidden engine package!" >&2
     exit 1
   fi

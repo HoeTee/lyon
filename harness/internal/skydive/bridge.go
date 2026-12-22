@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/king-ly01/lyonex/internal/cli"
+	"github.com/king-ly01/lyon-harness/internal/cli"
 )
 
 // API is the minimal Lyon /v1 client surface required by Bridge.
@@ -101,7 +101,7 @@ func NewBridge(api API, in io.Reader, out io.Writer, opts Options) *Bridge {
 	}
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
-		model = "Lysen /v1"
+		model = "Lyon Bruv /v1"
 	}
 	execHint := strings.ToUpper(strings.TrimSpace(opts.ExecutionHint))
 	if execHint == "" {

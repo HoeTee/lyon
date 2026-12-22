@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 func TestInteractiveAliasesAndTurnRouting(t *testing.T) {
@@ -118,7 +118,7 @@ func TestWaitingTurnStops(t *testing.T) {
 func TestCloudStartupAndFallback(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
-	t.Setenv("LYSEN_WS_DAEMON", "")
+	t.Setenv("LYONBRUV_WS_DAEMON", "")
 	t.Setenv("LYON_WS_DAEMON", "")
 	for _, cloud := range []bool{true, false} {
 		t.Run(fmt.Sprintf("cloud=%t", cloud), func(t *testing.T) {
@@ -146,7 +146,7 @@ func TestCloudStartupAndFallback(t *testing.T) {
 			}))
 			defer srv.Close()
 			var notices bytes.Buffer
-			opts, err := startSession(context.Background(), NewClient(Config{RuntimeURL: srv.URL}), Config{}, globalFlags{cloud: cloud}, &notices)
+			opts, err := startSession(context.Background(), NewClient(Config{RuntimeURL: srv.URL}), Config{}, globalFlags{cloud: cloud}, true, &notices)
 			if err != nil || opts.CloudWorkspaceID != "c" || opts.LocalWorkspaceID != "" || wakes.Load() != 1 || probes.Load() != 1 {
 				t.Fatalf("%+v %v %s", opts, err, notices.String())
 			}

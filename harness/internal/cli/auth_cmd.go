@@ -12,7 +12,7 @@ import (
 	"time"
 
 	xterm "github.com/charmbracelet/x/term"
-	"github.com/king-ly01/lyonex/internal/tui"
+	"github.com/king-ly01/lyon-harness/internal/tui"
 )
 
 type cliAuthGateBackend struct {
@@ -90,25 +90,32 @@ func (b *cliAuthGateBackend) PollOAuth(ctx context.Context, state string) (bool,
 	return true, tui.AuthResult{Token: resp.Token, UserID: resp.User.UserID, Username: resp.User.Username, Role: resp.User.Role}, nil
 }
 
-// stopLocalDaemonForAccountChange terminates any lingering background ws-daemon bound to a previous user account.
+// stopLocalDaemonForAccountChange terminates all lingering background ws-daemon processes
+// across all working directories when the user signs out or switches accounts.
 func stopLocalDaemonForAccountChange() {
-	st, err := LoadSupervisorState()
-	if err != nil {
-		return
-	}
-	if isProcessAlive(st.PID) {
-		terminateDaemonProcess(st.PID, nil)
-	}
-	ClearSupervisorState()
+	StopAllLocalDaemons()
 }
 
+// persistAuthenticatedToken updates ONLY user_api_key in the on-disk config file
+// (loaded via LoadDiskConfig so transient CLI flags or env vars are NEVER persisted).
 func persistAuthenticatedToken(cfgPath string, cfg *Config, client *Client, token string) error {
-	if strings.TrimSpace(cfg.UserAPIKey) != "" && cfg.UserAPIKey != token {
+	diskCfg, err := LoadDiskConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(diskCfg.UserAPIKey) != "" && diskCfg.UserAPIKey != token {
+		stopLocalDaemonForAccountChange()
+	} else if cfg != nil && strings.TrimSpace(cfg.UserAPIKey) != "" && cfg.UserAPIKey != token {
 		stopLocalDaemonForAccountChange()
 	}
-	cfg.UserAPIKey = token
-	client.UserAPIKey = token
-	return SaveConfig(cfgPath, *cfg)
+	diskCfg.UserAPIKey = token
+	if cfg != nil {
+		cfg.UserAPIKey = token
+	}
+	if client != nil {
+		client.UserAPIKey = token
+	}
+	return SaveConfig(cfgPath, diskCfg)
 }
 
 func isUnauthorizedErr(err error) bool {
@@ -119,8 +126,15 @@ func isUnauthorizedErr(err error) bool {
 	return false
 }
 
+func requireAuthHint(cfg Config) error {
+	if strings.TrimSpace(cfg.UserAPIKey) == "" {
+		return fmt.Errorf("请先运行 lyonbruv login（或通过 --api-key / LYONBRUV_API_KEY 提供令牌）")
+	}
+	return nil
+}
+
 // ensureInteractiveAuth verifies the caller's token before launching a session;
-// if missing or expired on an interactive TTY, opens the iconic LYSEN TUI Login Gate seamlessly.
+// if missing or expired on an interactive TTY, opens the iconic LYON TUI Login Gate seamlessly.
 func ensureInteractiveAuth(ctx context.Context, client *Client, cfg *Config, gf globalFlags, fullScreen bool) error {
 	if strings.TrimSpace(cfg.UserAPIKey) != "" {
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -131,7 +145,7 @@ func ensureInteractiveAuth(ctx context.Context, client *Client, cfg *Config, gf 
 		}
 	}
 	if !fullScreen || gf.inline {
-		return fmt.Errorf("未登录或登录已过期，请先运行 'lysen login'（或使用 --api-key / LYSEN_API_KEY）")
+		return fmt.Errorf("未登录或登录已过期，请先运行 'lyonbruv login'（或使用 --api-key / LYONBRUV_API_KEY）")
 	}
 	res, err := tui.RunAuthGate(ctx, &cliAuthGateBackend{client: client})
 	if err != nil {
@@ -159,15 +173,43 @@ func readPasswordPrompt(out io.Writer, prompt string) (string, error) {
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
+func ensureAuthMethodEnabled(ctx context.Context, client *Client, methodID string) error {
+	resp, err := client.AuthMethods(ctx)
+	if err != nil {
+		return fmt.Errorf("query auth methods: %w", err)
+	}
+	var enabled []string
+	for _, m := range resp.Methods {
+		if m.Enabled {
+			enabled = append(enabled, m.ID)
+			if strings.EqualFold(m.ID, methodID) {
+				return nil
+			}
+		}
+	}
+	if len(enabled) == 0 {
+		return fmt.Errorf("auth method %q is not enabled on %s", methodID, client.BaseURL)
+	}
+	return fmt.Errorf("auth method %q is not enabled on %s (enabled: %s)", methodID, client.BaseURL, strings.Join(enabled, ", "))
+}
+
 func cmdLogin(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	const loginUsage = `Usage: lyonbruv login [--username <name>] [--password <pass>] [--token <key>] [--json]
+
+Options:
+  --username string   Account username
+  --password string   Account password (prefer interactive prompt)
+  --token string      Authenticate directly with an existing bearer token (CI/scripting)
+  --json              Output user profile as JSON`
+
 	fs := newFlagSet("login")
 	username := fs.String("username", "", "Username")
 	password := fs.String("password", "", "Password (prefer interactive prompt)")
 	token := fs.String("token", "", "Authenticate directly with an existing bearer token (CI/scripting)")
-	useGitHub := fs.Bool("github", false, "Sign in with GitHub Device Flow")
-	useGoogle := fs.Bool("google", false, "Sign in with Google OAuth2")
-	useOIDC := fs.Bool("oidc", false, "Sign in with OIDC")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"github": true, "google": true, "oidc": true})); err != nil {
+	useGitHub := fs.Bool("github", false, "")
+	useGoogle := fs.Bool("google", false, "")
+	useOIDC := fs.Bool("oidc", false, "")
+	if help, err := parseSubFlags(fs, args, map[string]bool{"github": true, "google": true, "oidc": true}, &gf, loginUsage, out); help || err != nil {
 		return err
 	}
 
@@ -180,11 +222,17 @@ func cmdLogin(ctx context.Context, client *Client, cfg Config, gf globalFlags, a
 		if err := persistAuthenticatedToken(gf.configPath, &cfg, client, client.UserAPIKey); err != nil {
 			return err
 		}
+		if gf.jsonOut {
+			return writeJSON(out, me)
+		}
 		_, _ = fmt.Fprintf(out, "Logged in as @%s (%s · role=%s)\n", me.Username, me.UserID, me.Role)
 		return nil
 	}
 
 	if *useGitHub {
+		if err := ensureAuthMethodEnabled(ctx, client, "github"); err != nil {
+			return err
+		}
 		start, err := client.AuthGitHubStart(ctx)
 		if err != nil {
 			return err
@@ -205,6 +253,9 @@ func cmdLogin(ctx context.Context, client *Client, cfg Config, gf globalFlags, a
 				if err := persistAuthenticatedToken(gf.configPath, &cfg, client, poll.Token); err != nil {
 					return err
 				}
+				if gf.jsonOut {
+					return writeJSON(out, poll.User)
+				}
 				_, _ = fmt.Fprintf(out, "Logged in via GitHub as @%s (%s)\n", poll.User.Username, poll.User.UserID)
 				return nil
 			}
@@ -215,6 +266,9 @@ func cmdLogin(ctx context.Context, client *Client, cfg Config, gf globalFlags, a
 		prov := "google"
 		if *useOIDC {
 			prov = "oidc"
+		}
+		if err := ensureAuthMethodEnabled(ctx, client, prov); err != nil {
+			return err
 		}
 		start, err := client.AuthOAuthStart(ctx, prov)
 		if err != nil {
@@ -234,6 +288,9 @@ func cmdLogin(ctx context.Context, client *Client, cfg Config, gf globalFlags, a
 			if poll.Status == "completed" {
 				if err := persistAuthenticatedToken(gf.configPath, &cfg, client, poll.Token); err != nil {
 					return err
+				}
+				if gf.jsonOut {
+					return writeJSON(out, poll.User)
 				}
 				_, _ = fmt.Fprintf(out, "Logged in via %s as @%s (%s)\n", prov, poll.User.Username, poll.User.UserID)
 				return nil
@@ -289,7 +346,7 @@ func cmdRegister(ctx context.Context, client *Client, cfg Config, gf globalFlags
 	password := fs.String("password", "", "Password")
 	email := fs.String("email", "", "Email (optional)")
 	invite := fs.String("invite", "", "Invite code (if required by server)")
-	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+	if help, err := parseSubFlags(fs, args, nil, &gf, "Usage: lyonbruv register [--username <name>] [--password <pass>] [--email <email>] [--invite <code>] [--json]", out); help || err != nil {
 		return err
 	}
 	u := strings.TrimSpace(*username)
@@ -321,7 +378,122 @@ func cmdRegister(ctx context.Context, client *Client, cfg Config, gf globalFlags
 	return nil
 }
 
-func cmdWhoami(ctx context.Context, client *Client, gf globalFlags, out io.Writer) error {
+func cmdStatus(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	fs := newFlagSet("status")
+	if help, err := parseSubFlags(fs, args, nil, &gf, "Usage: lyonbruv status [--json]", out); help || err != nil {
+		return err
+	}
+
+	status := map[string]any{
+		"runtime_url": cfg.RuntimeURL,
+		"logged_in":   false,
+	}
+
+	var me *AuthMeResp
+	if strings.TrimSpace(cfg.UserAPIKey) != "" {
+		if u, err := client.AuthMe(ctx); err == nil && u != nil {
+			me = u
+			status["logged_in"] = true
+			status["account"] = u
+		} else {
+			status["auth_error"] = err.Error()
+		}
+	}
+
+	var defaultModel string
+	var caps *Capabilities
+	if me != nil {
+		if c, err := client.GetCapabilities(ctx); err == nil && c != nil {
+			caps = c
+			defaultModel = c.Routing["default_model"]
+			status["capabilities"] = c
+		}
+		if models, err := client.ListModels(ctx); err == nil {
+			for _, m := range models {
+				if m.IsDefault {
+					defaultModel = m.ID
+					break
+				}
+			}
+			if defaultModel == "" && len(models) > 0 {
+				defaultModel = models[0].ID
+			}
+		}
+	}
+	status["default_model"] = defaultModel
+
+	// Local ws-daemon status for current directory + total count
+	absDir := canonicalDaemonRoot(firstNonEmpty(gf.localDir, "."))
+	allStates := ListAllSupervisorStates()
+	activeCount := 0
+	for _, s := range allStates {
+		if s.PID > 0 && isProcessAlive(s.PID) {
+			activeCount++
+		}
+	}
+	daemonSummary := "stopped"
+	daemonInfo := map[string]any{
+		"running":        false,
+		"online":         false,
+		"root_dir":       absDir,
+		"active_daemons": activeCount,
+	}
+	if st, err := LoadSupervisorStateFor(absDir); err == nil && st != nil {
+		alive := st.PID > 0 && isProcessAlive(st.PID)
+		online := false
+		if alive && st.WorkspaceID != "" && me != nil {
+			probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			online = client.PingWorkspace(probeCtx, st.WorkspaceID) == nil
+			cancel()
+		}
+		daemonInfo["running"] = alive
+		daemonInfo["online"] = online
+		daemonInfo["pid"] = st.PID
+		daemonInfo["workspace_id"] = st.WorkspaceID
+		if alive && online {
+			daemonSummary = fmt.Sprintf("online (pid=%d · %s)", st.PID, st.WorkspaceID)
+		} else if alive {
+			daemonSummary = fmt.Sprintf("running (pid=%d · reconnecting)", st.PID)
+		}
+	}
+	status["daemon"] = daemonInfo
+
+	if gf.jsonOut {
+		return writeJSON(out, status)
+	}
+
+	_, _ = fmt.Fprintf(out, "lyonbruv status (v%s)\n", Version)
+	if me != nil {
+		_, _ = fmt.Fprintf(out, "  account      : @%s (user_id=%s · role=%s)\n", cmp.Or(me.Username, me.UserID), me.UserID, me.Role)
+	} else if authErr, ok := status["auth_error"].(string); ok && authErr != "" {
+		_, _ = fmt.Fprintf(out, "  account      : unauthorized (%s) — run 'lyonbruv login'\n", authErr)
+	} else {
+		_, _ = fmt.Fprintf(out, "  account      : not logged in — run 'lyonbruv login'\n")
+	}
+	_, _ = fmt.Fprintf(out, "  runtime_url  : %s\n", cfg.RuntimeURL)
+	_, _ = fmt.Fprintf(out, "  default_model: %s\n", emptyDash(defaultModel))
+	if activeCount > 0 {
+		_, _ = fmt.Fprintf(out, "  local_daemon : %s (active total: %d)\n", daemonSummary, activeCount)
+	} else {
+		_, _ = fmt.Fprintf(out, "  local_daemon : %s\n", daemonSummary)
+	}
+	if caps != nil {
+		_, _ = fmt.Fprintf(out, "  capabilities : contract v%s · runtime %s · web_search=%s\n",
+			emptyDash(caps.ContractVersion), emptyDash(caps.RuntimeVersion), emptyDash(caps.Routing["web_search"]))
+	} else {
+		_, _ = fmt.Fprintf(out, "  capabilities : -\n")
+	}
+	return nil
+}
+
+func cmdWhoami(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	fs := newFlagSet("whoami")
+	if help, err := parseSubFlags(fs, args, nil, &gf, "Usage: lyonbruv whoami [--json]  (alias of 'lyonbruv status')", out); help || err != nil {
+		return err
+	}
+	if err := requireAuthHint(cfg); err != nil {
+		return err
+	}
 	me, err := client.AuthMe(ctx)
 	if err != nil {
 		return err
@@ -340,14 +512,25 @@ func cmdWhoami(ctx context.Context, client *Client, gf globalFlags, out io.Write
 	return nil
 }
 
-func cmdLogout(ctx context.Context, client *Client, cfg Config, gf globalFlags, out io.Writer) error {
+func cmdLogout(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	fs := newFlagSet("logout")
+	if help, err := parseSubFlags(fs, args, nil, &gf, "Usage: lyonbruv logout [--json]", out); help || err != nil {
+		return err
+	}
 	if strings.TrimSpace(cfg.UserAPIKey) != "" {
 		_ = client.AuthLogout(ctx)
 	}
 	stopLocalDaemonForAccountChange()
-	cfg.UserAPIKey = ""
-	if err := SaveConfig(gf.configPath, cfg); err != nil {
+	diskCfg, err := LoadDiskConfig(gf.configPath)
+	if err != nil {
 		return err
+	}
+	diskCfg.UserAPIKey = ""
+	if err := SaveConfig(gf.configPath, diskCfg); err != nil {
+		return err
+	}
+	if gf.jsonOut {
+		return writeJSON(out, map[string]any{"status": "logged_out"})
 	}
 	_, _ = fmt.Fprintln(out, "Logged out (device token revoked and local ws-daemon stopped).")
 	return nil

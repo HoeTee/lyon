@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/store"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 // Backend owns the session and all I/O. Stream callbacks run until cancellation.

@@ -1,4 +1,4 @@
-module github.com/king-ly01/lyonex
+module github.com/king-ly01/lyon-harness
 
 go 1.24.2
 

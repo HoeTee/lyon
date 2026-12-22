@@ -31,6 +31,6 @@ node "$BROWSE" eval "https://example.com" "document.title"
 
 ## Notes
 
-- Honors `PLAYWRIGHT_BROWSERS_PATH` and `NODE_PATH` pre-installed in the Lysen cloud computer image.
+- Honors `PLAYWRIGHT_BROWSERS_PATH` and `NODE_PATH` pre-installed in the Lyon cloud computer image.
 - Launches Chromium with `--no-sandbox --disable-dev-shm-usage` for container stability.
 - Always save screenshots into the workspace directory (e.g. `./screenshot.png`) so the user can download or inspect them.

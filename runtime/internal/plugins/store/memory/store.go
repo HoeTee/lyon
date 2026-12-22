@@ -414,7 +414,7 @@ func (s *Store) ListSessions(ctx context.Context, userID string) ([]seams.Sessio
 	defer s.mu.RUnlock()
 	var out []seams.Session
 	for _, sess := range s.sessions {
-		if sess.UserID != userID {
+		if sess.UserID != userID || sess.Status == "DELETED" {
 			continue
 		}
 		out = append(out, cloneSession(*sess))
@@ -435,11 +435,25 @@ func (s *Store) GetSession(ctx context.Context, userID, sessionID string) (*seam
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	sess, ok := s.sessions[sessionID]
-	if !ok || sess.UserID != userID {
+	if !ok || sess.UserID != userID || sess.Status == "DELETED" {
 		return nil, seams.ErrNotFound
 	}
 	cp := cloneSession(*sess)
 	return &cp, nil
+}
+
+func (s *Store) DeleteSession(ctx context.Context, userID, sessionID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[sessionID]
+	if !ok || sess.UserID != userID || sess.Status == "DELETED" {
+		return seams.ErrNotFound
+	}
+	sess.Status = "DELETED"
+	return nil
 }
 
 func (s *Store) UpdateSessionWorkspaces(ctx context.Context, userID, sessionID, defaultWSID, cloudWSID string) error {
@@ -2355,6 +2369,7 @@ func cloneInboxItem(v seams.ControlInboxItem) seams.ControlInboxItem {
 
 func cloneTurn(v seams.Turn) seams.Turn {
 	v.RetryAt = cloneTimePtr(v.RetryAt)
+	v.OptionsJSON = cloneBytes(v.OptionsJSON)
 	return v
 }
 

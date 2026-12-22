@@ -133,11 +133,19 @@ func (s *PublicServer) handleCreateTurn(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var optionsJSON json.RawMessage
+	if len(req.Options) > 0 {
+		if b, mErr := json.Marshal(req.Options); mErr == nil {
+			optionsJSON = b
+		}
+	}
+
 	// If thread is currently idle (no active turn), create Turn(QUEUED) immediately.
 	if _, activeErr := s.repo.GetActiveTurn(r.Context(), tid); errors.Is(activeErr, seams.ErrNotFound) {
 		_ = s.repo.CreateTurn(r.Context(), nil, seams.Turn{
 			TargetWorkspaceID: req.TargetWorkspaceID,
 			ExecutionHint:     hint,
+			OptionsJSON:       optionsJSON,
 			TurnID:            candidateTurnID,
 			UserID:            th.UserID,
 			ThreadID:          tid,

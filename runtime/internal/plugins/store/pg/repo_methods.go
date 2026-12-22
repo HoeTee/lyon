@@ -108,7 +108,7 @@ func (s *Store) ListSessions(ctx context.Context, userID string) ([]seams.Sessio
 SELECT session_id, user_id, COALESCE(default_workspace_id,''), COALESCE(cloud_workspace_id,''),
        channel_json, status, last_feed_seq, created_at
   FROM sessions
- WHERE user_id = $1
+ WHERE user_id = $1 AND status <> 'DELETED'
  ORDER BY created_at DESC`, userID)
 		if err != nil {
 			return mapPGErr(err)
@@ -134,7 +134,7 @@ func (s *Store) GetSession(ctx context.Context, userID, sessionID string) (*seam
 SELECT session_id, user_id, COALESCE(default_workspace_id,''), COALESCE(cloud_workspace_id,''),
        channel_json, status, last_feed_seq, created_at
   FROM sessions
- WHERE session_id = $1 AND user_id = $2`, sessionID, userID).Scan(
+ WHERE session_id = $1 AND user_id = $2 AND status <> 'DELETED'`, sessionID, userID).Scan(
 			&sess.SessionID, &sess.UserID, &sess.DefaultWorkspaceID, &sess.CloudWorkspaceID,
 			&sess.ChannelJSON, &sess.Status, &sess.LastFeedSeq, &sess.CreatedAt,
 		))
@@ -143,6 +143,22 @@ SELECT session_id, user_id, COALESCE(default_workspace_id,''), COALESCE(cloud_wo
 		return nil, err
 	}
 	return &sess, nil
+}
+
+func (s *Store) DeleteSession(ctx context.Context, userID, sessionID string) error {
+	return s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+UPDATE sessions
+   SET status = 'DELETED'
+ WHERE session_id = $1 AND user_id = $2 AND status <> 'DELETED'`, sessionID, userID)
+		if err != nil {
+			return mapPGErr(err)
+		}
+		if tag.RowsAffected() == 0 {
+			return seams.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *Store) UpdateSessionWorkspaces(ctx context.Context, userID, sessionID, defaultWSID, cloudWSID string) error {
@@ -884,10 +900,10 @@ func (s *Store) CreateTurn(ctx context.Context, guard *seams.LeaseGuard, turn se
 		}
 		_, err := tx.Exec(ctx, `
 INSERT INTO turns (turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-                   no_progress_streak, last_error_digest, same_error_streak, retry_at, target_workspace_id, execution_hint)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+                   no_progress_streak, last_error_digest, same_error_streak, retry_at, target_workspace_id, execution_hint, options_json)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 			turn.TurnID, turn.UserID, turn.ThreadID, turn.Status, rev, turn.Serial, turn.Failures, maxRetries,
-			turn.NoProgressStreak, nullStr(turn.LastErrorDigest), turn.SameErrorStreak, turn.RetryAt, nullStr(turn.TargetWorkspaceID), turn.ExecutionHint,
+			turn.NoProgressStreak, nullStr(turn.LastErrorDigest), turn.SameErrorStreak, turn.RetryAt, nullStr(turn.TargetWorkspaceID), turn.ExecutionHint, jsonOrEmptyObj(turn.OptionsJSON),
 		)
 		return mapPGErr(err)
 	})
@@ -898,10 +914,10 @@ func (s *Store) GetTurn(ctx context.Context, turnID string) (*seams.Turn, error)
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint
+       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json
   FROM turns WHERE turn_id = $1`, turnID).Scan(
 			&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint,
+			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
 		))
 	})
 	if err != nil {
@@ -915,12 +931,12 @@ func (s *Store) GetActiveTurn(ctx context.Context, threadID string) (*seams.Turn
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint
+       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json
   FROM turns
  WHERE thread_id = $1 AND status IN ('RUNNING','WAITING','PAUSED')
  LIMIT 1`, threadID).Scan(
 			&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint,
+			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
 		))
 	})
 	if err != nil {
@@ -934,7 +950,7 @@ func (s *Store) ListTurnsByThread(ctx context.Context, threadID string) ([]seams
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint
+       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json
   FROM turns WHERE thread_id = $1 ORDER BY created_at ASC`, threadID)
 		if err != nil {
 			return mapPGErr(err)
@@ -944,7 +960,7 @@ SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retr
 			var t seams.Turn
 			if err := rows.Scan(
 				&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-				&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint,
+				&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
 			); err != nil {
 				return mapPGErr(err)
 			}
@@ -964,10 +980,10 @@ func (s *Store) UpdateTurn(ctx context.Context, guard *seams.LeaseGuard, turn se
 UPDATE turns
    SET status = $2, revision = $3, serial = $4, failures = $5, max_retries = $6,
        no_progress_streak = $7, last_error_digest = $8, same_error_streak = $9,
-       retry_at = $10, target_workspace_id=$11, execution_hint=$12, updated_at = now()
+       retry_at = $10, target_workspace_id=$11, execution_hint=$12, options_json=$13, updated_at = now()
  WHERE turn_id = $1`,
 			turn.TurnID, turn.Status, turn.Revision, turn.Serial, turn.Failures, turn.MaxRetries,
-			turn.NoProgressStreak, nullStr(turn.LastErrorDigest), turn.SameErrorStreak, turn.RetryAt, nullStr(turn.TargetWorkspaceID), turn.ExecutionHint,
+			turn.NoProgressStreak, nullStr(turn.LastErrorDigest), turn.SameErrorStreak, turn.RetryAt, nullStr(turn.TargetWorkspaceID), turn.ExecutionHint, jsonOrEmptyObj(turn.OptionsJSON),
 		)
 		if err != nil {
 			return mapPGErr(err)
@@ -990,10 +1006,10 @@ UPDATE turns
    SET serial = serial + 1, revision = revision + 1, status = 'CANCELLED', updated_at = now()
  WHERE turn_id = $1 AND thread_id = $2
 RETURNING turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-          no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint`,
+          no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json`,
 			turnID, threadID).Scan(
 			&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint,
+			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
 		); err != nil {
 			return mapPGErr(err)
 		}

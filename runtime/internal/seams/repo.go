@@ -184,22 +184,23 @@ type ControlInboxItem struct {
 }
 
 type Turn struct {
-	TargetWorkspaceID string     `json:"target_workspace_id,omitempty"`
-	ExecutionHint     string     `json:"execution_hint,omitempty"`
-	TurnID            string     `json:"turn_id"`
-	UserID            string     `json:"user_id"`
-	ThreadID          string     `json:"thread_id"`
-	Status            string     `json:"status"` // QUEUED | RUNNING | WAITING | PAUSED | SUCCEEDED | FAILED | CANCELLED
-	Revision          int64      `json:"revision"`
-	Serial            int64      `json:"serial"`
-	Failures          int        `json:"failures"`
-	MaxRetries        int        `json:"max_retries"`
-	NoProgressStreak  int        `json:"no_progress_streak"`
-	LastErrorDigest   string     `json:"last_error_digest,omitempty"`
-	SameErrorStreak   int        `json:"same_error_streak"`
-	RetryAt           *time.Time `json:"retry_at,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	TargetWorkspaceID string          `json:"target_workspace_id,omitempty"`
+	ExecutionHint     string          `json:"execution_hint,omitempty"`
+	OptionsJSON       json.RawMessage `json:"options_json,omitempty"`
+	TurnID            string          `json:"turn_id"`
+	UserID            string          `json:"user_id"`
+	ThreadID          string          `json:"thread_id"`
+	Status            string          `json:"status"` // QUEUED | RUNNING | WAITING | PAUSED | SUCCEEDED | FAILED | CANCELLED
+	Revision          int64           `json:"revision"`
+	Serial            int64           `json:"serial"`
+	Failures          int             `json:"failures"`
+	MaxRetries        int             `json:"max_retries"`
+	NoProgressStreak  int             `json:"no_progress_streak"`
+	LastErrorDigest   string          `json:"last_error_digest,omitempty"`
+	SameErrorStreak   int             `json:"same_error_streak"`
+	RetryAt           *time.Time      `json:"retry_at,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
 }
 
 type Run struct {
@@ -408,11 +409,11 @@ type MCPServer struct {
 	ServerID           string          `json:"server_id" db:"server_id"`
 	UserID             string          `json:"user_id" db:"user_id"`
 	Name               string          `json:"name" db:"name"`
-	ScopeDefault       string          `json:"scope_default" db:"scope_default"` // GLOBAL | OPT_IN
+	ScopeDefault       string          `json:"scope_default" db:"scope_default"`         // GLOBAL | OPT_IN
 	TenantScope        string          `json:"tenant_scope,omitempty" db:"tenant_scope"` // USER | GLOBAL
 	PackageID          string          `json:"package_id,omitempty" db:"package_id"`
-	Transport          string          `json:"transport" db:"transport"`         // STDIO | STREAMABLE_HTTP | HTTP_SSE
-	Placement          string          `json:"placement" db:"placement"`         // AUTO | CLOUD_GATEWAY | CLOUD_WORKSPACE | LOCAL_DAEMON
+	Transport          string          `json:"transport" db:"transport"` // STDIO | STREAMABLE_HTTP | HTTP_SSE
+	Placement          string          `json:"placement" db:"placement"` // AUTO | CLOUD_GATEWAY | CLOUD_WORKSPACE | LOCAL_DAEMON
 	EndpointURL        string          `json:"endpoint_url,omitempty" db:"endpoint_url"`
 	CommandJSON        json.RawMessage `json:"command_json,omitempty" db:"command_json"`
 	HeadersJSON        json.RawMessage `json:"headers_json,omitempty" db:"headers_json"`
@@ -488,6 +489,7 @@ type Repository interface {
 	GetOrCreateProjectThread(ctx context.Context, userID, sessionID, botID, bindingKey string) (*Thread, error)
 	AppendUserFeed(ctx context.Context, userID, kind string, payload []byte) (int64, error)
 	ListUserFeed(ctx context.Context, userID string, afterSeq int64, limit int) ([]UserFeedEvent, error)
+	LatestUserFeedSeq(ctx context.Context, userID string) (int64, error)
 	GetUserComputer(ctx context.Context, userID string) (*UserComputer, error)
 	UpsertUserComputer(ctx context.Context, uc UserComputer) error
 	CreateBotDispatch(ctx context.Context, d BotDispatch) (*BotDispatch, error)
@@ -519,6 +521,7 @@ type Repository interface {
 	CreateSessionWithPrimaryBot(ctx context.Context, userID string, sess Session, primaryBot Bot, mainThread Thread, ws *Workspace) error
 	ListSessions(ctx context.Context, userID string) ([]Session, error)
 	GetSession(ctx context.Context, userID, sessionID string) (*Session, error)
+	DeleteSession(ctx context.Context, userID, sessionID string) error
 	UpdateSessionWorkspaces(ctx context.Context, userID, sessionID, defaultWSID, cloudWSID string) error
 
 	CreateWorkspace(ctx context.Context, ws Workspace) error

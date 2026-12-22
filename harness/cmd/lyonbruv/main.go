@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/king-ly01/lyonex/internal/cli"
+	"github.com/king-ly01/lyon-harness/internal/cli"
 )
 
 func main() {

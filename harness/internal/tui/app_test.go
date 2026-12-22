@@ -10,8 +10,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	xterm "github.com/charmbracelet/x/term"
-	"github.com/king-ly01/lyonex/internal/store"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 type fakeBackend struct {
@@ -30,7 +30,7 @@ func (f *fakeBackend) CreateBot(_ context.Context, slug, instr string) (BotItem,
 	f.createdBots = append(f.createdBots, slug+":"+instr)
 	return BotItem{ID: "bot_" + slug, Slug: slug, ThreadID: "th_" + slug, Status: "IDLE"}, nil
 }
-func (f *fakeBackend) ListInbox(context.Context) ([]InboxItem, error)     { return f.inbox, nil }
+func (f *fakeBackend) ListInbox(context.Context) ([]InboxItem, error) { return f.inbox, nil }
 func (f *fakeBackend) LoadThreadHistory(_ context.Context, id string, _ int) ([]HistoryEntry, error) {
 	return f.history[id], nil
 }
@@ -120,7 +120,7 @@ func TestHerdrStripAndNarrowCtrlBAndCtrlO(t *testing.T) {
 
 	// Herdr strip always visible at 72 cols!
 	view := m.View()
-	if !strings.Contains(view, "★ LysenBot") || !strings.Contains(view, "语言设计") || !strings.Contains(view, "Ctrl+O 详情:关") {
+	if !strings.Contains(view, "★ Lyon Bruv") || !strings.Contains(view, "语言设计") || !strings.Contains(view, "Ctrl+O 详情:关") {
 		t.Fatalf("missing Herdr strip or Ctrl+O state on narrow window:\n%s", view)
 	}
 
@@ -369,7 +369,7 @@ func TestHerdrUnreadDoneBadgeAndPrioritySort(t *testing.T) {
 			workerOrder = append(workerOrder, it.worker.id)
 		}
 	}
-	// Primary Bot (LysenBot) is always pinned strictly first; peer bots follow blocked > working > unread done > idle.
+	// Primary Bot (Lyon Bruv) is always pinned strictly first; peer bots follow blocked > working > unread done > idle.
 	wantBots := []string{"bot_main", "bot_blk", "bot_work", "bot_done"}
 	if strings.Join(botOrder, ",") != strings.Join(wantBots, ",") {
 		t.Fatalf("bot priority order = %v, want %v", botOrder, wantBots)
@@ -655,8 +655,8 @@ func TestIconicLyonBannerAndConnectWizard(t *testing.T) {
 	})
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	v := m.View()
-	if !strings.Contains(v, "Lysen 4.6.0") || !strings.Contains(v, "╱╱") || !strings.Contains(v, "╱─────╱") || !strings.Contains(v, "╰─────╱") || !strings.Contains(v, "HoeTee/lyon@main") || !strings.Contains(v, "user:linyang") {
-		t.Fatalf("expected iconic LYSEN ASCII banner, user:linyang, and active repo in welcome view:\n%s", v)
+	if !strings.Contains(v, "Lyon Bruv 4.6.0") || !strings.Contains(v, "╱╱") || !strings.Contains(v, "╱─────╲") || !strings.Contains(v, "╰───────╱") || !strings.Contains(v, "HoeTee/lyon@main") || !strings.Contains(v, "user:linyang") {
+		t.Fatalf("expected iconic LYON ASCII banner, user:linyang, and active repo in welcome view:\n%s", v)
 	}
 
 	// Open /connect wizard -> choose DeepSeek -> submit probe -> save discovered model
@@ -717,10 +717,10 @@ func TestWideScreenCtrlBFocusesSidebarAndSelectsBotAndFailedCollabMark(t *testin
 	}
 }
 
-func TestLysenBotAlwaysTopNoSidebarWorkspaceAndYoloToggle(t *testing.T) {
+func TestLyonBruvAlwaysTopNoSidebarWorkspaceAndYoloToggle(t *testing.T) {
 	m, fb := app(t)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
-	// Peer bot is RUNNING (higher priority than IDLE), yet Primary Bot (LysenBot) MUST remain strictly #1!
+	// Peer bot is RUNNING (higher priority than IDLE), yet Primary Bot (Lyon Bruv) MUST remain strictly #1!
 	m.Bots = []BotItem{
 		{ID: "bot_peer", Slug: "researcher", ThreadID: "th_peer", IsPrimary: false, Status: "RUNNING"},
 		{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE"},
@@ -728,8 +728,8 @@ func TestLysenBotAlwaysTopNoSidebarWorkspaceAndYoloToggle(t *testing.T) {
 
 	press(m, tea.KeyCtrlB)
 	items := m.targets()
-	if len(items) < 2 || items[0].bot != "bot_main" || !strings.Contains(items[0].label, "★ LysenBot") {
-		t.Fatalf("expected Primary Bot '★ LysenBot' pinned first even when peer is RUNNING, got: %+v", items)
+	if len(items) < 2 || items[0].bot != "bot_main" || !strings.Contains(items[0].label, "★ Lyon Bruv") {
+		t.Fatalf("expected Primary Bot '★ Lyon Bruv' pinned first even when peer is RUNNING, got: %+v", items)
 	}
 	for _, it := range items {
 		if strings.Contains(it.label, "Workspace:") {

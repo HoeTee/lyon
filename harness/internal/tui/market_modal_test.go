@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/king-ly01/lyonex/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/store"
 )
 
 type marketFakeBackend struct {

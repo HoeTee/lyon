@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/cli"
+	"github.com/king-ly01/lyon-harness/internal/cli"
 )
 
 func TestVerifyPanelIntegrity(t *testing.T) {

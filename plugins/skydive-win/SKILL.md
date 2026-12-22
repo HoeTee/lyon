@@ -1,18 +1,18 @@
 ---
 name: skydive-win
-description: "Guide and workflow for connecting the stock Windows WPF floating overlay HarnessPanel.exe (from lzx6133-cloud-all/dsh-skydive-win, MIT) to Lysen /v1 via lysen-skydive.exe."
+description: "Guide and workflow for connecting the stock Windows WPF floating overlay HarnessPanel.exe (from lzx6133-cloud-all/dsh-skydive-win, MIT) to Lyon /v1 via lyonbruv-skydive.exe."
 version: "1.0.0"
 tags: ["windows", "overlay", "desktop", "voice", "skydive"]
 ---
 
 # Skydive Windows 桌面浮窗 (`skydive-win`)
 
-本技能说明如何将上游开源 Windows 悬浮球/语音浮窗 `HarnessPanel.exe`（[`lzx6133-cloud-all/dsh-skydive-win`](https://github.com/lzx6133-cloud-all/dsh-skydive-win)，MIT License，Copyright (c) 2026 txyiloveyou）原封不动地通过 `lysen-skydive.exe` 接入 Lysen `/v1` 控制面。
+本技能说明如何将上游开源 Windows 悬浮球/语音浮窗 `HarnessPanel.exe`（[`lzx6133-cloud-all/dsh-skydive-win`](https://github.com/lzx6133-cloud-all/dsh-skydive-win)，MIT License，Copyright (c) 2026 txyiloveyou）原封不动地通过 `lyonbruv-skydive.exe` 接入 Lyon `/v1` 控制面。
 
 ## 架构与隔离原则
 
 - **零改写原版浮窗**：直接复用官方 `HarnessPanel.exe --plugin` 的标准输入/输出 NDJSON 协议，并在启动前使用 `integrity.json` 校验 `HarnessPanel.exe` 的 SHA-256 摘要，防篡改。
-- **零本地模型密钥**：`lysen-skydive.exe` 严格遵循 Lysen Harness 隔离约束，本地仅读取 `~/.config/lysen/config.json`（兼容旧版 `~/.config/lyonex/config.json`，或 `--server` / `--token`）中的 `runtime_url` 与用户 Bearer Token，不保存任何 LLM / WebSearch API Key。
+- **零本地模型密钥**：`lyonbruv-skydive.exe` 严格遵循 Lyon Harness 隔离约束，本地仅读取 `~/.config/lyonbruv/config.json`（兼容旧版 `lysen`/`lyonex` 配置，绝不触碰 `~/.config/lyon/`，或 `--server` / `--token`）中的 `runtime_url` 与用户 Bearer Token，不保存任何 LLM / WebSearch API Key。
 - **全量 `/v1` 映射**：
   - `send` → `POST /v1/sessions`（按需）+ `POST /v1/threads/{tid}/turns`（带 UUIDv7 `request_id`、`execution_hint: "AUTO"` 及可选应用偏好前缀）
   - `steer` → 原生 `POST /v1/threads/{tid}/turns/{turn_id}/control` (`kind: "STEER"`)；空闲或遇到 `409 TURN_ALREADY_TERMINAL` 时自动回退为新回合 `SubmitTurn`
@@ -23,18 +23,18 @@ tags: ["windows", "overlay", "desktop", "voice", "skydive"]
 
 ## 在 Windows 10/11 上启动
 
-1. 从 Lysen 控制面下载 `lysen-skydive.exe`（`<runtime_url>/downloads/windows-amd64/lysen-skydive.exe`）或自行交叉编译：
+1. 从 Lyon 控制面下载 `lyonbruv-skydive.exe`（`<runtime_url>/downloads/windows-amd64/lyonbruv-skydive.exe`）或自行交叉编译：
    ```bash
-   cd harness && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOWORK=off go build -o lysen-skydive.exe ./cmd/lysen-skydive
+   cd harness && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOWORK=off go build -o lyonbruv-skydive.exe ./cmd/lyonbruv-skydive
    ```
 2. 准备原版 `dsh-skydive-win` 目录（包含 `HarnessPanel.exe`、`panel.xaml`、`whale-pointer.ico`、`integrity.json` 等文件）。
-3. 确保已运行 `lysen` 登录（生成 `~/.config/lysen/config.json`），然后启动：
+3. 确保已运行 `lyonbruv` 登录（生成 `~/.config/lyonbruv/config.json`），然后启动：
    ```powershell
-   .\lysen-skydive.exe --panel-dir "C:\path\to\dsh-skydive-win"
+   .\lyonbruv-skydive.exe --panel-dir "C:\path\to\dsh-skydive-win"
    ```
    也可显式覆盖地址与令牌（支持 Tailscale 内网地址）：
    ```powershell
-   .\lysen-skydive.exe --panel-dir "C:\path\to\dsh-skydive-win" --server "http://100.x.y.z:18240" --token "<user_bearer_token>"
+   .\lyonbruv-skydive.exe --panel-dir "C:\path\to\dsh-skydive-win" --server "http://100.x.y.z:8080" --token "<user_bearer_token>"
    ```
 
 ## Linux / CI 无界面自测 (`--stdio`)
@@ -42,12 +42,12 @@ tags: ["windows", "overlay", "desktop", "voice", "skydive"]
 在 Linux 或 CI 环境中无需 Windows WPF 即可验证完整协议链路：
 
 ```bash
-lysen-skydive --stdio --server http://127.0.0.1:18240 --token "<user_bearer_token>"
+lyonbruv-skydive --stdio --server http://127.0.0.1:8080 --token "<user_bearer_token>"
 ```
 
 向标准输入发送 NDJSON 行（例如 `{"kind":"send","key":"k1","text":"你好"}`），标准输出实时返回 `ack`、`state`、`question`、`dismiss`、`guided`、`control` 帧。
 
-## 在 Lysen 上的原生优势
+## 在 Lyon 上的原生优势
 
 - **原生步骤边界 `STEER`**：无需子进程 IPC 或强制重启代理即可在工具步骤边界实时插话。
 - **Tailscale / 远程控制面**：Windows 笔记本仅运行轻量浮窗，大脑与云端沙箱可部署在任意远程 K8s / Linux 节点。

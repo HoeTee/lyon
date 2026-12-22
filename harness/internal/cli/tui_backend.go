@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/king-ly01/lyonex/internal/tui"
+	"github.com/king-ly01/lyon-harness/internal/tui"
 )
 
 // Serialize session mutations, never the two long-lived subscriptions.
@@ -186,7 +186,7 @@ func (b *tuiBackend) LoadThreadHistory(ctx context.Context, id string, limit int
 	return out, err
 }
 func (b *tuiBackend) StartPlane1(ctx context.Context, send func(tui.FeedMsg)) {
-	err := b.r.client.StreamUserEvents(ctx, 0, func(e SessionFeedEvent) error {
+	err := b.r.client.StreamUserEventsFromTail(ctx, func(e SessionFeedEvent) error {
 		send(tui.FeedMsg{Kind: e.Kind, ThreadID: e.ThreadID, Payload: e.Payload})
 		return ctx.Err()
 	})
@@ -234,7 +234,13 @@ func (b *tuiBackend) SubmitTurn(ctx context.Context, id, input, mode string) (tu
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r := b.r
-	res, err := r.client.SubmitTurn(ctx, id, SubmitTurnReq{Input: input, ExecutionHint: mode, TargetWorkspaceID: turnTarget(mode, r.localWorkspaceID, r.cloudWorkspaceID), AttachmentArtifactIDs: r.attachments})
+	res, err := r.client.SubmitTurn(ctx, id, SubmitTurnReq{
+		Input:                 input,
+		ExecutionHint:         mode,
+		TargetWorkspaceID:     turnTarget(mode, r.localWorkspaceID, r.cloudWorkspaceID),
+		Options:               turnOptionsForModel(r.modelOverride),
+		AttachmentArtifactIDs: r.attachments,
+	})
 	if err != nil {
 		return tui.TurnStarted{}, err
 	}
@@ -445,6 +451,7 @@ func (b *tuiBackend) SwitchModel(ctx context.Context, id, model string) error {
 	_, err := b.r.client.PatchBot(ctx, id, PatchBotReq{Model: model})
 	if err == nil {
 		b.r.defaultModel = model
+		b.r.modelOverride = ""
 	}
 	return err
 }
@@ -462,7 +469,13 @@ func (b *tuiBackend) RunSlashFallback(ctx context.Context, line string) (string,
 	r := b.r
 	if f := strings.Fields(line); len(f) > 0 && strings.EqualFold(f[0], "/review") {
 		prompt := reviewPrompt(f[1:])
-		res, err := r.client.SubmitTurn(ctx, r.activeThreadID, SubmitTurnReq{Input: prompt, ExecutionHint: r.executionMode, TargetWorkspaceID: turnTarget(r.executionMode, r.localWorkspaceID, r.cloudWorkspaceID), AttachmentArtifactIDs: r.attachments})
+		res, err := r.client.SubmitTurn(ctx, r.activeThreadID, SubmitTurnReq{
+			Input:                 prompt,
+			ExecutionHint:         r.executionMode,
+			TargetWorkspaceID:     turnTarget(r.executionMode, r.localWorkspaceID, r.cloudWorkspaceID),
+			Options:               turnOptionsForModel(r.modelOverride),
+			AttachmentArtifactIDs: r.attachments,
+		})
 		if err != nil {
 			return "", false, err
 		}

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 func canAutoApprove(it InboxItem) bool {
@@ -149,7 +149,7 @@ func formatToolArgs(toolName string, rawArgs any) string {
 }
 
 // workspaceSessionEntry remembers the last session/thread per canonical local directory
-// so `lyonex -c` / `lyonex --continue` resumes seamlessly (parity with `agy -c` / `codex resume --last`).
+// so `lyonbruv -c` / `lyonbruv --continue` resumes seamlessly (parity with `agy -c` / `codex resume --last`).
 type workspaceSessionEntry struct {
 	BotID       string    `json:"bot_id,omitempty"`
 	SessionID   string    `json:"session_id"`
@@ -206,6 +206,39 @@ func saveWorkspaceSession(dir string, entry workspaceSessionEntry) {
 	}
 }
 
+func removeWorkspaceSessionByID(sessionID string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	path := sessionStatePath()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	m := make(map[string]workspaceSessionEntry)
+	if json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	changed := false
+	for k, v := range m {
+		if v.SessionID == sessionID {
+			delete(m, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
 // runOneShot executes a single prompt non-interactively in 1 command (parity with `agy -p` & `codex exec`):
 //   - creates or resumes (`-c`/`--continue`) a session for `--local <dir>` (default `.`) or `--cloud`
 //   - auto-pairs and manages `ws-daemon --mode=local` for the duration of the run
@@ -235,7 +268,8 @@ func runOneShot(
 		return errors.New("prompt is required (pass as argument or pipe via stdin)")
 	}
 
-	opts, err := startSession(ctx, client, cfg, gf, errOut)
+	persistAnchor := gf.continueLast || strings.TrimSpace(gf.sessionID) != ""
+	opts, err := startSession(ctx, client, cfg, gf, persistAnchor, errOut)
 	if err != nil {
 		return err
 	}
@@ -245,6 +279,7 @@ func runOneShot(
 	workspaceID := turnTarget(hint, opts.LocalWorkspaceID, opts.CloudWorkspaceID)
 	turnResp, err := client.SubmitTurn(ctx, threadID, SubmitTurnReq{
 		TargetWorkspaceID: workspaceID,
+		Options:           turnOptionsForModel(gf.modelID),
 		Input:             prompt,
 		ExecutionHint:     hint,
 	})
@@ -504,7 +539,7 @@ func runOneShot(
 	return nil
 }
 
-// cmdExec parses flags after `lyonex exec` (e.g. `lyonex exec -y --output-format json "fix bug"`)
+// cmdExec parses flags after `lyonbruv exec` (e.g. `lyonbruv exec -y --output-format json "fix bug"`)
 // and delegates to runOneShot.
 func cmdExec(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, in io.Reader, out, errOut io.Writer) error {
 	fs := newFlagSet("exec")
@@ -513,19 +548,18 @@ func cmdExec(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 	cont := fs.Bool("continue", gf.continueLast, "Continue last session for this workspace")
 	contShort := fs.Bool("c", gf.continueLast, "Continue last session for this workspace")
 	outFmt := fs.String("output-format", gf.outputFormat, "Output format: text|json|stream-json")
-	jsonOut := fs.Bool("json", gf.jsonOut, "Alias for --output-format json")
 	model := fs.String("model", gf.modelID, "Model ID")
 	sessionID := fs.String("session", gf.sessionID, "Explicit session ID")
 	noDaemon := fs.Bool("no-daemon", gf.noDaemon, "Do not spawn local ws-daemon")
 	boolFlags := map[string]bool{
 		"cloud": true, "continue": true, "c": true,
-		"json": true, "no-daemon": true,
+		"no-daemon": true,
 	}
 	for _, name := range []string{"yes", "y", "yolo", "auto-approve", "dangerously-skip-permissions"} {
 		fs.BoolVar(&gf.autoApprove, name, gf.autoApprove, "Allow non-catastrophic exec once")
 		boolFlags[name] = true
 	}
-	if err := fs.Parse(reorderFlags(args, boolFlags)); err != nil {
+	if help, err := parseSubFlags(fs, args, boolFlags, &gf, `Usage: lyonbruv exec [-y|--yolo] [-c|--continue] [--local dir | --cloud] [--model ID] [--output-format text|json|stream-json] "<prompt>"`, out); help || err != nil {
 		return err
 	}
 	gf.localDir = *localDir
@@ -533,67 +567,185 @@ func cmdExec(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 	gf.cloud = *cloud
 	gf.continueLast = *cont || *contShort
 	gf.outputFormat = *outFmt
-	gf.jsonOut = *jsonOut
 	gf.modelID = *model
 	gf.sessionID = *sessionID
 	gf.noDaemon = *noDaemon
 	return runOneShot(ctx, client, cfg, gf, strings.Join(fs.Args(), " "), in, out, errOut)
 }
 
-// runDoctorCmd diagnoses local CLI config, Runtime connectivity, available models,
-// ws-daemon binary, git repository, and verifies zero LLM keys exist locally (parity with `codex doctor`).
-func runDoctorCmd(ctx context.Context, client *Client, cfg Config, gf globalFlags, out io.Writer) error {
-	_, _ = fmt.Fprintf(out, "lysen doctor (v%s · %s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
-	_, _ = fmt.Fprintf(out, "  runtime_url : %s\n", cfg.RuntimeURL)
+type doctorCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"` // OK | WARN | FAIL
+	Detail string `json:"detail"`
+}
+
+func checkDiskConfigSecurity(explicitPath string) doctorCheck {
+	path, exists := ResolveExistingConfigPath(explicitPath)
+	if !exists {
+		return doctorCheck{
+			Name:   "config_security",
+			Status: "OK",
+			Detail: fmt.Sprintf("no config file yet (%s)", path),
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return doctorCheck{Name: "config_security", Status: "FAIL", Detail: err.Error()}
+	}
+	perm := info.Mode().Perm()
+	if runtime.GOOS != "windows" && perm&0o077 != 0 {
+		return doctorCheck{
+			Name:   "config_security",
+			Status: "FAIL",
+			Detail: fmt.Sprintf("%s has overly permissive mode %04o (expected 0600)", path, perm),
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return doctorCheck{Name: "config_security", Status: "FAIL", Detail: err.Error()}
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return doctorCheck{Name: "config_security", Status: "FAIL", Detail: fmt.Sprintf("invalid JSON in %s: %v", path, err)}
+		}
+		forbidden := []string{"llm", "openai", "anthropic", "deepseek", "gemini", "tavily", "brave", "search_api_key"}
+		for k := range m {
+			lk := strings.ToLower(k)
+			for _, bad := range forbidden {
+				if strings.Contains(lk, bad) {
+					return doctorCheck{
+						Name:   "config_security",
+						Status: "FAIL",
+						Detail: fmt.Sprintf("forbidden LLM/WebSearch key %q found in %s", k, path),
+					}
+				}
+			}
+		}
+	}
+	return doctorCheck{
+		Name:   "config_security",
+		Status: "OK",
+		Detail: fmt.Sprintf("%s (mode %04o, zero LLM/WebSearch keys)", path, perm),
+	}
+}
+
+// runDoctorCmd diagnoses local CLI config, Runtime connectivity, auth, available models,
+// capabilities, ws-daemon binary, git, real config permissions/key check, and optional live tunnel probe.
+// Returns non-nil error (non-zero exit code) if any required check fails.
+func runDoctorCmd(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	fs := newFlagSet("doctor")
+	probeTunnel := fs.Bool("probe", false, "Probe live local ws-daemon tunnel connectivity")
+	if help, err := parseSubFlags(fs, args, map[string]bool{"probe": true}, &gf, "Usage: lyonbruv doctor [--probe] [--json]", out); help || err != nil {
+		return err
+	}
+
+	checks := make([]doctorCheck, 0, 8)
+	failed := 0
+	record := func(c doctorCheck, required bool) {
+		checks = append(checks, c)
+		if required && c.Status == "FAIL" {
+			failed++
+		}
+	}
 
 	// 1. Control Plane /healthz
 	hc := &http.Client{Timeout: 5 * time.Second}
 	hReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.RuntimeURL, "/")+"/healthz", nil)
 	if resp, err := hc.Do(hReq); err != nil {
-		_, _ = fmt.Fprintf(out, "  healthz     : FAIL (%v)\n", err)
+		record(doctorCheck{Name: "healthz", Status: "FAIL", Detail: err.Error()}, true)
 	} else {
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
-			_, _ = fmt.Fprintf(out, "  healthz     : OK (HTTP 200)\n")
+			record(doctorCheck{Name: "healthz", Status: "OK", Detail: "HTTP 200"}, true)
 		} else {
-			_, _ = fmt.Fprintf(out, "  healthz     : WARN (HTTP %d)\n", resp.StatusCode)
+			record(doctorCheck{Name: "healthz", Status: "FAIL", Detail: fmt.Sprintf("HTTP %d", resp.StatusCode)}, true)
 		}
 	}
 
-	// 2. Auth + Models (:8081 AI Gateway via Control Plane)
-	models, err := client.ListModels(ctx)
-	if err != nil {
-		_, _ = fmt.Fprintf(out, "  auth/models : FAIL (%v)\n", err)
+	// 2. Auth (/v1/auth/me)
+	if strings.TrimSpace(cfg.UserAPIKey) == "" {
+		record(doctorCheck{Name: "auth", Status: "FAIL", Detail: "not logged in — run 'lyonbruv login'"}, true)
+	} else if me, err := client.AuthMe(ctx); err != nil {
+		record(doctorCheck{Name: "auth", Status: "FAIL", Detail: err.Error()}, true)
+	} else {
+		record(doctorCheck{Name: "auth", Status: "OK", Detail: fmt.Sprintf("@%s (role=%s)", firstNonEmpty(me.Username, me.UserID), me.Role)}, true)
+	}
+
+	// 3. Models (/v1/models)
+	if models, err := client.ListModels(ctx); err != nil {
+		record(doctorCheck{Name: "models", Status: "FAIL", Detail: err.Error()}, true)
 	} else {
 		ids := make([]string, 0, len(models))
 		for _, m := range models {
 			ids = append(ids, m.ID)
 		}
-		_, _ = fmt.Fprintf(out, "  auth/models : OK (%d model(s): %s)\n", len(models), strings.Join(ids, ", "))
+		record(doctorCheck{Name: "models", Status: "OK", Detail: fmt.Sprintf("%d model(s): %s", len(models), strings.Join(ids, ", "))}, true)
 	}
 
-	// 2.5 Capabilities handshake (GET /v1/capabilities, graceful fallback on v1.0)
-	if caps, err := client.GetCapabilities(ctx); err == nil && caps != nil {
-		_, _ = fmt.Fprintf(out, "  capabilities: OK (contract v%s, runtime %s, web_search=%s, usage_counters=%d)\n",
-			caps.ContractVersion, caps.RuntimeVersion, caps.Routing["web_search"], caps.Streams.UsageCounters)
+	// 4. Capabilities (/v1/capabilities)
+	if caps, err := client.GetCapabilities(ctx); err != nil {
+		record(doctorCheck{Name: "capabilities", Status: "FAIL", Detail: err.Error()}, true)
+	} else if caps != nil {
+		record(doctorCheck{
+			Name:   "capabilities",
+			Status: "OK",
+			Detail: fmt.Sprintf("contract v%s, runtime %s, web_search=%s, usage_counters=%d", caps.ContractVersion, caps.RuntimeVersion, caps.Routing["web_search"], caps.Streams.UsageCounters),
+		}, true)
 	}
 
-	// 3. ws-daemon binary
+	// 5. ws-daemon binary (optional if using cloud)
 	if bin, err := ResolveWSDaemonBinary(gf.wsDaemonBin, cfg.WSDaemonBin); err != nil {
-		_, _ = fmt.Fprintf(out, "  ws-daemon   : MISSING (%v)\n", err)
+		record(doctorCheck{Name: "ws-daemon", Status: "WARN", Detail: fmt.Sprintf("missing (%v)", err)}, false)
 	} else {
-		_, _ = fmt.Fprintf(out, "  ws-daemon   : OK (%s)\n", bin)
+		record(doctorCheck{Name: "ws-daemon", Status: "OK", Detail: bin}, false)
 	}
 
-	// 4. git binary
+	// 6. git binary (optional)
 	if gp, err := exec.LookPath("git"); err != nil {
-		_, _ = fmt.Fprintf(out, "  git         : MISSING (swarm workers will downgrade to BORROWED_RO)\n")
+		record(doctorCheck{Name: "git", Status: "WARN", Detail: "missing (swarm workers downgrade to BORROWED_RO)"}, false)
 	} else {
-		_, _ = fmt.Fprintf(out, "  git         : OK (%s)\n", gp)
+		record(doctorCheck{Name: "git", Status: "OK", Detail: gp}, false)
 	}
 
-	// 5. Security check: local config holds ZERO LLM / WebSearch keys
-	_, _ = fmt.Fprintf(out, "  local_keys  : OK (zero LLM/WebSearch keys stored on client)\n")
+	// 7. Real config file permission & zero-LLM-key check
+	record(checkDiskConfigSecurity(gf.configPath), true)
+
+	// 8. Optional --probe live local tunnel check
+	if *probeTunnel {
+		absDir := canonicalDaemonRoot(firstNonEmpty(gf.localDir, "."))
+		st, err := LoadSupervisorStateFor(absDir)
+		if err != nil || st == nil || st.PID <= 0 || !isProcessAlive(st.PID) {
+			record(doctorCheck{Name: "tunnel_probe", Status: "FAIL", Detail: fmt.Sprintf("no live local ws-daemon for %s", absDir)}, true)
+		} else {
+			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			pErr := client.PingWorkspace(probeCtx, st.WorkspaceID)
+			cancel()
+			if pErr != nil {
+				record(doctorCheck{Name: "tunnel_probe", Status: "FAIL", Detail: fmt.Sprintf("workspace %s unreachable: %v", st.WorkspaceID, pErr)}, true)
+			} else {
+				record(doctorCheck{Name: "tunnel_probe", Status: "OK", Detail: fmt.Sprintf("workspace %s online (pid=%d)", st.WorkspaceID, st.PID)}, true)
+			}
+		}
+	}
+
+	if gf.jsonOut {
+		_ = writeJSON(out, map[string]any{
+			"version":     Version,
+			"runtime_url": cfg.RuntimeURL,
+			"ok":          failed == 0,
+			"checks":      checks,
+		})
+	} else {
+		_, _ = fmt.Fprintf(out, "lyonbruv doctor (v%s · %s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		_, _ = fmt.Fprintf(out, "  runtime_url     : %s\n", cfg.RuntimeURL)
+		for _, c := range checks {
+			_, _ = fmt.Fprintf(out, "  %-15s : %s (%s)\n", c.Name, c.Status, c.Detail)
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("doctor found %d failing check(s)", failed)
+	}
 	return nil
 }
 
@@ -630,23 +782,24 @@ func cmdReview(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 	commitSHA := fs.String("commit", "", "Review changes introduced by a specific commit")
 	localDir := fs.String("local", gf.localDir, "Local workspace directory")
 	outFmt := fs.String("output-format", gf.outputFormat, "Output format: text|json|stream-json")
-	jsonOut := fs.Bool("json", gf.jsonOut, "Alias for --output-format json")
 	model := fs.String("model", gf.modelID, "Model ID")
 	noDaemon := fs.Bool("no-daemon", gf.noDaemon, "Do not spawn local ws-daemon")
 	boolFlags := map[string]bool{
-		"uncommitted": true, "json": true, "no-daemon": true,
+		"uncommitted": true, "no-daemon": true,
 	}
 	for _, name := range []string{"y", "yolo", "auto-approve"} {
 		fs.BoolVar(&gf.autoApprove, name, gf.autoApprove, "Allow non-catastrophic exec once")
 		boolFlags[name] = true
 	}
-	if err := fs.Parse(reorderFlags(args, boolFlags)); err != nil {
+	if help, err := parseSubFlags(fs, args, boolFlags, &gf, "Usage: lyonbruv review [--uncommitted | --base <ref> | --commit <sha>] [--local dir] [--model ID] [--output-format text|json]", out); help || err != nil {
+		return err
+	}
+	if err := requireAuthHint(cfg); err != nil {
 		return err
 	}
 	gf.localDir = *localDir
 	gf.localSet = gf.localSet || *localDir != ""
 	gf.outputFormat = *outFmt
-	gf.jsonOut = *jsonOut
 	gf.modelID = *model
 	gf.noDaemon = *noDaemon
 	prompt := buildReviewPrompt(*baseRef, *commitSHA, *uncommitted, strings.Join(fs.Args(), " "))

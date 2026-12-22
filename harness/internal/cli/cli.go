@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,14 +16,14 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/king-ly01/lyonex/internal/tui"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/tui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
-// Version is the thin lysen CLI version matching contracts/v1/openapi.yaml.
+// Version is the thin lyonbruv CLI version matching contracts/v1/openapi.yaml.
 var Version = "4.6.0"
 
-// Main is the process entrypoint invoked by cmd/lysen/main.go.
+// Main is the process entrypoint invoked by cmd/lyonbruv/main.go.
 func Main(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
@@ -30,33 +31,37 @@ func Main(args []string) int {
 }
 
 type globalFlags struct {
-	runtimeURL   string
-	apiKey       string
-	adminAPIKey  string
-	configPath   string
-	sessionID    string
-	localDir     string
-	localSet     bool
-	cloud        bool
-	inline       bool
+	runtimeURL      string
+	apiKey          string
+	adminAPIKey     string
+	configPath      string
+	sessionID       string
+	localDir        string
+	localSet        bool
+	cloud           bool
+	inline          bool
 	wsDaemonBin     string
 	noDaemon        bool
 	ephemeralDaemon bool
 	jsonOut         bool
-	printPrompt  string
-	printMode    bool
-	continueLast bool
-	autoApprove  bool
-	outputFormat string
-	modelID      string
-	repoSpec     string
+	printPrompt     string
+	printMode       bool
+	continueLast    bool
+	resumeMode      bool
+	resumeID        string
+	autoApprove     bool
+	outputFormat    string
+	modelID         string
+	repoSpec        string
 }
 
 var knownSubcommands = map[string]bool{
 	"login":    true,
 	"register": true,
+	"status":   true,
 	"whoami":   true,
 	"logout":   true,
+	"sessions": true,
 	"repo":     true,
 	"exec":     true,
 	"review":   true,
@@ -102,11 +107,17 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 
 	if subcmd == "version" {
-		_, _ = fmt.Fprintf(out, "lysen %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		_, _ = fmt.Fprintf(out, "lyonbruv %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0
 	}
 	if subcmd == "help" {
-		printRootUsage(out)
+		showAll := false
+		for _, a := range subArgs {
+			if a == "--all" || a == "-a" || a == "all" {
+				showAll = true
+			}
+		}
+		printRootUsage(out, showAll)
 		return 0
 	}
 
@@ -155,7 +166,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 
 	if subcmd == "doctor" {
-		if err := runDoctorCmd(ctx, client, cfg, gf, out); err != nil {
+		if err := runDoctorCmd(ctx, client, cfg, gf, subArgs, out); err != nil {
 			_, _ = fmt.Fprintf(errOut, "error: %v\n", err)
 			return 1
 		}
@@ -180,6 +191,13 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	return 0
 }
 
+func parseBoolFlag(hasEq bool, eqVal string) (bool, error) {
+	if !hasEq {
+		return true, nil
+	}
+	return strconv.ParseBool(strings.TrimSpace(eqVal))
+}
+
 func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, error) {
 	var gf globalFlags
 	i := 0
@@ -193,7 +211,7 @@ func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, erro
 			if knownSubcommands[a] {
 				return gf, a, args[i+1:], nil
 			}
-			return gf, "", nil, fmt.Errorf("unknown command %q (run 'lysen help')", a)
+			return gf, "", nil, fmt.Errorf("unknown command %q (run 'lyonbruv help')", a)
 		}
 		name, eqVal, hasEq := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		nextVal := func() (string, error) {
@@ -208,7 +226,7 @@ func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, erro
 		}
 		switch name {
 		case "h", "help":
-			return gf, "help", nil, nil
+			return gf, "help", args[i+1:], nil
 		case "v", "version":
 			return gf, "version", nil, nil
 		case "runtime-url":
@@ -248,26 +266,55 @@ func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, erro
 			}
 			gf.wsDaemonBin = v
 		case "inline":
-			gf.inline = true
-			if hasEq {
-				v, err := strconv.ParseBool(eqVal)
-				if err != nil {
-					return gf, "", nil, err
-				}
-				gf.inline = v
+			v, err := parseBoolFlag(hasEq, eqVal)
+			if err != nil {
+				return gf, "", nil, fmt.Errorf("invalid boolean value for --%s: %w", name, err)
 			}
+			gf.inline = v
 		case "cloud":
-			gf.cloud = true
+			v, err := parseBoolFlag(hasEq, eqVal)
+			if err != nil {
+				return gf, "", nil, fmt.Errorf("invalid boolean value for --%s: %w", name, err)
+			}
+			gf.cloud = v
 		case "no-daemon":
-			gf.noDaemon = true
+			v, err := parseBoolFlag(hasEq, eqVal)
+			if err != nil {
+				return gf, "", nil, fmt.Errorf("invalid boolean value for --%s: %w", name, err)
+			}
+			gf.noDaemon = v
 		case "ephemeral-daemon":
-			gf.ephemeralDaemon = true
+			v, err := parseBoolFlag(hasEq, eqVal)
+			if err != nil {
+				return gf, "", nil, fmt.Errorf("invalid boolean value for --%s: %w", name, err)
+			}
+			gf.ephemeralDaemon = v
 		case "json":
-			gf.jsonOut = true
+			v, err := parseBoolFlag(hasEq, eqVal)
+			if err != nil {
+				return gf, "", nil, fmt.Errorf("invalid boolean value for --%s: %w", name, err)
+			}
+			gf.jsonOut = v
 		case "c", "continue":
-			gf.continueLast = true
+			v, err := parseBoolFlag(hasEq, eqVal)
+			if err != nil {
+				return gf, "", nil, fmt.Errorf("invalid boolean value for --%s: %w", name, err)
+			}
+			gf.continueLast = v
+		case "r", "resume":
+			gf.resumeMode = true
+			if hasEq {
+				gf.resumeID = strings.TrimSpace(eqVal)
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !knownSubcommands[args[i+1]] {
+				i++
+				gf.resumeID = strings.TrimSpace(args[i])
+			}
 		case "y", "yes", "yolo", "auto-approve", "dangerously-skip-permissions":
-			gf.autoApprove = true
+			v, err := parseBoolFlag(hasEq, eqVal)
+			if err != nil {
+				return gf, "", nil, fmt.Errorf("invalid boolean value for --%s: %w", name, err)
+			}
+			gf.autoApprove = v
 		case "output-format":
 			v, err := nextVal()
 			if err != nil {
@@ -315,6 +362,78 @@ func parseLeadingGlobalFlags(args []string) (globalFlags, string, []string, erro
 	return gf, "", nil, nil
 }
 
+func resolveResumeSession(ctx context.Context, client *Client, term *ui.Terminal, gf *globalFlags, in io.Reader, out io.Writer) error {
+	if !gf.resumeMode {
+		return nil
+	}
+	if strings.TrimSpace(gf.resumeID) != "" {
+		gf.sessionID = strings.TrimSpace(gf.resumeID)
+		return nil
+	}
+	sessions, err := client.ListSessions(ctx)
+	if err != nil {
+		return fmt.Errorf("list sessions for resume: %w", err)
+	}
+	if len(sessions) == 0 {
+		return fmt.Errorf("no historical sessions found (run 'lyonbruv' to start a new session)")
+	}
+	if term != nil && term.TTY() {
+		items := make([]ui.SelectItem, 0, len(sessions))
+		for _, s := range sessions {
+			ts := ""
+			if !s.CreatedAt.IsZero() {
+				ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
+			}
+			desc := strings.TrimSpace(fmt.Sprintf("%s  local=%s  cloud=%s  %s",
+				emptyDash(s.Status), emptyDash(s.DefaultWorkspaceID), emptyDash(s.CloudWorkspaceID), ts))
+			items = append(items, ui.SelectItem{
+				Label:       s.SessionID,
+				Description: desc,
+				Value:       s.SessionID,
+			})
+		}
+		_, chosen, cancelled, err := term.SelectOne("Resume session", items, false)
+		if err != nil {
+			return err
+		}
+		if cancelled {
+			return fmt.Errorf("resume cancelled")
+		}
+		gf.sessionID = chosen.Value
+		return nil
+	}
+
+	// Non-TTY fallback: display numbered list and read choice (defaults to latest session if empty/EOF).
+	_, _ = fmt.Fprintln(out, "Select a session to resume:")
+	for i, s := range sessions {
+		ts := ""
+		if !s.CreatedAt.IsZero() {
+			ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
+		}
+		_, _ = fmt.Fprintf(out, "  [%d] %s\tstatus=%s\t%s\n", i+1, s.SessionID, emptyDash(s.Status), ts)
+	}
+	if in != nil {
+		br := bufio.NewReader(in)
+		line, _ := br.ReadString('\n')
+		choice := strings.TrimSpace(line)
+		if choice != "" {
+			if idx, perr := strconv.Atoi(choice); perr == nil && idx >= 1 && idx <= len(sessions) {
+				gf.sessionID = sessions[idx-1].SessionID
+				return nil
+			}
+			for _, s := range sessions {
+				if s.SessionID == choice {
+					gf.sessionID = s.SessionID
+					return nil
+				}
+			}
+			return fmt.Errorf("invalid session selection %q", choice)
+		}
+	}
+	gf.sessionID = sessions[0].SessionID
+	return nil
+}
+
 func runInteractive(ctx context.Context, client *Client, cfg Config, gf globalFlags, in io.Reader, out, errOut io.Writer) error {
 	var inFD, outFD uintptr = ^uintptr(0), ^uintptr(0)
 	if f, ok := in.(*os.File); ok {
@@ -327,7 +446,10 @@ func runInteractive(ctx context.Context, client *Client, cfg Config, gf globalFl
 	if err := ensureInteractiveAuth(ctx, client, &cfg, gf, probeTerm.FullScreen()); err != nil {
 		return err
 	}
-	opts, err := startSession(ctx, client, cfg, gf, errOut)
+	if err := resolveResumeSession(ctx, client, probeTerm, &gf, in, out); err != nil {
+		return err
+	}
+	opts, err := startSession(ctx, client, cfg, gf, true, errOut)
 	if err != nil {
 		return err
 	}
@@ -360,14 +482,18 @@ func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf glob
 		return cmdLogin(ctx, client, cfg, gf, args, out)
 	case "register":
 		return cmdRegister(ctx, client, cfg, gf, args, out)
+	case "status":
+		return cmdStatus(ctx, client, cfg, gf, args, out)
 	case "whoami":
-		return cmdWhoami(ctx, client, gf, out)
+		return cmdWhoami(ctx, client, cfg, gf, args, out)
 	case "logout":
-		return cmdLogout(ctx, client, cfg, gf, out)
+		return cmdLogout(ctx, client, cfg, gf, args, out)
+	case "sessions":
+		return cmdSessions(ctx, client, cfg, gf, args, out)
 	case "repo":
 		return cmdRepo(ctx, client, cfg, gf, args, out)
 	case "plugin":
-		return cmdPlugin(ctx, client, gf, args, out)
+		return cmdPlugin(ctx, client, cfg, gf, args, out)
 	case "session":
 		return cmdSession(ctx, client, cfg, gf, args, out)
 	case "ask":
@@ -385,7 +511,7 @@ func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf glob
 	case "inbox":
 		return cmdInbox(ctx, client, gf, args, out)
 	case "bot":
-		return cmdBot(ctx, client, gf, args, out)
+		return cmdBot(ctx, client, cfg, gf, args, out)
 	case "swarm":
 		return cmdSwarm(ctx, client, gf, args, out)
 	case "cloud":
@@ -395,7 +521,7 @@ func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf glob
 	case "admin":
 		return cmdAdmin(ctx, client, gf, args, out)
 	case "models":
-		return cmdModels(ctx, client, gf, args, out)
+		return cmdModels(ctx, client, cfg, gf, args, out)
 	case "snapshot":
 		return cmdSnapshot(ctx, client, gf, args, out)
 	case "skill":
@@ -413,12 +539,28 @@ func dispatchSubcommand(ctx context.Context, client *Client, cfg Config, gf glob
 	}
 }
 
-func cmdSession(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: lysen session <create|list>")
+func cmdSessions(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	const rootUsage = `Usage:
+  lyonbruv sessions [list] [--json]
+  lyonbruv sessions rm <session_id> [--json]`
+
+	if len(args) > 0 && isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, rootUsage)
+		return nil
 	}
-	switch args[0] {
-	case "list":
+
+	if len(args) == 0 || args[0] == "list" || args[0] == "ls" || strings.HasPrefix(args[0], "-") {
+		rest := args
+		if len(args) > 0 && (args[0] == "list" || args[0] == "ls") {
+			rest = args[1:]
+		}
+		fs := newFlagSet("sessions list")
+		if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv sessions [list] [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
 		sessions, err := client.ListSessions(ctx)
 		if err != nil {
 			return err
@@ -426,18 +568,67 @@ func cmdSession(ctx context.Context, client *Client, cfg Config, gf globalFlags,
 		if gf.jsonOut {
 			return writeJSON(out, sessions)
 		}
+		if len(sessions) == 0 {
+			_, _ = fmt.Fprintln(out, "No sessions found. Run 'lyonbruv' to start a new session.")
+			return nil
+		}
 		for _, s := range sessions {
-			_, _ = fmt.Fprintf(out, "%s\tstatus=%s\tlocal=%s\tcloud=%s\n",
-				s.SessionID, emptyDash(s.Status), emptyDash(s.DefaultWorkspaceID), emptyDash(s.CloudWorkspaceID))
+			ts := "-"
+			if !s.CreatedAt.IsZero() {
+				ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
+			}
+			_, _ = fmt.Fprintf(out, "%s\tstatus=%s\tlocal=%s\tcloud=%s\tcreated=%s\n",
+				s.SessionID, emptyDash(s.Status), emptyDash(s.DefaultWorkspaceID), emptyDash(s.CloudWorkspaceID), ts)
 		}
 		return nil
+	}
 
+	switch args[0] {
+	case "rm", "delete", "remove":
+		fs := newFlagSet("sessions rm")
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv sessions rm <session_id> [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+			return fmt.Errorf("usage: lyonbruv sessions rm <session_id>")
+		}
+		sid := strings.TrimSpace(fs.Arg(0))
+		if err := client.DeleteSession(ctx, sid); err != nil {
+			return err
+		}
+		removeWorkspaceSessionByID(sid)
+		if gf.jsonOut {
+			return writeJSON(out, map[string]any{"deleted": sid})
+		}
+		_, _ = fmt.Fprintf(out, "Deleted session %s\n", sid)
+		return nil
+
+	default:
+		return fmt.Errorf("usage: lyonbruv sessions [list | rm <session_id>]")
+	}
+}
+
+func cmdSession(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	const rootUsage = "Usage: lyonbruv session <create|list|rm> [--json]"
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, rootUsage)
+		return nil
+	}
+	switch args[0] {
+	case "list":
+		return cmdSessions(ctx, client, cfg, gf, args, out)
+	case "rm", "delete", "remove":
+		return cmdSessions(ctx, client, cfg, gf, args, out)
 	case "create":
 		fs := newFlagSet("session create")
 		localDir := fs.String("local", "", "Local workspace directory")
 		cloud := fs.Bool("cloud", false, "Create pure cloud session")
 		noDaemon := fs.Bool("no-daemon", gf.noDaemon, "Pair without spawning ws-daemon")
-		if err := fs.Parse(reorderFlags(args[1:], map[string]bool{"cloud": true, "no-daemon": true})); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], map[string]bool{"cloud": true, "no-daemon": true}, &gf,
+			"Usage: lyonbruv session create [--local <dir> | --cloud] [--no-daemon] [--json]", out); help || err != nil {
 			return err
 		}
 		mode := "LOCAL"
@@ -492,7 +683,7 @@ func cmdSession(ctx context.Context, client *Client, cfg Config, gf globalFlags,
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lysen session <create|list>")
+		return fmt.Errorf("usage: lyonbruv session <create|list|rm>")
 	}
 }
 
@@ -508,13 +699,15 @@ func cmdAsk(ctx context.Context, client *Client, cfg Config, gf globalFlags, arg
 	threadID := fs.String("thread", "", "Target thread ID")
 	sessionID := fs.String("session", gf.sessionID, "Session ID (used if --thread omitted)")
 	execHint := fs.String("execution-hint", "AUTO", "Execution hint: AUTO|LOCAL|CLOUD")
+	modelID := fs.String("model", gf.modelID, "Model ID override")
 	wait := fs.Bool("wait", false, "Stream Plane-2 SSE events until turn finishes")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"wait": true})); err != nil {
+	if help, err := parseSubFlags(fs, args, map[string]bool{"wait": true}, &gf,
+		`Usage: lyonbruv ask --thread <tid> [--session <sid>] [--model <id>] [--wait] [--json] "<prompt>"`, out); help || err != nil {
 		return err
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if prompt == "" {
-		return fmt.Errorf("usage: lysen ask --thread <tid> [--wait] \"<prompt>\"")
+		return fmt.Errorf("usage: lyonbruv ask --thread <tid> [--wait] \"<prompt>\"")
 	}
 	tid := strings.TrimSpace(*threadID)
 	if tid == "" && strings.TrimSpace(*sessionID) != "" {
@@ -538,6 +731,7 @@ func cmdAsk(ctx context.Context, client *Client, cfg Config, gf globalFlags, arg
 	turnResp, err := client.SubmitTurn(ctx, tid, SubmitTurnReq{
 		Input:         prompt,
 		ExecutionHint: strings.ToUpper(strings.TrimSpace(*execHint)),
+		Options:       turnOptionsForModel(*modelID),
 	})
 	if err != nil {
 		return err
@@ -562,11 +756,16 @@ func cmdAsk(ctx context.Context, client *Client, cfg Config, gf globalFlags, arg
 }
 
 func cmdTurnControl(ctx context.Context, client *Client, gf globalFlags, kind string, args []string, out io.Writer) error {
-	fs := newFlagSet(strings.ToLower(kind))
+	name := strings.ToLower(kind)
+	fs := newFlagSet(name)
 	threadID := fs.String("thread", "", "Thread ID")
 	turnID := fs.String("turn", "", "Turn ID")
 	rev := fs.Int64("revision", 0, "Expected revision (for RESUME)")
-	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+	usage := fmt.Sprintf("Usage: lyonbruv %s --thread <tid> --turn <turn_id> [--revision <rev>] [--json]", name)
+	if kind == "STEER" {
+		usage = `Usage: lyonbruv steer --thread <tid> --turn <turn_id> "<text>" [--json]`
+	}
+	if help, err := parseSubFlags(fs, args, nil, &gf, usage, out); help || err != nil {
 		return err
 	}
 	if *threadID == "" || *turnID == "" {
@@ -597,7 +796,7 @@ func cmdTurnControl(ctx context.Context, client *Client, gf globalFlags, kind st
 func cmdCompact(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	fs := newFlagSet("compact")
 	threadID := fs.String("thread", "", "Thread ID")
-	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+	if help, err := parseSubFlags(fs, args, nil, &gf, "Usage: lyonbruv compact --thread <tid> [--json]", out); help || err != nil {
 		return err
 	}
 	if *threadID == "" {
@@ -615,14 +814,15 @@ func cmdCompact(ctx context.Context, client *Client, gf globalFlags, args []stri
 }
 
 func cmdInbox(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: lysen inbox <list|resolve>")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv inbox <list|resolve> [--json]")
+		return nil
 	}
 	switch args[0] {
 	case "list":
 		fs := newFlagSet("inbox list")
 		status := fs.String("status", "OPEN", "Filter status")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv inbox list [--status OPEN] [--json]", out); help || err != nil {
 			return err
 		}
 		items, err := client.ListInbox(ctx, *status)
@@ -643,12 +843,12 @@ func cmdInbox(ctx context.Context, client *Client, gf globalFlags, args []string
 		answer := fs.String("answer", "", "Answer text for QUESTION item")
 		comment := fs.String("comment", "", "Optional comment")
 		configSHA := fs.String("config-sha", "", "SHA-256 of .mcp.json for MCP_TRUST")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...] [--json]", out); help || err != nil {
 			return err
 		}
 		pos := fs.Args()
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: lysen inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...]")
+			return fmt.Errorf("usage: lyonbruv inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...]")
 		}
 		itemID := pos[0]
 		req := ResolveInboxReq{
@@ -668,25 +868,34 @@ func cmdInbox(ctx context.Context, client *Client, gf globalFlags, args []string
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lysen inbox <list|resolve>")
+		return fmt.Errorf("usage: lyonbruv inbox <list|resolve>")
 	}
 }
 
-func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: lysen bot <list|new|rm|progress>")
+func cmdBot(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv bot <list|new|rm|progress> [--json]")
+		return nil
 	}
 	switch args[0] {
 	case "list":
 		fs := newFlagSet("bot list")
 		sid := fs.String("session", gf.sessionID, "Session ID")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv bot list [--session <sid>] [--json]", out); help || err != nil {
 			return err
 		}
-		if *sid == "" {
-			return fmt.Errorf("--session is required")
+		if err := requireAuthHint(cfg); err != nil {
+			return err
 		}
-		bots, err := client.ListBots(ctx, *sid)
+		var (
+			bots []Bot
+			err  error
+		)
+		if strings.TrimSpace(*sid) != "" {
+			bots, err = client.ListBots(ctx, *sid)
+		} else {
+			bots, err = client.ListAccountBots(ctx, false)
+		}
 		if err != nil {
 			return err
 		}
@@ -694,7 +903,7 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 			return writeJSON(out, bots)
 		}
 		for _, b := range bots {
-			_, _ = fmt.Fprintf(out, "%s\tslug=%s\tthread=%s\tstatus=%s\n", b.BotID, b.Slug, b.ThreadID, emptyDash(b.LifecycleStatus))
+			_, _ = fmt.Fprintf(out, "%s\tslug=%s\tthread=%s\tstatus=%s\n", b.BotID, b.Slug, firstNonEmpty(b.ThreadID, b.MainThreadID), emptyDash(b.LifecycleStatus))
 		}
 		return nil
 
@@ -704,7 +913,10 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		slug := fs.String("slug", "", "Bot slug")
 		prompt := fs.String("prompt", "", "Bot instructions")
 		modelID := fs.String("model", "", "Model ID")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv bot new --session <sid> --slug <slug> [--prompt <text>] [--model <id>] [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
 			return err
 		}
 		pos := fs.Args()
@@ -716,7 +928,7 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 			*prompt = strings.Join(pos, " ")
 		}
 		if *sid == "" || *slug == "" {
-			return fmt.Errorf("usage: lysen bot new --session <sid> --slug <slug> [--prompt <text>]")
+			return fmt.Errorf("usage: lyonbruv bot new --session <sid> --slug <slug> [--prompt <text>]")
 		}
 		bot, err := client.CreateBot(ctx, *sid, CreateBotReq{
 			Slug:         *slug,
@@ -733,14 +945,16 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		return nil
 
 	case "rm":
-		fs := flag.NewFlagSet("bot rm", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		sid := fs.String("session", gf.sessionID, "")
-		if err := fs.Parse(args[1:]); err != nil {
+		fs := newFlagSet("bot rm")
+		sid := fs.String("session", gf.sessionID, "Session ID")
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv bot rm [--session <sid>] <bot_id_or_slug> [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: lysen bot rm [--session <sid>] <bot_id_or_slug>")
+			return fmt.Errorf("usage: lyonbruv bot rm [--session <sid>] <bot_id_or_slug>")
 		}
 		target := fs.Arg(0)
 		if *sid != "" && !strings.HasPrefix(target, "bot_") {
@@ -756,14 +970,25 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		if err := client.DeleteBot(ctx, target); err != nil {
 			return err
 		}
+		if gf.jsonOut {
+			return writeJSON(out, map[string]any{"bot_id": target, "status": "REMOVING"})
+		}
 		_, _ = fmt.Fprintf(out, "bot_id=%s status=REMOVING\n", target)
 		return nil
 
 	case "progress":
-		if len(args) < 2 {
-			return fmt.Errorf("usage: lysen bot progress <bot_id>")
+		fs := newFlagSet("bot progress")
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv bot progress <bot_id> [--json]", out); help || err != nil {
+			return err
 		}
-		prog, err := client.GetBotProgress(ctx, args[1])
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: lyonbruv bot progress <bot_id>")
+		}
+		bid := fs.Arg(0)
+		prog, err := client.GetBotProgress(ctx, bid)
 		if err != nil {
 			return err
 		}
@@ -771,24 +996,25 @@ func cmdBot(ctx context.Context, client *Client, gf globalFlags, args []string, 
 			return writeJSON(out, prog)
 		}
 		_, _ = fmt.Fprintf(out, "bot_id=%s slug=%s status=%s %s\n",
-			firstNonEmpty(prog.BotID, args[1]), emptyDash(prog.Slug),
+			firstNonEmpty(prog.BotID, bid), emptyDash(prog.Slug),
 			emptyDash(firstNonEmpty(prog.LifecycleStatus, prog.Status)),
 			firstNonEmpty(prog.Summary, string(prog.ProgressJSON), string(prog.Progress)))
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lysen bot <list|new|rm|progress>")
+		return fmt.Errorf("usage: lyonbruv bot <list|new|rm|progress>")
 	}
 }
 
 func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: lysen swarm <list|merge|discard>")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv swarm <list|merge|discard> --workspace <wid> [mount_id] [--json]")
+		return nil
 	}
 	sub := args[0]
 	fs := newFlagSet("swarm " + sub)
 	wid := fs.String("workspace", "", "Workspace ID")
-	if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+	if help, err := parseSubFlags(fs, args[1:], nil, &gf, fmt.Sprintf("Usage: lyonbruv swarm %s --workspace <wid> [mount_id] [--json]", sub), out); help || err != nil {
 		return err
 	}
 	if *wid == "" {
@@ -811,7 +1037,7 @@ func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string
 	case "merge":
 		pos := fs.Args()
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: lysen swarm merge --workspace <wid> <mount_id>")
+			return fmt.Errorf("usage: lyonbruv swarm merge --workspace <wid> <mount_id>")
 		}
 		resp, err := client.MergeWorktree(ctx, *wid, pos[0])
 		if err != nil {
@@ -825,7 +1051,7 @@ func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string
 	case "discard":
 		pos := fs.Args()
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: lysen swarm discard --workspace <wid> <mount_id>")
+			return fmt.Errorf("usage: lyonbruv swarm discard --workspace <wid> <mount_id>")
 		}
 		resp, err := client.DiscardWorktree(ctx, *wid, pos[0])
 		if err != nil {
@@ -837,18 +1063,22 @@ func cmdSwarm(ctx context.Context, client *Client, gf globalFlags, args []string
 		_, _ = fmt.Fprintf(out, "mount_id=%s status=%s\n", pos[0], emptyDash(firstNonEmpty(resp.Status, "DISCARDED")))
 		return nil
 	default:
-		return fmt.Errorf("usage: lysen swarm <list|merge|discard>")
+		return fmt.Errorf("usage: lyonbruv swarm <list|merge|discard>")
 	}
 }
 
 func cmdCloud(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] != "wake" {
-		return fmt.Errorf("usage: lysen cloud wake --session <sid>")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv cloud wake --session <sid> [--image-profile dev|browser] [--json]")
+		return nil
+	}
+	if args[0] != "wake" {
+		return fmt.Errorf("usage: lyonbruv cloud wake --session <sid>")
 	}
 	fs := newFlagSet("cloud wake")
 	sid := fs.String("session", gf.sessionID, "Session ID")
 	img := fs.String("image-profile", "", "Optional image profile (dev|browser)")
-	if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+	if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv cloud wake --session <sid> [--image-profile dev|browser] [--json]", out); help || err != nil {
 		return err
 	}
 	if *sid == "" {
@@ -870,7 +1100,7 @@ func cmdAttach(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 	threadID := fs.String("thread", "", "Thread ID")
 	fromCursor := fs.Int64("from-cursor", 0, "Resume from durable cursor sequence")
 	stopOnDone := fs.Bool("once", false, "Stop after next terminal turn event")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"once": true})); err != nil {
+	if help, err := parseSubFlags(fs, args, map[string]bool{"once": true}, &gf, "Usage: lyonbruv attach --thread <tid> [--from-cursor <n>] [--once]", out); help || err != nil {
 		return err
 	}
 	if *threadID == "" {
@@ -886,8 +1116,9 @@ func cmdAttach(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 }
 
 func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: lysen admin <bootstrap|user|reconcile> ...")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv admin <bootstrap|user|reconcile> ...")
+		return nil
 	}
 	switch args[0] {
 	case "bootstrap":
@@ -896,7 +1127,7 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 		password := fs.String("password", "", "Initial admin password")
 		email := fs.String("email", "", "Email (optional)")
 		claimID := fs.String("claim-user-id", "user-1", "Legacy user_id to claim")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv admin bootstrap [--username <name>] [--password <pass>] [--email <email>] [--claim-user-id <id>] [--json]", out); help || err != nil {
 			return err
 		}
 		pw := *password
@@ -918,7 +1149,19 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 		return nil
 
 	case "user":
+		if len(args) > 1 && isHelpArg(args[1]) {
+			_, _ = fmt.Fprintln(out, "Usage: lyonbruv admin user <list|add|disable> [--json]")
+			return nil
+		}
 		if len(args) < 2 || args[1] == "list" {
+			rest := []string(nil)
+			if len(args) >= 2 && args[1] == "list" {
+				rest = args[2:]
+			}
+			fs := newFlagSet("admin user list")
+			if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv admin user list [--json]", out); help || err != nil {
+				return err
+			}
 			users, err := client.AdminListUsers(ctx)
 			if err != nil {
 				return err
@@ -938,7 +1181,7 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 			password := fs.String("password", "", "Password")
 			role := fs.String("role", "user", "Role: user|admin")
 			email := fs.String("email", "", "Email")
-			if err := fs.Parse(reorderFlags(args[2:], nil)); err != nil {
+			if help, err := parseSubFlags(fs, args[2:], nil, &gf, "Usage: lyonbruv admin user add --username <name> [--password <pass>] [--role user|admin] [--email <email>] [--json]", out); help || err != nil {
 				return err
 			}
 			if *username == "" {
@@ -950,20 +1193,30 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 			if err != nil {
 				return err
 			}
+			if gf.jsonOut {
+				return writeJSON(out, u)
+			}
 			_, _ = fmt.Fprintf(out, "Created @%s (%s · role=%s)\n", u.Username, u.UserID, u.Role)
 			return nil
 		case "disable":
-			if len(args) < 3 {
-				return fmt.Errorf("usage: lysen admin user disable <user_id>")
+			fs := newFlagSet("admin user disable")
+			if help, err := parseSubFlags(fs, args[2:], nil, &gf, "Usage: lyonbruv admin user disable <user_id> [--json]", out); help || err != nil {
+				return err
 			}
-			u, err := client.AdminUpsertUser(ctx, map[string]any{"user_id": args[2], "status": "DISABLED"})
+			if fs.NArg() < 1 {
+				return fmt.Errorf("usage: lyonbruv admin user disable <user_id>")
+			}
+			u, err := client.AdminUpsertUser(ctx, map[string]any{"user_id": fs.Arg(0), "status": "DISABLED"})
 			if err != nil {
 				return err
+			}
+			if gf.jsonOut {
+				return writeJSON(out, u)
 			}
 			_, _ = fmt.Fprintf(out, "Disabled @%s (%s)\n", u.Username, u.UserID)
 			return nil
 		default:
-			return fmt.Errorf("usage: lysen admin user <list|add|disable>")
+			return fmt.Errorf("usage: lyonbruv admin user <list|add|disable>")
 		}
 
 	case "reconcile":
@@ -973,7 +1226,7 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 		outcome := fs.String("outcome", "", "Outcome: COMPLETED | FAILED")
 		evidence := fs.String("evidence", "", "Verification evidence")
 		summary := fs.String("result-summary", "", "Optional result summary")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, `Usage: lyonbruv admin reconcile --thread <tid> --step <step_id> --outcome <COMPLETED|FAILED> --evidence "<text>" [--json]`, out); help || err != nil {
 			return err
 		}
 		if *threadID == "" || *stepID == "" || *outcome == "" || *evidence == "" {
@@ -995,14 +1248,14 @@ func cmdAdmin(ctx context.Context, client *Client, gf globalFlags, args []string
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lysen admin <bootstrap|user|reconcile> ...")
+		return fmt.Errorf("usage: lyonbruv admin <bootstrap|user|reconcile> ...")
 	}
 }
 
 func cmdSnapshot(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
 	fs := newFlagSet("snapshot")
 	wid := fs.String("workspace", "", "Workspace ID")
-	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+	if help, err := parseSubFlags(fs, args, nil, &gf, "Usage: lyonbruv snapshot --workspace <wid> [--json]", out); help || err != nil {
 		return err
 	}
 	if *wid == "" {
@@ -1020,7 +1273,19 @@ func cmdSnapshot(ctx context.Context, client *Client, gf globalFlags, args []str
 }
 
 func cmdSkill(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv skill <list|publish|install> [--json]")
+		return nil
+	}
 	if len(args) == 0 || args[0] == "list" {
+		rest := args
+		if len(args) > 0 && args[0] == "list" {
+			rest = args[1:]
+		}
+		fs := newFlagSet("skill list")
+		if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv skill list [--json]", out); help || err != nil {
+			return err
+		}
 		skills, err := client.ListSkills(ctx)
 		if err != nil {
 			return err
@@ -1038,7 +1303,7 @@ func cmdSkill(ctx context.Context, client *Client, gf globalFlags, args []string
 		name := fs.String("name", "", "Skill name")
 		version := fs.String("version", "", "Skill version")
 		summary := fs.String("summary", "", "Skill summary")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv skill publish --name <name> --version <ver> [--summary <text>] [--json]", out); help || err != nil {
 			return err
 		}
 		if *name == "" || *version == "" {
@@ -1057,14 +1322,25 @@ func cmdSkill(ctx context.Context, client *Client, gf globalFlags, args []string
 	if args[0] == "install" {
 		return cmdSkillInstall(ctx, client, gf, args[1:], out)
 	}
-	return fmt.Errorf("usage: lysen skill <list|publish|install>")
+	return fmt.Errorf("usage: lyonbruv skill <list|publish|install>")
 }
 
 func cmdArtifact(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) < 2 || args[0] != "download" {
-		return fmt.Errorf("usage: lysen artifact download <artifact_id>")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv artifact download <artifact_id> [--json]")
+		return nil
 	}
-	resp, err := client.DownloadArtifact(ctx, args[1])
+	if args[0] != "download" {
+		return fmt.Errorf("usage: lyonbruv artifact download <artifact_id>")
+	}
+	fs := newFlagSet("artifact download")
+	if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv artifact download <artifact_id> [--json]", out); help || err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: lyonbruv artifact download <artifact_id>")
+	}
+	resp, err := client.DownloadArtifact(ctx, fs.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -1075,10 +1351,64 @@ func cmdArtifact(ctx context.Context, client *Client, gf globalFlags, args []str
 	return nil
 }
 
+func isHelpArg(a string) bool {
+	return a == "-h" || a == "--help" || a == "help"
+}
+
 func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	return fs
+}
+
+// parseSubFlags parses subcommand flags with consistent support for:
+// - `-h` / `--help` (prints usage and returns helpShown=true, err=nil without executing)
+// - trailing `--json` (updates gf.jsonOut even when placed after positional args)
+// - flags appearing after positional arguments
+func parseSubFlags(fs *flag.FlagSet, args []string, boolFlags map[string]bool, gf *globalFlags, usage string, out io.Writer) (bool, error) {
+	bf := make(map[string]bool, len(boolFlags)+4)
+	for k, v := range boolFlags {
+		bf[k] = v
+	}
+	bf["h"] = true
+	bf["help"] = true
+	bf["json"] = true
+
+	var jsonVal *bool
+	if fs.Lookup("json") == nil {
+		def := false
+		if gf != nil {
+			def = gf.jsonOut
+		}
+		jsonVal = fs.Bool("json", def, "Output as JSON")
+	}
+
+	reordered := reorderFlags(args, bf)
+	for _, a := range reordered {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" {
+			if out != nil && strings.TrimSpace(usage) != "" {
+				_, _ = fmt.Fprintln(out, usage)
+			}
+			return true, nil
+		}
+	}
+
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if out != nil && strings.TrimSpace(usage) != "" {
+				_, _ = fmt.Fprintln(out, usage)
+			}
+			return true, nil
+		}
+		return false, err
+	}
+	if gf != nil && jsonVal != nil {
+		gf.jsonOut = *jsonVal
+	}
+	return false, nil
 }
 
 // reorderFlags moves flags before positional arguments so Go's flag.FlagSet accepts both orders.
@@ -1094,7 +1424,7 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 			flags = append(flags, a)
 			if !strings.Contains(a, "=") {
 				name := strings.TrimLeft(a, "-")
-				if !boolFlags[name] && i+1 < len(args) {
+				if name != "h" && name != "help" && !boolFlags[name] && i+1 < len(args) {
 					i++
 					flags = append(flags, args[i])
 				}
@@ -1112,56 +1442,62 @@ func writeJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-func printRootUsage(out io.Writer) {
-	_, _ = fmt.Fprintf(out, `lysen %s — Thin CLI Client for Lysen Workspace Agent Runtime
+func printRootUsage(out io.Writer, showAll bool) {
+	_, _ = fmt.Fprintf(out, `lyonbruv %s — Lyon Bruv Developer CLI & Multi-Bot Terminal
 
 Interactive Usage:
-  lysen [--inline] [--local [dir]] [-c|--continue] [--model ID] [--repo owner/name] [--runtime-url URL] [--api-key KEY]
-  lysen --cloud [--repo owner/name] [--runtime-url URL]
+  lyonbruv [flags]                     Start a clean new interactive session
+  lyonbruv -c | --continue             Resume the latest session for this directory
+  lyonbruv -r | --resume [session_id]  Resume a session by ID or interactive picker
+  lyonbruv --local [dir] | --cloud     Select local workspace or cloud computer
+  lyonbruv --model <id> [--repo o/r]   Override model or mount Git repo
 
-Authentication & Account:
-  lysen login [--github | --google | --oidc | --username <name> | --token <key>]
-  lysen register [--username <name>] [--email <email>]
-  lysen whoami
-  lysen logout
+One-Shot / Review:
+  lyonbruv -p "<prompt>" [-c] [-y|--yolo] [--model <id>] [--output-format text|json|stream-json]
+  echo "<prompt>" | lyonbruv -p -
+  lyonbruv review [--uncommitted | --base <ref> | --commit <sha>] [--local dir] [--json]
 
-Models, Plugins & Repositories:
-  lysen models [list | connect --name <n> --base-url <url> --api-key <k> [--global] | default <id> | rm <id>]
-  lysen plugin <market | list | install <preset|github:owner/repo> | upload <file> | remove <pkg_id>>
-  lysen repo <connect | list | clone | use | push | pr>
-
-One-Shot / Headless Usage (CI & Scripting):
-  lysen -p "<prompt>" [--local dir] [-c|--continue] [-y|--yolo|--auto-approve] [--output-format text|json|stream-json]
-  lysen exec [-y|--yolo|--auto-approve] [-c|--continue] [--output-format text|json|stream-json] "<prompt>"
-  -y, --yolo, --auto-approve: allow non-catastrophic exec requests once
-  lysen review [--uncommitted | --base <ref> | --commit <sha>] [--local dir] [--output-format text|json]
-  echo "<prompt>" | lysen -p -
-  lysen doctor
-
-Daemon & Scripted Subcommands:
-  lysen daemon start|stop|status|logs [--local <dir>]
-  lysen wait [--thread <tid> | --bot <slug>] [--until idle|blocked|done|any] [--timeout 60s] [--json]
-  lysen session create [--local <dir> | --cloud]
-  lysen session list
-  lysen ask --thread <tid> [--session <sid>] [--wait] "<prompt>"
-  lysen steer --thread <tid> --turn <turn_id> "<text>"
-  lysen cancel --thread <tid> --turn <turn_id>
-  lysen pause --thread <tid> --turn <turn_id>
-  lysen resume --thread <tid> --turn <turn_id> --revision <rev>
-  lysen compact --thread <tid>
-  lysen inbox list [--status OPEN]
-  lysen inbox resolve <item_id> [--decision ...] [--answer ...] [--config-sha ...]
-  lysen bot list|new|rm|progress ...
-  lysen swarm list|merge|discard --workspace <wid> [mount_id]
-  lysen cloud wake --session <sid>
-  lysen attach --thread <tid> [--from-cursor <n>]
-  lysen admin reconcile --thread <tid> --step <step_id> --outcome <COMPLETED|FAILED> --evidence "<text>"
-  lysen models
-  lysen snapshot --workspace <wid>
-  lysen skill list|publish|install ...
-  lysen artifact download <artifact_id>
-  lysen version
+Core Commands:
+  login      Sign in to Lyon (--username / --token)
+  logout     Sign out, revoke token, and stop local ws-daemon processes
+  register   Create a new account
+  sessions   List or remove sessions (lyonbruv sessions [list | rm <id>])
+  status     Show account, runtime_url, default model, daemon & capabilities
+  doctor     Run connectivity, auth, model, config & optional --probe checks
+  models     List, connect, set default, or remove models
+  plugin     Browse market, install, upload, or remove capability packages
+  repo       Manage Git connections, clone, switch, push, and create PRs
+  bot        Manage persistent peer bots (list | new | rm | progress)
+  version    Print lyonbruv version
 `, Version)
+
+	if !showAll {
+		_, _ = fmt.Fprintln(out, "\nRun 'lyonbruv help --all' for advanced automation & daemon commands.")
+		return
+	}
+
+	_, _ = fmt.Fprintln(out, `
+Advanced (Automation, Scripting & Local Daemon):
+  exec       One-shot prompt execution (alias of -p)
+  daemon     Manage per-directory ws-daemon (start | stop [--all] | status [--all] | logs)
+  session    Low-level session management (create | list | rm)
+  ask        Submit a turn to a specific --thread / --session [--wait]
+  steer      Inject live steering instructions into an active turn
+  cancel     Cancel an active turn
+  pause      Pause an active turn
+  resume     Resume a paused turn (--revision <rev>)
+  compact    Trigger context compaction on a thread
+  inbox      List or resolve Needs You inbox items (list | resolve)
+  swarm      Inspect, merge, or discard swarm worktrees
+  cloud      Wake cloud computer (lyonbruv cloud wake --session <sid>)
+  attach     Stream Plane-2 SSE events for a thread
+  snapshot   Create a workspace snapshot
+  artifact   Get download URL for an artifact
+  wait       Block until a thread/bot reaches idle|blocked|done|any
+  skill      List, publish, or install skills directly
+  mcp        List, add, or remove MCP servers directly
+  admin      Admin bootstrap, user management & UNKNOWN step reconcile
+  whoami     Compatibility alias for 'lyonbruv status'`)
 }
 
 // parseInt64Default is kept for safe flag/env parsing helpers if needed.

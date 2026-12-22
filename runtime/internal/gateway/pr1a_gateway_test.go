@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/gateway"
@@ -294,15 +295,20 @@ func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {
 	if strings.Contains(string(body), "evil.com") || strings.Contains(string(body), "attacker.tld") {
 		t.Fatalf("shell metacharacters interpolated into /install.sh:\n%s", string(body))
 	}
-	if !strings.Contains(string(body), `RUNTIME_URL="${LYSEN_RUNTIME_URL:-${LYON_RUNTIME_URL:-http://127.0.0.1:8080}}"`) {
+	if !strings.Contains(string(body), `RUNTIME_URL="${LYONBRUV_RUNTIME_URL:-${LYON_RUNTIME_URL:-http://127.0.0.1:8080}}"`) {
 		t.Fatalf("expected safe default fallback origin in /install.sh, got:\n%s", string(body))
 	}
-	if !strings.Contains(string(body), `${BIN_DIR}/lysen`) || strings.Contains(string(body), `${BIN_DIR}/lyon`) || strings.Contains(string(body), `${BIN_DIR}/lyonex`) {
-		t.Fatalf("/install.sh must install lysen only and never touch ${BIN_DIR}/lyon or lyonex:\n%s", string(body))
+	if !strings.Contains(string(body), `${BIN_DIR}/lyonbruv`) ||
+		strings.Contains(string(body), `${BIN_DIR}/lyon"`) ||
+		strings.Contains(string(body), `${BIN_DIR}/lyonex`) ||
+		strings.Contains(string(body), `${BIN_DIR}/lysen`) ||
+		strings.Contains(string(body), `/config/lyon/`) ||
+		strings.Contains(string(body), `/.config/lyon/`) {
+		t.Fatalf("/install.sh must install lyonbruv only and never touch ${BIN_DIR}/lyon, lyonex, lysen, or ~/.config/lyon:\n%s", string(body))
 	}
 
 	// 2. Explicit PUBLIC_BASE_URL takes precedence when set.
-	t.Setenv("PUBLIC_BASE_URL", "https://lysen.example.com")
+	t.Setenv("PUBLIC_BASE_URL", "https://lyonbruv.example.com")
 	req2, _ := http.NewRequest(http.MethodGet, env.pubURL+"/install.sh", nil)
 	req2.Header.Set("X-Forwarded-Host", "spoofed.example.org")
 	resp2, err := http.DefaultClient.Do(req2)
@@ -311,25 +317,29 @@ func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {
 	}
 	body2, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
-	if !strings.Contains(string(body2), `RUNTIME_URL="${LYSEN_RUNTIME_URL:-${LYON_RUNTIME_URL:-https://lysen.example.com}}"`) {
+	if !strings.Contains(string(body2), `RUNTIME_URL="${LYONBRUV_RUNTIME_URL:-${LYON_RUNTIME_URL:-https://lyonbruv.example.com}}"`) {
 		t.Fatalf("expected PUBLIC_BASE_URL to take precedence, got:\n%s", string(body2))
 	}
 
-	// 2b. PowerShell installer installs lysen.exe and migrates legacy lyonex config without touching lyon.exe.
+	// 2b. PowerShell installer installs lyonbruv.exe and migrates legacy lysen/lyonex config without touching lyon.exe or .config\lyon.
 	psResp, err := http.Get(env.pubURL + "/install.ps1")
 	if err != nil {
 		t.Fatalf("GET /install.ps1 failed: %v", err)
 	}
 	psBody, _ := io.ReadAll(psResp.Body)
 	psResp.Body.Close()
-	if !strings.Contains(string(psBody), "lysen.exe") || strings.Contains(string(psBody), "lyon.exe") || !strings.Contains(string(psBody), `Ready! Run: lysen`) {
+	if !strings.Contains(string(psBody), "lyonbruv.exe") ||
+		strings.Contains(string(psBody), "lyon.exe") ||
+		strings.Contains(string(psBody), "lysen.exe") ||
+		strings.Contains(string(psBody), `\.config\lyon\`) ||
+		!strings.Contains(string(psBody), `Ready! Run: lyonbruv`) {
 		t.Fatalf("unexpected /install.ps1 content:\n%s", string(psBody))
 	}
 
-	// 2c. /downloads/{platform}/{file} serves lysen & lysen-skydive.exe only (rejects legacy lyon/lyonex names).
+	// 2c. /downloads/{platform}/{file} serves lyonbruv & lyonbruv-skydive.exe only (rejects legacy lyon/lyonex/lysen names).
 	dlDir := t.TempDir()
 	t.Setenv("LYON_DOWNLOADS_DIR", dlDir)
-	for _, rel := range []string{"linux-amd64/lysen", "windows-amd64/lysen-skydive.exe", "linux-amd64/ws-daemon"} {
+	for _, rel := range []string{"linux-amd64/lyonbruv", "windows-amd64/lyonbruv-skydive.exe", "linux-amd64/ws-daemon"} {
 		full := filepath.Join(dlDir, rel)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", full, err)
@@ -347,7 +357,11 @@ func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {
 			t.Fatalf("GET /downloads/%s = %d %q", rel, dResp.StatusCode, string(got))
 		}
 	}
-	for _, bad := range []string{"linux-amd64/lyon", "linux-amd64/lyonex", "windows-amd64/lyon-skydive.exe", "linux-amd64/other-bin"} {
+	for _, bad := range []string{
+		"linux-amd64/lyon", "linux-amd64/lyonex", "linux-amd64/lysen",
+		"windows-amd64/lyon-skydive.exe", "windows-amd64/lysen-skydive.exe",
+		"linux-amd64/other-bin",
+	} {
 		badResp, err := http.Get(env.pubURL + "/downloads/" + bad)
 		if err != nil {
 			t.Fatalf("GET unsupported download %s: %v", bad, err)
@@ -490,5 +504,86 @@ func TestPR1A_AdminPrivateLLMProviderRequiresGlobalScope(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 for admin private GLOBAL provider, got %d: %s", resp.StatusCode, raw)
+	}
+}
+
+func TestPR1_SessionDeleteAndEventsFromTail(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. Capabilities advertises session_delete: true
+	capResp, capRaw := doJSON(t, http.MethodGet, env.pubURL+"/v1/capabilities", env.humanToken, nil)
+	if capResp.StatusCode != http.StatusOK || !strings.Contains(string(capRaw), `"session_delete":true`) {
+		t.Fatalf("expected session_delete:true in capabilities, got %d: %s", capResp.StatusCode, capRaw)
+	}
+
+	// 2. Create session as human
+	cResp, cRaw := doJSON(t, http.MethodPost, env.pubURL+"/v1/sessions", env.humanToken, map[string]any{"execution_kind": "NONE"})
+	if cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create session failed: %d %s", cResp.StatusCode, cRaw)
+	}
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(cRaw, &created)
+	if created.SessionID == "" {
+		t.Fatalf("empty session_id: %s", cRaw)
+	}
+
+	// 3. BOT_ORIGIN cannot delete session (403)
+	botDel, botDelRaw := doJSON(t, http.MethodDelete, env.pubURL+"/v1/sessions/"+created.SessionID, env.botToken, nil)
+	if botDel.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for BOT_ORIGIN DELETE /v1/sessions, got %d: %s", botDel.StatusCode, botDelRaw)
+	}
+
+	// 4. Other tenant cannot delete session (404)
+	bobTok, err := env.auth.IssueHumanToken("u_bob", "user", time.Hour)
+	if err != nil {
+		t.Fatalf("issue bob token: %v", err)
+	}
+	otherDel, otherDelRaw := doJSON(t, http.MethodDelete, env.pubURL+"/v1/sessions/"+created.SessionID, bobTok, nil)
+	if otherDel.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-user DELETE /v1/sessions, got %d: %s", otherDel.StatusCode, otherDelRaw)
+	}
+
+	// 5. Owner HUMAN_ORIGIN deletes session (204), disappears from list, repeat returns 404
+	delResp, delRaw := doJSON(t, http.MethodDelete, env.pubURL+"/v1/sessions/"+created.SessionID, env.humanToken, nil)
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 for owner DELETE /v1/sessions, got %d: %s", delResp.StatusCode, delRaw)
+	}
+	listResp, listRaw := doJSON(t, http.MethodGet, env.pubURL+"/v1/sessions", env.humanToken, nil)
+	if listResp.StatusCode != http.StatusOK || strings.Contains(string(listRaw), created.SessionID) {
+		t.Fatalf("deleted session still listed: %d %s", listResp.StatusCode, listRaw)
+	}
+	delAgain, _ := doJSON(t, http.MethodDelete, env.pubURL+"/v1/sessions/"+created.SessionID, env.humanToken, nil)
+	if delAgain.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on repeat DELETE /v1/sessions, got %d", delAgain.StatusCode)
+	}
+
+	// 6. GET /v1/events?from=tail skips historical user_feed events and emits only new ones
+	_, _ = env.repo.AppendUserFeed(context.Background(), "u_alice", "historical.old", []byte(`{"marker":"OLD_EVENT"}`))
+	sseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, env.pubURL+"/v1/events?from=tail", nil)
+	req.Header.Set("Authorization", "Bearer "+env.humanToken)
+	sseResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/events?from=tail: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	// Append a fresh event after subscription starts
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_, _ = env.repo.AppendUserFeed(context.Background(), "u_alice", "fresh.new", []byte(`{"marker":"NEW_EVENT"}`))
+		time.Sleep(250 * time.Millisecond)
+		cancel()
+	}()
+	streamBytes, _ := io.ReadAll(sseResp.Body)
+	streamText := string(streamBytes)
+	if strings.Contains(streamText, "OLD_EVENT") {
+		t.Fatalf("from=tail replayed historical event:\n%s", streamText)
+	}
+	if !strings.Contains(streamText, "NEW_EVENT") {
+		t.Fatalf("from=tail missed fresh event:\n%s", streamText)
 	}
 }

@@ -8,10 +8,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/king-ly01/lyonex/internal/i18n"
-	"github.com/king-ly01/lyonex/internal/store"
-	"github.com/king-ly01/lyonex/internal/tui"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/i18n"
+	"github.com/king-ly01/lyon-harness/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/tui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 func (r *REPL) seedState() {
@@ -113,7 +113,7 @@ func (r *REPL) preference(ctx context.Context, cmd, value string) error {
 	density, theme := r.term.Display()
 	current := theme
 	choices := []string{"edge", "sigil"}
-	previews := []string{"╱╱ LYSEN", "◥ ◤  L Y S E N"}
+	previews := []string{"╱╱ LYON BRUV", "◥ ◤  L Y O N"}
 	var items []ui.SelectItem
 	switch cmd {
 	case "/density":

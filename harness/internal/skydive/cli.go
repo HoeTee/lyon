@@ -15,22 +15,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/cli"
+	"github.com/king-ly01/lyon-harness/internal/cli"
 )
 
-// RunCLI executes the Skydive <-> Lysen /v1 NDJSON bridge CLI using progName for flag usage and diagnostics.
+// RunCLI executes the Skydive <-> Lyon /v1 NDJSON bridge CLI using progName for flag usage and diagnostics.
 func RunCLI(progName string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(progName) == "" {
-		progName = "lysen-skydive"
+		progName = "lyonbruv-skydive"
 	}
 	fs := flag.NewFlagSet(progName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	panelDir := fs.String("panel-dir", "", "Directory containing HarnessPanel.exe and integrity.json")
 	stdioMode := fs.Bool("stdio", false, "Connect NDJSON bridge directly to stdin/stdout (Linux/CI mock-panel mode)")
-	serverURL := fs.String("server", "", "Lysen /v1 server URL (overrides config)")
-	token := fs.String("token", "", "Lysen user Bearer token (overrides config)")
-	configPath := fs.String("config", "", "Path to Lysen CLI config.json")
+	serverURL := fs.String("server", "", "Lyon /v1 server URL (overrides config)")
+	token := fs.String("token", "", "Lyon user Bearer token (overrides config)")
+	configPath := fs.String("config", "", "Path to lyonbruv CLI config.json")
 	modelLabel := fs.String("model", "", "Optional display model label in the floating panel")
 	execHint := fs.String("execution-hint", "AUTO", "Turn execution hint: AUTO | LOCAL | CLOUD")
 
@@ -50,7 +50,7 @@ func RunCLI(progName string, args []string, stdin io.Reader, stdout, stderr io.W
 		return 2
 	}
 
-	cfg, err := loadClientConfig(*configPath)
+	cfg, err := cli.LoadConfig(strings.TrimSpace(*configPath))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: load config: %v\n", progName, err)
 		return 1
@@ -83,25 +83,6 @@ func RunCLI(progName string, args []string, stdin io.Reader, stdout, stderr io.W
 	}
 
 	return runPanelSubprocess(ctx, progName, strings.TrimSpace(*panelDir), client, opts, stderr)
-}
-
-func loadClientConfig(explicitPath string) (cli.Config, error) {
-	path := strings.TrimSpace(explicitPath)
-	if path == "" {
-		def := cli.DefaultConfigPath()
-		legacy := cli.LegacyConfigPath()
-		if _, err := os.Stat(def); errors.Is(err, os.ErrNotExist) {
-			if _, lErr := os.Stat(legacy); errors.Is(lErr, os.ErrNotExist) {
-				if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
-					alt := filepath.Join(home, ".lyon", "config.json")
-					if _, aErr := os.Stat(alt); aErr == nil {
-						path = alt
-					}
-				}
-			}
-		}
-	}
-	return cli.LoadConfig(path)
 }
 
 func runPanelSubprocess(sigCtx context.Context, progName, panelDir string, client *cli.Client, opts Options, stderr io.Writer) int {

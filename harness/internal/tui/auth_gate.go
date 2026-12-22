@@ -11,7 +11,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	l "github.com/charmbracelet/lipgloss"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 // AuthMethodOption describes an enabled authentication channel returned by GET /v1/auth/methods.
@@ -103,7 +103,7 @@ type authPollRespMsg struct {
 	err  error
 }
 
-// RunAuthGate displays the iconic LYSEN banner + interactive login/register screen until the user authenticates or quits.
+// RunAuthGate displays the iconic LYON banner + interactive login/register screen until the user authenticates or quits.
 func RunAuthGate(ctx context.Context, b AuthGateBackend) (AuthResult, error) {
 	methods, err := b.Methods(ctx)
 	if err != nil || len(methods) == 0 {
@@ -391,7 +391,7 @@ func (m *authGateModel) View() string {
 	var body []string
 	switch m.step {
 	case "menu":
-		body = append(body, s.Heading.Render("登录 Lysen"), s.Muted.Render("↑↓ 选择登录方式 · Enter 确认 · Esc 退出"), "")
+		body = append(body, s.Heading.Render("登录 Lyon Bruv"), s.Muted.Render("↑↓ 选择登录方式 · Enter 确认 · Esc 退出"), "")
 		for i, opt := range m.methods {
 			prefix := "   "
 			line := opt.Label

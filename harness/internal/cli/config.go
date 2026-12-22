@@ -8,10 +8,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/king-ly01/lyonex/internal/i18n"
+	"github.com/king-ly01/lyon-harness/internal/i18n"
 )
 
-const DefaultRuntimeURL = "http://127.0.0.1:18240"
+const DefaultRuntimeURL = "http://127.0.0.1:8080"
 
 // Config holds the local thin-CLI client settings.
 // IRON RULE: Local CLI config stores ONLY runtime endpoint, user/admin API keys,
@@ -34,39 +34,63 @@ func firstEnv(keys ...string) string {
 	return ""
 }
 
-// DefaultConfigPath returns the standard config file path (~/.config/lysen/config.json),
-// honoring LYSEN_CONFIG_PATH (falling back to LYON_CONFIG_PATH) and XDG_CONFIG_HOME overrides.
+func configBaseDir() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return xdg
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ".config"
+	}
+	return filepath.Join(home, ".config")
+}
+
+// DefaultConfigPath returns the standard config file path (~/.config/lyonbruv/config.json),
+// honoring LYONBRUV_CONFIG_PATH (falling back to LYON_CONFIG_PATH) and XDG_CONFIG_HOME overrides.
+// Never reads or writes ~/.config/lyon/ or ~/.lyon/.
 func DefaultConfigPath() string {
-	if p := firstEnv("LYSEN_CONFIG_PATH", "LYON_CONFIG_PATH"); p != "" {
+	if p := firstEnv("LYONBRUV_CONFIG_PATH", "LYON_CONFIG_PATH"); p != "" {
 		return p
 	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(xdg, "lysen", "config.json")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return filepath.Join(".config", "lysen", "config.json")
-	}
-	return filepath.Join(home, ".config", "lysen", "config.json")
+	return filepath.Join(configBaseDir(), "lyonbruv", "config.json")
 }
 
-// LegacyConfigPath returns the legacy ~/.config/lyonex/config.json path used before the Lysen rebrand.
-func LegacyConfigPath() string {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(xdg, "lyonex", "config.json")
+// LegacyConfigPaths returns read-only legacy config fallback paths in priority order:
+// ~/.config/lysen/config.json -> ~/.config/lyonex/config.json.
+// NEVER includes ~/.config/lyon/ or ~/.lyon/.
+func LegacyConfigPaths() []string {
+	base := configBaseDir()
+	return []string{
+		filepath.Join(base, "lysen", "config.json"),
+		filepath.Join(base, "lyonex", "config.json"),
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return filepath.Join(".config", "lyonex", "config.json")
-	}
-	return filepath.Join(home, ".config", "lyonex", "config.json")
 }
 
-// LoadConfig loads CLI configuration from disk (if it exists) and overlays
-// environment variables (LYSEN_* with backward-compatible LYON_* fallbacks).
-// When path is empty and the default ~/.config/lysen/config.json does not exist,
-// LoadConfig automatically falls back to reading ~/.config/lyonex/config.json if present.
-func LoadConfig(path string) (Config, error) {
+// ResolveExistingConfigPath returns the config file path currently backing path
+// (including read-only legacy fallback when path is empty and no override env is set).
+func ResolveExistingConfigPath(path string) (string, bool) {
+	useDefault := strings.TrimSpace(path) == ""
+	if useDefault {
+		path = DefaultConfigPath()
+	}
+	if _, err := os.Stat(path); err == nil {
+		return path, true
+	}
+	if useDefault && firstEnv("LYONBRUV_CONFIG_PATH", "LYON_CONFIG_PATH") == "" {
+		for _, legacy := range LegacyConfigPaths() {
+			if _, err := os.Stat(legacy); err == nil {
+				return legacy, true
+			}
+		}
+	}
+	return path, false
+}
+
+// LoadDiskConfig reads ONLY the on-disk CLI config (with read-only legacy fallback
+// lyonbruv -> lysen -> lyonex when path is empty), WITHOUT applying environment variables
+// or CLI flags. Write paths (login/logout/settings) MUST use LoadDiskConfig so transient
+// env vars or CLI flags are never persisted back into config.json.
+func LoadDiskConfig(path string) (Config, error) {
 	cfg := Config{
 		RuntimeURL: DefaultRuntimeURL,
 		Lang:       i18n.DefaultLang,
@@ -76,9 +100,12 @@ func LoadConfig(path string) (Config, error) {
 		path = DefaultConfigPath()
 	}
 	data, err := os.ReadFile(path)
-	if err != nil && errors.Is(err, os.ErrNotExist) && useDefault && firstEnv("LYSEN_CONFIG_PATH", "LYON_CONFIG_PATH") == "" {
-		if legacyData, lerr := os.ReadFile(LegacyConfigPath()); lerr == nil {
-			data, err = legacyData, nil
+	if err != nil && errors.Is(err, os.ErrNotExist) && useDefault && firstEnv("LYONBRUV_CONFIG_PATH", "LYON_CONFIG_PATH") == "" {
+		for _, legacy := range LegacyConfigPaths() {
+			if legacyData, lerr := os.ReadFile(legacy); lerr == nil {
+				data, err = legacyData, nil
+				break
+			}
 		}
 	}
 	if err != nil {
@@ -92,24 +119,40 @@ func LoadConfig(path string) (Config, error) {
 		}
 	}
 
-	if v := firstEnv("LYSEN_RUNTIME_URL", "LYON_RUNTIME_URL"); v != "" {
+	cfg.RuntimeURL = strings.TrimRight(strings.TrimSpace(cfg.RuntimeURL), "/")
+	if cfg.RuntimeURL == "" {
+		cfg.RuntimeURL = DefaultRuntimeURL
+	}
+	cfg.Lang = i18n.NormalizeLang(cfg.Lang)
+	return cfg, nil
+}
+
+// LoadConfig loads CLI configuration from disk (with read-only legacy fallback
+// lyonbruv -> lysen -> lyonex) and overlays environment variables (LYONBRUV_* -> LYON_*).
+func LoadConfig(path string) (Config, error) {
+	cfg, err := LoadDiskConfig(path)
+	if err != nil {
+		return cfg, err
+	}
+
+	if v := firstEnv("LYONBRUV_RUNTIME_URL", "LYON_RUNTIME_URL"); v != "" {
 		cfg.RuntimeURL = v
 	}
-	if v := firstEnv("LYSEN_API_KEY", "LYON_API_KEY"); v != "" {
+	if v := firstEnv("LYONBRUV_API_KEY", "LYON_API_KEY"); v != "" {
 		cfg.UserAPIKey = v
 	}
-	if v := firstEnv("LYSEN_ADMIN_API_KEY", "LYON_ADMIN_API_KEY"); v != "" {
+	if v := firstEnv("LYONBRUV_ADMIN_API_KEY", "LYON_ADMIN_API_KEY"); v != "" {
 		cfg.AdminAPIKey = v
 	}
-	if v := firstEnv("LYSEN_LANG", "LYON_LANG"); v != "" {
+	if v := firstEnv("LYONBRUV_LANG", "LYON_LANG"); v != "" {
 		cfg.Lang = v
 	}
-	if v := firstEnv("LYSEN_SHOW_THINKING", "LYON_SHOW_THINKING"); v != "" {
+	if v := firstEnv("LYONBRUV_SHOW_THINKING", "LYON_SHOW_THINKING"); v != "" {
 		if b, perr := strconv.ParseBool(v); perr == nil {
 			cfg.ShowThinking = b
 		}
 	}
-	if v := firstEnv("LYSEN_WS_DAEMON", "LYON_WS_DAEMON"); v != "" {
+	if v := firstEnv("LYONBRUV_WS_DAEMON", "LYON_WS_DAEMON"); v != "" {
 		cfg.WSDaemonBin = v
 	}
 
@@ -121,7 +164,7 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
-// SaveConfig atomically writes Config to path with 0600 permissions.
+// SaveConfig atomically writes Config to path (default ~/.config/lyonbruv/config.json) with 0600 permissions.
 func SaveConfig(path string, cfg Config) error {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultConfigPath()

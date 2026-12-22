@@ -28,16 +28,16 @@ jobs:
       - name: Build static Linux binaries
         run: |
           mkdir -p dist
-          (cd harness && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -trimpath -ldflags="-s -w" -o ../dist/lysen-linux-amd64 ./cmd/lysen)
-          (cd harness && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOWORK=off go build -trimpath -ldflags="-s -w" -o ../dist/lysen-linux-arm64 ./cmd/lysen)
-          (cd dist && sha256sum lysen-linux-amd64 lysen-linux-arm64 > SHA256SUMS)
+          (cd harness && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -trimpath -ldflags="-s -w" -o ../dist/lyonbruv-linux-amd64 ./cmd/lyonbruv)
+          (cd harness && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOWORK=off go build -trimpath -ldflags="-s -w" -o ../dist/lyonbruv-linux-arm64 ./cmd/lyonbruv)
+          (cd dist && sha256sum lyonbruv-linux-amd64 lyonbruv-linux-arm64 > SHA256SUMS)
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/lysen-linux-amd64
-            dist/lysen-linux-arm64
+            dist/lyonbruv-linux-amd64
+            dist/lyonbruv-linux-arm64
             dist/SHA256SUMS
           generate_release_notes: true

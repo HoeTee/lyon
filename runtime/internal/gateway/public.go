@@ -243,6 +243,7 @@ func (s *PublicServer) Handler() http.Handler {
 	// Sessions & Plane 1 SSE
 	authed.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	authed.HandleFunc("POST /v1/sessions", s.handleCreateSession)
+	authed.HandleFunc("DELETE /v1/sessions/{sid}", s.handleDeleteSession)
 	authed.HandleFunc("GET /v1/sessions/{sid}/events", s.handleFeedSSE)
 
 	// Peer Bots

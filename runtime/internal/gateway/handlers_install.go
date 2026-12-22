@@ -87,18 +87,21 @@ func requestOrigin(r *http.Request) string {
 
 func (s *PublicServer) handleInstallSh(w http.ResponseWriter, r *http.Request) {
 	origin := requestOrigin(r)
-	apiKey := strings.TrimSpace(os.Getenv("LYSEN_INSTALL_API_KEY"))
+	apiKey := strings.TrimSpace(os.Getenv("LYONBRUV_INSTALL_API_KEY"))
 	if apiKey == "" {
 		apiKey = strings.TrimSpace(os.Getenv("LYON_INSTALL_API_KEY"))
 	}
 	script := fmt.Sprintf(`#!/usr/bin/env sh
 set -eu
 
-RUNTIME_URL="${LYSEN_RUNTIME_URL:-${LYON_RUNTIME_URL:-%s}}"
-API_KEY="${LYSEN_API_KEY:-${LYON_API_KEY:-%s}}"
-BIN_DIR="${LYSEN_BIN_DIR:-${LYON_BIN_DIR:-$HOME/.local/bin}}"
-CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lysen"
-LEGACY_CFG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/lyonex/config.json"
+RUNTIME_URL="${LYONBRUV_RUNTIME_URL:-${LYON_RUNTIME_URL:-%s}}"
+API_KEY="${LYONBRUV_API_KEY:-${LYON_API_KEY:-%s}}"
+BIN_DIR="${LYONBRUV_BIN_DIR:-${LYON_BIN_DIR:-$HOME/.local/bin}}"
+CFG_BASE="${XDG_CONFIG_HOME:-$HOME/.config}"
+CFG_DIR="${CFG_BASE}/lyonbruv"
+CFG_FILE="${CFG_DIR}/config.json"
+LEGACY_LYSEN_CFG="${CFG_BASE}/lysen/config.json"
+LEGACY_LYONEX_CFG="${CFG_BASE}/lyonex/config.json"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -116,45 +119,95 @@ PLATFORM="${OS}-${ARCH}"
 
 mkdir -p "$BIN_DIR" "$CFG_DIR"
 
-echo "[lysen] Downloading lysen & ws-daemon (${PLATFORM}) from ${RUNTIME_URL}..."
-curl -fsSL "${RUNTIME_URL}/downloads/${PLATFORM}/lysen" -o "${BIN_DIR}/lysen.tmp"
-chmod +x "${BIN_DIR}/lysen.tmp"
-mv -f "${BIN_DIR}/lysen.tmp" "${BIN_DIR}/lysen"
+echo "[lyonbruv] Downloading lyonbruv & ws-daemon (${PLATFORM}) from ${RUNTIME_URL}..."
+curl -fsSL "${RUNTIME_URL}/downloads/${PLATFORM}/lyonbruv" -o "${BIN_DIR}/lyonbruv.tmp"
+chmod +x "${BIN_DIR}/lyonbruv.tmp"
+mv -f "${BIN_DIR}/lyonbruv.tmp" "${BIN_DIR}/lyonbruv"
 
 if curl -fsSL "${RUNTIME_URL}/downloads/${PLATFORM}/ws-daemon" -o "${BIN_DIR}/ws-daemon.tmp" 2>/dev/null; then
   chmod +x "${BIN_DIR}/ws-daemon.tmp"
   mv -f "${BIN_DIR}/ws-daemon.tmp" "${BIN_DIR}/ws-daemon"
 fi
 
-# Preserve or migrate existing user_api_key from lysen (or legacy lyonex) config unless explicitly provided.
-if [ -z "$API_KEY" ]; then
-  for src in "${CFG_DIR}/config.json" "$LEGACY_CFG_FILE"; do
-    if [ -f "$src" ]; then
-      API_KEY="$(sed -n 's/.*"user_api_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$src" | head -n 1 || true)"
-      if [ -n "$API_KEY" ]; then
-        break
-      fi
+# Locate existing config to preserve fields (lyonbruv -> lysen -> lyonex; never touch ~/.config/lyon).
+SRC_CFG=""
+for src in "$CFG_FILE" "$LEGACY_LYSEN_CFG" "$LEGACY_LYONEX_CFG"; do
+  if [ -f "$src" ]; then
+    SRC_CFG="$src"
+    break
+  fi
+done
+
+json_escape() {
+  printf '%%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+WS_BIN="${BIN_DIR}/ws-daemon"
+TMP_CFG="${CFG_FILE}.tmp.$$"
+
+if command -v python3 >/dev/null 2>&1; then
+  SRC_CFG="$SRC_CFG" RUNTIME_URL="$RUNTIME_URL" API_KEY="$API_KEY" WS_BIN="$WS_BIN" TMP_CFG="$TMP_CFG" python3 - <<'PYEOF'
+import json, os
+cfg = {}
+src = os.environ.get("SRC_CFG", "")
+if src and os.path.isfile(src):
+    try:
+        with open(src, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cfg = loaded
+    except Exception:
+        cfg = {}
+cfg["runtime_url"] = os.environ["RUNTIME_URL"]
+cfg["ws_daemon_bin"] = os.environ["WS_BIN"]
+api_key = os.environ.get("API_KEY", "")
+if api_key:
+    cfg["user_api_key"] = api_key
+with open(os.environ["TMP_CFG"], "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+PYEOF
+elif command -v jq >/dev/null 2>&1; then
+  BASE_JSON="{}"
+  if [ -n "$SRC_CFG" ] && jq empty "$SRC_CFG" >/dev/null 2>&1; then
+    BASE_JSON="$(cat "$SRC_CFG")"
+  fi
+  if [ -n "$API_KEY" ]; then
+    printf '%%s' "$BASE_JSON" | jq --arg u "$RUNTIME_URL" --arg b "$WS_BIN" --arg k "$API_KEY" \
+      '. + {runtime_url: $u, ws_daemon_bin: $b, user_api_key: $k}' > "$TMP_CFG"
+  else
+    printf '%%s' "$BASE_JSON" | jq --arg u "$RUNTIME_URL" --arg b "$WS_BIN" \
+      '. + {runtime_url: $u, ws_daemon_bin: $b}' > "$TMP_CFG"
+  fi
+else
+  if [ -z "$API_KEY" ] && [ -n "$SRC_CFG" ]; then
+    API_KEY="$(sed -n 's/.*"user_api_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SRC_CFG" | head -n 1 || true)"
+  fi
+  ADMIN_KEY=""
+  LANG_VAL=""
+  if [ -n "$SRC_CFG" ]; then
+    ADMIN_KEY="$(sed -n 's/.*"admin_api_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SRC_CFG" | head -n 1 || true)"
+    LANG_VAL="$(sed -n 's/.*"lang"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SRC_CFG" | head -n 1 || true)"
+  fi
+  {
+    printf '{\n'
+    printf '  "runtime_url": "%%s"' "$(json_escape "$RUNTIME_URL")"
+    if [ -n "$API_KEY" ]; then
+      printf ',\n  "user_api_key": "%%s"' "$(json_escape "$API_KEY")"
     fi
-  done
+    if [ -n "$ADMIN_KEY" ]; then
+      printf ',\n  "admin_api_key": "%%s"' "$(json_escape "$ADMIN_KEY")"
+    fi
+    if [ -n "$LANG_VAL" ]; then
+      printf ',\n  "lang": "%%s"' "$(json_escape "$LANG_VAL")"
+    fi
+    printf ',\n  "ws_daemon_bin": "%%s"\n' "$(json_escape "$WS_BIN")"
+    printf '}\n'
+  } > "$TMP_CFG"
 fi
 
-if [ -n "$API_KEY" ]; then
-cat > "${CFG_DIR}/config.json" <<EOF
-{
-  "runtime_url": "${RUNTIME_URL}",
-  "user_api_key": "${API_KEY}",
-  "ws_daemon_bin": "${BIN_DIR}/ws-daemon"
-}
-EOF
-else
-cat > "${CFG_DIR}/config.json" <<EOF
-{
-  "runtime_url": "${RUNTIME_URL}",
-  "ws_daemon_bin": "${BIN_DIR}/ws-daemon"
-}
-EOF
-fi
-chmod 600 "${CFG_DIR}/config.json"
+chmod 600 "$TMP_CFG"
+mv -f "$TMP_CFG" "$CFG_FILE"
 
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
@@ -168,14 +221,14 @@ case ":${PATH}:" in
     ;;
 esac
 
-echo "[lysen] Installed to ${BIN_DIR}/lysen"
-if [ -n "$API_KEY" ]; then
-  "${BIN_DIR}/lysen" doctor || true
+echo "[lyonbruv] Installed to ${BIN_DIR}/lyonbruv"
+if [ -n "$API_KEY" ] || grep -q '"user_api_key"' "$CFG_FILE" 2>/dev/null; then
+  "${BIN_DIR}/lyonbruv" doctor || true
   echo ""
-  echo "Ready! Run: lysen"
+  echo "Ready! Run: lyonbruv"
 else
   echo ""
-  echo "Installed! Run 'lysen' to sign in (or register an account) and start."
+  echo "Installed! Run 'lyonbruv' to sign in (or register an account) and start."
 fi
 `, origin, apiKey)
 
@@ -186,45 +239,48 @@ fi
 
 func (s *PublicServer) handleInstallPS1(w http.ResponseWriter, r *http.Request) {
 	origin := requestOrigin(r)
-	apiKey := strings.TrimSpace(os.Getenv("LYSEN_INSTALL_API_KEY"))
+	apiKey := strings.TrimSpace(os.Getenv("LYONBRUV_INSTALL_API_KEY"))
 	if apiKey == "" {
 		apiKey = strings.TrimSpace(os.Getenv("LYON_INSTALL_API_KEY"))
 	}
 	script := fmt.Sprintf(`$ErrorActionPreference = "Stop"
-$RuntimeUrl = if ($env:LYSEN_RUNTIME_URL) { $env:LYSEN_RUNTIME_URL } elseif ($env:LYON_RUNTIME_URL) { $env:LYON_RUNTIME_URL } else { "%s" }
-$ApiKey = if ($env:LYSEN_API_KEY) { $env:LYSEN_API_KEY } elseif ($env:LYON_API_KEY) { $env:LYON_API_KEY } else { "%s" }
-$BinDir = if ($env:LYSEN_BIN_DIR) { $env:LYSEN_BIN_DIR } elseif ($env:LYON_BIN_DIR) { $env:LYON_BIN_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
-$CfgDir = Join-Path $env:USERPROFILE ".config\lysen"
+$RuntimeUrl = if ($env:LYONBRUV_RUNTIME_URL) { $env:LYONBRUV_RUNTIME_URL } elseif ($env:LYON_RUNTIME_URL) { $env:LYON_RUNTIME_URL } else { "%s" }
+$ApiKey = if ($env:LYONBRUV_API_KEY) { $env:LYONBRUV_API_KEY } elseif ($env:LYON_API_KEY) { $env:LYON_API_KEY } else { "%s" }
+$BinDir = if ($env:LYONBRUV_BIN_DIR) { $env:LYONBRUV_BIN_DIR } elseif ($env:LYON_BIN_DIR) { $env:LYON_BIN_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
+$CfgDir = Join-Path $env:USERPROFILE ".config\lyonbruv"
 $CfgFile = Join-Path $CfgDir "config.json"
-$LegacyCfgFile = Join-Path $env:USERPROFILE ".config\lyonex\config.json"
+$LegacyLysenCfg = Join-Path $env:USERPROFILE ".config\lysen\config.json"
+$LegacyLyonexCfg = Join-Path $env:USERPROFILE ".config\lyonex\config.json"
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
 
-$LysenPath = Join-Path $BinDir "lysen.exe"
+$CliPath = Join-Path $BinDir "lyonbruv.exe"
 $DaemonPath = Join-Path $BinDir "ws-daemon.exe"
 
-Write-Host "[lysen] Downloading lysen.exe & ws-daemon.exe from $RuntimeUrl..."
-Invoke-WebRequest -UseBasicParsing -Uri "$RuntimeUrl/downloads/windows-amd64/lysen.exe" -OutFile $LysenPath
+Write-Host "[lyonbruv] Downloading lyonbruv.exe & ws-daemon.exe from $RuntimeUrl..."
+Invoke-WebRequest -UseBasicParsing -Uri "$RuntimeUrl/downloads/windows-amd64/lyonbruv.exe" -OutFile $CliPath
 Invoke-WebRequest -UseBasicParsing -Uri "$RuntimeUrl/downloads/windows-amd64/ws-daemon.exe" -OutFile $DaemonPath
 
-if (-not $ApiKey) {
-  foreach ($src in @($CfgFile, $LegacyCfgFile)) {
-    if (Test-Path $src) {
-      try {
-        $prev = Get-Content $src -Raw | ConvertFrom-Json
-        if ($prev.user_api_key) { $ApiKey = $prev.user_api_key; break }
-      } catch {}
-    }
+$cfg = @{}
+foreach ($src in @($CfgFile, $LegacyLysenCfg, $LegacyLyonexCfg)) {
+  if (Test-Path $src) {
+    try {
+      $prev = Get-Content $src -Raw | ConvertFrom-Json
+      if ($prev) {
+        foreach ($p in $prev.PSObject.Properties) {
+          $cfg[$p.Name] = $p.Value
+        }
+        break
+      }
+    } catch {}
   }
 }
 
-$cfg = @{
-  runtime_url   = $RuntimeUrl
-  ws_daemon_bin = $DaemonPath
-}
+$cfg["runtime_url"] = $RuntimeUrl
+$cfg["ws_daemon_bin"] = $DaemonPath
 if ($ApiKey) { $cfg["user_api_key"] = $ApiKey }
-$cfg | ConvertTo-Json -Depth 3 | Set-Content -Path $CfgFile -Encoding UTF8
+$cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $CfgFile -Encoding UTF8
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -notlike "*$BinDir*") {
@@ -232,14 +288,14 @@ if ($userPath -notlike "*$BinDir*") {
   $env:Path = "$BinDir;$env:Path"
 }
 
-Write-Host "[lysen] Installed to $LysenPath"
-if ($ApiKey) {
-  & $LysenPath doctor
+Write-Host "[lyonbruv] Installed to $CliPath"
+if ($cfg["user_api_key"]) {
+  & $CliPath doctor
   Write-Host ""
-  Write-Host "Ready! Run: lysen"
+  Write-Host "Ready! Run: lyonbruv"
 } else {
   Write-Host ""
-  Write-Host "Installed! Run 'lysen' to sign in (or register an account) and start."
+  Write-Host "Installed! Run 'lyonbruv' to sign in (or register an account) and start."
 }
 `, origin, apiKey)
 
@@ -258,7 +314,7 @@ func (s *PublicServer) handleDownloadBinary(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	switch file {
-	case "lysen", "lysen.exe", "lysen-skydive", "lysen-skydive.exe",
+	case "lyonbruv", "lyonbruv.exe", "lyonbruv-skydive", "lyonbruv-skydive.exe",
 		"ws-daemon", "ws-daemon.exe":
 	default:
 		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "unsupported binary")

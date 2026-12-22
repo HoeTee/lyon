@@ -1292,8 +1292,9 @@ func (b *Brain) createAndClaimTurn(ctx context.Context, guard *seams.LeaseGuard,
 
 func (b *Brain) createOrClaimTurn(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, th *seams.Thread, requestedTurnID string, payload json.RawMessage) (*seams.Turn, error) {
 	var routing struct {
-		Target string `json:"target_workspace_id"`
-		Hint   string `json:"execution_hint"`
+		Target  string          `json:"target_workspace_id"`
+		Hint    string          `json:"execution_hint"`
+		Options json.RawMessage `json:"options"`
 	}
 	_ = json.Unmarshal(payload, &routing)
 	if requestedTurnID != "" {
@@ -1309,6 +1310,9 @@ func (b *Brain) createOrClaimTurn(ctx context.Context, guard *seams.LeaseGuard, 
 				}
 				if existing.ExecutionHint == "" {
 					existing.ExecutionHint = routing.Hint
+				}
+				if len(existing.OptionsJSON) == 0 && len(routing.Options) > 0 {
+					existing.OptionsJSON = routing.Options
 				}
 				existing.Revision++
 				existing.UpdatedAt = time.Now().UTC()
@@ -1330,6 +1334,7 @@ func (b *Brain) createOrClaimTurn(ctx context.Context, guard *seams.LeaseGuard, 
 	turn := seams.Turn{
 		TargetWorkspaceID: routing.Target,
 		ExecutionHint:     routing.Hint,
+		OptionsJSON:       routing.Options,
 		TurnID:            turnID,
 		UserID:            lt.UserID,
 		ThreadID:          lt.ThreadID,

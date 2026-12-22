@@ -3,8 +3,8 @@ name: skydive-win
 display_name: "Skydive 桌面浮窗适配器 (Windows)"
 version: "1.0.0"
 kind: SKILL_PACK
-description: "将开源 Windows 桌面浮窗 HarnessPanel.exe (dsh-skydive-win, MIT) 通过纯 Go 适配器 lysen-skydive.exe 无缝接入 Lysen /v1 协议：支持原生步骤边界 STEER 插话、双平面 SSE、跨端审批自动同步与 Tailscale 远程接入。"
-author: "Lysen (adapter for lzx6133-cloud-all/dsh-skydive-win, MIT)"
+description: "将开源 Windows 桌面浮窗 HarnessPanel.exe (dsh-skydive-win, MIT) 通过纯 Go 适配器 lyonbruv-skydive.exe 无缝接入 Lyon /v1 协议：支持原生步骤边界 STEER 插话、双平面 SSE、跨端审批自动同步与 Tailscale 远程接入。"
+author: "Lyon (adapter for lzx6133-cloud-all/dsh-skydive-win, MIT)"
 homepage: "https://github.com/lzx6133-cloud-all/dsh-skydive-win"
 license: "MIT"
 source_ref: "builtin:skydive-win"

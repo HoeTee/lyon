@@ -7,7 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/king-ly01/lyonex/internal/i18n"
+	"github.com/king-ly01/lyon-harness/internal/i18n"
 )
 
 type Usage struct {

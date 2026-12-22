@@ -472,3 +472,62 @@ func TestResolvePeerBotModelRejectsHallucinatedModelAndInheritsParent(t *testing
 		t.Fatalf("expected empty fallback to user default, got %q", got)
 	}
 }
+
+func TestPR1_TurnOptionsModelOverridesBotProfile(t *testing.T) {
+	ctx := context.Background()
+	repo := memory.New()
+	b := NewBrain(BrainConfig{NodeID: "brain-opt"}, BrainDeps{
+		Repo: repo,
+		Model: staticListModel{models: []seams.ModelInfo{
+			{ID: "ai-union/glm-5.4", IsDefault: true},
+			{ID: "business-gpt-6.3-astra"},
+		}},
+	})
+	sess := seams.Session{SessionID: "s_opt", UserID: "u_opt", Status: "OPEN"}
+	bot := seams.Bot{
+		BotID:           "bot_opt",
+		UserID:          "u_opt",
+		SessionID:       "s_opt",
+		ThreadID:        "th_opt",
+		MainThreadID:    "th_opt",
+		Slug:            "main",
+		IsPrimary:       true,
+		LifecycleStatus: "ACTIVE",
+		ProfileJSON:     json.RawMessage(`{"model":"ai-union/glm-5.4"}`),
+	}
+	th := seams.Thread{
+		ThreadID:        "th_opt",
+		UserID:          "u_opt",
+		SessionID:       "s_opt",
+		AgentName:       "main",
+		Kind:            "BOT_MAIN",
+		LifecycleStatus: "ACTIVE",
+		OwnerBotID:      "bot_opt",
+	}
+	if err := repo.CreateSessionWithPrimaryBot(ctx, "u_opt", sess, bot, th, nil); err != nil {
+		t.Fatalf("CreateSessionWithPrimaryBot: %v", err)
+	}
+	if err := repo.CreateTurn(ctx, nil, seams.Turn{
+		TurnID:      "tn_opt",
+		UserID:      "u_opt",
+		ThreadID:    "th_opt",
+		Status:      "RUNNING",
+		OptionsJSON: json.RawMessage(`{"model":"business-gpt-6.3-astra","reasoning_effort":"high"}`),
+	}); err != nil {
+		t.Fatalf("CreateTurn: %v", err)
+	}
+
+	req, _, err := b.buildContextAndCompactForTurn(ctx, nil, seams.LeasedThread{
+		ThreadID: "th_opt",
+		UserID:   "u_opt",
+	}, &th, &bot, "tn_opt", false)
+	if err != nil {
+		t.Fatalf("buildContextAndCompactForTurn: %v", err)
+	}
+	if req.Model != "business-gpt-6.3-astra" {
+		t.Fatalf("expected turn options model override business-gpt-6.3-astra, got %q", req.Model)
+	}
+	if req.ReasoningEffort != "high" {
+		t.Fatalf("expected turn options reasoning_effort high, got %q", req.ReasoningEffort)
+	}
+}

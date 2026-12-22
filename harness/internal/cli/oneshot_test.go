@@ -37,6 +37,14 @@ func TestOneShotPrintExecContinueAutoApproveAndDoctor(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/me":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"user_id":"u_1","username":"alice","role":"user"}`))
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/capabilities":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"api_major":1,"contract_version":"1.1.0","runtime_version":"4.6.0","features":{"session_delete":true},"routing":{"default_model":"business-gpt-6.3-astra","web_search":"configured"},"streams":{"user_feed":true,"delta_resume":true,"usage_counters":5}}`))
+			return
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"models":[{"id":"business-gpt-6.3-astra","provider":"openai"}]}`))
@@ -108,17 +116,25 @@ func TestOneShotPrintExecContinueAutoApproveAndDoctor(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 1. lyonex doctor
+	// 1. lyonbruv doctor
 	var out, errOut bytes.Buffer
 	code := Run(context.Background(), []string{"--runtime-url", srv.URL, "--api-key", "test-key", "doctor"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
-		t.Fatalf("doctor exit=%d err=%s", code, errOut.String())
+		t.Fatalf("doctor exit=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
-	if !strings.Contains(out.String(), "healthz     : OK") || !strings.Contains(out.String(), "business-gpt-6.3-astra") {
+	if !strings.Contains(out.String(), "healthz         : OK") || !strings.Contains(out.String(), "business-gpt-6.3-astra") {
 		t.Fatalf("unexpected doctor output:\n%s", out.String())
 	}
 
-	// 2. lyonex -p --output-format json (creates session & saves sessions.json)
+	// Seed an existing cwd anchor (as an interactive session would) so we can verify
+	// isolated `-p` does NOT overwrite it, while `-c -p -` reuses it cleanly.
+	saveWorkspaceSession(workDir, workspaceSessionEntry{
+		SessionID: "sess_anchor",
+		BotID:     "bot_1",
+		ThreadID:  "thr_1",
+	})
+
+	// 2. lyonbruv -p --output-format json runs in an isolated fresh session WITHOUT overwriting cwd anchor
 	out.Reset()
 	errOut.Reset()
 	code = Run(context.Background(), []string{
@@ -137,8 +153,11 @@ func TestOneShotPrintExecContinueAutoApproveAndDoctor(t *testing.T) {
 	if jsonResp["status"] != "SUCCEEDED" || jsonResp["output"] != "DONE_1" {
 		t.Fatalf("unexpected json response: %+v", jsonResp)
 	}
+	if anchor, ok := loadWorkspaceSession(workDir); !ok || anchor.SessionID != "sess_anchor" {
+		t.Fatalf("isolated -p overwrote cwd anchor: ok=%v anchor=%+v", ok, anchor)
+	}
 
-	// 3. lyonex -c -p - (reads prompt from stdin & reuses saved session without POST /v1/sessions)
+	// 3. lyonbruv -c -p - (reads prompt from stdin & reuses saved cwd anchor without POST /v1/sessions)
 	out.Reset()
 	errOut.Reset()
 	code = Run(context.Background(), []string{

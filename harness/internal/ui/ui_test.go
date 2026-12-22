@@ -52,11 +52,11 @@ func TestRenderBanner(t *testing.T) {
 		t.Fatalf("plain banner must not contain ANSI escapes: %q", plain)
 	}
 	for _, want := range []string{
-		"Lysen 0.12.0 · Go",
+		"Lyon Bruv 0.12.0 · Go",
 		"╱╱",
-		"╱─────╱",
-		"╰─────╱",
-		"Lysen · Go",
+		"╱─────╲",
+		"╰───────╱",
+		"Lyon · Go",
 		"demo-provider",
 		"demo-model",
 		"chat",
@@ -77,7 +77,7 @@ func TestRenderBanner(t *testing.T) {
 	if !strings.Contains(colored, "\x1b[") {
 		t.Fatalf("colored banner should contain ANSI color codes")
 	}
-	for _, want := range []string{"Lysen 0.12.0 · Go", "EDGE", "╱", "/workspace/sample"} {
+	for _, want := range []string{"Lyon Bruv 0.12.0 · Go", "EDGE", "╱", "/workspace/sample"} {
 		if !strings.Contains(colored, want) {
 			t.Errorf("colored banner missing %q:\n%s", want, colored)
 		}
@@ -86,29 +86,29 @@ func TestRenderBanner(t *testing.T) {
 
 	configured := BannerInfo{Lang: "en", Configured: true}
 	out := RenderBanner(configured, false)
-	if !strings.Contains(out, "Lysen 0.12.0 · Go") {
+	if !strings.Contains(out, "Lyon Bruv 0.12.0 · Go") {
 		t.Errorf("default version missing: %s", out)
 	}
 	if strings.Contains(out, "No model configured yet") {
 		t.Errorf("configured banner should not show no-model hint: %s", out)
 	}
 
-	// Verify SIGIL, compact, and narrow widths use Lysen / LYSEN branding cleanly.
+	// Verify SIGIL, compact, and narrow widths use Lyon / Lyon Bruv branding cleanly.
 	sigilOut := RenderBanner(BannerInfo{Lang: "en", Theme: "sigil", Configured: true, Workspace: "/workspace/sample"}, false)
-	if !strings.Contains(sigilOut, "L Y S E N    /   AI Multi-Bot Agent") {
-		t.Errorf("sigil banner missing LYSEN header:\n%s", sigilOut)
+	if !strings.Contains(sigilOut, "L Y O N      /   Lyon Bruv") {
+		t.Errorf("sigil banner missing LYON header:\n%s", sigilOut)
 	}
 	miniEdge := RenderBanner(BannerInfo{Lang: "en", Density: "compact", Configured: true, Workspace: "/workspace/sample"}, false)
-	if !strings.Contains(miniEdge, "╱╱ LYSEN") {
-		t.Errorf("compact edge banner missing ╱╱ LYSEN:\n%s", miniEdge)
+	if !strings.Contains(miniEdge, "╱╱ LYON BRUV") {
+		t.Errorf("compact edge banner missing ╱╱ LYON BRUV:\n%s", miniEdge)
 	}
 	miniSigil := RenderBanner(BannerInfo{Lang: "en", Theme: "sigil", Density: "compact", Configured: true, Workspace: "/workspace/sample"}, false)
-	if !strings.Contains(miniSigil, "◥ ◤  L Y S E N") {
-		t.Errorf("compact sigil banner missing ◥ ◤  L Y S E N:\n%s", miniSigil)
+	if !strings.Contains(miniSigil, "◥ ◤  L Y O N") {
+		t.Errorf("compact sigil banner missing ◥ ◤  L Y O N:\n%s", miniSigil)
 	}
 	narrow := RenderBanner(BannerInfo{Width: 32, Workspace: "/workspace/sample", Configured: true}, false)
-	if !strings.HasPrefix(narrow, "LYSEN  ") {
-		t.Errorf("narrow banner should start with LYSEN  , got %q", narrow)
+	if !strings.HasPrefix(narrow, "LYON  ") {
+		t.Errorf("narrow banner should start with LYON  , got %q", narrow)
 	}
 }
 

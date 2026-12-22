@@ -6,8 +6,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/king-ly01/lyonex/internal/store"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 func sample(cols int) store.UIState {

@@ -32,8 +32,7 @@ func cmdWait(ctx context.Context, client *Client, gf globalFlags, args []string,
 	until := fs.String("until", "idle", "Target state: idle | blocked | done | any")
 	timeout := fs.Duration("timeout", 60*time.Second, "Maximum wait duration")
 	interval := fs.Duration("interval", 500*time.Millisecond, "Polling interval")
-	jsonFlag := fs.Bool("json", gf.jsonOut, "Emit JSON output")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	if help, err := parseSubFlags(fs, args, nil, &gf, "Usage: lyonbruv wait [--thread <tid> | --bot <slug>] [--until idle|blocked|done|any] [--timeout 60s] [--json]", out); help || err != nil {
 		return err
 	}
 
@@ -153,7 +152,7 @@ func cmdWait(ctx context.Context, client *Client, gf globalFlags, args []string,
 			return err
 		}
 		if matched {
-			if *jsonFlag {
+			if gf.jsonOut {
 				return writeJSON(out, res)
 			}
 			label := res.ThreadID

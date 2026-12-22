@@ -212,6 +212,28 @@ func (s *PublicServer) handleCreateSession(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusCreated, resp)
 }
 
+func (s *PublicServer) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	if err := s.requireHumanOrigin(p); err != nil {
+		mapError(w, r, err)
+		return
+	}
+	sid := strings.TrimSpace(r.PathValue("sid"))
+	if sid == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "session_id is required")
+		return
+	}
+	defer s.lockAccount(p.UserID)()
+	if err := s.repo.DeleteSession(r.Context(), p.UserID, sid); err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if payload, err := json.Marshal(map[string]any{"session_id": sid}); err == nil {
+		_, _ = s.repo.AppendUserFeed(r.Context(), p.UserID, "session.deleted", payload)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *PublicServer) handleListBots(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
 	sid := r.PathValue("sid")

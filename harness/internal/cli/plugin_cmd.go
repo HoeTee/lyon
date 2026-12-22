@@ -11,15 +11,17 @@ import (
 	"strings"
 )
 
-func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintln(out, `Usage:
-  lysen plugin market                                      List curated capability presets
-  lysen plugin list                                        List installed capability packages
-  lysen plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]
-  lysen plugin install --mcp-url <url> [--name <n>] [--auth-token <tok>] [--transport STREAMABLE_HTTP|HTTP_SSE] [--scope USER|GLOBAL]
-  lysen plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>] [--scope USER|GLOBAL]
-  lysen plugin remove <pkg_id>`)
+func cmdPlugin(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
+	const rootUsage = `Usage:
+  lyonbruv plugin market                                      List curated capability presets
+  lyonbruv plugin list                                        List installed capability packages
+  lyonbruv plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]
+  lyonbruv plugin install --mcp-url <url> [--name <n>] [--auth-token <tok>] [--transport STREAMABLE_HTTP|HTTP_SSE] [--scope USER|GLOBAL]
+  lyonbruv plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>] [--scope USER|GLOBAL]
+  lyonbruv plugin remove <pkg_id>`
+
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, rootUsage)
 		return nil
 	}
 
@@ -28,6 +30,13 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 
 	switch sub {
 	case "market", "presets":
+		fs := newFlagSet("plugin market")
+		if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv plugin market [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
 		presets, err := client.ListMarketPresets(ctx)
 		if err != nil {
 			return err
@@ -57,6 +66,13 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 		return nil
 
 	case "list", "ls":
+		fs := newFlagSet("plugin list")
+		if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv plugin list [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
 		pkgs, err := client.ListMarketPackages(ctx)
 		if err != nil {
 			return err
@@ -65,7 +81,7 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 			return writeJSONOut(out, map[string]any{"packages": pkgs})
 		}
 		if len(pkgs) == 0 {
-			_, _ = fmt.Fprintln(out, "No packages installed. Run 'lysen plugin market' or open /market in TUI.")
+			_, _ = fmt.Fprintln(out, "No packages installed. Run 'lyonbruv plugin market' or open /market in TUI.")
 			return nil
 		}
 		for _, pkg := range pkgs {
@@ -85,37 +101,44 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 		return nil
 
 	case "install", "add":
-		req := MarketInstallReq{RequestID: NewUUIDv7()}
-		var target string
-		for i := 0; i < len(rest); i++ {
-			a := rest[i]
-			switch {
-			case a == "--scope" && i+1 < len(rest):
-				i++
-				req.Scope = strings.ToUpper(strings.TrimSpace(rest[i]))
-			case a == "--global":
-				req.Scope = "GLOBAL"
-			case a == "--mcp-url" && i+1 < len(rest):
-				i++
-				req.MCPURL = rest[i]
-			case (a == "--name" || a == "--mcp-name") && i+1 < len(rest):
-				i++
-				req.MCPName = rest[i]
-			case (a == "--auth-token" || a == "--token") && i+1 < len(rest):
-				i++
-				req.AuthToken = rest[i]
-			case a == "--transport" && i+1 < len(rest):
-				i++
-				req.MCPTransport = rest[i]
-			case !strings.HasPrefix(a, "-") && target == "":
-				target = a
-			default:
-				return fmt.Errorf("unknown flag or extra arg %q", a)
-			}
+		fs := newFlagSet("plugin install")
+		scope := fs.String("scope", "", "Scope: USER|GLOBAL")
+		global := fs.Bool("global", false, "Install with GLOBAL scope (admin only)")
+		mcpURL := fs.String("mcp-url", "", "Remote MCP server URL")
+		mcpName := fs.String("name", "", "MCP server name")
+		mcpNameAlias := fs.String("mcp-name", "", "Alias for --name")
+		authToken := fs.String("auth-token", "", "Auth token for remote MCP")
+		tokenAlias := fs.String("token", "", "Alias for --auth-token")
+		transport := fs.String("transport", "", "MCP transport: STREAMABLE_HTTP|HTTP_SSE")
+		if help, err := parseSubFlags(fs, rest, map[string]bool{"global": true}, &gf,
+			"Usage: lyonbruv plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL] [--json]\n       lyonbruv plugin install --mcp-url <url> [--name <n>] [--auth-token <tok>] [--transport STREAMABLE_HTTP|HTTP_SSE]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
+		req := MarketInstallReq{
+			RequestID:    NewUUIDv7(),
+			Scope:        strings.ToUpper(strings.TrimSpace(*scope)),
+			MCPURL:       strings.TrimSpace(*mcpURL),
+			MCPName:      firstNonEmpty(strings.TrimSpace(*mcpName), strings.TrimSpace(*mcpNameAlias)),
+			AuthToken:    firstNonEmpty(strings.TrimSpace(*authToken), strings.TrimSpace(*tokenAlias)),
+			MCPTransport: strings.TrimSpace(*transport),
+		}
+		if *global {
+			req.Scope = "GLOBAL"
+		}
+		pos := fs.Args()
+		if len(pos) > 1 {
+			return fmt.Errorf("unexpected extra argument %q", pos[1])
+		}
+		target := ""
+		if len(pos) == 1 {
+			target = pos[0]
 		}
 		if req.MCPURL == "" {
 			if target == "" {
-				return fmt.Errorf("usage: lysen plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]")
+				return fmt.Errorf("usage: lyonbruv plugin install <preset|github:owner/repo[@ref]> [--scope USER|GLOBAL]")
 			}
 			if strings.HasPrefix(strings.ToLower(target), "github:") || strings.HasPrefix(target, "https://github.com/") || strings.Contains(target, "/") {
 				if !strings.HasPrefix(strings.ToLower(target), "github:") && !strings.HasPrefix(target, "http") {
@@ -138,29 +161,29 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 		return nil
 
 	case "upload":
-		var filePath, pkgID, displayName, scope string
-		for i := 0; i < len(rest); i++ {
-			a := rest[i]
-			switch {
-			case a == "--id" && i+1 < len(rest):
-				i++
-				pkgID = rest[i]
-			case a == "--name" && i+1 < len(rest):
-				i++
-				displayName = rest[i]
-			case a == "--scope" && i+1 < len(rest):
-				i++
-				scope = strings.ToUpper(strings.TrimSpace(rest[i]))
-			case a == "--global":
-				scope = "GLOBAL"
-			case !strings.HasPrefix(a, "-") && filePath == "":
-				filePath = a
-			default:
-				return fmt.Errorf("unknown flag or extra arg %q", a)
-			}
+		fs := newFlagSet("plugin upload")
+		pkgID := fs.String("id", "", "Package ID")
+		displayName := fs.String("name", "", "Display name")
+		scope := fs.String("scope", "", "Scope: USER|GLOBAL")
+		global := fs.Bool("global", false, "Upload with GLOBAL scope (admin only)")
+		if help, err := parseSubFlags(fs, rest, map[string]bool{"global": true}, &gf,
+			"Usage: lyonbruv plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>] [--scope USER|GLOBAL] [--json]", out); help || err != nil {
+			return err
 		}
-		if filePath == "" {
-			return fmt.Errorf("usage: lysen plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>]")
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
+		pos := fs.Args()
+		if len(pos) < 1 {
+			return fmt.Errorf("usage: lyonbruv plugin upload <file.zip|file.tar.gz|SKILL.md> [--id <pkg_id>] [--name <display>]")
+		}
+		if len(pos) > 1 {
+			return fmt.Errorf("unexpected extra argument %q", pos[1])
+		}
+		filePath := pos[0]
+		effScope := strings.ToUpper(strings.TrimSpace(*scope))
+		if *global {
+			effScope = "GLOBAL"
 		}
 		raw, err := os.ReadFile(filePath)
 		if err != nil {
@@ -168,11 +191,11 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 		}
 		resp, err := client.UploadMarketPackage(ctx, MarketUploadReq{
 			RequestID:   NewUUIDv7(),
-			PackageID:   pkgID,
-			DisplayName: displayName,
+			PackageID:   *pkgID,
+			DisplayName: *displayName,
 			Filename:    filepath.Base(filePath),
 			Data:        raw,
-			Scope:       scope,
+			Scope:       effScope,
 		})
 		if err != nil {
 			return err
@@ -185,10 +208,17 @@ func cmdPlugin(ctx context.Context, client *Client, gf globalFlags, args []strin
 		return nil
 
 	case "remove", "rm", "uninstall":
-		if len(rest) == 0 || strings.TrimSpace(rest[0]) == "" {
-			return fmt.Errorf("usage: lysen plugin remove <pkg_id>")
+		fs := newFlagSet("plugin remove")
+		if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv plugin remove <pkg_id> [--json]", out); help || err != nil {
+			return err
 		}
-		pkgID := strings.TrimSpace(rest[0])
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+			return fmt.Errorf("usage: lyonbruv plugin remove <pkg_id>")
+		}
+		pkgID := strings.TrimSpace(fs.Arg(0))
 		if err := client.RemoveMarketPackage(ctx, pkgID); err != nil {
 			return err
 		}

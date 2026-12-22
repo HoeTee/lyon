@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 func turnTarget(mode, local, cloud string) string {
@@ -25,11 +25,22 @@ func turnTarget(mode, local, cloud string) string {
 	return ""
 }
 
+func turnOptionsForModel(model string) map[string]any {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	return map[string]any{"model": model}
+}
+
 // Interactive and one-shot sessions share the same workspace and resume rules.
-func startSession(ctx context.Context, c *Client, cfg Config, gf globalFlags, notices io.Writer) (REPLOptions, error) {
+// Bare `lyonbruv` ALWAYS creates a clean new session (no implicit Project Thread hijack).
+// persistAnchor controls whether sessions.json is updated for `-c`/`--continue` (true for
+// interactive sessions or explicit `-c`/`--session`, false for isolated `-p`/`review` runs).
+func startSession(ctx context.Context, c *Client, cfg Config, gf globalFlags, persistAnchor bool, notices io.Writer) (REPLOptions, error) {
 	o := REPLOptions{
 		Client: c, Config: cfg, ConfigPath: gf.configPath, AutoApprove: gf.autoApprove,
-		Inline: gf.inline, DefaultModel: gf.modelID, SessionID: gf.sessionID,
+		Inline: gf.inline, DefaultModel: gf.modelID, ModelOverride: gf.modelID, SessionID: gf.sessionID,
 		ExecutionMode: "AUTO", WSManual: gf.noDaemon, WSBinary: gf.wsDaemonBin,
 	}
 	kind := "LOCAL"
@@ -133,11 +144,13 @@ func startSession(ctx context.Context, c *Client, cfg Config, gf globalFlags, no
 		}
 		break
 	}
-	saveWorkspaceSession(dir, workspaceSessionEntry{SessionID: o.SessionID, BotID: o.BotID, ThreadID: o.ThreadID, WorkspaceID: firstNonEmpty(o.LocalWorkspaceID, o.CloudWorkspaceID)})
+	if persistAnchor {
+		saveWorkspaceSession(dir, workspaceSessionEntry{SessionID: o.SessionID, BotID: o.BotID, ThreadID: o.ThreadID, WorkspaceID: firstNonEmpty(o.LocalWorkspaceID, o.CloudWorkspaceID)})
+	}
 	return o, nil
 }
 
-func (c *Client) attachLocal(ctx context.Context, opts LocalDaemonOptions, bot, thread string) (*LocalDaemon, string, string, error) {
+func (c *Client) attachLocal(ctx context.Context, opts LocalDaemonOptions, _, thread string) (*LocalDaemon, string, string, error) {
 	d, pair, err := PairAndStartLocalDaemon(ctx, c, opts)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("pair/start local workspace: %w", err)
@@ -146,10 +159,7 @@ func (c *Client) attachLocal(ctx context.Context, opts LocalDaemonOptions, bot, 
 		d.Stop()
 		return nil, "", "", errors.New("missing local workspace ID")
 	}
-	if err = d.WaitReady(ctx, c, 5*time.Second); err == nil {
-		thread, err = c.localThread(ctx, bot, opts.SessionID, thread, opts.RootDir)
-	}
-	if err != nil {
+	if err = d.WaitReady(ctx, c, 5*time.Second); err != nil {
 		d.Stop()
 		return nil, "", "", err
 	}

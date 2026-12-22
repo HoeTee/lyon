@@ -1,8 +1,8 @@
 ---
 name: lyon-v1-protocol
 description: >
-  Enforce the Grok Bot /v1 wire protocol and Runtime/Harness decoupling contract in this
-  Multi-Module Monorepo (runtime/ + harness/ + contracts/v1/). Activate whenever adding or
+  Enforce the Lyon / Lyon Bruv /v1 wire protocol and Runtime/Harness decoupling contract in this
+  Multi-Module Monorepo (sdk/ + runtime/ + harness/ + contracts/v1/). Activate whenever adding or
   changing /v1 REST routes, Dual-Plane SSE events, contracts/v1/openapi.yaml,
   runtime/internal/gateway/, runtime/api/proto/handsv1/, harness/internal/cli|store|tui/,
   or integrating any new Harness (CLI, Web, App, IM) with lyon-core.
@@ -10,9 +10,9 @@ description: >
 
 # Lyon `/v1` Protocol & Decoupling Guardrails
 
-`runtime/` (`github.com/king-ly01/lyon-core`) and `harness/` (`github.com/king-ly01/lyonex`) are
+`runtime/` (`github.com/king-ly01/lyon-core`) and `harness/` (`github.com/king-ly01/lyon-harness`) are
 independent Go modules connected **exclusively** by the versioned `/v1` REST + Dual-Plane SSE
-contract in `contracts/v1/openapi.yaml`. Any future Web, Mobile, or IM Harness speaks this exact
+contract in `contracts/v1/openapi.yaml`. Any future Web, Desktop, Mobile, or IM Harness speaks this exact
 same protocol.
 
 ## 5 Non-Negotiable Rules

@@ -1,14 +1,14 @@
 openapi: 3.1.0
 info:
-  title: lyon-core Grok Bot Runtime API
+  title: Lyon / Lyon Bruv Runtime API
   version: "1.1.0"
   description: >
     Versioned REST + Dual-Plane SSE wire contract between lyon-core Runtime
-    (github.com/king-ly01/lyon-core) and any decoupled Harness (such as lyonex
-    split-pane TUI/Headless CLI, Web, Mobile, or IM bots).
+    (github.com/king-ly01/lyon-core) and any decoupled Harness (such as lyon-harness
+    / lyonbruv TUI/Headless CLI, Lyon Bruv Web/Desktop, Mobile, or IM bots).
 servers:
-  - url: http://127.0.0.1:18240
-    description: radar-k3d Traefik Ingress (or NodePort 30808 on test host)
+  - url: http://127.0.0.1:8080
+    description: Local lyon-core gateway (or Ingress / NodePort on cluster)
 security:
   - bearerAuth: []
 components:
@@ -144,6 +144,10 @@ paths:
         - name: cursor
           in: query
           schema: { type: integer }
+        - name: from
+          in: query
+          schema: { type: string, enum: [tail] }
+          description: When cursor is omitted or 0 and from=tail, start streaming from the latest user_feed sequence without replaying historical events.
       responses:
         "200": { description: text/event-stream (event: user_feed, including kind workspace.package.sync) }
 
@@ -156,6 +160,16 @@ paths:
       summary: Create or open a session view bound to the user's resident Primary Bot & cloud/local workspace
       responses:
         "201": { description: Created session }
+
+  /v1/sessions/{sid}:
+    delete:
+      summary: Delete (soft-close/archive) a session belonging to the authenticated user (HUMAN_ORIGIN only)
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Session deleted }
+        "403": { description: Forbidden (HUMAN_ORIGIN required) }
+        "404": { description: Session not found }
 
   /v1/sessions/{sid}/events:
     get:

@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +25,7 @@ type LocalDaemonOptions struct {
 	FlagBinPath string
 	CfgBinPath  string
 	NoDaemon    bool
-	Persistent  bool // M7: reuse or spawn detached background ws-daemon (do not kill on CLI exit)
+	Persistent  bool // Reuse or spawn detached background ws-daemon (do not kill on CLI exit)
 	LogWriter   io.Writer
 }
 
@@ -41,7 +44,8 @@ type LocalDaemon struct {
 	errBuf      *bytes.Buffer
 }
 
-// SupervisorState is persisted atomically at ~/.lyon/daemon/supervisor.json (M7).
+// SupervisorState is persisted atomically at
+// ${XDG_STATE_HOME:-$HOME/.local/state}/lyonbruv/daemon/dirs/<sha256(absDir)[:12]>/supervisor.json.
 type SupervisorState struct {
 	PID            int       `json:"pid"`
 	WorkspaceID    string    `json:"workspace_id"`
@@ -54,30 +58,62 @@ type SupervisorState struct {
 	StartedAt      time.Time `json:"started_at"`
 }
 
-// DaemonDir returns the local daemon state directory (default ~/.lyon/daemon for backward compatibility),
-// honoring LYSEN_DAEMON_DIR with LYON_DAEMON_DIR fallback.
+// DaemonDir returns the local daemon state root directory:
+// - LYONBRUV_DAEMON_DIR -> LYON_DAEMON_DIR env override
+// - Windows: %LOCALAPPDATA%\lyonbruv\daemon
+// - Unix/macOS: ${XDG_STATE_HOME:-$HOME/.local/state}/lyonbruv/daemon
+// NEVER uses ~/.lyon/daemon or ~/.local/state/lyon/.
 func DaemonDir() string {
-	if override := firstEnv("LYSEN_DAEMON_DIR", "LYON_DAEMON_DIR"); override != "" {
+	if override := firstEnv("LYONBRUV_DAEMON_DIR", "LYON_DAEMON_DIR"); override != "" {
 		return override
+	}
+	if runtime.GOOS == "windows" {
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			return filepath.Join(localApp, "lyonbruv", "daemon")
+		}
+	}
+	if xdgState := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdgState != "" {
+		return filepath.Join(xdgState, "lyonbruv", "daemon")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "lyon-daemon")
+		return filepath.Join(os.TempDir(), "lyonbruv-daemon")
 	}
-	return filepath.Join(home, ".lyon", "daemon")
+	return filepath.Join(home, ".local", "state", "lyonbruv", "daemon")
 }
 
-func supervisorFilePath() string {
-	return filepath.Join(DaemonDir(), "supervisor.json")
+func canonicalDaemonRoot(rootDir string) string {
+	dir := strings.TrimSpace(rootDir)
+	if dir == "" {
+		dir = "."
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(dir)
 }
 
-func daemonLogPath() string {
-	return filepath.Join(DaemonDir(), "ws-daemon.log")
+func dirHashKey(absDir string) string {
+	sum := sha256.Sum256([]byte(canonicalDaemonRoot(absDir)))
+	return hex.EncodeToString(sum[:])[:12]
 }
 
-// LoadSupervisorState reads ~/.lyon/daemon/supervisor.json if present.
-func LoadSupervisorState() (*SupervisorState, error) {
-	raw, err := os.ReadFile(supervisorFilePath())
+// DaemonDirFor returns the isolated state directory for a specific working directory.
+func DaemonDirFor(absDir string) string {
+	return filepath.Join(DaemonDir(), "dirs", dirHashKey(absDir))
+}
+
+func supervisorFilePathFor(absDir string) string {
+	return filepath.Join(DaemonDirFor(absDir), "supervisor.json")
+}
+
+func daemonLogPathFor(absDir string) string {
+	return filepath.Join(DaemonDirFor(absDir), "ws-daemon.log")
+}
+
+// LoadSupervisorStateFor reads the supervisor.json for the given working directory.
+func LoadSupervisorStateFor(absDir string) (*SupervisorState, error) {
+	raw, err := os.ReadFile(supervisorFilePathFor(absDir))
 	if err != nil {
 		return nil, err
 	}
@@ -88,9 +124,9 @@ func LoadSupervisorState() (*SupervisorState, error) {
 	return &st, nil
 }
 
-// SaveSupervisorState atomically writes ~/.lyon/daemon/supervisor.json.
-func SaveSupervisorState(st SupervisorState) error {
-	dir := DaemonDir()
+// SaveSupervisorStateFor atomically writes supervisor.json for the given working directory.
+func SaveSupervisorStateFor(absDir string, st SupervisorState) error {
+	dir := DaemonDirFor(absDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -98,7 +134,8 @@ func SaveSupervisorState(st SupervisorState) error {
 	if err != nil {
 		return err
 	}
-	tmp := supervisorFilePath() + ".tmp"
+	target := supervisorFilePathFor(absDir)
+	tmp := target + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
@@ -113,17 +150,82 @@ func SaveSupervisorState(st SupervisorState) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, supervisorFilePath())
+	return os.Rename(tmp, target)
 }
 
-// ClearSupervisorState removes ~/.lyon/daemon/supervisor.json.
+// ClearSupervisorStateFor removes supervisor.json for the given working directory.
+func ClearSupervisorStateFor(absDir string) {
+	_ = os.Remove(supervisorFilePathFor(absDir))
+}
+
+// LoadSupervisorState reads the supervisor.json for the current working directory.
+func LoadSupervisorState() (*SupervisorState, error) {
+	return LoadSupervisorStateFor(".")
+}
+
+// SaveSupervisorState atomically writes supervisor.json for st.RootDir (or cwd if empty).
+func SaveSupervisorState(st SupervisorState) error {
+	return SaveSupervisorStateFor(st.RootDir, st)
+}
+
+// ClearSupervisorState removes supervisor.json for the current working directory.
 func ClearSupervisorState() {
-	_ = os.Remove(supervisorFilePath())
+	ClearSupervisorStateFor(".")
+}
+
+type supervisorEntry struct {
+	FilePath string
+	State    SupervisorState
+}
+
+func listSupervisorEntries() []supervisorEntry {
+	pattern := filepath.Join(DaemonDir(), "dirs", "*", "supervisor.json")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return nil
+	}
+	sort.Strings(matches)
+	var out []supervisorEntry
+	for _, p := range matches {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var st SupervisorState
+		if json.Unmarshal(raw, &st) == nil {
+			out = append(out, supervisorEntry{FilePath: p, State: st})
+		}
+	}
+	return out
+}
+
+// ListAllSupervisorStates returns all per-directory supervisor states under DaemonDir().
+func ListAllSupervisorStates() []SupervisorState {
+	entries := listSupervisorEntries()
+	out := make([]SupervisorState, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.State)
+	}
+	return out
+}
+
+// StopAllLocalDaemons terminates every tracked per-directory ws-daemon process and clears their state files.
+func StopAllLocalDaemons() []SupervisorState {
+	entries := listSupervisorEntries()
+	var stopped []SupervisorState
+	for _, e := range entries {
+		if e.State.PID > 0 && isProcessAlive(e.State.PID) {
+			terminateDaemonProcess(e.State.PID, nil)
+		}
+		_ = os.Remove(e.FilePath)
+		stopped = append(stopped, e.State)
+	}
+	return stopped
 }
 
 // ResolveWSDaemonBinary locates the ws-daemon executable in priority order:
-// 1) --ws-daemon flag, 2) LYSEN_WS_DAEMON / LYON_WS_DAEMON env, 3) config ws_daemon_bin,
-// 4) sibling of current lysen executable, 5) PATH lookup.
+// 1) --ws-daemon flag, 2) LYONBRUV_WS_DAEMON / LYON_WS_DAEMON env, 3) config ws_daemon_bin,
+// 4) sibling of current lyonbruv executable, 5) PATH lookup.
 func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 	check := func(p string) (string, bool) {
 		p = strings.TrimSpace(p)
@@ -144,7 +246,7 @@ func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 	if p, ok := check(flagPath); ok {
 		return p, nil
 	}
-	if p, ok := check(firstEnv("LYSEN_WS_DAEMON", "LYON_WS_DAEMON")); ok {
+	if p, ok := check(firstEnv("LYONBRUV_WS_DAEMON", "LYON_WS_DAEMON")); ok {
 		return p, nil
 	}
 	if p, ok := check(cfgPath); ok {
@@ -170,7 +272,7 @@ func ResolveWSDaemonBinary(flagPath, cfgPath string) (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("ws-daemon binary not found (set --ws-daemon, LYSEN_WS_DAEMON, or place ws-daemon alongside lysen)")
+	return "", fmt.Errorf("ws-daemon binary not found (set --ws-daemon, LYONBRUV_WS_DAEMON, or place ws-daemon alongside lyonbruv)")
 }
 
 // PairAndStartLocalDaemon pairs a local workspace and starts (or reuses, when Persistent=true) ws-daemon.
@@ -183,27 +285,28 @@ func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaem
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve local workspace dir: %w", err)
 	}
+	absDir = filepath.Clean(absDir)
 
-	// M7: If persistent mode is enabled, check whether an existing background ws-daemon
+	// If persistent mode is enabled, check whether an existing background ws-daemon
 	// is already alive for this directory and reachable from the Control Plane.
 	if opts.Persistent && !opts.NoDaemon && client != nil {
-		if st, loadErr := LoadSupervisorState(); loadErr == nil && st != nil && st.PID > 0 && st.WorkspaceID != "" {
-			if filepath.Clean(st.RootDir) == filepath.Clean(absDir) && isProcessAlive(st.PID) {
+		if st, loadErr := LoadSupervisorStateFor(absDir); loadErr == nil && st != nil && st.PID > 0 && st.WorkspaceID != "" {
+			if filepath.Clean(st.RootDir) == absDir && isProcessAlive(st.PID) {
 				probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 				pingErr := client.PingWorkspace(probeCtx, st.WorkspaceID)
 				cancel()
 				if pingErr == nil {
 					return &LocalDaemon{
-						WorkspaceID: st.WorkspaceID,
-						RootDir:     st.RootDir,
-						BinPath:     st.BinPath,
-						Persistent:  true,
-						PID:         st.PID,
-						done:        make(chan struct{}),
-					}, &PairLocalResp{
-						WorkspaceID:    st.WorkspaceID,
-						TunnelEndpoint: st.TunnelEndpoint,
-					}, nil
+							WorkspaceID: st.WorkspaceID,
+							RootDir:     st.RootDir,
+							BinPath:     st.BinPath,
+							Persistent:  true,
+							PID:         st.PID,
+							done:        make(chan struct{}),
+						}, &PairLocalResp{
+							WorkspaceID:    st.WorkspaceID,
+							TunnelEndpoint: st.TunnelEndpoint,
+						}, nil
 				}
 			}
 		}
@@ -227,7 +330,7 @@ func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaem
 	}
 
 	tunnelEndpoint := pairResp.TunnelEndpoint
-	if override := firstEnv("LYSEN_TUNNEL_ENDPOINT", "LYON_TUNNEL_ENDPOINT"); override != "" {
+	if override := firstEnv("LYONBRUV_TUNNEL_ENDPOINT", "LYON_TUNNEL_ENDPOINT"); override != "" {
 		tunnelEndpoint = override
 	}
 	args := []string{
@@ -244,8 +347,9 @@ func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaem
 	var logFile *os.File
 	logPath := ""
 	if opts.Persistent && opts.LogWriter == nil {
-		if mkErr := os.MkdirAll(DaemonDir(), 0o700); mkErr == nil {
-			logPath = daemonLogPath()
+		stateDir := DaemonDirFor(absDir)
+		if mkErr := os.MkdirAll(stateDir, 0o700); mkErr == nil {
+			logPath = daemonLogPathFor(absDir)
 			if lf, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); openErr == nil {
 				logFile = lf
 				cmd.Stdout = lf
@@ -283,7 +387,7 @@ func PairAndStartLocalDaemon(ctx context.Context, client *Client, opts LocalDaem
 		errBuf:      &errBuf,
 	}
 	if opts.Persistent {
-		_ = SaveSupervisorState(SupervisorState{
+		_ = SaveSupervisorStateFor(absDir, SupervisorState{
 			PID:            cmd.Process.Pid,
 			WorkspaceID:    pairResp.WorkspaceID,
 			SessionID:      opts.SessionID,
@@ -387,7 +491,7 @@ func (d *LocalDaemon) WaitStartup(ctx context.Context, grace time.Duration) erro
 }
 
 // Stop terminates ephemeral local daemons. Persistent background daemons stay online
-// across CLI exits (use `lyon daemon stop` to stop them explicitly).
+// across CLI exits (use `lyonbruv daemon stop` to stop them explicitly).
 func (d *LocalDaemon) Stop() {
 	if d == nil || d.Persistent {
 		return

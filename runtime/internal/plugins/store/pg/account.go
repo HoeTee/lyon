@@ -121,6 +121,14 @@ func (s *Store) ListUserFeed(ctx context.Context, u string, after int64, limit i
 	return list[seams.UserFeedEvent](ctx, s.account(u), `SELECT user_id,feed_seq,kind,payload,created_at FROM user_feed WHERE user_id=$1 AND feed_seq>$2 ORDER BY feed_seq LIMIT $3`, u, after, rowLimit(limit))
 }
 
+func (s *Store) LatestUserFeedSeq(ctx context.Context, u string) (int64, error) {
+	var seq int64
+	err := s.withUserPGX(ctx, u, func(tx pgx.Tx) error {
+		return mapPGErr(tx.QueryRow(ctx, `SELECT COALESCE((SELECT last_feed_seq FROM user_feed_cursors WHERE user_id=$1), 0)`, u).Scan(&seq))
+	})
+	return seq, err
+}
+
 func (s *Store) GetUserComputer(ctx context.Context, u string) (*seams.UserComputer, error) {
 	return one[seams.UserComputer](ctx, s.account(u), `SELECT user_id,COALESCE(cloud_workspace_id,'') AS cloud_workspace_id,state,updated_at FROM user_computers WHERE user_id=$1`, u)
 }

@@ -570,10 +570,28 @@ func (b *Brain) buildContextAndCompactForTurn(
 			ctxWindow = prof.ContextWindow
 		}
 	}
+	turnModelOverride := false
+	if activeTurnID != "" && b.Repo != nil {
+		if turn, tErr := b.Repo.GetTurn(ctx, activeTurnID); tErr == nil && turn != nil && len(turn.OptionsJSON) > 0 {
+			var opts struct {
+				Model           string `json:"model"`
+				ReasoningEffort string `json:"reasoning_effort"`
+			}
+			if json.Unmarshal(turn.OptionsJSON, &opts) == nil {
+				if m := strings.TrimSpace(opts.Model); m != "" {
+					modelName = m
+					turnModelOverride = true
+				}
+				if eff := strings.TrimSpace(opts.ReasoningEffort); eff != "" {
+					reasoningEffort = eff
+				}
+			}
+		}
+	}
 	if modelName != "" && !strings.EqualFold(modelName, "default") && b.Model != nil {
 		if valid, ok, known := b.matchAvailableModel(ctx, lt.UserID, modelName); ok {
 			modelName = valid
-		} else if known && !botIsPrimaryOrNil(bot) {
+		} else if known && !turnModelOverride && !botIsPrimaryOrNil(bot) {
 			// Peer bots with a stale or LLM-hallucinated model ID (e.g. "gpt-5.1-codex")
 			// safely fall back to the user's active default model instead of failing 3x.
 			modelName = "default"

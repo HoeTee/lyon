@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/king-ly01/lyonex/internal/store"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 	"github.com/rivo/uniseg"
 )
 

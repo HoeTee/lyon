@@ -117,6 +117,15 @@ func (s *Store) ListUserFeed(ctx context.Context, u string, after int64, limit i
 	return out, nil
 }
 
+func (s *Store) LatestUserFeedSeq(ctx context.Context, u string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return int64(len(s.feeds[u])), nil
+}
+
 func limited[T any](items []T, limit int) []T {
 	if limit > 0 && limit < len(items) {
 		return items[:limit]

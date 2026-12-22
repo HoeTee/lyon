@@ -1,5 +1,6 @@
 /bin/
 /lyonex
+/lyonbruv
 *.db
 *.db-*
 *.wal.jsonl

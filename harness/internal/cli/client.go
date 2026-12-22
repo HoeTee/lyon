@@ -687,6 +687,11 @@ func (c *Client) ListSessions(ctx context.Context) ([]Session, error) {
 	return decodeList[Session](raw, "sessions")
 }
 
+func (c *Client) DeleteSession(ctx context.Context, sessionID string) error {
+	path := fmt.Sprintf("/v1/sessions/%s", url.PathEscape(sessionID))
+	return c.doJSON(ctx, http.MethodDelete, path, nil, nil)
+}
+
 func (c *Client) PairLocalWorkspace(ctx context.Context, req PairLocalReq) (*PairLocalResp, error) {
 	var resp PairLocalResp
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/workspaces/local/pair", req, &resp); err != nil {

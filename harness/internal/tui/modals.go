@@ -8,7 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	l "github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/king-ly01/lyonex/internal/i18n"
+	"github.com/king-ly01/lyon-harness/internal/i18n"
 )
 
 func (m *AppModel) drawer() tea.Cmd {

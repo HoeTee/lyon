@@ -13,15 +13,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/i18n"
-	"github.com/king-ly01/lyonex/internal/store"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/i18n"
+	"github.com/king-ly01/lyon-harness/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
-// REPLOptions configures an interactive lyonex REPL session.
+// REPLOptions configures an interactive lyonbruv REPL session.
 type REPLOptions struct {
 	Inline           bool
 	DefaultModel     string
+	ModelOverride    string
 	WSManual         bool
 	WSBinary         string
 	AutoApprove      bool
@@ -47,24 +48,25 @@ type REPLOptions struct {
 
 // REPL drives the thin interactive terminal client over Dual-Plane SSE + REST.
 type REPL struct {
-	inline       bool
-	defaultModel string
-	effort       string
-	wsManual     bool
-	wsBinary     string
-	activity     *turnActivity
-	state        store.Store
-	autoApprove  bool
-	attachments  []string
-	client       *Client
-	cfg          Config
-	cfgPath      string
-	term         *ui.Terminal
-	out          io.Writer
-	errOut       io.Writer
-	sp           *ui.StreamPrinter
-	daemon       *LocalDaemon
-	interruptC   <-chan os.Signal
+	inline        bool
+	defaultModel  string
+	modelOverride string
+	effort        string
+	wsManual      bool
+	wsBinary      string
+	activity      *turnActivity
+	state         store.Store
+	autoApprove   bool
+	attachments   []string
+	client        *Client
+	cfg           Config
+	cfgPath       string
+	term          *ui.Terminal
+	out           io.Writer
+	errOut        io.Writer
+	sp            *ui.StreamPrinter
+	daemon        *LocalDaemon
+	interruptC    <-chan os.Signal
 
 	mu               sync.Mutex
 	sessionID        string
@@ -117,6 +119,7 @@ func NewREPL(opts REPLOptions) *REPL {
 	r := &REPL{
 		inline:           opts.Inline,
 		defaultModel:     opts.DefaultModel,
+		modelOverride:    opts.ModelOverride,
 		effort:           "none",
 		wsManual:         opts.WSManual,
 		wsBinary:         opts.WSBinary,
@@ -183,7 +186,7 @@ func (r *REPL) slashCommands() []ui.SlashCommand {
 		{Name: "/steer", Description: "Steer active turn: /steer <text>", TakesArg: true},
 		{Name: "/pause", Description: "Pause active turn"},
 		{Name: "/resume", Description: "Resume paused turn: /resume <rev>"},
-		{Name: "/quit", Aliases: []string{"/exit"}, Description: "Exit lysen"},
+		{Name: "/quit", Aliases: []string{"/exit"}, Description: "Exit lyonbruv"},
 	}
 }
 
@@ -207,7 +210,7 @@ func (r *REPL) promptLabel() string {
 	if slug == "" {
 		slug = "main"
 	}
-	return fmt.Sprintf("lysen[%s:%s]> ", slug, mode)
+	return fmt.Sprintf("lyonbruv[%s:%s]> ", slug, mode)
 }
 
 func (r *REPL) printf(format string, args ...any) {
@@ -232,7 +235,7 @@ func (r *REPL) Run(ctx context.Context) error {
 	}
 	cols, _ := r.term.Size()
 	density, theme := r.term.Display()
-	banner := ui.RenderBanner(ui.BannerInfo{Version: Version, Provider: "lysen", Model: r.defaultModel, API: "v1.1",
+	banner := ui.RenderBanner(ui.BannerInfo{Version: Version, Provider: "Lyon", Model: r.defaultModel, API: "v1.1",
 		Workspace: firstNonEmpty(r.localRootDir, "cloud"), Mode: r.executionMode, Sandbox: r.workspaceSummary(), Lang: r.cfg.Lang,
 		Width: cols, Theme: theme, Density: density, Docked: r.docked(), Configured: true}, r.term.Color())
 	r.printf("%s", banner)
@@ -333,6 +336,7 @@ func (r *REPL) RunTurn(ctx context.Context, input string) error {
 	target := turnTarget(mode, r.localWorkspaceID, r.cloudWorkspaceID)
 	turnResp, err := r.client.SubmitTurn(ctx, tid, SubmitTurnReq{
 		TargetWorkspaceID: target, AttachmentArtifactIDs: r.attachments,
+		Options:       turnOptionsForModel(r.modelOverride),
 		Input:         input,
 		ExecutionHint: mode,
 	})
@@ -1110,7 +1114,7 @@ func (r *REPL) handleSkillCommand(ctx context.Context, args []string, rest strin
 		}
 		if len(skills) == 0 {
 			r.printf("%s\n", i18n.T(r.cfg.Lang, "no_skills"))
-			r.printf("Tip: open /market (or run 'lysen plugin market') to install browser, shipwright, grill-me, or GitHub skill packs.\n")
+			r.printf("Tip: open /market (or run 'lyonbruv plugin market') to install browser, shipwright, grill-me, or GitHub skill packs.\n")
 			return nil
 		}
 		for _, s := range skills {
@@ -1178,9 +1182,9 @@ func (r *REPL) handleMCPCommand(ctx context.Context, args []string) error {
 
 func (r *REPL) handleMarketCommand(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return cmdPlugin(ctx, r.client, globalFlags{}, []string{"market"}, r.out)
+		return cmdPlugin(ctx, r.client, r.cfg, globalFlags{}, []string{"market"}, r.out)
 	}
-	return cmdPlugin(ctx, r.client, globalFlags{}, args, r.out)
+	return cmdPlugin(ctx, r.client, r.cfg, globalFlags{}, args, r.out)
 }
 
 // streamAndRenderThread consumes Plane-2 SSE events for a thread and renders them using StreamPrinter.

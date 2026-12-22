@@ -1336,8 +1336,8 @@ func TestResponsesPromptCacheKey(t *testing.T) {
 	defer srv.Close()
 
 	for _, tc := range []struct{ name, api, sessionID, want string }{
-		{"responses sends key", "responses", "sess-1", "lyonex:sess-1"},
-		{"responses trims", "responses", "  sess-1\t\n", "lyonex:sess-1"},
+		{"responses sends key", "responses", "sess-1", "lyon:sess-1"},
+		{"responses trims", "responses", "  sess-1\t\n", "lyon:sess-1"},
 		{"responses omits blank", "responses", "", ""},
 		{"responses omits whitespace", "responses", " \t ", ""},
 		{"chat never sends key", "chat", "sess-1", ""},

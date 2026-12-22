@@ -10,7 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	l "github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/king-ly01/lyonex/internal/ui"
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 type target struct {
@@ -61,7 +61,7 @@ func (m *AppModel) renderWelcome() string {
 	if m.ActiveRepo != "" {
 		wsLabel += " · " + clean(m.ActiveRepo)
 	}
-	userLabel := "lysen / v1.1"
+	userLabel := "Lyon Bruv / v1.1"
 	if m.Username != "" {
 		userLabel = "@" + clean(m.Username)
 		if m.UserRole != "" {
@@ -273,7 +273,7 @@ func (m *AppModel) workerPriority(w worker) (int, string, string) {
 func botDisplayName(slug string, isPrimary bool) string {
 	cl := clean(slug)
 	if isPrimary || strings.EqualFold(cl, "main") {
-		return "LysenBot"
+		return "Lyon Bruv"
 	}
 	return "@" + cl
 }
@@ -300,7 +300,7 @@ func (m *AppModel) targets() []target {
 		ranked = append(ranked, rankedBot{bot: b, prio: p, tag: tag, badge: badge})
 	}
 	slices.SortStableFunc(ranked, func(a, b rankedBot) int {
-		// Primary Bot (LysenBot) is ALWAYS pinned strictly at the top of the sidebar.
+		// Primary Bot (Lyon Bruv) is ALWAYS pinned strictly at the top of the sidebar.
 		if a.bot.IsPrimary != b.bot.IsPrimary {
 			if a.bot.IsPrimary {
 				return -1

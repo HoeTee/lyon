@@ -9,7 +9,23 @@ import (
 )
 
 func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] == "list" {
+	const rootUsage = "Usage: lyonbruv repo <list|connect|clone|use|push|pr> [--json]"
+	if len(args) > 0 && isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, rootUsage)
+		return nil
+	}
+	if len(args) == 0 || args[0] == "list" || strings.HasPrefix(args[0], "-") {
+		rest := args
+		if len(args) > 0 && args[0] == "list" {
+			rest = args[1:]
+		}
+		fs := newFlagSet("repo list")
+		if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv repo [list] [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
+			return err
+		}
 		conns, err := client.ListGitConnections(ctx)
 		if err != nil {
 			return err
@@ -18,7 +34,7 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 			return writeJSON(out, map[string]any{"connections": conns})
 		}
 		if len(conns) == 0 {
-			_, _ = fmt.Fprintln(out, "No Git connections yet. Run: lysen repo connect --provider github --token <PAT>")
+			_, _ = fmt.Fprintln(out, "No Git connections yet. Run: lyonbruv repo connect --provider github --token <PAT>")
 			return nil
 		}
 		_, _ = fmt.Fprintln(out, "Saved Git Connections:")
@@ -35,7 +51,10 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 		provider := fs.String("provider", "github", "Provider: github|gitlab|gitee|generic")
 		host := fs.String("host", "", "Optional self-hosted Git domain")
 		token := fs.String("token", "", "Personal Access Token (PAT)")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv repo connect [--provider github|gitlab|gitee|generic] [--host <domain>] [--token <PAT>] [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
 			return err
 		}
 		tok := strings.TrimSpace(*token)
@@ -62,11 +81,14 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 		wid := fs.String("workspace", "", "Target workspace ID")
 		branch := fs.String("branch", "", "Branch to checkout")
 		connID := fs.String("conn", "", "Optional Git connection ID")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv repo clone --workspace <wid> <owner/repo|https://...> [--branch main] [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
 			return err
 		}
 		if fs.NArg() == 0 {
-			return fmt.Errorf("usage: lysen repo clone --workspace <wid> <owner/repo|https://...> [--branch main]")
+			return fmt.Errorf("usage: lyonbruv repo clone --workspace <wid> <owner/repo|https://...> [--branch main]")
 		}
 		targetWID := strings.TrimSpace(*wid)
 		if targetWID == "" {
@@ -86,11 +108,14 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 	case "use":
 		fs := newFlagSet("repo use")
 		wid := fs.String("workspace", "", "Workspace ID")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv repo use --workspace <wid> <repo_id|name> [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
 			return err
 		}
 		if *wid == "" || fs.NArg() == 0 {
-			return fmt.Errorf("usage: lysen repo use --workspace <wid> <repo_id|name>")
+			return fmt.Errorf("usage: lyonbruv repo use --workspace <wid> <repo_id|name>")
 		}
 		repos, err := client.SetActiveWorkspaceRepo(ctx, *wid, fs.Arg(0))
 		if err != nil {
@@ -114,7 +139,10 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 		repoID := fs.String("repo", "", "Repo ID or name (defaults to active repo)")
 		branch := fs.String("branch", "", "Target working branch")
 		forceDef := fs.Bool("force-default", false, "Allow pushing to default branch")
-		if err := fs.Parse(reorderFlags(args[1:], map[string]bool{"force-default": true})); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], map[string]bool{"force-default": true}, &gf, "Usage: lyonbruv repo push --workspace <wid> [--repo <id>] [--branch <name>] [--force-default] [--json]", out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
 			return err
 		}
 		if *wid == "" {
@@ -138,11 +166,14 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 		body := fs.String("body", "", "Pull Request description")
 		head := fs.String("head", "", "Head branch")
 		base := fs.String("base", "", "Base branch")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, `Usage: lyonbruv repo pr --workspace <wid> --title "..." [--head branch] [--base main] [--json]`, out); help || err != nil {
+			return err
+		}
+		if err := requireAuthHint(cfg); err != nil {
 			return err
 		}
 		if *wid == "" || strings.TrimSpace(*title) == "" {
-			return fmt.Errorf("usage: lysen repo pr --workspace <wid> --title \"...\" [--head branch] [--base main]")
+			return fmt.Errorf("usage: lyonbruv repo pr --workspace <wid> --title \"...\" [--head branch] [--base main]")
 		}
 		res, err := client.CreateWorkspaceRepoPR(ctx, *wid, *repoID, *title, *body, *head, *base)
 		if err != nil {
@@ -155,7 +186,7 @@ func cmdRepo(ctx context.Context, client *Client, cfg Config, gf globalFlags, ar
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lysen repo <connect|list|clone|use|push|pr>")
+		return fmt.Errorf("usage: lyonbruv repo <connect|list|clone|use|push|pr>")
 	}
 }
 
@@ -317,9 +348,14 @@ func (r *REPL) handleLogoutCommand(ctx context.Context) error {
 	r.daemon.Stop()
 	stopLocalDaemonForAccountChange()
 	r.cfg.UserAPIKey = ""
-	if err := SaveConfig(r.cfgPath, r.cfg); err != nil {
+	diskCfg, err := LoadDiskConfig(r.cfgPath)
+	if err != nil {
 		return err
 	}
-	r.printf("已退出登录并停止本地 ws-daemon，下次运行 lysen 将重新登录。\n")
+	diskCfg.UserAPIKey = ""
+	if err := SaveConfig(r.cfgPath, diskCfg); err != nil {
+		return err
+	}
+	r.printf("已退出登录并停止本地 ws-daemon，下次运行 lyonbruv 将重新登录。\n")
 	return nil
 }

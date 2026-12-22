@@ -78,16 +78,28 @@ func (s *PublicServer) handleFeedSSE(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("sid")
 	ctx := r.Context()
 
+	var sessLastFeedSeq int64
 	if sid != "" {
-		if _, err := s.repo.GetSession(ctx, p.UserID, sid); err != nil {
+		sess, err := s.repo.GetSession(ctx, p.UserID, sid)
+		if err != nil {
 			mapError(w, r, err)
 			return
 		}
+		sessLastFeedSeq = sess.LastFeedSeq
 	}
 	cursor, _, err := parseCursorParam(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
+	}
+	if cursor == 0 && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("from")), "tail") {
+		if sid == "" {
+			if latest, lErr := s.repo.LatestUserFeedSeq(ctx, p.UserID); lErr == nil {
+				cursor = latest
+			}
+		} else {
+			cursor = sessLastFeedSeq
+		}
 	}
 
 	fl := prepareSSE(w)

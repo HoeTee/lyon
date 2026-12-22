@@ -816,7 +816,7 @@ func (c *Client) streamResponses(ctx context.Context, req ChatRequest, onEvent f
 		bodyMap["reasoning"] = map[string]any{"effort": effort}
 	}
 	if sessionID := strings.TrimSpace(req.SessionID); sessionID != "" {
-		bodyMap["prompt_cache_key"] = "lyonex:" + sessionID
+		bodyMap["prompt_cache_key"] = "lyon:" + sessionID
 	}
 
 	payload, err := json.Marshal(bodyMap)

@@ -90,18 +90,20 @@ func (c *Client) DeleteMCPServer(ctx context.Context, serverID string) error {
 	return c.doJSON(ctx, http.MethodDelete, path, nil, nil)
 }
 
-// --- M7: `lyon daemon start|stop|status|logs` ---
+// --- M7: `lyonbruv daemon start|stop|status|logs` ---
 
 func cmdDaemon(ctx context.Context, client *Client, cfg Config, gf globalFlags, args []string, out io.Writer) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: lysen daemon <start|stop|status|logs>")
+	const rootUsage = "Usage: lyonbruv daemon <start|stop|status|logs> [--dir <path>] [--all] [--json]"
+	if len(args) == 0 || isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, rootUsage)
+		return nil
 	}
 	switch args[0] {
 	case "start":
 		fs := newFlagSet("daemon start")
-		dir := fs.String("dir", ".", "Local workspace directory to expose")
+		dir := fs.String("dir", firstNonEmpty(gf.localDir, "."), "Local workspace directory to expose")
 		sid := fs.String("session", gf.sessionID, "Optional session ID")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv daemon start [--dir <path>] [--session <sid>] [--json]", out); help || err != nil {
 			return err
 		}
 		absDir, err := filepath.Abs(*dir)
@@ -132,56 +134,79 @@ func cmdDaemon(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 		}
 		if err := d.WaitReady(ctx, client, 8*time.Second); err != nil {
 			d.ForceStop()
-			ClearSupervisorState()
+			ClearSupervisorStateFor(absDir)
 			return err
 		}
+		logPath := daemonLogPathFor(absDir)
 		if gf.jsonOut {
 			return writeJSON(out, map[string]any{
 				"status":       "running",
 				"pid":          d.PID,
 				"workspace_id": pair.WorkspaceID,
 				"root_dir":     absDir,
-				"log_path":     daemonLogPath(),
+				"log_path":     logPath,
 			})
 		}
 		_, _ = fmt.Fprintf(out, "ws-daemon running (pid=%d workspace_id=%s root=%s log=%s)\n",
-			d.PID, pair.WorkspaceID, absDir, daemonLogPath())
+			d.PID, pair.WorkspaceID, absDir, logPath)
 		return nil
 
 	case "stop":
-		st, err := LoadSupervisorState()
+		fs := newFlagSet("daemon stop")
+		dir := fs.String("dir", firstNonEmpty(gf.localDir, "."), "Target workspace directory")
+		all := fs.Bool("all", false, "Stop all per-directory ws-daemon processes")
+		if help, err := parseSubFlags(fs, args[1:], map[string]bool{"all": true}, &gf, "Usage: lyonbruv daemon stop [--dir <path> | --all] [--json]", out); help || err != nil {
+			return err
+		}
+		if *all {
+			stopped := StopAllLocalDaemons()
+			if gf.jsonOut {
+				return writeJSON(out, map[string]any{"status": "stopped", "count": len(stopped), "daemons": stopped})
+			}
+			if len(stopped) == 0 {
+				_, _ = fmt.Fprintln(out, "no ws-daemon processes running")
+				return nil
+			}
+			for _, st := range stopped {
+				_, _ = fmt.Fprintf(out, "ws-daemon stopped (pid=%d workspace_id=%s root=%s)\n", st.PID, st.WorkspaceID, st.RootDir)
+			}
+			return nil
+		}
+		absDir := canonicalDaemonRoot(*dir)
+		st, err := LoadSupervisorStateFor(absDir)
 		if err != nil {
+			if gf.jsonOut {
+				return writeJSON(out, map[string]any{"status": "not_running", "root_dir": absDir})
+			}
 			_, _ = fmt.Fprintln(out, "ws-daemon is not running")
 			return nil
 		}
 		if isProcessAlive(st.PID) {
 			terminateDaemonProcess(st.PID, nil)
 		}
-		ClearSupervisorState()
+		ClearSupervisorStateFor(absDir)
 		if gf.jsonOut {
-			return writeJSON(out, map[string]any{"status": "stopped", "pid": st.PID})
+			return writeJSON(out, map[string]any{"status": "stopped", "pid": st.PID, "root_dir": st.RootDir})
 		}
-		_, _ = fmt.Fprintf(out, "ws-daemon stopped (pid=%d workspace_id=%s)\n", st.PID, st.WorkspaceID)
+		_, _ = fmt.Fprintf(out, "ws-daemon stopped (pid=%d workspace_id=%s root=%s)\n", st.PID, st.WorkspaceID, st.RootDir)
 		return nil
 
 	case "status":
-		st, err := LoadSupervisorState()
-		if err != nil {
-			if gf.jsonOut {
-				return writeJSON(out, map[string]any{"running": false})
+		fs := newFlagSet("daemon status")
+		dir := fs.String("dir", firstNonEmpty(gf.localDir, "."), "Target workspace directory")
+		all := fs.Bool("all", false, "Show status of all per-directory ws-daemon processes")
+		if help, err := parseSubFlags(fs, args[1:], map[string]bool{"all": true}, &gf, "Usage: lyonbruv daemon status [--dir <path> | --all] [--json]", out); help || err != nil {
+			return err
+		}
+		probeState := func(st SupervisorState) map[string]any {
+			alive := st.PID > 0 && isProcessAlive(st.PID)
+			online := false
+			if alive && st.WorkspaceID != "" && client != nil {
+				probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				online = client.PingWorkspace(probeCtx, st.WorkspaceID) == nil
+				cancel()
 			}
-			_, _ = fmt.Fprintln(out, "ws-daemon: stopped")
-			return nil
-		}
-		alive := isProcessAlive(st.PID)
-		online := false
-		if alive && st.WorkspaceID != "" {
-			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			online = client.PingWorkspace(probeCtx, st.WorkspaceID) == nil
-			cancel()
-		}
-		if gf.jsonOut {
-			return writeJSON(out, map[string]any{
+			return map[string]any{
 				"running":      alive,
 				"online":       online,
 				"pid":          st.PID,
@@ -189,12 +214,50 @@ func cmdDaemon(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 				"root_dir":     st.RootDir,
 				"log_path":     st.LogPath,
 				"started_at":   st.StartedAt,
-			})
+			}
+		}
+		if *all {
+			states := ListAllSupervisorStates()
+			rows := make([]map[string]any, 0, len(states))
+			for _, st := range states {
+				rows = append(rows, probeState(st))
+			}
+			if gf.jsonOut {
+				return writeJSON(out, map[string]any{"daemons": rows})
+			}
+			if len(rows) == 0 {
+				_, _ = fmt.Fprintln(out, "ws-daemon: stopped (no active directory daemons)")
+				return nil
+			}
+			for _, row := range rows {
+				stateStr := "stopped (stale)"
+				if row["running"] == true && row["online"] == true {
+					stateStr = "online"
+				} else if row["running"] == true {
+					stateStr = "running (reconnecting)"
+				}
+				_, _ = fmt.Fprintf(out, "ws-daemon: %s · pid=%v · workspace=%v · root=%v\n",
+					stateStr, row["pid"], row["workspace_id"], row["root_dir"])
+			}
+			return nil
+		}
+		absDir := canonicalDaemonRoot(*dir)
+		st, err := LoadSupervisorStateFor(absDir)
+		if err != nil {
+			if gf.jsonOut {
+				return writeJSON(out, map[string]any{"running": false, "root_dir": absDir})
+			}
+			_, _ = fmt.Fprintln(out, "ws-daemon: stopped")
+			return nil
+		}
+		row := probeState(*st)
+		if gf.jsonOut {
+			return writeJSON(out, row)
 		}
 		stateStr := "stopped (stale supervisor.json)"
-		if alive && online {
+		if row["running"] == true && row["online"] == true {
 			stateStr = "online"
-		} else if alive {
+		} else if row["running"] == true {
 			stateStr = "running (reconnecting)"
 		}
 		_, _ = fmt.Fprintf(out, "ws-daemon: %s · pid=%d · workspace=%s · root=%s\n",
@@ -203,13 +266,15 @@ func cmdDaemon(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 
 	case "logs":
 		fs := newFlagSet("daemon logs")
+		dir := fs.String("dir", firstNonEmpty(gf.localDir, "."), "Target workspace directory")
 		lines := fs.Int("lines", 80, "Number of trailing log lines")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv daemon logs [--dir <path>] [--lines 80]", out); help || err != nil {
 			return err
 		}
-		raw, err := os.ReadFile(daemonLogPath())
+		logPath := daemonLogPathFor(canonicalDaemonRoot(*dir))
+		raw, err := os.ReadFile(logPath)
 		if err != nil {
-			return fmt.Errorf("read daemon logs (%s): %w", daemonLogPath(), err)
+			return fmt.Errorf("read daemon logs (%s): %w", logPath, err)
 		}
 		all := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
 		start := 0
@@ -222,7 +287,7 @@ func cmdDaemon(ctx context.Context, client *Client, cfg Config, gf globalFlags, 
 		return nil
 
 	default:
-		return fmt.Errorf("usage: lysen daemon <start|stop|status|logs>")
+		return fmt.Errorf("usage: lyonbruv daemon <start|stop|status|logs>")
 	}
 }
 
@@ -235,11 +300,11 @@ func cmdSkillInstall(ctx context.Context, client *Client, gf globalFlags, args [
 	global := fs.Bool("global", false, "Install as default_global for all Bots")
 	botTarget := fs.String("bot", "", "Attach to specific Bot (@slug or bot_id)")
 	pinned := fs.Bool("pinned", false, "Bind as PINNED_ALWAYS when attaching to --bot")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"global": true, "pinned": true})); err != nil {
+	if help, err := parseSubFlags(fs, args, map[string]bool{"global": true, "pinned": true}, &gf, "Usage: lyonbruv skill install <path|SKILL.md> [--global] [--bot @slug] [--pinned] [--json]", out); help || err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: lysen skill install <path|SKILL.md> [--global] [--bot @slug] [--pinned]")
+		return fmt.Errorf("usage: lyonbruv skill install <path|SKILL.md> [--global] [--bot @slug] [--pinned]")
 	}
 	src := fs.Arg(0)
 	info, err := os.Stat(src)
@@ -323,10 +388,22 @@ func parseSkillFrontmatter(md string) (name, desc string) {
 	return name, desc
 }
 
-// --- M6: `lyon mcp list|add|rm` ---
+// --- M6: `lyonbruv mcp list|add|rm` ---
 
 func cmdMCP(ctx context.Context, client *Client, gf globalFlags, args []string, out io.Writer) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(out, "Usage: lyonbruv mcp <list|add|rm> [--json]")
+		return nil
+	}
 	if len(args) == 0 || args[0] == "list" {
+		rest := args
+		if len(args) > 0 && args[0] == "list" {
+			rest = args[1:]
+		}
+		fs := newFlagSet("mcp list")
+		if help, err := parseSubFlags(fs, rest, nil, &gf, "Usage: lyonbruv mcp list [--json]", out); help || err != nil {
+			return err
+		}
 		servers, err := client.ListMCPServers(ctx)
 		if err != nil {
 			return err
@@ -348,11 +425,11 @@ func cmdMCP(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		endpoint := fs.String("url", "", "Endpoint URL (for HTTP transports)")
 		placement := fs.String("placement", "AUTO", "AUTO|CLOUD_GATEWAY|CLOUD_WORKSPACE|LOCAL_DAEMON")
 		scope := fs.String("scope", "GLOBAL", "GLOBAL|OPT_IN")
-		if err := fs.Parse(reorderFlags(args[1:], nil)); err != nil {
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv mcp add --name <name> --transport <STDIO|STREAMABLE_HTTP|HTTP_SSE> [--url <endpoint>]", out); help || err != nil {
 			return err
 		}
 		if *name == "" {
-			return fmt.Errorf("usage: lysen mcp add --name <name> --transport <STDIO|STREAMABLE_HTTP|HTTP_SSE> [--url <endpoint>]")
+			return fmt.Errorf("usage: lyonbruv mcp add --name <name> --transport <STDIO|STREAMABLE_HTTP|HTTP_SSE> [--url <endpoint>]")
 		}
 		raw, err := client.UpsertMCPServer(ctx, UpsertMCPServerReq{
 			Name:         *name,
@@ -367,15 +444,20 @@ func cmdMCP(ctx context.Context, client *Client, gf globalFlags, args []string, 
 		_, _ = fmt.Fprintln(out, string(raw))
 		return nil
 	case "rm":
-		if len(args) < 2 {
-			return fmt.Errorf("usage: lysen mcp rm <server_id_or_name>")
-		}
-		if err := client.DeleteMCPServer(ctx, args[1]); err != nil {
+		fs := newFlagSet("mcp rm")
+		if help, err := parseSubFlags(fs, args[1:], nil, &gf, "Usage: lyonbruv mcp rm <server_id_or_name>", out); help || err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(out, "deleted mcp server %s\n", args[1])
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: lyonbruv mcp rm <server_id_or_name>")
+		}
+		target := fs.Arg(0)
+		if err := client.DeleteMCPServer(ctx, target); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(out, "deleted mcp server %s\n", target)
 		return nil
 	default:
-		return fmt.Errorf("usage: lysen mcp <list|add|rm>")
+		return fmt.Errorf("usage: lyonbruv mcp <list|add|rm>")
 	}
 }

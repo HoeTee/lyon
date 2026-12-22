@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/king-ly01/lyonex/internal/store"
+	"github.com/king-ly01/lyon-harness/internal/store"
 )
 
 // ErrStopStream may be returned by SSE callbacks to end streaming cleanly with nil error.
@@ -220,7 +220,7 @@ func (c *Client) openSSE(ctx context.Context, path, lastEventID string) (*http.R
 // StreamSessionEvents subscribes to Plane-1 GET /v1/sessions/{sid}/events with automatic
 // Last-Event-ID reconnection until ctx cancels or onEvent returns ErrStopStream/an error.
 func (c *Client) StreamSessionEvents(ctx context.Context, sessionID string, cursor int64, onEvent func(SessionFeedEvent) error) error {
-	return c.streamFeed(ctx, fmt.Sprintf("/v1/sessions/%s/events", url.PathEscape(sessionID)), cursor, onEvent)
+	return c.streamFeed(ctx, fmt.Sprintf("/v1/sessions/%s/events", url.PathEscape(sessionID)), cursor, false, onEvent)
 }
 
 // StreamInboxEvents subscribes to GET /v1/inbox/events with automatic Last-Event-ID
@@ -299,14 +299,24 @@ func (c *Client) StreamInboxEvents(ctx context.Context, onEvent func(SSEEvent)) 
 }
 
 func (c *Client) StreamUserEvents(ctx context.Context, cursor int64, onEvent func(SessionFeedEvent) error) error {
-	err := c.streamFeed(ctx, "/v1/events", cursor, onEvent)
+	err := c.streamFeed(ctx, "/v1/events", cursor, false, onEvent)
 	if isNotFoundErr(err) && c.SessionID != "" {
 		return c.StreamSessionEvents(ctx, c.SessionID, cursor, onEvent)
 	}
 	return err
 }
 
-func (c *Client) streamFeed(ctx context.Context, endpoint string, cursor int64, onEvent func(SessionFeedEvent) error) error {
+// StreamUserEventsFromTail subscribes to Plane-1 GET /v1/events?from=tail so newly
+// opened sessions do not replay historical account-level approvals or feed events.
+func (c *Client) StreamUserEventsFromTail(ctx context.Context, onEvent func(SessionFeedEvent) error) error {
+	err := c.streamFeed(ctx, "/v1/events", 0, true, onEvent)
+	if isNotFoundErr(err) && c.SessionID != "" {
+		return c.streamFeed(ctx, fmt.Sprintf("/v1/sessions/%s/events", url.PathEscape(c.SessionID)), 0, true, onEvent)
+	}
+	return err
+}
+
+func (c *Client) streamFeed(ctx context.Context, endpoint string, cursor int64, fromTail bool, onEvent func(SessionFeedEvent) error) error {
 	lastID := ""
 	if cursor > 0 {
 		lastID = strconv.FormatInt(cursor, 10)
@@ -321,6 +331,8 @@ func (c *Client) streamFeed(ctx context.Context, endpoint string, cursor int64, 
 		path := endpoint
 		if cursor > 0 {
 			path += "?cursor=" + strconv.FormatInt(cursor, 10)
+		} else if fromTail {
+			path += "?from=tail"
 		}
 		resp, err := c.openSSE(ctx, path, lastID)
 		if err != nil {
