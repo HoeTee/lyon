@@ -640,9 +640,17 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 					if sw >= 34 && bt.ThreadID != "" {
 						shortTID = clip(clean(bt.ThreadID), 12)
 					}
-					detail = strings.TrimSpace(clean(bt.ProgressSummary))
-					if detail == "" || strings.EqualFold(detail, "idle") {
+					stUpper := strings.ToUpper(clean(bt.Status))
+					activeOrFailed := stUpper == "RUNNING" || stUpper == "WORKING" || stUpper == "QUEUED" || stUpper == "FAILED"
+					prog := strings.TrimSpace(clean(bt.ProgressSummary))
+					if activeOrFailed && prog != "" && !strings.EqualFold(prog, "idle") {
+						detail = prog
+					}
+					if detail == "" {
 						detail = strings.TrimSpace(clean(bt.ThreadPreview))
+					}
+					if detail == "" && prog != "" && !strings.EqualFold(prog, "idle") {
+						detail = prog
 					}
 					if detail == "" {
 						detail = strings.TrimSpace(clean(bt.Instructions))
