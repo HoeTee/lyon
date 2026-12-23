@@ -72,9 +72,10 @@ func LegacyConfigPaths() []string {
 // ResolveExistingConfigPath returns the config file path currently backing path
 // (including read-only legacy fallback when path is empty and no override env is set).
 func ResolveExistingConfigPath(path string) (string, bool) {
-	useDefault := strings.TrimSpace(path) == ""
-	if useDefault {
-		path = DefaultConfigPath()
+	defPath := DefaultConfigPath()
+	useDefault := strings.TrimSpace(path) == "" || filepath.Clean(strings.TrimSpace(path)) == filepath.Clean(defPath)
+	if strings.TrimSpace(path) == "" {
+		path = defPath
 	}
 	if _, err := os.Stat(path); err == nil {
 		return path, true
@@ -98,9 +99,10 @@ func LoadDiskConfig(path string) (Config, error) {
 		RuntimeURL: DefaultRuntimeURL,
 		Lang:       i18n.DefaultLang,
 	}
-	useDefault := strings.TrimSpace(path) == ""
-	if useDefault {
-		path = DefaultConfigPath()
+	defPath := DefaultConfigPath()
+	useDefault := strings.TrimSpace(path) == "" || filepath.Clean(strings.TrimSpace(path)) == filepath.Clean(defPath)
+	if strings.TrimSpace(path) == "" {
+		path = defPath
 	}
 	data, err := os.ReadFile(path)
 	if err != nil && errors.Is(err, os.ErrNotExist) && useDefault && firstEnv("LYONBRUV_CONFIG_PATH", "LYON_CONFIG_PATH") == "" {
