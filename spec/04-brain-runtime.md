@@ -1,24 +1,30 @@
 # 04 · 脑层运行时工程设计（`lyon-core --role=brain`）
 
-> 归属模块：`internal/core/`（调度器、Agent Loop、上下文工程、`RunnerSupervisor`、核账器） · 依赖总纲：[00-overview.md](./00-overview.md) · 状态机契约：[01-domain-lifecycle.md](./01-domain-lifecycle.md)
+> 归属模块：`runtime/internal/core/`、`runtime/internal/middleware/`、`runtime/internal/pluginbus/` · 依赖总纲：[00-overview.md](./00-overview.md) · 状态机契约：[01-domain-lifecycle.md](./01-domain-lifecycle.md)
 
 ---
 
-## 1. Brain 进程定位与内部协程拓扑
+## 1. Brain 进程定位与 7 类后台协程拓扑
 
-**定位**：`lyon-core --role=brain` 是 **100% 无状态、零 LLM/搜索密钥、可随时 `kill -9`** 的纯推理编排服务（`radar-k3d` 默认 `replicas: 3`）。它只通过 **内网 `:8081` AI Gateway** 调模型和搜索，通过 **`:9091 TunnelRelay`** 驱动手层 `ws-daemon`，全部权威状态落 PG，全部实时广播走 Redis。
+**定位**：`lyon-core --role=brain` 是 **100% 无状态、零 LLM/搜索/远程 MCP 密钥、可随时 `kill -9`** 的纯推理编排服务（`radar-k3d` 默认 `replicas: 3`）。它只通过 **内网 `:8081` AI Gateway / MCP Session Pool** 调模型、搜索与远程 MCP，通过 **`:9091 TunnelRelay`** 驱动手层 `ws-daemon`，权威状态落 PG17，实时广播与唤醒走 Redis。
+
+`Brain.Start(parentCtx)` 启动并协同以下常驻/按需协程：
 
 ```text
-  [ lyon-core --role=brain (单 Pod 内部 6 类常驻/按需协程) ]
-  +-----------------------------------------------------------------------------------+
-  | 1. RedisCtrlSubscriber   : 长连 SUBSCRIBE rt:brain:ctrl:{node_id} (毫秒门铃/取消) |
-  | 2. ReadyPoller           : 每 250ms 扫 PG idx_threads_ready (SKIP LOCKED 领租约)  |
-  | 3. SwarmBatchCoalescer   : 250–500ms 窗口合并同批工兵完成唤醒，消化 ACK/NACK 帧   |
-  | 4. UnknownReconciler     : 后台定时扫 idx_tool_steps_unknown，调 QueryStep×8 核账 |
-  | 5. ActiveRuns Registry   : L1 内存表 map[threadID]*ActiveRun {cancel, serial, ...}|
-  | 6. Per-Thread Run 协程   : RunnerSupervisor 托管 + 5s Lease 看门狗 + Agent Loop   |
-  |      └─ 按需拉起短命子进程 --role=codemode-worker (goja · 单 Pod 信号量 <= 4)     |
-  +-----------------------------------------------------------------------------------+
+  [ lyon-core --role=brain (单 Pod 内部运行拓扑) ]
+  +------------------------------------------------------------------------------------+
+  | 1. RedisCtrlSubscriber         : 订阅 rt:brain:ctrl:{node_id} (毫秒门铃 / 精准取消) |
+  | 2. ReadyPoller                 : 每 250ms 扫 PG idx_threads_ready (SKIP LOCKED 抢租)|
+  | 3. SwarmBatchCoalescer         : 300ms (250–500ms) 窗口合并同批工兵完成唤醒        |
+  | 4. UnknownReconciler           : 每 2s 扫 idx_tool_steps_unknown，QueryStep×8 核账 |
+  | 5. RoutineLoop                 : 租约扫描到期定时 routines，按 (routine_id, ts) 去重|
+  | 6. WebhookLoop                 : 消费 notification_outbox 异步推送离线 Webhook     |
+  | 7. PluginRegistry.StartSyncLoop: 每 3s 逐出过期动态插件心跳并轮询 rt:plugin:ver 刷新|
+  | ---------------------------------------------------------------------------------- |
+  | • ActiveRunRegistry            : L1 内存取消表 map[threadID]*ActiveRun             |
+  | • Per-Thread Run 协程          : RunnerSupervisor + 5s/20s Lease 看门狗 + AgentLoop|
+  |      └─ 按需拉起短命子进程 --role=codemode-worker (goja · 单 Pod 信号量 <= 4)      |
+  +------------------------------------------------------------------------------------+
 ```
 
 ---
@@ -26,9 +32,9 @@
 ## 2. 双源调度循环、Lease 看门狗与优雅停机
 
 ### 2.1 双源领任务（Redis 毫秒加速 + PG 扫库绝对兜底）
-Brain 绝不依赖单点调度器，所有 Brain 副本对等竞争：
-1. **快速通道（~2ms）**：`RedisCtrlSubscriber` 收到 `WAKE_UP` 门铃后，立即向内部带缓冲通道 `pollTriggerCh` 发送非阻塞信号，立刻触发一次领租约；
-2. **兜底通道（250ms）**：即使 Redis 门铃丢失或重启，`ReadyPoller` 每 `250ms` 执行一次 PG 扫库，同时顺带回收过期 Lease（`lease_expires_at < now()`）的孤儿 `Thread`；
+所有 Brain 副本对等竞争，无单点调度器：
+1. **快速通道（~2ms）**：`RedisCtrlSubscriber` 收到 `WAKE_UP`/`APPROVAL_RESOLVED`/`RECONCILED`/`RESUME`/`PAUSE` 后向缓冲通道 `pollTriggerCh` 发送非阻塞脉冲；
+2. **兜底通道（250ms）**：`ReadyPoller` 每 `250ms` 扫描 PG 并回收过期租约（`lease_expires_at < now()`）的孤儿 `Thread`；
 3. **PG 原子抢占 SQL（`brain_worker` 角色）**：
 ```sql
 WITH picked AS (
@@ -45,30 +51,29 @@ WITH picked AS (
    FOR UPDATE SKIP LOCKED
 )
 UPDATE threads t
-   SET lease_owner      = $1, -- 当前 Brain Pod node_id
+   SET lease_owner      = $1,
        lease_epoch      = t.lease_epoch + 1,
        lease_expires_at = now() + interval '20 seconds'
   FROM picked
  WHERE t.thread_id = picked.thread_id
 RETURNING t.thread_id, t.user_id, t.session_id, t.lease_epoch;
 ```
-4. **刷路由便签**：抢占成功后，立即异步写 Redis `SET rt:thread:owner:{tid} {node_id} EX 30`（供控制面精准按门铃）。
+4. **刷路由便签**：抢占成功后异步写 Redis `SET rt:thread:owner:{tid} {node_id} EX 30`（供控制面定向发 `CANCEL` / `WAKE_UP`）。
 
 ### 2.2 5s / 20s Lease 续租看门狗（防脑裂写脏）
-每条活跃 `Run` 启动时伴生 1 个轻量看门狗协程：
-* **续租节奏**：租约 TTL 为 **`20s`**，看门狗每 **`5s`** 执行一次 `VerifyAndExtendLease(threadID, nodeID, leaseEpoch)` 并刷新 Redis `rt:thread:owner:{tid}`（EX 30s）；
-* **丢租即杀（铁律）**：若连续续租返回 **`ErrFenced`**（`RowsAffected == 0`，说明因 GC 卡顿/网络分区已被他机抢走 `epoch+1` 或 Bot 已进入 `REMOVING`），看门狗**立刻调用该 Run 的 `cancelRun(ErrFenced)` 掐断本机 LLM 流与工具等待**，后续任何未提交写入全部丢弃，彻底杜绝双活写脏！
+每条活跃 `Run` 伴生 1 个轻量看门狗协程：
+* **续租节奏**：租约 TTL `20s`，每 `5s` 执行 `VerifyAndExtendLease(threadID, nodeID, leaseEpoch)` 并续期 `rt:thread:owner:{tid}`；
+* **丢租即杀**：一旦续租返回 `ErrFenced`（`RowsAffected == 0`），立即调用 `run.Cancel()` 掐断本机 LLM 流与工具等待，后续未提交写入一律丢弃。
 
-### 2.3 `SIGTERM` 优雅停机（`terminationGracePeriodSeconds: 45`）
-1. 收到 `SIGTERM` → 置 `draining = true`，`ReadyPoller` 停止领新 `Thread`；
-2. 给本机 `activeRuns` 留最多 `15s` 冲刺到最近安全边界（完成当前 2ms 短事务写 `Checkpoint`，不等待长工具）；
-3. 批量调用每个活跃 Run 的 `cancelRun(ErrNodeDraining)` 并在 PG 主动释放 Lease（`lease_owner = NULL, lease_expires_at = NULL, next_ready_at = now()`），**让同集群其他 Brain Pod 在 1 秒内无痛接管，不用干等 20s 租约超时**。
+### 2.3 `SIGTERM` 优雅停机（`Brain.Shutdown`）
+1. 置 `draining = true` 并关闭 `stopAcquireCh`，停止领新租约；
+2. 最多等待 `ShutdownGrace`（默认 `15s`）让活跃 Run 冲刺到安全边界完成短事务；
+3. 取消剩余活跃 Run 并立即释放 PG 租约（`ReleaseLease(..., next_ready_at = now())`），集群内其他 Brain Pod 1 秒内无痛接管。
 
 ---
 
 ## 3. `activeRuns` 秒级取消表与 `serial` 防旧回调串台
 
-### 3.1 L1 本地内存结构（丢了零影响）
 ```go
 type ActiveRun struct {
     ThreadID   string
@@ -77,129 +82,121 @@ type ActiveRun struct {
     LeaseEpoch int64
     Serial     int64              // 与 PG turns.serial 对齐，每次取消/重试单调 +1
     Cancel     context.CancelFunc // 毫秒级掐断 LLM 流与工具调用
-    InFlight   sync.Map           // step_id -> workspace_id，用于同步下发高优 Cancel 帧
-}
-
-// 进程内唯一取消注册表（替代冗余的内存双队列）
-type ActiveRunRegistry struct {
-    mu   sync.RWMutex
-    runs map[string]*ActiveRun // key = thread_id
+    InFlight   sync.Map           // step_id -> workspace_id，同步下发 Priority-0 Cancel 帧
 }
 ```
 
-### 3.2 秒级取消与防旧回调串台精确流程
-1. 控制面先将 `CANCEL` 写入 PG `control_inbox` 并 `COMMIT`，再查 Redis `rt:thread:owner:{tid}` 推送 `CANCEL` 门铃到 `rt:brain:ctrl:{ownerNode}`；
-2. `RedisCtrlSubscriber` 收到后，从 `ActiveRunRegistry` 查出 `run`：
-   * 第一时间在 PG 事务（带 Fencing 校验）中推进 `turns.serial = turns.serial + 1` 并标记 `CANCELLED`（同时原子取消该 Turn 下所有 `interactions(PENDING)` 与 `user_inbox_items(OPEN)`）；
-   * 立即调用 **`run.Cancel()`**（毫秒级中断 `:8081` LLM SSE 流与等待态）；
-   * 遍历 `run.InFlight` 向对应 `workspace_id` 下发 `priority=0` 的 `CancelRequest(target_thread_id, target_step_id)` 经 `:9091 TunnelRelay` 精准强杀工作区进程组。
-3. **防旧回调串台（`serial` 门禁）**：所有异步工具回包、流式 chunk 与状态回写前，必须校验 `callback.Serial == currentTurn.Serial && callback.LeaseEpoch == currentThread.LeaseEpoch`；不匹配直接静默丢弃并打一条 debug 日志，彻底消灭旧输出污染新对话。
+1. 控制面先将 `CANCEL` 写入 PG `control_inbox` 并 `COMMIT`，再按 `rt:thread:owner:{tid}` 定向推送 `CANCEL` 到 `rt:brain:ctrl:{ownerNode}`；
+2. `handleCtrlEnvelope` 调用 `ActiveRuns.CancelThread` 掐断 LLM SSE 流并向 `InFlight` 工作区下发 Priority-0 `CancelRequest`，在 PG 事务中推进 `turns.serial + 1`、置终态 `CANCELLED` 并原子取消挂起 `interactions(PENDING)` 与 `user_inbox_items(OPEN)`；若为 `SWARM_WORKER` 则同步结算 `finalizeSwarmWorker`；
+3. **防旧回调串台**：所有异步回调、流式分片与状态回写前均校验 `Serial` 与 `LeaseEpoch`，不匹配直接静默丢弃。
 
 ---
 
-## 4. 单 Turn 完整 Agent Loop 端到端执行流水线
+## 4. 单 Turn Agent Loop 与两条洋葱中间件链
 
 ```go
-// 跑在 RunnerSupervisor 的 defer recover() 保护壳内
+// 跑在 RunnerSupervisor 的 defer recover() 保护壳内（默认 MaxStepsPerTurn = 40）
 func (b *Brain) runTurn(ctx context.Context, leased LeasedThread) error {
-    // 阶段 0：消费收件箱协议帧（零 LLM 消耗）& 选出队首 Turn
-    //   - 遇到 ACK / NACK / STATE_EVENT => 直接更新状态并标记 CONSUMED，不触发 LLM！
-    //   - 若有未结清 UNKNOWN => 保持 blocked_unknown=true 并立即退出
-    turn, run, err := b.claimOrResumeTurn(ctx, leased)
-    if err != nil || turn == nil { return err }
-
-    // 注册进 activeRuns + 启动 5s/20s Lease 看门狗
-    runCtx, cancel := context.WithCancel(ctx)
-    defer b.unregisterAndStopWatchdog(leased.ThreadID, cancel)
-
-    for stepIter := 0; stepIter < maxStepsPerTurn; stepIter++ {
-        // 阶段 1：安全边界检查外部控制指令（CANCEL / PAUSE / STEER）
-        ctrl, err := b.drainInboxAtSafePoint(runCtx, leased, turn)
-        if ctrl.ShouldStop() { return b.transitionAndExit(runCtx, leased, turn, ctrl) }
-
-        // 阶段 2：从 PG 重建干净上下文 + 85% 窗口自动压缩（见 §5）
-        promptReq, err := b.buildContextAndCompactIfNeeded(runCtx, leased, turn)
-
-        // 阶段 3：过【模型洋葱链】流式调用控制面 :8081 AI Gateway（Brain 零 LLM Key）
-        //   ★ 兵分两路：
-        //     - 路线 A（过程直播）：每收到 text/thinking delta 立刻 XADD 进 Redis rt:delta:{tid}
-        //     - 路线 B（留底定稿）：同步在内存 strings.Builder 拼完整回复与 tool_calls
-        resp, err := b.modelChain(runCtx, promptReq, func(chunk ModelChunk) error {
-            return b.cache.AppendDeltaStream(runCtx, leased.ThreadID, chunk.Encode())
-        })
-        if err != nil { return b.handleModelErr(runCtx, leased, turn, err) }
-
-        // 阶段 4：若无 tool_calls，须先确认无未消费 STEER 再落最终定稿
-        if len(resp.ToolCalls) == 0 {
-            if hasSteer := b.hasPendingSteer(runCtx, leased.ThreadID); hasSteer {
-                b.commitAssistantEvent(runCtx, leased, turn, resp) // 落盘后继续循环消费 STEER
-                continue
-            }
-            return b.finishTurnSucceeded(runCtx, leased, turn, resp) // 写 PG events + projections + 脱敏审计
-        }
-
-        // 阶段 5：执行工具调用（只读/独立工具可并行；同文件/Git 写由 FileMutationQueue 自动串行）
-        //   - 每个 tool_call 穿透完整【工具洋葱链】：
-        //     Policy/工兵Fail-Closed -> JSON校验 -> Effect Sandwich(2ms PENDING) -> 事务外执行 ->
-        //     Secret Redaction -> SpillPolicy(>64KiB直传OSS) -> 2ms COMPLETED + PG events
-        //   - 命中 HITL 审批 / ask_question / swarm_wait => 返 ErrParked，Turn 转 WAITING 释放 Brain 内存！
-        outcomes, parked, err := b.executeToolCalls(runCtx, leased, turn, run, resp.ToolCalls)
-        if parked { return b.parkTurnWaiting(runCtx, leased, turn) }
-
-        // 阶段 6：无进展死循环守卫（stalled guard）
-        //   - 连续 2 轮无任何成功工具调用，或连续 3 轮报错摘要完全一致 => 立刻 FAILED(stalled) 止损！
-        if stalled := b.updateStalledGuard(runCtx, leased, turn, outcomes); stalled {
-            return b.failTurnStalled(runCtx, leased, turn)
-        }
-    }
-    return b.failTurnMaxSteps(runCtx, leased, turn)
+    // 阶段 0：消费收件箱协议帧（ACK/NACK/STATE_EVENT 零 LLM 消化）& 认领队首 Turn
+    // 阶段 1：安全边界检查 CANCEL / PAUSE / STEER
+    // 阶段 2：从 PG 重建上下文（5段不可变提示 + 24核心工具 + <runtime_context> + Checkpoint/Events + 85% 自动压缩）
+    // 阶段 3：过【模型洋葱链】流式调用 :8081 AI Gateway：
+    //         - delta 实时 XADD 进 Redis rt:delta:{tid} 并 publishWake(rt:wake:thread:{tid})
+    //         - 同步拼装完整回复与 tool_calls
+    // 阶段 4：若无 tool_calls 且无待消费 STEER => 写终态 PG events + projections + progress_json + 脱敏审计 + WakePubSub
+    // 阶段 5：执行 tool_calls，穿透完整【工具洋葱链】；命中审批/提问/swarm_wait 返回 ErrParked，Turn 转 WAITING 释放 Lease
+    // 阶段 6：无进展死循环守卫（连续 2 轮无成功工具或 3 轮同错摘要 => FAILED(stalled)）
 }
 ```
 
-### 4.1 关键执行原则（绝不可违背）
-* **事务外全异步 I/O**：绝不在 PostgreSQL 事务打开期间调用 `:8081` LLM、等待 `ws-daemon` 或等待 `web_search`；所有 PG 写入都是 `< 5ms` 的短事务，每次写入首句必带 Fencing SQL 校验 `lease_epoch`。
-* **无内存挂起**：一旦进入 `WAITING`（等人工审批、等 `ask_question`、等 `swarm_wait`、等本地 `OFFLINE` 重连），**立刻释放 PG Lease 并退出当前 Run 协程**，Brain Pod 内存占用归零；事件到达时任意一台 Brain Pod 重新领租无缝续跑。
+### 4.1 模型洋葱链（`b.modelChain`）
+```text
+ModelOtelMiddleware -> RateLimitAndSpendCap -> KeyedCircuitBreaker(5次/30s) -> PrefixCacheGuard(24核心工具) -> ModelProvider(:8081)
+```
+
+### 4.2 工具洋葱链（`b.toolChain`，`tools_dispatch.go:buildToolChain`）
+```text
+ToolOtelMiddleware
+  -> PolicyAndHitl (approvalAwarePolicy + PolicyEngine 单 SQL)
+  -> JsonSchemaValidate (coreToolSchemas)
+  -> EffectSandwich (2ms PENDING -> 事务外执行 -> 2ms COMPLETED / UNKNOWN)
+  -> FileMutationQueue (单文件与 Git 写串行化)
+  -> ToolKeyedCircuitBreaker (按插件/MCP 键隔离 3 态熔断: 阈值 5 / 冷却 30s)
+  -> ToolBulkhead (按插件/MCP 键并发信号量隔离: DefaultToolBulkheadLimit = 8)
+  -> SpillPolicy (>64 KiB 产物直传 COS/S3/MinIO)
+  -> SecretRedaction (严格位于 SpillPolicy 内层：先全量脱敏再溢流落对象存储)
+  -> executeToolFinal
+```
+* **工具韧性隔离（`ToolKeyedCircuitBreaker` + `ToolBulkhead`）**：
+  * `ToolKeyedCircuitBreaker` 为每个外部插件 / MCP 服务键独立维护 3 态断路器（闭合 → 连续失败 5 次开路 30s → 半开探测），防止单个异常外部工具拖垮整个 Brain；
+  * `ToolBulkhead` 为每个插件/服务键维护独立并发信号量（默认上限 `8`，可配置 fail-fast），防止慢速外部调用耗尽全局协程池。
 
 ---
 
-## 5. 上下文工程、前缀缓存保护与 85% 自动压缩
+## 5. 模型覆写优先级、24 固定工具前缀与上下文工程（`context.go`）
 
-### 5.1 固定前缀 + 历史重建顺序（吃满 L3 Prompt KV Cache）
-每次拼装 `ModelReq` 严格遵守不可变前缀顺序：
-1. **不可变前缀区（每轮字节级完全一致，命中 70%+ 缓存折扣）**：
-   * `System Prompt`（含 Bot 角色设定 `bots.profile_json` 与安全护栏）
-   * **16 个固定核心工具完整 JSON Schema**（平铺放入，绝不随 `.mcp.json` 变动）
-2. **动态上下文重建区（从 PG 读取，绝不依赖 Pod 本地内存）**：
-   * 读取最新 1 条 `checkpoints(thread_id, seq)` 作为压缩摘要基线；
-   * 顺序加载 `events(thread_id, seq > checkpoint.seq)`，**强制过滤 `WHERE status = 'COMMITTED'`**，彻底剔除 `FAILED`/`ABORTED` 脏步骤与残缺输出；
-   * 跨 Bot `BOT_MESSAGE` 与工兵回报均已套上不可伪造来源信封 `[From <who> · <what> · HUMAN_ORIGIN|INFORMATION_ONLY]`；
-   * 动态 `.mcp.json` / 远程 MCP 仅在尾部附极简提示“可用 `tools_search` 发现扩展工具”，绝不污染不可变前缀。
+### 5.1 单 Turn 模型与推理力度解析优先级
+每次构建 `ModelReq` 时，模型与 `reasoning_effort` 严格按以下优先级解析（`context.go`）：
+1. **`turn.OptionsJSON["model"]` / `turn.OptionsJSON["reasoning_effort"]`**（`0008_turn_options.sql`）：显式单 Turn 级覆写（`turnModelOverride = true`），**优先级最高**；
+2. **`bot.ProfileJSON.Model` / `bot.ProfileJSON.ReasoningEffort`**：持久化 Bot 级默认配置；
+3. **账号默认模型（`"default"`）**：由控制面 `:8081` 解析到用户或全局默认模型。
+* 校验与容错：非 `"default"` 模型会经 `matchAvailableModel(ctx, userID, modelName)` 与可用模型列表比对；若为**非主 Bot** 且**未设 `turnModelOverride`** 时出现过期或模型幻觉生成的无效 ID，安全回退为 `"default"` 避免连崩 3 次。
 
-### 5.2 85% 窗口自动压缩与 `Checkpoint` 落盘（复用 `lyonex` `compact.go`）
-* **触发条件**：当前上下文估算 Token 达到所选模型窗口的 **85%**（或用户手动触发 `POST /v1/threads/{tid}/compact`）。
-* **安全边界**：只在“上一轮全部 `tool_calls` 均已收到对应 `tool_result`”的完整边界触发，绝不在半截工具调用中间截断。
-* **落盘步骤**：
-  1. 保留最近 N 轮（如最近 4 轮完整交互）原文不压缩，把更早历史送 `:8081` 生成结构化摘要（保留目标、已改文件清单、关键约束、未决事项与重要 `artifact_id`）；
-  2. 在 1 笔带 Fencing 校验的 PG 短事务内写入新 `checkpoints(thread_id, last_compacted_seq, state_json)`；
-  3. 原始 `events` 永远不删（供审计、前端历史回看和任意位点 `fork`）。
+### 5.2 不可变前缀与 24 核心工具（吃满 L3 Prompt KV Cache）
+1. **5 段字节稳定系统提示（`BuildImmutableSystemPrompt`）**：① 安全与来源纪律 + 工作区工具纪律 → ② 深度研究与一手源验证纪律 → ③ 高密度综合报告标准 → ④ 多 Bot / Swarm / 记忆 / 技能路由纪律 → ⑤ 精确工具语义，再追加 `bots.profile_json` 角色指令。
+2. **24 个固定核心内置工具（`FixedBuiltinToolNames`，`tools_catalog.go`）**：
+   * 文件与执行：`fs_read`、`fs_tree`、`fs_search`、`fs_write`、`apply_patch`、`exec`、`exec_pty`、`artifact_read`
+   * 联网与发现：`web_search`、`web_fetch`、`tools_search`、`tools_describe`、`codemode_exec`
+   * 协作与交互：`ask_question`、`swarm_spawn`、`swarm_wait`、`swarm_cancel`、`bot_dispatch`、`bot_read_history`
+   * 记忆、技能与插件总线：`memory_save`、`memory_recall`、`skill_load`、`skill_propose`、`plugin_invoke`
+3. **动态上下文重建**：加载最新 `checkpoints` 摘要 + `events(seq > cpSeq, status = 'COMMITTED')`（仅保留当前活跃 Turn 的 `ReasoningContent`，历史已完结 Turn 剥离思考链节省 Token）+ 单块 `<runtime_context>`（天粒度日期保缓存稳定、执行面、`BOT`+`USER` 记忆、可用技能与 MCP 服务摘要）。
+4. **85% 窗口自动压缩（6 段无损摘要）**：按 CJK/ASCII 精确估算 Token 达窗口 `85%`（或手动 `/compact`）时，在完整 `tool_calls`/`tool_result` 边界保留最近 4 条原文，对其余历史生成严格 6 段结构化摘要（① 目标与约束、② 已验证事实与一手 URL/日期/版本/数字、③ 文件路径与 `artifact_id`、④ 已排除方案与失败源、⑤ 多 Bot/Swarm 委派状态、⑥ 下一步行动）写入 `checkpoints`，原始 `events` 永不删除。
 
 ---
 
-## 6. 250–500ms 后台 Swarm 合并唤醒与协议帧零 LLM 消化
+## 6. `PolicyEngine` 单 SQL 审批判定与策略矩阵（`policy.go`）
 
-* **为什么必须做合并唤醒**：如果 Primary Bot 派生了 4 个后台 Swarm 工兵，它们在 100ms 内先后结束，若每结束 1 个就唤醒一次父 Bot，会白烧 4 轮大模型推理。
-* **Brain 侧实现机制**：
-  1. 每个工兵终态在 PG 同事务写父 `control_inbox(kind='SYSTEM_EVENT', sender_kind='SWARM')`；
-  2. 若父 `swarm_job` 仍有其他工兵在跑且父处于 `swarm_wait(wait_all=true)`，Brain 在 `claimOrResumeTurn` 阶段消化该 `SYSTEM_EVENT` 并更新计数，**保持 `TurnWaiting` 零 LLM 消耗**；
-  3. 当全部工兵到达终态，或在非全等模式下收到首批终态事件时，`SwarmBatchCoalescer` 在 **`250–500ms` 滑动合并窗口**内把同一 `job_id` 的所有已完成工兵摘要 + `diff_artifact_id` 聚合成一条结构化回报，**只唤醒所属 Bot 执行 1 次 LLM 汇总**！
-  4. 对于 `ACK`、`NACK`、`REPLY_SKIP` 等纯协议控制帧，一律在阶段 0 由 Go 代码直接消费更新状态，**永远不送进大模型**。
+* **命令与权限分类**：
+  * 毁灭性命令（如 `rm -rf /`、`mkfs.`、`dd ... of=/dev/`、fork bomb、`shutdown`/`reboot`）及通过 `bot_dispatch` 删除 Bot：**永久 `DENY`**；
+  * `LOCAL` 非白名单命令与高危命令（`git push`、`git reset --hard`、`curl`/`wget`、`sudo`、`docker push`、`kubectl delete/apply`、`rm -rf` 等）：主/专职 Bot 返回 **`ASK`**，后台 `SWARM_WORKER` 严格 **`FAIL_CLOSED`**（`POLICY_REQUIRES_USER_APPROVAL`）；
+  * `isSafeLocalCompoundCommand`：放行由安全前缀（`go test/vet/build`、`git status/diff/log`、`ls`/`rg`/`pytest` 等）通过 `&&`/`||`/`;`/`|` 组合且**无重定向（`><`）、无子壳（`$(`/`\``）、无换行注入与后台符 `&`** 的复合只读/测试管道；
+  * M6 MCP 工具策略：优先查 `bot_mcp_bindings.disabled_tools` 与 `tool_permissions_json`（`ALLOW`/`ASK`/`DENY`），其次回退 `mcp_tool_cache.annotations_json`（`destructiveHint` → `ASK`，`readOnlyHint` → `ALLOW`）。
+* **单 SQL `HasSessionAlwaysAllow`（零 N+1）**：当工具命中 `PolicyAsk` 时，`PolicyEngine.hasSessionAlwaysAllow` 从 `toolExecCtx` 提取 `(userID, sessionID, botID, workspaceID, toolName)` 并调用单条 PG `SELECT EXISTS (...)` 查询 `Repo.HasSessionAlwaysAllow`（关联 `user_inbox_items` 与 `interactions`），无需拉取全量收件箱即可跨 Brain 重启与多副本准确识别已批复的 `ALWAYS_ALLOW_IN_SESSION`。
 
 ---
 
-## 7. v4.3 脑层增强机制（对齐 Grok Bot 与 `lyonex v0.12.0` 精华）
+## 7. `plugin_invoke` 统一能力总线派发链路（`tools_mcp.go` + `pluginbus/invoker.go`）
 
-1. **实时进度与 5 项账单投影**：Brain 在 Turn 认领、等待、暂停、终态各阶段自动刷新 `bots.progress_json`（按 `progress_seq` 防旧 Run 倒写），并在终态 `durable` 事件落盘 5 项 Token 计数（`prompt/cached/completion/reasoning/total`）。
-2. **逻辑 Turn 预算账本（`ledger`）**：跨审批暂停与 Pod 故障转移持久化步数、工具调用数、读取次数与费用上限，超限原子中止并返回 `BUDGET_EXCEEDED` 与未完成清单。
-3. **证据驱动验收（`acceptance` + `evidence`）**：文件变更后自动令旧测试证据失效；对显式验证类任务要求本轮真实执行回执，绝不允许模型嘴上说跑过测试却未调工具的“假完成”（最多追加 1 次持久纠偏，仍无证据则如实标记 `UNVERIFIED`/`BLOCKED`）。
-4. **定时 Routine 调度循环 & 离线 Webhook 投递器**：Brain 租约扫描到期 `routines`（按 `(routine_id, scheduled_at)` 去重），唤醒云电脑执行并在完成或产生 Needs You 时异步写入 `notification_outbox` 推送用户 Webhook。
-5. **多模态与真实搜索路由**：贯通 `attachment_artifact_ids` → `:8081` AI Gateway 鉴权拉图 + `vision_probe` 缓存路由；`:8081` `web_search` 彻底废除生产假 Mock，按 Tavily → Brave → SearXNG → 免 Key 真实搜索（DuckDuckGo HTML + Wikipedia）自动降级。
+模型调用核心工具 `plugin_invoke(target, arguments, workspace?)` 时，经 `executeToolFinal` → `execPluginInvoke` 进入 `b.PluginInvoker.Invoke(ctx, pluginv1.InvokeReq)` 唯一编译期热点路径：
+
+```text
+  plugin_invoke(target="<plugin>.<tool>", arguments={...})
+    │
+    ├─ 1. 无锁查表 & 租户隔离：RegistrySnapshot.Lookup(userID, pluginID, toolName)
+    │     • USER 工具优先覆盖同名 GLOBAL 工具；若仅存在于其他租户返回 FORBIDDEN
+    │     • 未命中时按需触发一次 SyncUserFromRepo(userID) 懒加载新装 PG 能力
+    │     • 动态插件若 heartbeat 已到期则立即 EvictExpired 并返回 TOOL_NOT_FOUND
+    │
+    ├─ 2. 预编译 InputSchema 强校验（网络发包前拦截非法入参 -> INVALID_ARGS）
+    │
+    ├─ 3. 进程外 pre_tool HookSpec（SSRF 防护 HTTP 客户端 + 3s 默认/10s 上限超时）
+    │     • 支持 deny 拦截（HOOK_DENIED）、modify 改写入参（改后二次校验 InputSchema）、fail-open/closed
+    │
+    ├─ 4. 单线派发（dispatchPluginBusTool，遵循工具级 TimeoutMS）：
+    │     • CLOUD_GATEWAY 或远程 HTTP MCP → 经控制面 :8081 MCP Session Pool 调用（Brain 零密钥）
+    │     • CLOUD_WORKSPACE / LOCAL_DAEMON / STDIO → 经 gRPC 隧道下发 Handsv1 McpProxyReq 到 ws-daemon
+    │     • 若非幂等调用遇到网络传输歧义，升级为 ErrStepOutcomeUnknown 进入 D5 UNKNOWN 核账流
+    │
+    ├─ 5. 预编译 OutputSchema 强校验（读取 0009 mcp_tool_cache.output_schema_json -> PLUGIN_OUTPUT_INVALID）
+    │
+    └─ 6. 进程外 post_tool / audit HookSpec + 脱敏 + AuditSink 落账
+```
+
+---
+
+## 8. 合并唤醒、进度投影与后台自治闭环
+
+1. **250–500ms 后台 Swarm 合并唤醒**：工兵终态同事务写父 `control_inbox(kind='SYSTEM_EVENT', sender_kind='SWARM')`；`SwarmBatchCoalescer`（默认 `300ms`）合并同批工兵摘要与 `diff_artifact_id`/`report_artifact_id` 仅唤醒父 Bot 推理 1 次；纯协议帧（`ACK`/`NACK`/`REPLY_SKIP`）零 LLM 消化。
+2. **实时进度与 5 项账单投影**：Brain 在各状态节点按 `progress_seq` 防倒写刷新 `bots.progress_json`，终态 `durable` 落盘 5 项 Token 计数（`prompt/cached/completion/reasoning/total`）并经 `WakePubSub` 毫秒推达所有在线 CLI 与 Web 客户端。
+3. **逻辑 Turn 预算与证据验收**：跨审批挂起与 Pod 故障转移持久化步数/工具/费用账本；文件变更自动令旧测试证据失效，显式验证任务拒绝无真实工具回执的“假完成”。
+4. **定时 Routine & 离线 Webhook**：`RoutineLoop` 按 `(routine_id, scheduled_at)` 幂等触发云电脑执行；任务完成或产生 Needs You 时由 `WebhookLoop` 异步消费 `notification_outbox` 推送外部渠道。

@@ -1,15 +1,33 @@
 # Lyon & Lyon Bruv 全面重构与泛化热插拔架构方案（v3.0）
 
 - **基线提交（Baseline SHA）**：`9cfb9c868531c31feff214018118f78a77d96874` (`9cfb9c8`)
+- **完成提交（Head SHA）**：`dbc170e`（2026-12-23 · 6 个主 PR + 集成终审修复已全部合入 `feat/grok-bot-runtime`）
 - **分支**：`feat/grok-bot-runtime`
-- **编制日期**：2026-12-22
-- **规划剧本**：`/shipwright-flow` → `playbooks/multi-phase-plan.md`（纯规划交付，源码零修改）
+- **编制日期**：2026-12-22（**落地验收更新**：2026-12-23）
+- **规划剧本**：`/shipwright-flow` → `playbooks/multi-phase-plan.md`（规划文档；全部阶段已按序落地并验收通过）
 - **核心架构锁定**：
   1. **后端、工作区手脚、开发者 TUI**：坚定纯 **Go 1.24**（`sdk/` 零第三方依赖、`runtime/`、`harness/` 三模块解耦），不引入 Java。
   2. **双独立产品共享同一 `/v1` 后端**：
      - **产品 A（开发者终端）**：**`Lyon`** 平台 TUI / CLI，启动指令 **`lyonbruv`**（及 Windows 浮窗桥 `lyonbruv-skydive`），对标 `agy` / Claude Code。
      - **产品 B（面向客户的图形产品）**：**`Lyon Bruv`**（位于独立目录 `clients/lyon-bruv/`），对标 Grok Bot 的交互质感但轻 10 倍，**零 TUI 术语与斜杠命令泄漏**。
   3. **模块化热插拔**：内核冷模块保持 Go 编译期强类型，外围能力统一走 **进程外单一 `Invoke()` 泛化调用总线 + 单真源注册中心 + 宿主进程内预编译 Schema 强校验**。
+
+---
+
+## 实施状态（已全部落地）
+
+> **门禁结论**：`bash .agents/skills/lyon-v1-protocol/scripts/check_contract.sh` 输出 **`7/7 CONTRACT_CHECK_ALL_PASS`**；`clients/lyon-bruv/web/` `typecheck` / `vitest` / `vite build`（~100.7KB gzip）全绿；已在 `linyang@100.99.32.117`（`radar-k3d` 集群 `lyon-core` namespace，Web 入口 `http://100.99.32.117:30808/` + `lyonbruv` CLI/TUI）完成实机部署与全链路验证。
+
+| 阶段 / PR | 提交 SHA | 状态 | 交付摘要 |
+| :--- | :--- | :--- | :--- |
+| **PR-1（Phase 1A）** | `42183e4` | ✅ 已落地 | 统一 `Lyon` / `Lyon Bruv` / `lyonbruv` / `github.com/king-ly01/lyon-harness` 品牌与路径隔离；`agy` 风格会话生命周期（`-c`/`-r`/`sessions`/`status`/`doctor`）与 CLI 参数修复 |
+| **PR-2（Phase 1B）** | `f92a8ce` | ✅ 已落地 | TUI 收口为 16 个规范 `/` 命令（`/new` 真正开新会话、线程级 `/permissions`），根治 6 项 P0 交互与审批 Bug |
+| **PR-3（Phase 2）** | `4717c6e`（含迁移对齐 `d21ba76`） | ✅ 已落地 | `sdk/pluginv1` 零外依泛型封装、`runtime/internal/pluginbus` 单一 `Invoke()` + 无锁注册中心 + `jsonschema/v6` 预编译强校验、`yaml.v3` 市场解析、按租户 MCP Session 池、`ws-daemon` `<pkg>.prev` 原子回滚与迁移 `0009_plugin_output_schema.sql` |
+| **PR-4（Phase 3）** | `3586858` | ✅ 已落地 | `bootstrap/secrets.go` Fail-Closed 密钥治理、边缘 MCP 沙箱与 `netguard` SSRF 防护、`:8081` 外呼全量审计、SSE `shutdownCh` 优雅排空 + Redis 唤醒、`/v1/inbox` keyset 分页、`PolicyEngine` 单 SQL 与 Relay 死连接驱逐 |
+| **PR-5（Phase 4A）** | `13ad613` | ✅ 已落地 | `lyon-core` 同源 SPA 托管（`LYON_WEB_DIR`）与白名单 CORS、`HttpOnly + SameSite=Lax` Cookie + CSRF 防护、`GET /v1/workspaces`、`GET /v1/artifacts/{id}/download?inline=1` 安全 MIME 白名单 |
+| **PR-6（Phase 4B）** | `304e03d` | ✅ 已落地 | 独立图形产品 `clients/lyon-bruv/web/`（React 19 + Vite + Tailwind v4，~100.7KB gzip，纯图形三栏工作台、5 类交互卡片、60s 引导与零 TUI 术语门禁） |
+| **最终集成终审修复** | `dbc170e` | ✅ 已落地 | 修复 Helm `LYON_CREDENTIAL_KEY` 模板映射、`Dockerfile.core` 与 `deploy-remote.sh` Web SPA 自动构建注入 `/app/web`、`PluginRegistry` 同步循环、登录前 `cookie_auth` 探测与 OAuth `device_name` |
+| **PR-7（可选 Phase 5）** | — | ⏸ 按需后续 | `clients/lyon-bruv/desktop/` Tauri v2 桌面壳（复用 `clients/lyon-bruv/web/dist`，非本次必需阻塞项） |
 
 ---
 

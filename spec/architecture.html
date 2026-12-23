@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="generator" content="Answer me with HTML 0.4.9">
-<title>企业级 Workspace Agent Runtime 架构规范（Go 方案 v4.2 定稿）</title>
+<title>Lyon &amp; Lyon Bruv 架构规范全景图（Go 3-Module Monorepo · v4.7 / v3.0 · dbc170e）</title>
 <style>
 html[data-am-theme="blueprint"], html[data-am-theme="blueprint"][data-mode="light"] {
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -444,14 +444,14 @@ html[data-am-theme="shadcn"] .am-kv { border-color: var(--line); border-radius: 
 <button class="am-btn" type="button" data-am="copy" data-done="已复制 ✓">复制源稿</button>
 </div>
 <main class="am-sheet">
-<header class="am-head"><h1>企业级 Workspace Agent Runtime 架构规范（Go 方案 v4.2 定稿）</h1><p class="am-sub">平级 Bot + 后台 Swarm · 工作区 &gt; 双沙箱(含懒启动无头浏览器) · M1/M2 交付 lyonex CLI</p><div class="am-head-meta"><span><b>source</b>spec/00-overview.md .. spec/07-deploy-slices.md · 2026-12-18</span></div><div class="am-intro am-md"><div class="am-md"><p>结论：Bot 平级协作无子 Bot 套娃，云沙箱预装懒启动无头浏览器，16 核心工具平铺前缀吃满缓存。</p>
+<header class="am-head"><h1>Lyon &amp; Lyon Bruv 架构规范全景图（v4.7 / v3.0 · <code>dbc170e</code>）</h1><p class="am-sub">双形态产品（lyonbruv TUI + 独立 Lyon Bruv Web SPA）· 3-Module Monorepo（sdk / runtime / harness）· 24 工具 + pluginbus · Fail-Closed 安全加固</p><div class="am-head-meta"><span><b>source</b>spec/00-overview.md .. spec/07-deploy-slices.md · commit dbc170e · 2026-12-23</span></div><div class="am-intro am-md"><div class="am-md"><p>结论：零依赖 <code>sdk/</code> 统领协议契约，<code>runtime/</code> 与 <code>harness/</code> 物理隔离，独立 <code>Lyon Bruv</code> Web SPA 与 <code>lyonbruv</code> TUI 共用 <code>/v1</code> + 双平面 SSE，24 工具尾增 <code>plugin_invoke</code> 接入 <code>pluginbus</code>（<code>atomic.Pointer</code> + <code>jsonschema/v6</code>），全链路落实 Fail-Closed 密钥与沙箱护栏。</p>
 </div></div></header>
 <div class="am-frame">
 <div class="am-ruler am-ruler--top" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><div class="am-ruler am-ruler--bottom" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><div class="am-ruler am-ruler--left" aria-hidden="true"><span>A</span><span>B</span><span>C</span><span>D</span></div><div class="am-ruler am-ruler--right" aria-hidden="true"><span>A</span><span>B</span><span>C</span><span>D</span></div>
 <div class="am-grid" style="--cols: 3">
 <section class="am-panel am-span-wide" id="panel-A" style="grid-column: span 3" data-span="3">
-<header class="am-panel-head"><span class="am-panel-id">A</span><h2>六层架构全景图（Go 方案 v4.2 · 工作区 &gt; 双执行沙箱）</h2><span class="am-panel-meta">Session ⊃ 平级 Bot → Thread → Turn → Run → Step · 默认 LOCAL · 按需 CLOUD</span></header>
-<div class="am-panel-body"><svg viewBox="0 0 1160 850" style="width:100%;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="企业级 Workspace Agent Runtime Go 方案 v4.0 六层架构图">
+<header class="am-panel-head"><span class="am-panel-id">A</span><h2>Lyon &amp; Lyon Bruv 六层架构全景图（v4.7 / v3.0 · 3-Module Monorepo）</h2><span class="am-panel-meta">sdk(零依赖) + runtime(lyon-core) + harness(lyon-harness) + clients/lyon-bruv/web</span></header>
+<div class="am-panel-body"><svg viewBox="0 0 1160 880" style="width:100%;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Lyon 与 Lyon Bruv 六层架构全景图 v4.7 / v3.0">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M0,1.5 L8.5,5 L0,8.5 z" fill="#475569"/>
@@ -472,618 +472,407 @@ html[data-am-theme="shadcn"] .am-kv { border-color: var(--line); border-radius: 
       .pill { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 10; }
       .t-zone { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
       .t-note { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11.5px; fill: #64748b; }
-      .t-name { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; font-weight: 600; fill: #0f172a; }
-      .t-name-hi { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; font-weight: 700; fill: #1d4ed8; }
+      .t-name { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12.5px; font-weight: 600; fill: #0f172a; }
+      .t-name-hi { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12.5px; font-weight: 700; fill: #1d4ed8; }
       .t-sub { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11px; fill: #475569; }
       .t-edge { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11px; font-weight: 500; fill: #334155; }
       .t-red { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11.5px; font-weight: 600; fill: #dc2626; }
     </style>
   </defs>
 
-  <rect class="canvas" x="0" y="0" width="1160" height="850"/>
+  <rect class="canvas" x="0" y="0" width="1160" height="880"/>
 
   <!-- 入口层 -->
-  <rect class="zone" x="20" y="16" width="1120" height="66"/>
-  <text class="t-zone" x="36" y="36">入口层 · Channel（V1 纯瘦 lyonex CLI 不留本地引擎 · V2 预留 Grok Bot 多端）</text>
-  <text class="t-note" x="1124" y="36" text-anchor="end">单仓 github.com/king-ly01/lyonex · Go 1.24</text>
+  <rect class="zone" x="20" y="16" width="1120" height="70"/>
+  <text class="t-zone" x="36" y="36">入口层 · 双形态产品（lyonbruv TUI/CLI + 独立 Lyon Bruv Web SPA · 严格遵守 contracts/v1/openapi.yaml）</text>
+  <text class="t-note" x="1124" y="36" text-anchor="end">sdk/(lyon-sdk 零外部依赖) · harness/(lyon-harness) · Go 1.24</text>
 
-  <rect class="card-hi" x="36" y="45" width="260" height="28"/>
-  <text class="t-name-hi" x="166" y="63" text-anchor="middle">lyonex CLI（V1 主入口 · 零本地大脑）</text>
-  <rect class="card-hi" x="312" y="45" width="260" height="28"/>
-  <text class="t-name-hi" x="442" y="63" text-anchor="middle">双平面 SSE（看板流 + Thread 详情流）</text>
-  <rect class="card" x="588" y="45" width="260" height="28"/>
-  <text class="t-name" x="718" y="63" text-anchor="middle">lyonex --local（拉起本地 ws-daemon）</text>
-  <rect class="card" x="864" y="45" width="260" height="28"/>
-  <text class="t-name" x="994" y="63" text-anchor="middle">Grok Bot 桌面/IM/VNC/Routine (V2)</text>
+  <rect class="card-hi" x="36" y="45" width="260" height="32"/>
+  <text class="t-name-hi" x="166" y="65" text-anchor="middle">lyonbruv TUI / CLI（16 斜杠命令 · 零大脑）</text>
+  <rect class="card-hi" x="312" y="45" width="260" height="32"/>
+  <text class="t-name-hi" x="442" y="65" text-anchor="middle">Lyon Bruv Web SPA（独立 Vite+React）</text>
+  <rect class="card" x="588" y="45" width="260" height="32"/>
+  <text class="t-name" x="718" y="65" text-anchor="middle">双平面 SSE（账号看板 + Thread 详情）</text>
+  <rect class="card" x="864" y="45" width="260" height="32"/>
+  <text class="t-name" x="994" y="65" text-anchor="middle">lyonbruv --local / skydive（拉起 daemon）</text>
 
   <!-- 0 -> 1 -->
-  <line class="line" x1="580" y1="82" x2="580" y2="112" marker-end="url(#arrow)"/>
-  <rect class="pill" x="378" y="87" width="404" height="20"/>
-  <text class="t-edge" x="580" y="101" text-anchor="middle">HTTPS / 双平面 SSE（radar-k3d Ingress :18240 · HUMAN_ORIGIN 鉴权）</text>
+  <line class="line" x1="580" y1="86" x2="580" y2="116" marker-end="url(#arrow)"/>
+  <rect class="pill" x="318" y="91" width="524" height="20"/>
+  <text class="t-edge" x="580" y="105" text-anchor="middle">HTTPS / 双平面 SSE（Bearer + HttpOnly Cookie lyon_session · HUMAN_ORIGIN · SPA /app/web）</text>
 
   <!-- ① 控制面 -->
-  <rect class="zone" x="20" y="114" width="1120" height="98"/>
-  <text class="t-zone" x="36" y="136">① 控制面 · Control Plane（lyon-core --role=control · replicas=2 · 唯一密钥层）</text>
-  <text class="t-note" x="1124" y="136" text-anchor="end">端口：:8080 API/SSE · :8081 内网 AI/Search · :9090 Tunnel · :9091 Headless Relay</text>
+  <rect class="zone" x="20" y="118" width="1120" height="102"/>
+  <text class="t-zone" x="36" y="140">① 控制面 · Control Plane（lyon-core --role=control · replicas=2 · 唯一密钥层 · LYON_DEV_MODE Fail-Closed）</text>
+  <text class="t-note" x="1124" y="140" text-anchor="end">端口：:8080 API/SSE/SPA · :8081 内网 AI/MCP Pool/Registry · :9090 Tunnel · :9091 Relay</text>
 
-  <rect class="card" x="36" y="148" width="206" height="52"/>
-  <text class="t-name" x="139" y="169" text-anchor="middle">REST / 双平面 SSE</text>
-  <text class="t-sub" x="139" y="188" text-anchor="middle">session_feed 保序 · 双轨文件</text>
+  <rect class="card" x="36" y="152" width="206" height="54"/>
+  <text class="t-name" x="139" y="173" text-anchor="middle">:8080 REST / SSE / SPA</text>
+  <text class="t-sub" x="139" y="192" text-anchor="middle">Redis SSE Wake · shutdownCh 排水</text>
 
-  <rect class="card" x="256" y="148" width="206" height="52"/>
-  <text class="t-name" x="359" y="169" text-anchor="middle">Auth &amp; 防自越权</text>
-  <text class="t-sub" x="359" y="188" text-anchor="middle">PG RLS app_user · 人类独批</text>
+  <rect class="card" x="256" y="152" width="206" height="54"/>
+  <text class="t-name" x="359" y="173" text-anchor="middle">Auth &amp; Fail-Closed</text>
+  <text class="t-sub" x="359" y="192" text-anchor="middle">Bearer+Cookie · FORCE RLS · 人类独批</text>
 
-  <rect class="card-hi" x="476" y="148" width="208" height="52"/>
-  <text class="t-name-hi" x="580" y="169" text-anchor="middle">AI GW &amp; WebSearch/Fetch</text>
-  <text class="t-sub" x="580" y="188" text-anchor="middle">:8081 唯一密钥 · 防 SSRF 抓取</text>
+  <rect class="card-hi" x="476" y="152" width="208" height="54"/>
+  <text class="t-name-hi" x="580" y="173" text-anchor="middle">:8081 AI / MCP Pool / Reg</text>
+  <text class="t-sub" x="580" y="192" text-anchor="middle">租户隔离池 · 禁明文 Secret · 全量审计</text>
 
-  <rect class="card" x="698" y="148" width="206" height="52"/>
-  <text class="t-name" x="801" y="169" text-anchor="middle">Policy &amp; Needs You</text>
-  <text class="t-sub" x="801" y="188" text-anchor="middle">云/本地双策略 · 5 类收件箱</text>
+  <rect class="card" x="698" y="152" width="206" height="54"/>
+  <text class="t-name" x="801" y="173" text-anchor="middle">Market / Policy / Inbox</text>
+  <text class="t-sub" x="801" y="192" text-anchor="middle">yaml.v3+10s 探针 · 单SQL策略 · Keyset</text>
 
-  <rect class="card" x="918" y="148" width="206" height="52"/>
-  <text class="t-name" x="1021" y="169" text-anchor="middle">WS Mgr &amp; TunnelRelay</text>
-  <text class="t-sub" x="1021" y="188" text-anchor="middle">K8s/Incus/Local · :9091 转发</text>
+  <rect class="card" x="918" y="152" width="206" height="54"/>
+  <text class="t-name" x="1021" y="173" text-anchor="middle">WS Mgr &amp; :9091 Relay</text>
+  <text class="t-sub" x="1021" y="192" text-anchor="middle">K8s/Local · 令牌鉴权 · 死连接淘汰</text>
 
   <!-- 1 -> 2 -->
-  <line class="line" x1="360" y1="212" x2="360" y2="246" marker-end="url(#arrow)"/>
-  <rect class="pill" x="210" y="219" width="300" height="20"/>
-  <text class="t-edge" x="360" y="233" text-anchor="middle">1. 先写 PG control_inbox（含 BOT_MESSAGE）</text>
+  <line class="line" x1="360" y1="220" x2="360" y2="254" marker-end="url(#arrow)"/>
+  <rect class="pill" x="200" y="227" width="320" height="20"/>
+  <text class="t-edge" x="360" y="241" text-anchor="middle">1. 先写 PG control_inbox（含 BOT_MESSAGE）</text>
 
-  <line class="line" x1="800" y1="212" x2="800" y2="246" marker-end="url(#arrow)"/>
-  <rect class="pill" x="650" y="219" width="300" height="20"/>
-  <text class="t-edge" x="800" y="233" text-anchor="middle">2. 经 Redis 按门铃唤醒 / 秒级取消</text>
+  <line class="line" x1="800" y1="220" x2="800" y2="254" marker-end="url(#arrow)"/>
+  <rect class="pill" x="635" y="227" width="330" height="20"/>
+  <text class="t-edge" x="800" y="241" text-anchor="middle">2. Redis 按门铃唤醒 / 秒取消 / rt:plugin:ver 同步</text>
 
   <!-- ② 脑层 -->
-  <rect class="zone" x="20" y="248" width="1120" height="126"/>
-  <text class="t-zone" x="36" y="270">② 脑层 · Pure Brain Center（lyon-core --role=brain · replicas=3 · 100% 无状态 · 零 LLM 密钥）</text>
-  <text class="t-note" x="1124" y="270" text-anchor="end">11 大接缝 + 2 条洋葱中间件 · 16 核心工具平铺前缀吃满缓存</text>
+  <rect class="zone" x="20" y="256" width="1120" height="128"/>
+  <text class="t-zone" x="36" y="278">② 脑层 · Pure Brain Center（lyon-core --role=brain · replicas=3 · 100% 无状态 · 零 LLM/搜索/MCP 密钥）</text>
+  <text class="t-note" x="1124" y="278" text-anchor="end">24 固定工具前缀（0..22 不变 + 尾 23 plugin_invoke）· 单一 pluginbus 热路径</text>
 
-  <rect class="card" x="36" y="282" width="260" height="52"/>
-  <text class="t-name" x="166" y="303" text-anchor="middle">跨机调度 &amp; 防死锁</text>
-  <text class="t-sub" x="166" y="321" text-anchor="middle">Lease+Epoch · AB-BA 序锁</text>
+  <rect class="card" x="36" y="290" width="260" height="54"/>
+  <text class="t-name" x="166" y="311" text-anchor="middle">跨机调度 &amp; 5 态安全销毁</text>
+  <text class="t-sub" x="166" y="329" text-anchor="middle">Lease+Epoch · AB-BA 序锁 · UNKNOWN</text>
 
-  <rect class="card" x="312" y="282" width="260" height="52"/>
-  <text class="t-name" x="442" y="303" text-anchor="middle">Supervisor &amp; 5 态销毁</text>
-  <text class="t-sub" x="442" y="321" text-anchor="middle">无进展熔断 · 兼容 UNKNOWN</text>
+  <rect class="card" x="312" y="290" width="260" height="54"/>
+  <text class="t-name" x="442" y="311" text-anchor="middle">平级 Bot + 后台 Swarm</text>
+  <text class="t-sub" x="442" y="329" text-anchor="middle">防伪来源信封 · 250ms 合并 · stalled 熔断</text>
 
-  <rect class="card" x="588" y="282" width="260" height="52"/>
-  <text class="t-name" x="718" y="303" text-anchor="middle">平级 Bot + 后台 Swarm</text>
-  <text class="t-sub" x="718" y="321" text-anchor="middle">防伪来源信封 · 250ms 合并唤醒</text>
+  <rect class="card-hi" x="588" y="290" width="260" height="54"/>
+  <text class="t-name-hi" x="718" y="311" text-anchor="middle">pluginbus 统一插件总线</text>
+  <text class="t-sub" x="718" y="329" text-anchor="middle">atomic.Pointer 快照 · jsonschema/v6 双向</text>
 
-  <rect class="card-hi" x="864" y="282" width="260" height="52"/>
-  <text class="t-name-hi" x="994" y="303" text-anchor="middle">goja codemode-worker 子进程</text>
-  <text class="t-sub" x="994" y="321" text-anchor="middle">stdio RPC · 16MB/5s · 限 4 并发</text>
+  <rect class="card-hi" x="864" y="290" width="260" height="54"/>
+  <text class="t-name-hi" x="994" y="311" text-anchor="middle">goja codemode-worker 子进程</text>
+  <text class="t-sub" x="994" y="329" text-anchor="middle">stdio RPC · 16MB/5s · 限 4 并发 · Journal</text>
 
-  <rect class="row-card" x="36" y="342" width="1088" height="22"/>
-  <text class="t-sub" x="580" y="357" text-anchor="middle">工具洋葱链：Policy/子工兵Fail-Closed → 校验 → Sandwich(2ms) → 单文件/__git_meta__锁 → ExecHost/MCP/WebSearch → 脱敏 → SpillPolicy → OTel</text>
+  <rect class="row-card" x="36" y="352" width="1088" height="22"/>
+  <text class="t-sub" x="580" y="367" text-anchor="middle">工具洋葱链：Policy/工兵Fail-Closed → 预编译双向Schema &amp; pre/post Hook → Sandwich(2ms) → 文件/__git_meta__锁 → ExecHost/pluginbus/Web → 脱敏 → SpillPolicy</text>
 
   <!-- 2 -> Bottom Split -->
-  <line class="line" x1="292" y1="374" x2="292" y2="424" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
-  <rect class="pill" x="150" y="389" width="284" height="20"/>
-  <text class="t-edge" x="292" y="403" text-anchor="middle">PG 账本/编排表 · Redis 广播 · 调 :8081</text>
+  <line class="line" x1="292" y1="384" x2="292" y2="434" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <rect class="pill" x="142" y="399" width="300" height="20"/>
+  <text class="t-edge" x="292" y="413" text-anchor="middle">PG 账本 · Redis 广播 · 调 :8081 (X-Internal-Token)</text>
 
   <!-- Security Redline -->
-  <line class="redline" x1="596" y1="399" x2="1140" y2="399"/>
-  <rect x="618" y="388" width="278" height="22" rx="4" fill="#ffffff" stroke="#fecaca"/>
-  <text class="t-red" x="757" y="403" text-anchor="middle">红线：Agent / LLM Key / 搜索 Key 禁入工作区</text>
+  <line class="redline" x1="596" y1="409" x2="1140" y2="409"/>
+  <rect x="610" y="398" width="296" height="22" rx="4" fill="#ffffff" stroke="#fecaca"/>
+  <text class="t-red" x="758" y="413" text-anchor="middle">红线：Agent / LLM Key / 搜索 Key / 远程 MCP 密钥禁入</text>
 
-  <line class="line" x1="1018" y1="374" x2="1018" y2="424" marker-end="url(#arrow)"/>
-  <rect class="pill" x="920" y="389" width="196" height="20"/>
-  <text class="t-edge" x="1018" y="403" text-anchor="middle">经 :9091 Relay 走反向 gRPC</text>
+  <line class="line" x1="1018" y1="384" x2="1018" y2="434" marker-end="url(#arrow)"/>
+  <rect class="pill" x="918" y="399" width="200" height="20"/>
+  <text class="t-edge" x="1018" y="413" text-anchor="middle">经 :9091 Relay 走反向 gRPC</text>
 
   <!-- LEFT: ③ 缓存层 -->
-  <rect class="zone" x="20" y="426" width="544" height="146"/>
-  <text class="t-zone" x="36" y="448">③ 缓存层 · Redis（对讲机 + 便利贴 · 不备份）</text>
+  <rect class="zone" x="20" y="436" width="544" height="148"/>
+  <text class="t-zone" x="36" y="458">③ 缓存层 · Redis 7（对讲机 + 便利贴 · 不备份）</text>
 
-  <rect class="card" x="36" y="460" width="250" height="46"/>
-  <text class="t-name" x="161" y="479" text-anchor="middle">L1 节点本地内存</text>
-  <text class="t-sub" x="161" y="496" text-anchor="middle">activeRuns 取消表 · 隧道句柄</text>
+  <rect class="card" x="36" y="470" width="250" height="48"/>
+  <text class="t-name" x="161" y="490" text-anchor="middle">L1 本地内存 + RegistrySnapshot</text>
+  <text class="t-sub" x="161" y="507" text-anchor="middle">activeRuns 取消表 · atomic.Pointer 无锁读</text>
 
-  <rect class="card" x="298" y="460" width="250" height="46"/>
-  <text class="t-name" x="423" y="479" text-anchor="middle">L2 路由与跨机取消</text>
-  <text class="t-sub" x="423" y="496" text-anchor="middle">owner路由 · tunnel路由 · PubSub</text>
+  <rect class="card" x="298" y="470" width="250" height="48"/>
+  <text class="t-name" x="423" y="490" text-anchor="middle">L2 路由、门铃与插件心跳</text>
+  <text class="t-sub" x="423" y="507" text-anchor="middle">SSE Wake · rt:plugin:hb(30s) · rt:plugin:ver</text>
 
-  <rect class="card" x="36" y="516" width="250" height="46"/>
-  <text class="t-name" x="161" y="535" text-anchor="middle">L2 实时碎流与热目录</text>
-  <text class="t-sub" x="161" y="552" text-anchor="middle">15m SSE 补帧 · rt:tools 延迟发现</text>
+  <rect class="card" x="36" y="526" width="250" height="48"/>
+  <text class="t-name" x="161" y="546" text-anchor="middle">L2 实时碎流与热目录</text>
+  <text class="t-sub" x="161" y="563" text-anchor="middle">15m SSE 补帧 · rt:tools · rt:ws:auth</text>
 
-  <rect class="card" x="298" y="516" width="250" height="46"/>
-  <text class="t-name" x="423" y="535" text-anchor="middle">L2 预算 + L3/L4 缓存</text>
-  <text class="t-sub" x="423" y="552" text-anchor="middle">user/bot 限流 · 前缀缓存 · 4MB 环</text>
+  <rect class="card" x="298" y="526" width="250" height="48"/>
+  <text class="t-name" x="423" y="546" text-anchor="middle">L2 预算 + L3/L4 缓存</text>
+  <text class="t-sub" x="423" y="563" text-anchor="middle">限流 · 24工具 L3 KV Cache · 4MB 环</text>
 
-  <line class="line-dash" x1="292" y1="572" x2="292" y2="600" marker-end="url(#arrow)"/>
-  <text class="t-note" x="302" y="590">缓存失效全量回源 PG</text>
+  <line class="line-dash" x1="292" y1="584" x2="292" y2="612" marker-end="url(#arrow)"/>
+  <text class="t-note" x="302" y="602">缓存失效全量回源 PG17</text>
 
   <!-- LEFT: ④ 持久化存储 -->
-  <rect class="zone" x="20" y="602" width="544" height="184"/>
-  <text class="t-zone" x="36" y="624">④ 持久化存储 · 纯 user_id 强隔离（PG 双角色 RLS）</text>
-  <text class="t-note" x="548" y="624" text-anchor="end">内核 0001 与编排 0002 分层迁移</text>
+  <rect class="zone" x="20" y="614" width="544" height="196"/>
+  <text class="t-zone" x="36" y="636">④ 持久化存储 · 纯 user_id 强隔离（PG17 双角色 FORCE RLS）</text>
+  <text class="t-note" x="548" y="636" text-anchor="end">迁移 0001..0009 · 零明文凭据落盘</text>
 
-  <rect class="card-hi" x="36" y="636" width="512" height="40"/>
-  <text class="t-name-hi" x="292" y="654" text-anchor="middle">PostgreSQL 0001 内核 (16 表 · PITR + RLS)</text>
-  <text class="t-sub" x="292" y="669" text-anchor="middle">sessions · workspaces · threads · tool_steps(Journal) · interactions · skills · artifacts</text>
+  <rect class="card-hi" x="36" y="648" width="512" height="44"/>
+  <text class="t-name-hi" x="292" y="666" text-anchor="middle">PostgreSQL 17 · 0001..0006 核心 + 编排 + 账号认证</text>
+  <text class="t-sub" x="292" y="683" text-anchor="middle">sessions · bots · threads · tool_steps · inbox · memories · skills · providers · repos</text>
 
-  <rect class="card" x="36" y="683" width="512" height="36"/>
-  <text class="t-name" x="292" y="700" text-anchor="middle">PostgreSQL 0002 Grok Bot 编排 (6 表)</text>
-  <text class="t-sub" x="292" y="714" text-anchor="middle">bots · workspace_mounts · swarm_jobs/workers · user_inbox_items · session_feed</text>
+  <rect class="card" x="36" y="698" width="512" height="42"/>
+  <text class="t-name" x="292" y="716" text-anchor="middle">PostgreSQL 17 · 0007..0009 能力包、Turn 选项与输出 Schema</text>
+  <text class="t-sub" x="292" y="732" text-anchor="middle">user_packages · workspace_package_sync · mcp_servers(v1:密文) · output_schema_json</text>
 
-  <rect class="card" x="36" y="726" width="250" height="48"/>
-  <text class="t-name" x="161" y="746" text-anchor="middle">AuditSink（脱敏审计）</text>
-  <text class="t-sub" x="161" y="764" text-anchor="middle">V1 落 PG 分区表 · 可切 ClickHouse</text>
+  <rect class="card" x="36" y="746" width="250" height="52"/>
+  <text class="t-name" x="161" y="767" text-anchor="middle">AuditSink（全量脱敏审计）</text>
+  <text class="t-sub" x="161" y="785" text-anchor="middle">llm.chat · web.search/fetch · mcp · plugin</text>
 
-  <rect class="card-hi" x="298" y="726" width="250" height="48"/>
-  <text class="t-name-hi" x="423" y="746" text-anchor="middle">S3 / OSS / MinIO (k3d)</text>
-  <text class="t-sub" x="423" y="764" text-anchor="middle">users/{uid}/ · 上传/Skill/云快照</text>
+  <rect class="card-hi" x="298" y="746" width="250" height="52"/>
+  <text class="t-name-hi" x="423" y="767" text-anchor="middle">S3 / OSS / COS / MinIO</text>
+  <text class="t-sub" x="423" y="785" text-anchor="middle">users/{uid}/ · 制品/上传/Skill/云快照</text>
 
   <!-- RIGHT: ⑤ 手层 -->
-  <rect class="zone" x="596" y="426" width="544" height="146"/>
-  <text class="t-zone" x="612" y="448">⑤ 手层 · ws-daemon（纯 Go · 云端与本地共用一套协议）</text>
-  <text class="t-note" x="1124" y="448" text-anchor="end">零 Bot 感知 · 无平台密钥 · os.Root 牢笼</text>
+  <rect class="zone" x="596" y="436" width="544" height="148"/>
+  <text class="t-zone" x="612" y="458">⑤ 手层 · ws-daemon（纯 Go · 云端与本地共用 handsv1 双向流）</text>
+  <text class="t-note" x="1124" y="458" text-anchor="end">零 Bot 感知 · 无平台密钥 · os.Root 牢笼</text>
 
-  <rect class="card" x="612" y="460" width="250" height="46"/>
-  <text class="t-name" x="737" y="479" text-anchor="middle">fs.* (含 patch) + os.Root</text>
-  <text class="t-sub" x="737" y="496" text-anchor="middle">锁死根或 .worktrees/ · fsnotify</text>
+  <rect class="card" x="612" y="470" width="250" height="48"/>
+  <text class="t-name" x="737" y="490" text-anchor="middle">fs.*/patch/DELETE + os.Root</text>
+  <text class="t-sub" x="737" y="507" text-anchor="middle">删除前像 · refuse_unread · lease_epoch</text>
 
-  <rect class="card" x="874" y="460" width="250" height="46"/>
-  <text class="t-name" x="999" y="479" text-anchor="middle">exec / keptPty + 精准强杀</text>
-  <text class="t-sub" x="999" y="496" text-anchor="middle">4 MiB 续看 · 按 (tid,step) 杀 PGID</text>
+  <rect class="card" x="874" y="470" width="250" height="48"/>
+  <text class="t-name" x="999" y="490" text-anchor="middle">exec / keptPty + 精准强杀</text>
+  <text class="t-sub" x="999" y="507" text-anchor="middle">4 MiB 续看 · 按 (tid,step) 杀 PGID</text>
 
-  <rect class="card" x="612" y="516" width="250" height="46"/>
-  <text class="t-name" x="737" y="535" text-anchor="middle">mcp.proxy + WorktreeReq</text>
-  <text class="t-sub" x="737" y="552" text-anchor="middle">忽略子目录 .mcp.json · __git_meta__</text>
+  <rect class="card-hi" x="612" y="526" width="250" height="48"/>
+  <text class="t-name-hi" x="737" y="546" text-anchor="middle">WorkspacePkg(=22) &amp; 回滚</text>
+  <text class="t-sub" x="737" y="563" text-anchor="middle">&lt;pkg&gt;.prev + managed_mcp · netguard</text>
 
-  <rect class="card" x="874" y="516" width="250" height="46"/>
-  <text class="t-name" x="999" y="535" text-anchor="middle">QueryStep &amp; 云快照</text>
-  <text class="t-sub" x="999" y="552" text-anchor="middle">支持 UNKNOWN 核账 · 本地拒快照</text>
+  <rect class="card-hi" x="874" y="526" width="250" height="48"/>
+  <text class="t-name-hi" x="999" y="546" text-anchor="middle">MCP 沙箱 &amp; 并发发现</text>
+  <text class="t-sub" x="999" y="563" text-anchor="middle">bwrap · 16KiB stderr 环 · 4 并发发现</text>
 
-  <line class="line" x1="868" y1="572" x2="868" y2="600" marker-end="url(#arrow)"/>
-  <text class="t-note" x="878" y="590">按 execution_kind 统一驱动云端容器或本机目录</text>
+  <line class="line" x1="868" y1="584" x2="868" y2="612" marker-end="url(#arrow)"/>
+  <text class="t-note" x="878" y="602">按 execution_kind 统一驱动本机目录或云端容器</text>
 
   <!-- RIGHT: ⑥ 双执行面层 -->
-  <rect class="zone" x="596" y="602" width="544" height="184"/>
-  <text class="t-zone" x="612" y="624">⑥ 工作区 &gt; 双执行沙箱（默认 LOCAL · 按需启动 CLOUD）</text>
-  <text class="t-note" x="1124" y="624" text-anchor="end">自由同步：OSS 直传或 Git 远端分支</text>
+  <rect class="zone" x="596" y="614" width="544" height="196"/>
+  <text class="t-zone" x="612" y="636">⑥ 工作区 &gt; 双执行沙箱（LOCAL 本机目录 + CLOUD 云容器自由切换）</text>
+  <text class="t-note" x="1124" y="636" text-anchor="end">自由同步：对象存储直传或 Git 远端分支</text>
 
-  <rect class="card-hi" x="612" y="636" width="512" height="62"/>
-  <text class="t-name-hi" x="626" y="656">默认执行面 · 本地沙箱 (LOCAL)</text>
-  <text class="t-sub" x="626" y="674">lyonex --local 拉起 ws-daemon · os.Root 锁目录 · 读写Allow / exec白名单</text>
-  <text class="t-sub" x="626" y="690">1:N worktree(非Git降只读) · 断连在途写进 UNKNOWN，空闲置 OFFLINE</text>
+  <rect class="card-hi" x="612" y="648" width="512" height="70"/>
+  <text class="t-name-hi" x="626" y="668">本地执行面 · LOCAL（per-dir 隔离托管）</text>
+  <text class="t-sub" x="626" y="686">状态目录：${XDG_STATE_HOME}/lyonbruv/daemon/dirs/&lt;hash&gt;/（supervisor.json）</text>
+  <text class="t-sub" x="626" y="704">os.Root 锁项目目录 · 1:N .lyon-worktrees · 读写 Allow / exec 白名单</text>
 
-  <rect class="card" x="612" y="706" width="512" height="66"/>
-  <text class="t-name" x="626" y="726">按需执行面 · 云端沙箱 (CLOUD)</text>
-  <text class="t-sub" x="626" y="744">K8s Pod (双UID + dind + 懒启动 Chromium + /dev/shm 256Mi) 或 Incus</text>
-  <text class="t-sub" x="626" y="760">挂载 BaseImage(ro)+/skills(ro)+/workspace · 休眠前刷 OSS · 休眠读 manifest</text>
+  <rect class="card" x="612" y="726" width="512" height="72"/>
+  <text class="t-name" x="626" y="746">云端执行面 · CLOUD（K8sPod / Incus）</text>
+  <text class="t-sub" x="626" y="764">双 UID + dind-rootless + 懒启动 Chromium + /dev/shm 512Mi + NetworkPolicy</text>
+  <text class="t-sub" x="626" y="782">支持 bwrap MCP 沙箱（LYON_MCP_SANDBOX_REQUIRED）· 休眠前刷对象存储快照</text>
 
   <!-- Bypass Arrow -->
-  <path class="line-accent" d="M868,786 L868,822 L423,822 L423,777" marker-end="url(#arrow-accent)"/>
-  <rect class="pill" x="456" y="811" width="378" height="22" stroke="#93c5fd"/>
-  <text class="t-edge" x="645" y="826" text-anchor="middle" fill="#1d4ed8">上传 / Skill / 大日志溢出 / 云端增量快照凭预签名直传 OSS（绕过脑层）</text>
+  <path class="line-accent" d="M868,810 L868,850 L423,850 L423,801" marker-end="url(#arrow-accent)"/>
+  <rect class="pill" x="424" y="839" width="444" height="22" stroke="#93c5fd"/>
+  <text class="t-edge" x="646" y="854" text-anchor="middle" fill="#1d4ed8">上传 / Skill / 大日志溢出 / 制品包 / 云端快照凭预签名直传 S3/OSS/COS（绕过脑层）</text>
 </svg></div>
 </section>
 <section class="am-panel am-span-wide" id="panel-B" style="grid-column: span 2" data-span="2">
-<header class="am-panel-head"><span class="am-panel-id">B</span><h2>v4.2 深层运行时硬机制（防死锁 · 防注入 · 防死循环）</h2><span class="am-panel-meta">消除多 Bot、异步 Swarm 与双副本真实故障</span></header>
+<header class="am-panel-head"><span class="am-panel-id">B</span><h2>v4.7 / v3.0 深层运行时与安全硬机制（PR-1..PR-6 + dbc170e）</h2><span class="am-panel-meta">Fail-Closed · 无锁插件总线 · 原子回滚 · 零悬挂排水</span></header>
 <div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
 <thead>
 <tr>
 <th align="center">#</th>
 <th align="left">深层问题</th>
-<th align="left">v4.2 运行时硬机制</th>
+<th align="left">v4.7 / v3.0 运行时硬机制</th>
 <th align="left">状态</th>
 </tr>
 </thead>
 <tbody><tr>
 <td align="center">1</td>
-<td align="left">跨 Bot 互发引发 PG 死锁</td>
-<td align="left">平级 Bot 取消血缘树，<code>BOT_MESSAGE</code> 按 <code>thread_id ASC</code> 序锁，协议帧零 LLM 消化</td>
+<td align="left">生产误用默认弱密钥 / 明文 MCP Secret</td>
+<td align="left"><code>LYON_DEV_MODE</code> Fail-Closed 启动门禁；<code>resolveMCPSecret</code> 仅放行 <code>v1:</code> 密文与 <code>env:LYON_MCP_SECRET_*</code></td>
 <td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
 </tr>
 <tr>
 <td align="center">2</td>
-<td align="left">异步工兵丢失唤醒与空转</td>
-<td align="left">工兵终态同事务唤醒 + 250ms 合并；连续 2 轮无成功工具或 3 次同错直接 <code>stalled</code> 熔断</td>
+<td align="left">插件热路径锁竞争与 Schema 越界</td>
+<td align="left"><code>pluginbus</code> <code>atomic.Pointer[RegistrySnapshot]</code> 无锁读 + 预编译 <code>jsonschema/v6</code> 双向校验 + 租户隔离</td>
 <td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
 </tr>
 <tr>
 <td align="center">3</td>
-<td align="left">删 Bot 冲掉 <code>UNKNOWN</code> 与幽灵审批</td>
-<td align="left">5 态销毁 <code>ACTIVE→REMOVING→QUARANTINED_UNKNOWN→ARCHIVING→REMOVED</code></td>
+<td align="left">包安装损坏工作区或触发 SSRF</td>
+<td align="left"><code>WorkspacePkgReq(=22)</code> <code>&lt;pkg&gt;.prev</code> + <code>managed_mcp.json</code> 原子回滚；<code>netguard</code> + <code>LYON_ARTIFACT_TRUSTED_HOSTS</code></td>
 <td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
 </tr>
 <tr>
 <td align="center">4</td>
-<td align="left">PG 并发跳号漏事件</td>
-<td align="left">双平面 SSE：<code>session_feed</code> 靠 <code>sessions.last_feed_seq</code> 行锁严格保序</td>
+<td align="left">MCP 子进程逃逸、黑盒崩溃与串行慢发现</td>
+<td align="left">云端 <code>bwrap</code> 沙箱（<code>LYON_MCP_SANDBOX_REQUIRED</code>）、16 KiB <code>stderrRingBuffer</code>、信号量=4 并发 <code>DiscoverTools</code></td>
 <td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
 </tr>
 <tr>
 <td align="center">5</td>
-<td align="left">双副本控制面隧道丢路由</td>
-<td align="left">新增 Headless <code>:9091 TunnelRelay</code> 跨副本转发，Brain 调 <code>:8081</code> 零密钥</td>
+<td align="left">滚动升级悬挂 SSE 与对端 Pod 死连接</td>
+<td align="left"><code>ControlPlane.Shutdown</code> 关 <code>shutdownCh</code> 优雅排水 + Redis SSE Wake；<code>:9091 TunnelRelay</code> 死连接主动淘汰</td>
 <td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
 </tr>
 <tr>
 <td align="center">6</td>
-<td align="left">防自越权与 <code>goja</code> 死循环</td>
-<td align="left">防伪造来源信封 + 审批强检 <code>HUMAN_ORIGIN</code>；<code>codemode-worker</code> 子进程 OS 限额</td>
+<td align="left">跨 Bot 死锁、<code>UNKNOWN</code> 与 <code>goja</code> 死循环</td>
+<td align="left">AB-BA 序锁、5 态销毁兼容 <code>UNKNOWN</code>、<code>HUMAN_ORIGIN</code> 唯一审批、<code>codemode-worker</code> 16MB/5s OS 硬限</td>
 <td align="left"><span class="am-status am-status--ok"><span class="am-status-icon" aria-hidden="true">✓</span>焊死</span></td>
 </tr>
 </tbody></table></div>
 </div></div>
 </section>
 <section class="am-panel" id="panel-C">
-<header class="am-panel-head"><span class="am-panel-id">C</span><h2>16 工具平铺前缀 + 动态延迟发现</h2><span class="am-panel-meta">核心吃满缓存 · 无头浏览器零新增内核工具</span></header>
+<header class="am-panel-head"><span class="am-panel-id">C</span><h2>24 固定工具前缀 + pluginbus 总线</h2><span class="am-panel-meta">0..22 不变保 L3 KV Cache · 尾 23 plugin_invoke</span></header>
 <div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
 <thead>
 <tr>
-<th align="left">类别</th>
+<th align="left">索引 / 类别</th>
 <th align="left">选入工具 / 能力</th>
 <th align="left">归属层</th>
 </tr>
 </thead>
 <tbody><tr>
-<td align="left">工作区基础 (6)</td>
-<td align="left"><code>fs_read/tree/search/write</code>、<code>apply_patch</code>、<code>exec</code></td>
-<td align="left"><code>ws-daemon</code></td>
+<td align="left">0..7 工作区与产物</td>
+<td align="left"><code>fs_read/tree/search/write</code>、<code>apply_patch</code>、<code>exec</code>、<code>exec_pty</code>、<code>artifact_read</code></td>
+<td align="left"><code>ws-daemon</code> + S3</td>
 </tr>
 <tr>
-<td align="left">控制面搜索 (2)</td>
-<td align="left"><strong><code>web_search</code> / <code>web_fetch</code></strong>（防 SSRF）</td>
+<td align="left">8..9 控制面搜索</td>
+<td align="left"><strong><code>web_search</code> / <code>web_fetch</code></strong>（防 SSRF + 审计）</td>
 <td align="left">控制面 <code>:8081</code></td>
 </tr>
 <tr>
-<td align="left">发现编排 (3)</td>
+<td align="left">10..12 发现编排</td>
 <td align="left"><code>tools_search</code>、<code>tools_describe</code>、<code>codemode_exec</code></td>
-<td align="left">Brain + worker</td>
+<td align="left">Brain + goja</td>
 </tr>
 <tr>
-<td align="left">交互协同 (5)</td>
+<td align="left">13..17 交互与协同</td>
 <td align="left"><code>ask_question</code>、<code>swarm_spawn/wait/cancel</code>、<code>bot_dispatch</code></td>
-<td align="left">Brain (PG 同事务)</td>
+<td align="left">Brain (PG)</td>
 </tr>
 <tr>
-<td align="left">云无头浏览器</td>
-<td align="left">懒启动 Chromium + Playwright（2–3m 回收）</td>
-<td align="left">云 <code>BaseImage</code></td>
+<td align="left">18..22 记忆与技能</td>
+<td align="left"><code>bot_read_history</code>、<code>memory_save/recall</code>、<code>skill_load/propose</code></td>
+<td align="left">Brain (RLS)</td>
 </tr>
 <tr>
-<td align="left">坚决淘汰</td>
-<td align="left"><code>todo</code>、本地 memory/undo/sandbox/hooks</td>
-<td align="left">改走状态/MCP</td>
+<td align="left"><strong>23 尾入口</strong></td>
+<td align="left"><strong><code>plugin_invoke</code></strong>（经 <code>pluginbus</code> + <code>jsonschema/v6</code> + Hook）</td>
+<td align="left"><code>:8081</code> / <code>ws-daemon</code></td>
 </tr>
 </tbody></table></div>
 </div></div>
 </section>
 <section class="am-panel am-span-wide" id="panel-D" style="grid-column: span 2" data-span="2">
-<header class="am-panel-head"><span class="am-panel-id">D</span><h2>默认本地 vs 按需云端双执行面（D12）</h2><span class="am-panel-meta">工作区 &gt; 执行沙箱 · OSS 与 Git 自由同步</span></header>
+<header class="am-panel-head"><span class="am-panel-id">D</span><h2>双形态产品与双执行面分工（Lyon Bruv）</h2><span class="am-panel-meta">无 Node 容器镜像 · per-dir 本地托管 · /v1 契约强隔离</span></header>
 <div class="am-panel-body"><div class="am-md"><div class="am-table-wrap"><table>
 <thead>
 <tr>
 <th align="left">维度</th>
-<th align="left">默认本地沙箱 (<code>LOCAL</code>)</th>
-<th align="left">按需云端沙箱 (<code>CLOUD</code>)</th>
+<th align="left">终端产品：<code>lyonbruv</code> TUI / CLI + <code>LOCAL</code></th>
+<th align="left">图形产品：<code>Lyon Bruv</code> Web SPA + <code>CLOUD</code></th>
 </tr>
 </thead>
 <tbody><tr>
-<td align="left">触发与拉起</td>
-<td align="left"><code>lyonex --local .</code> 拉起 <code>ws-daemon --mode=local</code></td>
-<td align="left">需要 Docker/重编译/后台长跑时按需拉起 K8s Pod</td>
+<td align="left">代码与模块</td>
+<td align="left"><code>harness/</code>（<code>lyon-harness</code>，零服务端重依赖，16 规范斜杠命令）</td>
+<td align="left"><code>clients/lyon-bruv/web/</code>（Vite+React，预构建至 <code>runtime/web/</code>）</td>
 </tr>
 <tr>
-<td align="left">大脑与密钥</td>
-<td align="left"><strong>仍在云端 Brain + 控制面 <code>:8081</code></strong>（零本地引擎）</td>
-<td align="left">云端 Brain + 控制面 <code>:8081</code> AI Gateway</td>
+<td align="left">鉴权与连接</td>
+<td align="left">Bearer Token + OAuth Device Flow（含 <code>device_name</code>）</td>
+<td align="left">HttpOnly Cookie <code>lyon_session</code> + <code>cookie_auth</code> + CORS + 双平面 SSE</td>
 </tr>
 <tr>
-<td align="left">安全策略</td>
-<td align="left">根内读写 Allow；<code>exec</code> 白名单（高危/外写 Ask）</td>
-<td align="left">常规构建测试 Allow，高危外写 Ask</td>
+<td align="left">执行面与托管</td>
+<td align="left"><code>lyonbruv --local .</code> → <code>${XDG_STATE_HOME}/lyonbruv/daemon/dirs/&lt;hash&gt;/</code></td>
+<td align="left">K8s Pod（双 UID + dind + 懒启动 Chromium + <code>/dev/shm 512Mi</code>）</td>
 </tr>
 <tr>
-<td align="left">并发与合并</td>
-<td align="left">1:N worktree（非 Git 降只读）；产出 diff 待人工合并</td>
-<td align="left">1:N <code>.worktrees/</code>；产出 diff 待 <code>/swarm merge</code></td>
-</tr>
-<tr>
-<td align="left">断连与同步</td>
-<td align="left">在途写进 <code>UNKNOWN</code>，空闲置 <code>OFFLINE</code>；OSS/Git 自由同步</td>
-<td align="left">休眠前刷 OSS 快照，休眠读 <code>manifest</code>；产物可回传</td>
+<td align="left">容器与部署</td>
+<td align="left">5 平台静态交叉编译分发至 <code>runtime/dist/</code>（含 <code>lyonbruv-skydive.exe</code>）</td>
+<td align="left">无 Node <code>Dockerfile.core</code>（<code>COPY runtime/web /app/web</code>，<code>LYON_WEB_DIR=/app/web</code>）</td>
 </tr>
 </tbody></table></div>
 </div></div>
 </section>
 <section class="am-panel" id="panel-E">
-<header class="am-panel-head"><span class="am-panel-id">E</span><h2>V1 两里程碑交付 vs V2 预留</h2><span class="am-panel-meta">对齐 radar-k3d 10 GiB 内存约束</span></header>
-<div class="am-panel-body"><div class="am-callout am-callout--ok" role="note"><div class="am-callout-title">V1 分 M1 / M2 垂直交付（CLI 形态）</div><div class="am-callout-body am-md"><p>M1：0001 内核 + RLS + 双执行面 + web_search/fetch + goja 子进程 + lyonex（过验收 1–5）
-M2：0002 多 Bot + Swarm Worktree + Needs You 收件箱 + 双平面 SSE（过验收 6）</p>
+<header class="am-panel-head"><span class="am-panel-id">E</span><h2>3-Module 边界与 7 步契约门禁</h2><span class="am-panel-meta">check_contract.sh · GOWORK=off</span></header>
+<div class="am-panel-body"><div class="am-callout am-callout--ok" role="note"><div class="am-callout-title">3 个独立 Go Module + 1 个独立 Web SPA</div><div class="am-callout-body am-md"><p><code>sdk/</code>（<code>lyon-sdk</code> 零 <code>require</code>）· <code>runtime/</code>（<code>lyon-core</code>）· <code>harness/</code>（<code>lyon-harness</code> 仅允许 <code>cmd/lyonbruv*</code>）· <code>clients/lyon-bruv/web/</code></p>
 </div></div>
-<div class="am-callout am-callout--warn" role="note"><div class="am-callout-title">仅放进设计预留（V1 暂不开发）</div><div class="am-callout-body am-md"><ol>
-<li>Grok Bot 桌面/移动端 UI 与 Slack/飞书 IM 渠道</li>
-<li>云电脑 VNC / Take over 与 Routines 定时调度</li>
-<li>Incus 生产实机部署与 ClickHouse 审计切换</li>
+<div class="am-callout am-callout--warn" role="note"><div class="am-callout-title">check_contract.sh 7 步硬门禁</div><div class="am-callout-body am-md"><ol>
+<li>校验 <code>contracts/v1/openapi.yaml</code> 核心路由 &amp; <code>sdk/</code> 零外部依赖</li>
+<li>硬禁历史入口 <code>cmd/{lyon,lyonex,lyon-skydive,lysen,lysen-skydive}</code></li>
+<li>校验 <code>handsv1</code> Proto ↔ Go Codec 同步（含 <code>WorkspacePkgReq</code>）</li>
+<li>3 模块分别执行 <code>GOWORK=off go vet &amp;&amp; go test -race</code></li>
 </ol>
 </div></div></div>
 </section>
 <section class="am-panel am-span-wide" id="panel-F" style="grid-column: span 3" data-span="3">
-<header class="am-panel-head"><span class="am-panel-id">F</span><h2>M1 / M2 垂直编码切片（S1–S10）与 6 项硬验收</h2><span class="am-panel-meta">2 副本 Control Plane + 3 副本 Brain + lyonex CLI 在 radar-k3d 实测</span></header>
-<div class="am-panel-body"><ol class="am-timeline am-timeline--h" style="--n: 4"><li class="am-tl-item am-tl-item--hi"><span class="am-tl-when">M1 · S1–S3</span><span class="am-tl-dot"></span><span class="am-tl-title">契约与双模式底座</span><span class="am-tl-text">落 0001(16表+RLS)、handsv1、ws-daemon 双模式、CP4端口与 web_search</span></li><li class="am-tl-item"><span class="am-tl-when">M1 · S4–S6</span><span class="am-tl-dot"></span><span class="am-tl-title">脑层、goja 与 CLI</span><span class="am-tl-text">落 Lease/UNKNOWN/stalled、goja 子进程重放、K8sPod、lyonex 过验收 1–5</span></li><li class="am-tl-item"><span class="am-tl-when">M2 · S7–S8</span><span class="am-tl-dot"></span><span class="am-tl-title">平级 Bot 与 Worktree</span><span class="am-tl-text">落 0002(6表)、session_feed 保序 SSE、1:N worktree 与 250ms 合并唤醒</span></li><li class="am-tl-item"><span class="am-tl-when">M2 · S9–S10</span><span class="am-tl-dot"></span><span class="am-tl-title">Needs You 与终验</span><span class="am-tl-text">落 AB-BA 序锁、防伪信封、5 态销毁、I1–I10 假模型断言与验收 6</span></li></ol></div>
+<header class="am-panel-head"><span class="am-panel-id">F</span><h2>已完成交付演进（M1/M2 + v3.0 PR-1..PR-6 · 集成基线 dbc170e）</h2><span class="am-panel-meta">2 副本 Control Plane + 3 副本 Brain + PG17(0001..0009) + Redis + MinIO/COS</span></header>
+<div class="am-panel-body"><ol class="am-timeline am-timeline--h" style="--n: 4"><li class="am-tl-item am-tl-item--hi"><span class="am-tl-when">M1–M2 · 底座</span><span class="am-tl-dot"></span><span class="am-tl-title">内核与多 Bot 编排</span><span class="am-tl-text">PG17 0001..0006+RLS、双执行面、goja 重放、平级 Bot/Swarm/Needs You、I1–I10</span></li><li class="am-tl-item am-tl-item--hi"><span class="am-tl-when">PR-1 &amp; PR-2</span><span class="am-tl-dot"></span><span class="am-tl-title">品牌统一与 TUI 收敛</span><span class="am-tl-text">统一 Lyon / Lyon Bruv / lyonbruv、per-dir daemon、16 规范斜杠命令 &amp; P0 清零</span></li><li class="am-tl-item am-tl-item--hi"><span class="am-tl-when">PR-3 &amp; PR-4</span><span class="am-tl-dot"></span><span class="am-tl-title">插件总线与安全加固</span><span class="am-tl-text">sdk/pluginv1、pluginbus+0009、:8081 MCP 池+审计、Fail-Closed 密钥、bwrap、.prev 回滚、SSE 排水</span></li><li class="am-tl-item am-tl-item--hi"><span class="am-tl-when">PR-5/6 &amp; dbc170e</span><span class="am-tl-dot"></span><span class="am-tl-title">独立 Web SPA 与闭环</span><span class="am-tl-text">Cookie+SPA /v1 前置、clients/lyon-bruv/web、无 Node Docker/Helm、7 步门禁全绿</span></li></ol></div>
 </section>
 </div>
 </div>
 </main>
-<footer class="am-colophon">Generated by Answer me with HTML 0.4.9 · 2026-12-18 17:57</footer>
+<footer class="am-colophon">Lyon &amp; Lyon Bruv Architecture Spec · v4.7 / v3.0 · commit dbc170e · 2026-12-23</footer>
 <textarea id="am-source" hidden readonly aria-hidden="true">---
 template: sheet
 theme: blueprint
 lang: zh
 cols: 3
-title: 企业级 Workspace Agent Runtime 架构规范（Go 方案 v4.2 定稿）
-subtitle: 平级 Bot + 后台 Swarm · 工作区 &gt; 双沙箱(含懒启动无头浏览器) · M1/M2 交付 lyonex CLI
-source: spec/00-overview.md .. spec/07-deploy-slices.md · 2026-12-18
+title: Lyon &amp; Lyon Bruv 架构规范全景图（v4.7 / v3.0 · dbc170e）
+subtitle: 双形态产品（lyonbruv TUI + 独立 Lyon Bruv Web SPA）· 3-Module Monorepo（sdk / runtime / harness）· 24 工具 + pluginbus · Fail-Closed 安全加固
+source: spec/00-overview.md .. spec/07-deploy-slices.md · commit dbc170e · 2026-12-23
 ---
-结论：Bot 平级协作无子 Bot 套娃，云沙箱预装懒启动无头浏览器，16 核心工具平铺前缀吃满缓存。
+结论：零依赖 `sdk/` 统领协议契约，`runtime/` 与 `harness/` 物理隔离，独立 `Lyon Bruv` Web SPA 与 `lyonbruv` TUI 共用 `/v1` + 双平面 SSE，24 工具尾增 `plugin_invoke` 接入 `pluginbus`（`atomic.Pointer` + `jsonschema/v6`），全链路落实 Fail-Closed 密钥与沙箱护栏。
 
-## A 六层架构全景图（Go 方案 v4.2 · 工作区 &gt; 双执行沙箱） {span=3 meta=&quot;Session ⊃ 平级 Bot → Thread → Turn → Run → Step · 默认 LOCAL · 按需 CLOUD&quot;}
-```svg
-&lt;svg viewBox=&quot;0 0 1160 850&quot; style=&quot;width:100%;height:auto;display:block;&quot; xmlns=&quot;http://www.w3.org/2000/svg&quot; role=&quot;img&quot; aria-label=&quot;企业级 Workspace Agent Runtime Go 方案 v4.0 六层架构图&quot;&gt;
-  &lt;defs&gt;
-    &lt;marker id=&quot;arrow&quot; viewBox=&quot;0 0 10 10&quot; refX=&quot;9&quot; refY=&quot;5&quot; markerWidth=&quot;6.5&quot; markerHeight=&quot;6.5&quot; orient=&quot;auto-start-reverse&quot;&gt;
-      &lt;path d=&quot;M0,1.5 L8.5,5 L0,8.5 z&quot; fill=&quot;#475569&quot;/&gt;
-    &lt;/marker&gt;
-    &lt;marker id=&quot;arrow-accent&quot; viewBox=&quot;0 0 10 10&quot; refX=&quot;9&quot; refY=&quot;5&quot; markerWidth=&quot;6.5&quot; markerHeight=&quot;6.5&quot; orient=&quot;auto-start-reverse&quot;&gt;
-      &lt;path d=&quot;M0,1.5 L8.5,5 L0,8.5 z&quot; fill=&quot;#2563eb&quot;/&gt;
-    &lt;/marker&gt;
-    &lt;style&gt;
-      .canvas { fill: #ffffff; }
-      .zone { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 8; }
-      .card { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.1; rx: 6; }
-      .card-hi { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.4; rx: 6; }
-      .row-card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 5; }
-      .line { fill: none; stroke: #475569; stroke-width: 1.4; }
-      .line-dash { fill: none; stroke: #475569; stroke-width: 1.4; stroke-dasharray: 5 4; }
-      .line-accent { fill: none; stroke: #2563eb; stroke-width: 1.5; stroke-dasharray: 5 4; }
-      .redline { fill: none; stroke: #dc2626; stroke-width: 1.4; stroke-dasharray: 6 4; }
-      .pill { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 10; }
-      .t-zone { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
-      .t-note { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11.5px; fill: #64748b; }
-      .t-name { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 13px; font-weight: 600; fill: #0f172a; }
-      .t-name-hi { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 13px; font-weight: 700; fill: #1d4ed8; }
-      .t-sub { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11px; fill: #475569; }
-      .t-edge { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11px; font-weight: 500; fill: #334155; }
-      .t-red { font-family: -apple-system, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif; font-size: 11.5px; font-weight: 600; fill: #dc2626; }
-    &lt;/style&gt;
-  &lt;/defs&gt;
+## A Lyon &amp; Lyon Bruv 六层架构全景图（v4.7 / v3.0 · 3-Module Monorepo） {span=3 meta=&quot;sdk(零依赖) + runtime(lyon-core) + harness(lyon-harness) + clients/lyon-bruv/web&quot;}
+- 入口层：lyonbruv TUI/CLI（16 斜杠命令）+ 独立 Lyon Bruv Web SPA（clients/lyon-bruv/web/）+ 双平面 SSE（Bearer + HttpOnly Cookie lyon_session）
+- ① 控制面（--role=control, replicas=2）：:8080 REST/SSE/SPA(Redis Wake + shutdownCh) · :8081 Fail-Closed AI/WebSearch/租户隔离 MCP Pool/Registry/全量 AuditSink · :9090 Tunnel · :9091 Relay(死连接淘汰)
+- ② 脑层（--role=brain, replicas=3, 零密钥）：24 固定工具前缀(0..22 + 尾 23 plugin_invoke) · pluginbus(atomic.Pointer + jsonschema/v6 双向校验) · goja codemode-worker(16MB/5s/限4) · 平级 Bot + Swarm + 5 态销毁
+- ③ 缓存层（Redis 7）：L1 本地内存 + L2 路由/SSE Wake/rt:plugin:hb(30s)/rt:plugin:ver + 15m 碎流 + L3/L4 缓存
+- ④ 持久化存储：PG17 0001..0009 (FORCE RLS) + 全量脱敏 AuditSink + S3/OSS/COS/MinIO (users/{uid}/)
+- ⑤ 手层（ws-daemon）：os.Root + fs.*/patch/DELETE + keptPty + WorkspacePkgReq(=22) &lt;pkg&gt;.prev/managed_mcp 原子回滚 + bwrap MCP 沙箱 + 16KiB stderr 环 + 4 并发 DiscoverTools + netguard SSRF
+- ⑥ 双执行面：LOCAL（per-dir ${XDG_STATE_HOME}/lyonbruv/daemon/dirs/&lt;hash&gt;/）+ CLOUD（K8s Pod 双 UID + dind + 懒启动 Chromium + /dev/shm 512Mi）
 
-  &lt;rect class=&quot;canvas&quot; x=&quot;0&quot; y=&quot;0&quot; width=&quot;1160&quot; height=&quot;850&quot;/&gt;
-
-  &lt;!-- 入口层 --&gt;
-  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;16&quot; width=&quot;1120&quot; height=&quot;66&quot;/&gt;
-  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;36&quot;&gt;入口层 · Channel（V1 纯瘦 lyonex CLI 不留本地引擎 · V2 预留 Grok Bot 多端）&lt;/text&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;36&quot; text-anchor=&quot;end&quot;&gt;单仓 github.com/king-ly01/lyonex · Go 1.24&lt;/text&gt;
-
-  &lt;rect class=&quot;card-hi&quot; x=&quot;36&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
-  &lt;text class=&quot;t-name-hi&quot; x=&quot;166&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;lyonex CLI（V1 主入口 · 零本地大脑）&lt;/text&gt;
-  &lt;rect class=&quot;card-hi&quot; x=&quot;312&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
-  &lt;text class=&quot;t-name-hi&quot; x=&quot;442&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;双平面 SSE（看板流 + Thread 详情流）&lt;/text&gt;
-  &lt;rect class=&quot;card&quot; x=&quot;588&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;718&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;lyonex --local（拉起本地 ws-daemon）&lt;/text&gt;
-  &lt;rect class=&quot;card&quot; x=&quot;864&quot; y=&quot;45&quot; width=&quot;260&quot; height=&quot;28&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;994&quot; y=&quot;63&quot; text-anchor=&quot;middle&quot;&gt;Grok Bot 桌面/IM/VNC/Routine (V2)&lt;/text&gt;
-
-  &lt;!-- 0 -&gt; 1 --&gt;
-  &lt;line class=&quot;line&quot; x1=&quot;580&quot; y1=&quot;82&quot; x2=&quot;580&quot; y2=&quot;112&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
-  &lt;rect class=&quot;pill&quot; x=&quot;378&quot; y=&quot;87&quot; width=&quot;404&quot; height=&quot;20&quot;/&gt;
-  &lt;text class=&quot;t-edge&quot; x=&quot;580&quot; y=&quot;101&quot; text-anchor=&quot;middle&quot;&gt;HTTPS / 双平面 SSE（radar-k3d Ingress :18240 · HUMAN_ORIGIN 鉴权）&lt;/text&gt;
-
-  &lt;!-- ① 控制面 --&gt;
-  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;114&quot; width=&quot;1120&quot; height=&quot;98&quot;/&gt;
-  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;136&quot;&gt;① 控制面 · Control Plane（lyon-core --role=control · replicas=2 · 唯一密钥层）&lt;/text&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;136&quot; text-anchor=&quot;end&quot;&gt;端口：:8080 API/SSE · :8081 内网 AI/Search · :9090 Tunnel · :9091 Headless Relay&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;139&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;REST / 双平面 SSE&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;139&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;session_feed 保序 · 双轨文件&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;256&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;359&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;Auth &amp;amp; 防自越权&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;359&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;PG RLS app_user · 人类独批&lt;/text&gt;
-
-  &lt;rect class=&quot;card-hi&quot; x=&quot;476&quot; y=&quot;148&quot; width=&quot;208&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name-hi&quot; x=&quot;580&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;AI GW &amp;amp; WebSearch/Fetch&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;580&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;:8081 唯一密钥 · 防 SSRF 抓取&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;698&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;801&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;Policy &amp;amp; Needs You&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;801&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;云/本地双策略 · 5 类收件箱&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;918&quot; y=&quot;148&quot; width=&quot;206&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;1021&quot; y=&quot;169&quot; text-anchor=&quot;middle&quot;&gt;WS Mgr &amp;amp; TunnelRelay&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;1021&quot; y=&quot;188&quot; text-anchor=&quot;middle&quot;&gt;K8s/Incus/Local · :9091 转发&lt;/text&gt;
-
-  &lt;!-- 1 -&gt; 2 --&gt;
-  &lt;line class=&quot;line&quot; x1=&quot;360&quot; y1=&quot;212&quot; x2=&quot;360&quot; y2=&quot;246&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
-  &lt;rect class=&quot;pill&quot; x=&quot;210&quot; y=&quot;219&quot; width=&quot;300&quot; height=&quot;20&quot;/&gt;
-  &lt;text class=&quot;t-edge&quot; x=&quot;360&quot; y=&quot;233&quot; text-anchor=&quot;middle&quot;&gt;1. 先写 PG control_inbox（含 BOT_MESSAGE）&lt;/text&gt;
-
-  &lt;line class=&quot;line&quot; x1=&quot;800&quot; y1=&quot;212&quot; x2=&quot;800&quot; y2=&quot;246&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
-  &lt;rect class=&quot;pill&quot; x=&quot;650&quot; y=&quot;219&quot; width=&quot;300&quot; height=&quot;20&quot;/&gt;
-  &lt;text class=&quot;t-edge&quot; x=&quot;800&quot; y=&quot;233&quot; text-anchor=&quot;middle&quot;&gt;2. 经 Redis 按门铃唤醒 / 秒级取消&lt;/text&gt;
-
-  &lt;!-- ② 脑层 --&gt;
-  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;248&quot; width=&quot;1120&quot; height=&quot;126&quot;/&gt;
-  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;270&quot;&gt;② 脑层 · Pure Brain Center（lyon-core --role=brain · replicas=3 · 100% 无状态 · 零 LLM 密钥）&lt;/text&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;270&quot; text-anchor=&quot;end&quot;&gt;11 大接缝 + 2 条洋葱中间件 · 16 核心工具平铺前缀吃满缓存&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;166&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;跨机调度 &amp;amp; 防死锁&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;166&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;Lease+Epoch · AB-BA 序锁&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;312&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;442&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;Supervisor &amp;amp; 5 态销毁&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;442&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;无进展熔断 · 兼容 UNKNOWN&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;588&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;718&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;平级 Bot + 后台 Swarm&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;718&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;防伪来源信封 · 250ms 合并唤醒&lt;/text&gt;
-
-  &lt;rect class=&quot;card-hi&quot; x=&quot;864&quot; y=&quot;282&quot; width=&quot;260&quot; height=&quot;52&quot;/&gt;
-  &lt;text class=&quot;t-name-hi&quot; x=&quot;994&quot; y=&quot;303&quot; text-anchor=&quot;middle&quot;&gt;goja codemode-worker 子进程&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;994&quot; y=&quot;321&quot; text-anchor=&quot;middle&quot;&gt;stdio RPC · 16MB/5s · 限 4 并发&lt;/text&gt;
-
-  &lt;rect class=&quot;row-card&quot; x=&quot;36&quot; y=&quot;342&quot; width=&quot;1088&quot; height=&quot;22&quot;/&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;580&quot; y=&quot;357&quot; text-anchor=&quot;middle&quot;&gt;工具洋葱链：Policy/子工兵Fail-Closed → 校验 → Sandwich(2ms) → 单文件/__git_meta__锁 → ExecHost/MCP/WebSearch → 脱敏 → SpillPolicy → OTel&lt;/text&gt;
-
-  &lt;!-- 2 -&gt; Bottom Split --&gt;
-  &lt;line class=&quot;line&quot; x1=&quot;292&quot; y1=&quot;374&quot; x2=&quot;292&quot; y2=&quot;424&quot; marker-end=&quot;url(#arrow)&quot; marker-start=&quot;url(#arrow)&quot;/&gt;
-  &lt;rect class=&quot;pill&quot; x=&quot;150&quot; y=&quot;389&quot; width=&quot;284&quot; height=&quot;20&quot;/&gt;
-  &lt;text class=&quot;t-edge&quot; x=&quot;292&quot; y=&quot;403&quot; text-anchor=&quot;middle&quot;&gt;PG 账本/编排表 · Redis 广播 · 调 :8081&lt;/text&gt;
-
-  &lt;!-- Security Redline --&gt;
-  &lt;line class=&quot;redline&quot; x1=&quot;596&quot; y1=&quot;399&quot; x2=&quot;1140&quot; y2=&quot;399&quot;/&gt;
-  &lt;rect x=&quot;618&quot; y=&quot;388&quot; width=&quot;278&quot; height=&quot;22&quot; rx=&quot;4&quot; fill=&quot;#ffffff&quot; stroke=&quot;#fecaca&quot;/&gt;
-  &lt;text class=&quot;t-red&quot; x=&quot;757&quot; y=&quot;403&quot; text-anchor=&quot;middle&quot;&gt;红线：Agent / LLM Key / 搜索 Key 禁入工作区&lt;/text&gt;
-
-  &lt;line class=&quot;line&quot; x1=&quot;1018&quot; y1=&quot;374&quot; x2=&quot;1018&quot; y2=&quot;424&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
-  &lt;rect class=&quot;pill&quot; x=&quot;920&quot; y=&quot;389&quot; width=&quot;196&quot; height=&quot;20&quot;/&gt;
-  &lt;text class=&quot;t-edge&quot; x=&quot;1018&quot; y=&quot;403&quot; text-anchor=&quot;middle&quot;&gt;经 :9091 Relay 走反向 gRPC&lt;/text&gt;
-
-  &lt;!-- LEFT: ③ 缓存层 --&gt;
-  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;426&quot; width=&quot;544&quot; height=&quot;146&quot;/&gt;
-  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;448&quot;&gt;③ 缓存层 · Redis（对讲机 + 便利贴 · 不备份）&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;161&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;L1 节点本地内存&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;161&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;activeRuns 取消表 · 隧道句柄&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;298&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;423&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;L2 路由与跨机取消&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;423&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;owner路由 · tunnel路由 · PubSub&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;161&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;L2 实时碎流与热目录&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;161&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;15m SSE 补帧 · rt:tools 延迟发现&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;298&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;423&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;L2 预算 + L3/L4 缓存&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;423&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;user/bot 限流 · 前缀缓存 · 4MB 环&lt;/text&gt;
-
-  &lt;line class=&quot;line-dash&quot; x1=&quot;292&quot; y1=&quot;572&quot; x2=&quot;292&quot; y2=&quot;600&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;302&quot; y=&quot;590&quot;&gt;缓存失效全量回源 PG&lt;/text&gt;
-
-  &lt;!-- LEFT: ④ 持久化存储 --&gt;
-  &lt;rect class=&quot;zone&quot; x=&quot;20&quot; y=&quot;602&quot; width=&quot;544&quot; height=&quot;184&quot;/&gt;
-  &lt;text class=&quot;t-zone&quot; x=&quot;36&quot; y=&quot;624&quot;&gt;④ 持久化存储 · 纯 user_id 强隔离（PG 双角色 RLS）&lt;/text&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;548&quot; y=&quot;624&quot; text-anchor=&quot;end&quot;&gt;内核 0001 与编排 0002 分层迁移&lt;/text&gt;
-
-  &lt;rect class=&quot;card-hi&quot; x=&quot;36&quot; y=&quot;636&quot; width=&quot;512&quot; height=&quot;40&quot;/&gt;
-  &lt;text class=&quot;t-name-hi&quot; x=&quot;292&quot; y=&quot;654&quot; text-anchor=&quot;middle&quot;&gt;PostgreSQL 0001 内核 (16 表 · PITR + RLS)&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;292&quot; y=&quot;669&quot; text-anchor=&quot;middle&quot;&gt;sessions · workspaces · threads · tool_steps(Journal) · interactions · skills · artifacts&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;683&quot; width=&quot;512&quot; height=&quot;36&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;292&quot; y=&quot;700&quot; text-anchor=&quot;middle&quot;&gt;PostgreSQL 0002 Grok Bot 编排 (6 表)&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;292&quot; y=&quot;714&quot; text-anchor=&quot;middle&quot;&gt;bots · workspace_mounts · swarm_jobs/workers · user_inbox_items · session_feed&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;36&quot; y=&quot;726&quot; width=&quot;250&quot; height=&quot;48&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;161&quot; y=&quot;746&quot; text-anchor=&quot;middle&quot;&gt;AuditSink（脱敏审计）&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;161&quot; y=&quot;764&quot; text-anchor=&quot;middle&quot;&gt;V1 落 PG 分区表 · 可切 ClickHouse&lt;/text&gt;
-
-  &lt;rect class=&quot;card-hi&quot; x=&quot;298&quot; y=&quot;726&quot; width=&quot;250&quot; height=&quot;48&quot;/&gt;
-  &lt;text class=&quot;t-name-hi&quot; x=&quot;423&quot; y=&quot;746&quot; text-anchor=&quot;middle&quot;&gt;S3 / OSS / MinIO (k3d)&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;423&quot; y=&quot;764&quot; text-anchor=&quot;middle&quot;&gt;users/{uid}/ · 上传/Skill/云快照&lt;/text&gt;
-
-  &lt;!-- RIGHT: ⑤ 手层 --&gt;
-  &lt;rect class=&quot;zone&quot; x=&quot;596&quot; y=&quot;426&quot; width=&quot;544&quot; height=&quot;146&quot;/&gt;
-  &lt;text class=&quot;t-zone&quot; x=&quot;612&quot; y=&quot;448&quot;&gt;⑤ 手层 · ws-daemon（纯 Go · 云端与本地共用一套协议）&lt;/text&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;448&quot; text-anchor=&quot;end&quot;&gt;零 Bot 感知 · 无平台密钥 · os.Root 牢笼&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;612&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;737&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;fs.* (含 patch) + os.Root&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;737&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;锁死根或 .worktrees/ · fsnotify&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;874&quot; y=&quot;460&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;999&quot; y=&quot;479&quot; text-anchor=&quot;middle&quot;&gt;exec / keptPty + 精准强杀&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;999&quot; y=&quot;496&quot; text-anchor=&quot;middle&quot;&gt;4 MiB 续看 · 按 (tid,step) 杀 PGID&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;612&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;737&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;mcp.proxy + WorktreeReq&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;737&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;忽略子目录 .mcp.json · __git_meta__&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;874&quot; y=&quot;516&quot; width=&quot;250&quot; height=&quot;46&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;999&quot; y=&quot;535&quot; text-anchor=&quot;middle&quot;&gt;QueryStep &amp;amp; 云快照&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;999&quot; y=&quot;552&quot; text-anchor=&quot;middle&quot;&gt;支持 UNKNOWN 核账 · 本地拒快照&lt;/text&gt;
-
-  &lt;line class=&quot;line&quot; x1=&quot;868&quot; y1=&quot;572&quot; x2=&quot;868&quot; y2=&quot;600&quot; marker-end=&quot;url(#arrow)&quot;/&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;878&quot; y=&quot;590&quot;&gt;按 execution_kind 统一驱动云端容器或本机目录&lt;/text&gt;
-
-  &lt;!-- RIGHT: ⑥ 双执行面层 --&gt;
-  &lt;rect class=&quot;zone&quot; x=&quot;596&quot; y=&quot;602&quot; width=&quot;544&quot; height=&quot;184&quot;/&gt;
-  &lt;text class=&quot;t-zone&quot; x=&quot;612&quot; y=&quot;624&quot;&gt;⑥ 工作区 &amp;gt; 双执行沙箱（默认 LOCAL · 按需启动 CLOUD）&lt;/text&gt;
-  &lt;text class=&quot;t-note&quot; x=&quot;1124&quot; y=&quot;624&quot; text-anchor=&quot;end&quot;&gt;自由同步：OSS 直传或 Git 远端分支&lt;/text&gt;
-
-  &lt;rect class=&quot;card-hi&quot; x=&quot;612&quot; y=&quot;636&quot; width=&quot;512&quot; height=&quot;62&quot;/&gt;
-  &lt;text class=&quot;t-name-hi&quot; x=&quot;626&quot; y=&quot;656&quot;&gt;默认执行面 · 本地沙箱 (LOCAL)&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;674&quot;&gt;lyonex --local 拉起 ws-daemon · os.Root 锁目录 · 读写Allow / exec白名单&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;690&quot;&gt;1:N worktree(非Git降只读) · 断连在途写进 UNKNOWN，空闲置 OFFLINE&lt;/text&gt;
-
-  &lt;rect class=&quot;card&quot; x=&quot;612&quot; y=&quot;706&quot; width=&quot;512&quot; height=&quot;66&quot;/&gt;
-  &lt;text class=&quot;t-name&quot; x=&quot;626&quot; y=&quot;726&quot;&gt;按需执行面 · 云端沙箱 (CLOUD)&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;744&quot;&gt;K8s Pod (双UID + dind + 懒启动 Chromium + /dev/shm 256Mi) 或 Incus&lt;/text&gt;
-  &lt;text class=&quot;t-sub&quot; x=&quot;626&quot; y=&quot;760&quot;&gt;挂载 BaseImage(ro)+/skills(ro)+/workspace · 休眠前刷 OSS · 休眠读 manifest&lt;/text&gt;
-
-  &lt;!-- Bypass Arrow --&gt;
-  &lt;path class=&quot;line-accent&quot; d=&quot;M868,786 L868,822 L423,822 L423,777&quot; marker-end=&quot;url(#arrow-accent)&quot;/&gt;
-  &lt;rect class=&quot;pill&quot; x=&quot;456&quot; y=&quot;811&quot; width=&quot;378&quot; height=&quot;22&quot; stroke=&quot;#93c5fd&quot;/&gt;
-  &lt;text class=&quot;t-edge&quot; x=&quot;645&quot; y=&quot;826&quot; text-anchor=&quot;middle&quot; fill=&quot;#1d4ed8&quot;&gt;上传 / Skill / 大日志溢出 / 云端增量快照凭预签名直传 OSS（绕过脑层）&lt;/text&gt;
-&lt;/svg&gt;
-```
-
-## B v4.2 深层运行时硬机制（防死锁 · 防注入 · 防死循环） {span=2 meta=&quot;消除多 Bot、异步 Swarm 与双副本真实故障&quot;}
-| # | 深层问题 | v4.2 运行时硬机制 | 状态 |
+## B v4.7 / v3.0 深层运行时与安全硬机制（PR-1..PR-6 + dbc170e） {span=2 meta=&quot;Fail-Closed · 无锁插件总线 · 原子回滚 · 零悬挂排水&quot;}
+| # | 深层问题 | v4.7 / v3.0 运行时硬机制 | 状态 |
 | :-: | :--- | :--- | :--- |
-| 1 | 跨 Bot 互发引发 PG 死锁 | 平级 Bot 取消血缘树，`BOT_MESSAGE` 按 `thread_id ASC` 序锁，协议帧零 LLM 消化 | ok 焊死 |
-| 2 | 异步工兵丢失唤醒与空转 | 工兵终态同事务唤醒 + 250ms 合并；连续 2 轮无成功工具或 3 次同错直接 `stalled` 熔断 | ok 焊死 |
-| 3 | 删 Bot 冲掉 `UNKNOWN` 与幽灵审批 | 5 态销毁 `ACTIVE→REMOVING→QUARANTINED_UNKNOWN→ARCHIVING→REMOVED` | ok 焊死 |
-| 4 | PG 并发跳号漏事件 | 双平面 SSE：`session_feed` 靠 `sessions.last_feed_seq` 行锁严格保序 | ok 焊死 |
-| 5 | 双副本控制面隧道丢路由 | 新增 Headless `:9091 TunnelRelay` 跨副本转发，Brain 调 `:8081` 零密钥 | ok 焊死 |
-| 6 | 防自越权与 `goja` 死循环 | 防伪造来源信封 + 审批强检 `HUMAN_ORIGIN`；`codemode-worker` 子进程 OS 限额 | ok 焊死 |
+| 1 | 生产误用默认弱密钥 / 明文 MCP Secret | `LYON_DEV_MODE` Fail-Closed 启动门禁；`resolveMCPSecret` 仅放行 `v1:` 密文与 `env:LYON_MCP_SECRET_*` | ok 焊死 |
+| 2 | 插件热路径锁竞争与 Schema 越界 | `pluginbus` `atomic.Pointer[RegistrySnapshot]` 无锁读 + 预编译 `jsonschema/v6` 双向校验 + 租户隔离 | ok 焊死 |
+| 3 | 包安装损坏工作区或触发 SSRF | `WorkspacePkgReq(=22)` `&lt;pkg&gt;.prev` + `managed_mcp.json` 原子回滚；`netguard` + `LYON_ARTIFACT_TRUSTED_HOSTS` | ok 焊死 |
+| 4 | MCP 子进程逃逸、黑盒崩溃与串行慢发现 | 云端 `bwrap` 沙箱（`LYON_MCP_SANDBOX_REQUIRED`）、16 KiB `stderrRingBuffer`、信号量=4 并发 `DiscoverTools` | ok 焊死 |
+| 5 | 滚动升级悬挂 SSE 与对端 Pod 死连接 | `ControlPlane.Shutdown` 关 `shutdownCh` 优雅排水 + Redis SSE Wake；`:9091 TunnelRelay` 死连接主动淘汰 | ok 焊死 |
+| 6 | 跨 Bot 死锁、`UNKNOWN` 与 `goja` 死循环 | AB-BA 序锁、5 态销毁兼容 `UNKNOWN`、`HUMAN_ORIGIN` 唯一审批、`codemode-worker` 16MB/5s OS 硬限 | ok 焊死 |
 
-## C 16 工具平铺前缀 + 动态延迟发现 {meta=&quot;核心吃满缓存 · 无头浏览器零新增内核工具&quot;}
-| 类别 | 选入工具 / 能力 | 归属层 |
+## C 24 固定工具前缀 + pluginbus 总线 {meta=&quot;0..22 不变保 L3 KV Cache · 尾 23 plugin_invoke&quot;}
+| 索引 / 类别 | 选入工具 / 能力 | 归属层 |
 | :--- | :--- | :--- |
-| 工作区基础 (6) | `fs_read/tree/search/write`、`apply_patch`、`exec` | `ws-daemon` |
-| 控制面搜索 (2) | **`web_search` / `web_fetch`**（防 SSRF） | 控制面 `:8081` |
-| 发现编排 (3) | `tools_search`、`tools_describe`、`codemode_exec` | Brain + worker |
-| 交互协同 (5) | `ask_question`、`swarm_spawn/wait/cancel`、`bot_dispatch` | Brain (PG 同事务) |
-| 云无头浏览器 | 懒启动 Chromium + Playwright（2–3m 回收） | 云 `BaseImage` |
-| 坚决淘汰 | `todo`、本地 memory/undo/sandbox/hooks | 改走状态/MCP |
+| 0..7 工作区与产物 | `fs_read/tree/search/write`、`apply_patch`、`exec`、`exec_pty`、`artifact_read` | `ws-daemon` + S3 |
+| 8..9 控制面搜索 | **`web_search` / `web_fetch`**（防 SSRF + 审计） | 控制面 `:8081` |
+| 10..12 发现编排 | `tools_search`、`tools_describe`、`codemode_exec` | Brain + goja |
+| 13..17 交互与协同 | `ask_question`、`swarm_spawn/wait/cancel`、`bot_dispatch` | Brain (PG) |
+| 18..22 记忆与技能 | `bot_read_history`、`memory_save/recall`、`skill_load/propose` | Brain (RLS) |
+| **23 尾入口** | **`plugin_invoke`**（经 `pluginbus` + `jsonschema/v6` + Hook） | `:8081` / `ws-daemon` |
 
-## D 默认本地 vs 按需云端双执行面（D12） {span=2 meta=&quot;工作区 &gt; 执行沙箱 · OSS 与 Git 自由同步&quot;}
-| 维度 | 默认本地沙箱 (`LOCAL`) | 按需云端沙箱 (`CLOUD`) |
+## D 双形态产品与双执行面分工（Lyon Bruv） {span=2 meta=&quot;无 Node 容器镜像 · per-dir 本地托管 · /v1 契约强隔离&quot;}
+| 维度 | 终端产品：`lyonbruv` TUI / CLI + `LOCAL` | 图形产品：`Lyon Bruv` Web SPA + `CLOUD` |
 | :--- | :--- | :--- |
-| 触发与拉起 | `lyonex --local .` 拉起 `ws-daemon --mode=local` | 需要 Docker/重编译/后台长跑时按需拉起 K8s Pod |
-| 大脑与密钥 | **仍在云端 Brain + 控制面 `:8081`**（零本地引擎） | 云端 Brain + 控制面 `:8081` AI Gateway |
-| 安全策略 | 根内读写 Allow；`exec` 白名单（高危/外写 Ask） | 常规构建测试 Allow，高危外写 Ask |
-| 并发与合并 | 1:N worktree（非 Git 降只读）；产出 diff 待人工合并 | 1:N `.worktrees/`；产出 diff 待 `/swarm merge` |
-| 断连与同步 | 在途写进 `UNKNOWN`，空闲置 `OFFLINE`；OSS/Git 自由同步 | 休眠前刷 OSS 快照，休眠读 `manifest`；产物可回传 |
+| 代码与模块 | `harness/`（`lyon-harness`，零服务端重依赖，16 规范斜杠命令） | `clients/lyon-bruv/web/`（Vite+React，预构建至 `runtime/web/`） |
+| 鉴权与连接 | Bearer Token + OAuth Device Flow（含 `device_name`） | HttpOnly Cookie `lyon_session` + `cookie_auth` + CORS + 双平面 SSE |
+| 执行面与托管 | `lyonbruv --local .` → `${XDG_STATE_HOME}/lyonbruv/daemon/dirs/&lt;hash&gt;/` | K8s Pod（双 UID + dind + 懒启动 Chromium + `/dev/shm 512Mi`） |
+| 容器与部署 | 5 平台静态交叉编译分发至 `runtime/dist/`（含 `lyonbruv-skydive.exe`） | 无 Node `Dockerfile.core`（`COPY runtime/web /app/web`，`LYON_WEB_DIR=/app/web`） |
 
-## E V1 两里程碑交付 vs V2 预留 {meta=&quot;对齐 radar-k3d 10 GiB 内存约束&quot;}
-```callout ok V1 分 M1 / M2 垂直交付（CLI 形态）
-M1：0001 内核 + RLS + 双执行面 + web_search/fetch + goja 子进程 + lyonex（过验收 1–5）
-M2：0002 多 Bot + Swarm Worktree + Needs You 收件箱 + 双平面 SSE（过验收 6）
+## E 3-Module 边界与 7 步契约门禁 {meta=&quot;check_contract.sh · GOWORK=off&quot;}
+```callout ok 3 个独立 Go Module + 1 个独立 Web SPA
+`sdk/`（`lyon-sdk` 零 `require`）· `runtime/`（`lyon-core`）· `harness/`（`lyon-harness` 仅允许 `cmd/lyonbruv*`）· `clients/lyon-bruv/web/`
 ```
-```callout warn 仅放进设计预留（V1 暂不开发）
-1. Grok Bot 桌面/移动端 UI 与 Slack/飞书 IM 渠道
-2. 云电脑 VNC / Take over 与 Routines 定时调度
-3. Incus 生产实机部署与 ClickHouse 审计切换
+```callout warn check_contract.sh 7 步硬门禁
+1. 校验 `contracts/v1/openapi.yaml` 核心路由 &amp; `sdk/` 零外部依赖
+2. 硬禁历史入口 `cmd/{lyon,lyonex,lyon-skydive,lysen,lysen-skydive}`
+3. 校验 `handsv1` Proto ↔ Go Codec 同步（含 `WorkspacePkgReq`）
+4. 3 模块分别执行 `GOWORK=off go vet &amp;&amp; go test -race`
 ```
 
-## F M1 / M2 垂直编码切片（S1–S10）与 6 项硬验收 {span=3 meta=&quot;2 副本 Control Plane + 3 副本 Brain + lyonex CLI 在 radar-k3d 实测&quot;}
+## F 已完成交付演进（M1/M2 + v3.0 PR-1..PR-6 · 集成基线 dbc170e） {span=3 meta=&quot;2 副本 Control Plane + 3 副本 Brain + PG17(0001..0009) + Redis + MinIO/COS&quot;}
 ```timeline h
-*M1 · S1–S3 | 契约与双模式底座 | 落 0001(16表+RLS)、handsv1、ws-daemon 双模式、CP4端口与 web_search
-M1 · S4–S6 | 脑层、goja 与 CLI | 落 Lease/UNKNOWN/stalled、goja 子进程重放、K8sPod、lyonex 过验收 1–5
-M2 · S7–S8 | 平级 Bot 与 Worktree | 落 0002(6表)、session_feed 保序 SSE、1:N worktree 与 250ms 合并唤醒
-M2 · S9–S10 | Needs You 与终验 | 落 AB-BA 序锁、防伪信封、5 态销毁、I1–I10 假模型断言与验收 6
+*M1–M2 · 底座 | 内核与多 Bot 编排 | PG17 0001..0006+RLS、双执行面、goja 重放、平级 Bot/Swarm/Needs You、I1–I10
+*PR-1 &amp; PR-2 | 品牌统一与 TUI 收敛 | 统一 Lyon / Lyon Bruv / lyonbruv、per-dir daemon、16 规范斜杠命令 &amp; P0 清零
+*PR-3 &amp; PR-4 | 插件总线与安全加固 | sdk/pluginv1、pluginbus+0009、:8081 MCP 池+审计、Fail-Closed 密钥、bwrap、.prev 回滚、SSE 排水
+*PR-5/6 &amp; dbc170e | 独立 Web SPA 与闭环 | Cookie+SPA /v1 前置、clients/lyon-bruv/web、无 Node Docker/Helm、7 步门禁全绿
 ```
 </textarea>
 <script>

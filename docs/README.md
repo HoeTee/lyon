@@ -1,24 +1,30 @@
 # `new_lyon` 架构规范、实施计划与调研文档索引
 
-> **分支与基线**：`feat/grok-bot-runtime`（不触碰 `origin/main` 单机版历史） · **定稿日期**：2026-12-20  
-> **目标形态**：面向个人的 **Grok Bot** 平台——采用 **Go Multi-Module Monorepo**（`runtime/` `github.com/king-ly01/lyon-core` + `harness/` `github.com/king-ly01/lyonex` + `contracts/v1/`），账号级常驻 Primary Bot + 按本地目录自动挂载独立 Project Thread + 账号级 `GET /v1/events` 看板 + 5 模块分栏 TUI + 后台 Swarm + 全局记忆/技能 + 定时 Routine & Webhook 推送，在 `100.99.32.117` 的 `radar-k3d` 集群验收。
+> **分支与基线**：`feat/grok-bot-runtime` @ `dbc170e`（不触碰 `origin/main` 单机版历史） · **更新日期**：2026-12-23  
+> **当前架构形态**：**Lyon** 多 Bot 持久化 AI Agent 平台（`v4.6.0`）——采用 Go 1.24 3 模块 Monorepo（`sdk/` `github.com/king-ly01/lyon-sdk` 零外依 + `runtime/` `github.com/king-ly01/lyon-core` + `harness/` `github.com/king-ly01/lyon-harness`）+ `contracts/v1/` 单一契约真源 + 独立图形前端 `clients/lyon-bruv/web/`，通过同一 `/v1` 协议同时驱动 **`Lyon Bruv` 图形 Web 客户端**与 **`lyonbruv` / `lyonbruv-skydive` 开发者 CLI/TUI**，在 `100.99.32.117` 的 `radar-k3d` 集群（`lyon-core` namespace）验收落地。
 
-## 核心权威文档（最新定稿 · 2026-12-20）
-
-| 文档 | 内容说明 |
-| :--- | :--- |
-| **[grok-bot-adaptation-plan-v6.md](./grok-bot-adaptation-plan-v6.md)** | **最新双侧改造总方案（v6 定稿）**：含 `/grill-me` 锁定的全部 5 项决策、Monorepo 拓扑、P0/P1 全量改造清单与 M0–M5 里程碑 |
-| **[../contracts/v1/openapi.yaml](../contracts/v1/openapi.yaml)** | **对外铁契约 OpenAPI 3.1（v1.1.0）**：`/v1/capabilities`、账号级 `/v1/events`、`/v1/bots`、Project Thread、历史冷读、全局记忆、定时 Routine、离线 Webhook |
-| **[../spec/00-overview.md](../spec/00-overview.md)** ~ **[../spec/07-deploy-slices.md](../spec/07-deploy-slices.md)** | **`lyon-core` 模块化编码级规范（已同步至 v4.3 / v6）**：覆盖领域模型、API/分栏 TUI、PG `0001–0003`、Brain 增强、Hands 协议、工具面与 Monorepo 部署 |
-| **[env-dev-test-deploy.md](./env-dev-test-deploy.md)** | 本机开发与远程测试/部署机（`linyang@100.99.32.117:/home/linyang/lyon_go`）实测环境画像、`radar-k3d` 拓扑与部署工作流 |
-
-## 调研与历史归档
+## 核心权威文档（当前基线 · 2026-12-23 · `dbc170e`）
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [grok-bot-architecture-analysis.md](./grok-bot-architecture-analysis.md) | Grok Bot（`sand` v1.9.0）REA 静态逆向分析报告（手脑分离、6 步本机通道、`ExecServerMessage` 与云/地三层存储证据） |
-| [grok-bot-research.md](./grok-bot-research.md) | Grok Bot 官方文档与 `xai-org/grok-build` 源码调研（常驻 Primary Bot、路径 A vs 路径 B 机制、用户 5 阶段动作矩阵与闭环不变式） |
-| [enterprise-agent-architecture-go-spec.md](./enterprise-agent-architecture-go-spec.md) | 早期合并版 Go 主规范（历史归档，最新模块化规范请以 `spec/00..07` 与 `v6` 计划为准） |
-| [implementation-plan-v5.md](./implementation-plan-v5.md) | 早期 v5.0 工程实施计划（历史归档，已被 `grok-bot-adaptation-plan-v6.md` 取代） |
-| [enterprise-agent-architecture-go-spec.html](./enterprise-agent-architecture-go-spec.html) | 早期 v4.2 规范 HTML 可视化版（历史参考） |
-| [lyon-core-integration-design.md](./lyon-core-integration-design.md) | 早期 v3.4 接入调研记录（历史参考） |
+| **[../contracts/v1/openapi.yaml](../contracts/v1/openapi.yaml)** | **对外铁契约 OpenAPI 3.1（`v1.1.0`）**：`/v1/capabilities`（含 `cookie_auth`）、Bearer + `HttpOnly` Cookie 认证、账号级 `/v1/events`（含 `from=tail`）、`/v1/sessions/{sid}`、`/v1/bots`、`/v1/workspaces`、`/v1/inbox` keyset 分页、`/v1/artifacts/{id}/download?inline=1`、全局记忆、定时 Routine 与 Webhook |
+| **[../spec/00-overview.md](../spec/00-overview.md)** ~ **[../spec/07-deploy-slices.md](../spec/07-deploy-slices.md)** | **`lyon-core` 模块化编码级规范（v4.7 / v3.0 架构基线）**：覆盖领域模型、API/CLI 契约、PG `0001–0009`（FORCE RLS）、Brain 运行时、Hands gRPC 隧道、工具面/Seam 与 K8s/Incus 部署切分 |
+| **[lyon-bruv-overhaul-plan-v3.md](./lyon-bruv-overhaul-plan-v3.md)** | **Lyon & Lyon Bruv 全面重构与泛化热插拔架构方案（v3.0 · 全部 6 PR + `dbc170e` 已落地）**：品牌与本机路径隔离、`agy` 会话与 16 规范 `/` 命令、Go `pluginbus` 单一 `Invoke()` + `jsonschema/v6` 校验、安全与 SSE 加固、`/v1` Web 前置与 `clients/lyon-bruv/web/` SPA |
+| **[env-dev-test-deploy.md](./env-dev-test-deploy.md)** | 本机开发、远程测试与 `radar-k3d`（`linyang@100.99.32.117:/home/linyang/lyon_go`）实测部署运维手册：Web SPA 构建、Fail-Closed 密钥治理、MinIO/腾讯云 COS、安全滚动重启与验收流程 |
+
+## 历史演进与调研归档（只读参考，已被 v3.0 / spec v4.7 取代）
+
+> 以下文档记录了早期版本架构演进、技术预研及外部产品对标分析，仅供溯源参考；当前开发与排障请一律以上方 4 份权威文档和代码基线 `dbc170e` 为准。
+
+| 文档 | 历史阶段 / 归档说明 |
+| :--- | :--- |
+| [lyon-plugin-modularization-plan-v2.1.md](./lyon-plugin-modularization-plan-v2.1.md) | 热插拔体系与云端沙箱模块化中期方案（v2.2，核心热插拔总线已演进并合入 `v3.0` PR-3） |
+| [lyon-comprehensive-overhaul-plan.md](./lyon-comprehensive-overhaul-plan.md) | 早期全面重构升级方案（v7，已被 `lyon-bruv-overhaul-plan-v3.md` 取代） |
+| [grok-bot-adaptation-plan-v6.md](./grok-bot-adaptation-plan-v6.md) | 早期双侧适配改造方案（v6，曾沿用旧模块名，已被 `v3.0` 全量取代） |
+| [grok-bot-architecture-analysis.md](./grok-bot-architecture-analysis.md) | 外部竞品参考：Grok Bot（`sand` v1.9.0）静态逆向架构分析报告（手脑分离与云地存储对标） |
+| [grok-bot-client-investigation.md](./grok-bot-client-investigation.md) | 外部竞品参考：Grok Bot 客户端交互、多 Bot 编排与深度执行调研清单 |
+| [grok-bot-research.md](./grok-bot-research.md) | 外部竞品参考：Grok Bot 交互机制与用户操作全动作调研报告 |
+| [enterprise-agent-architecture-go-spec.md](./enterprise-agent-architecture-go-spec.md) | 早期单文件合并版 Go 架构规范（v4.2 归档，请以模块化 `spec/00..07` 为准） |
+| [enterprise-agent-architecture-go-spec.html](./enterprise-agent-architecture-go-spec.html) | 早期 v4.2 规范 HTML 可视化归档 |
+| [implementation-plan-v5.md](./implementation-plan-v5.md) | 早期 v5.0 工程实施计划（已被 `v3.0` 取代） |
+| [lyon-core-integration-design.md](./lyon-core-integration-design.md) | 早期 v3.4 接入调研与闭环缺口记录 |
