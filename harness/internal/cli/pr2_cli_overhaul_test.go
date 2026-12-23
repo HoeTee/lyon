@@ -18,21 +18,22 @@ import (
 	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
-func TestPR2_Canonical16SlashCommands(t *testing.T) {
+func TestPR2_CanonicalSlashCommands(t *testing.T) {
 	r := NewREPL(REPLOptions{Out: &bytes.Buffer{}, DisablePlane1: true})
 	cmds := r.slashCommands()
-	if len(cmds) != 16 {
+	if len(cmds) != 18 {
 		names := make([]string, len(cmds))
 		for i, c := range cmds {
 			names[i] = c.Name
 		}
-		t.Fatalf("expected exactly 16 canonical slash commands, got %d: %v", len(cmds), names)
+		t.Fatalf("expected exactly 18 canonical slash commands, got %d: %v", len(cmds), names)
 	}
 	want := []string{
 		"/new", "/resume", "/model", "/connect",
-		"/market", "/bot", "/workspace", "/repo",
-		"/inbox", "/permissions", "/settings", "/compact",
-		"/review", "/copy", "/logout", "/quit",
+		"/market", "/skill", "/mcp", "/bot",
+		"/workspace", "/repo", "/inbox", "/permissions",
+		"/settings", "/compact", "/review", "/copy",
+		"/logout", "/quit",
 	}
 	got := make([]string, len(cmds))
 	for i, c := range cmds {
@@ -42,7 +43,7 @@ func TestPR2_Canonical16SlashCommands(t *testing.T) {
 		t.Fatalf("canonical slash commands mismatch:\ngot:  %v\nwant: %v", got, want)
 	}
 	// Verify removed commands are NOT in primary menu.
-	for _, removed := range []string{"/skill", "/mcp", "/history", "/snapshot"} {
+	for _, removed := range []string{"/history", "/snapshot"} {
 		if slices.Contains(got, removed) {
 			t.Errorf("command %q must be removed from primary / autocomplete menu", removed)
 		}

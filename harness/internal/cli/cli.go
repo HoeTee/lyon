@@ -384,10 +384,14 @@ func resolveResumeSession(ctx context.Context, client *Client, term *ui.Terminal
 			if !s.CreatedAt.IsZero() {
 				ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
 			}
-			desc := strings.TrimSpace(fmt.Sprintf("%s  local=%s  cloud=%s  %s",
-				emptyDash(s.Status), emptyDash(s.DefaultWorkspaceID), emptyDash(s.CloudWorkspaceID), ts))
+			preview := strings.TrimSpace(s.Preview)
+			if preview == "" {
+				preview = "(empty session)"
+			}
+			desc := strings.TrimSpace(fmt.Sprintf("%s  ·  %s  (%s)",
+				ts, emptyDash(s.Status), s.SessionID))
 			items = append(items, ui.SelectItem{
-				Label:       s.SessionID,
+				Label:       preview,
 				Description: desc,
 				Value:       s.SessionID,
 			})
@@ -410,7 +414,11 @@ func resolveResumeSession(ctx context.Context, client *Client, term *ui.Terminal
 		if !s.CreatedAt.IsZero() {
 			ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
 		}
-		_, _ = fmt.Fprintf(out, "  [%d] %s\tstatus=%s\t%s\n", i+1, s.SessionID, emptyDash(s.Status), ts)
+		preview := strings.TrimSpace(s.Preview)
+		if preview == "" {
+			preview = "(empty session)"
+		}
+		_, _ = fmt.Fprintf(out, "  [%d] %s  ·  %s  (%s)\n", i+1, preview, ts, s.SessionID)
 	}
 	if in != nil {
 		br := bufio.NewReader(in)
@@ -577,8 +585,14 @@ func cmdSessions(ctx context.Context, client *Client, cfg Config, gf globalFlags
 			if !s.CreatedAt.IsZero() {
 				ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
 			}
-			_, _ = fmt.Fprintf(out, "%s\tstatus=%s\tlocal=%s\tcloud=%s\tcreated=%s\n",
-				s.SessionID, emptyDash(s.Status), emptyDash(s.DefaultWorkspaceID), emptyDash(s.CloudWorkspaceID), ts)
+			preview := strings.TrimSpace(s.Preview)
+			if preview != "" {
+				_, _ = fmt.Fprintf(out, "%s\tstatus=%s\tcreated=%s\tpreview=%s\n",
+					s.SessionID, emptyDash(s.Status), ts, preview)
+			} else {
+				_, _ = fmt.Fprintf(out, "%s\tstatus=%s\tlocal=%s\tcloud=%s\tcreated=%s\n",
+					s.SessionID, emptyDash(s.Status), emptyDash(s.DefaultWorkspaceID), emptyDash(s.CloudWorkspaceID), ts)
+			}
 		}
 		return nil
 	}

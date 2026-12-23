@@ -111,6 +111,9 @@ func (p *pr2FullBackend) CancelTurn(ctx context.Context, id, turn string) error 
 func (p *pr2FullBackend) ResolveInbox(ctx context.Context, id, dec, comment, sha string) error {
 	return p.fakePlatformBackend.ResolveInbox(ctx, id, dec, comment, sha)
 }
+func (p *pr2FullBackend) ReconcileStep(ctx context.Context, threadID, stepID, decision, reason string) error {
+	return p.fakePlatformBackend.ReconcileStep(ctx, threadID, stepID, decision, reason)
+}
 func (p *pr2FullBackend) ListModels(ctx context.Context) ([]PickerOption, error) {
 	return p.fakePlatformBackend.ListModels(ctx)
 }

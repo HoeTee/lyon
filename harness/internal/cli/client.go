@@ -226,6 +226,7 @@ type Session struct {
 	DefaultWorkspaceID string    `json:"default_workspace_id,omitempty"`
 	CloudWorkspaceID   string    `json:"cloud_workspace_id,omitempty"`
 	Status             string    `json:"status,omitempty"`
+	Preview            string    `json:"preview,omitempty"`
 	LastFeedSeq        int64     `json:"last_feed_seq,omitempty"`
 	CreatedAt          time.Time `json:"created_at,omitempty"`
 }
@@ -575,14 +576,19 @@ type WorkspaceSnapshot struct {
 }
 
 type Skill struct {
-	SkillID     string    `json:"skill_id,omitempty"`
-	Name        string    `json:"name"`
-	Version     string    `json:"version"`
-	ContentSHA  string    `json:"content_sha,omitempty"`
-	ArtifactURI string    `json:"artifact_uri,omitempty"`
-	Summary     string    `json:"summary,omitempty"`
-	Enabled     bool      `json:"enabled,omitempty"`
-	CreatedAt   time.Time `json:"created_at,omitempty"`
+	SkillID       string    `json:"skill_id,omitempty"`
+	Name          string    `json:"name"`
+	Slug          string    `json:"slug,omitempty"`
+	Description   string    `json:"description,omitempty"`
+	Version       string    `json:"version"`
+	ContentSHA    string    `json:"content_sha,omitempty"`
+	ArtifactURI   string    `json:"artifact_uri,omitempty"`
+	Summary       string    `json:"summary,omitempty"`
+	Enabled       bool      `json:"enabled,omitempty"`
+	DefaultGlobal bool      `json:"default_global,omitempty"`
+	Mode          string    `json:"mode,omitempty"`
+	BindMode      string    `json:"bind_mode,omitempty"`
+	CreatedAt     time.Time `json:"created_at,omitempty"`
 }
 
 type PublishSkillReq struct {
@@ -655,10 +661,18 @@ type ReconcileStepReq struct {
 	ResultSummary string `json:"result_summary,omitempty"`
 }
 
+// UserReconcileStepReq is the owner HUMAN_ORIGIN self-rescue request for POST /v1/threads/{tid}/steps/{step_id}/reconcile.
+type UserReconcileStepReq struct {
+	RequestID string `json:"request_id"`
+	Decision  string `json:"decision"` // MARK_FAILED | MARK_COMPLETED
+	Reason    string `json:"reason,omitempty"`
+}
+
 type ReconcileStepResp struct {
 	ThreadID string `json:"thread_id,omitempty"`
 	StepID   string `json:"step_id,omitempty"`
 	Outcome  string `json:"outcome,omitempty"`
+	Decision string `json:"decision,omitempty"`
 	Status   string `json:"status,omitempty"`
 }
 
@@ -930,8 +944,16 @@ func (c *Client) CreateSnapshot(ctx context.Context, workspaceID string) (*Works
 }
 
 func (c *Client) ListSkills(ctx context.Context) ([]Skill, error) {
+	return c.ListSkillsForBot(ctx, "")
+}
+
+func (c *Client) ListSkillsForBot(ctx context.Context, botID string) ([]Skill, error) {
+	path := "/v1/skills"
+	if strings.TrimSpace(botID) != "" {
+		path += "?bot_id=" + url.QueryEscape(strings.TrimSpace(botID))
+	}
 	var raw json.RawMessage
-	if err := c.doJSON(ctx, http.MethodGet, "/v1/skills", nil, &raw); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
 		return nil, err
 	}
 	return decodeList[Skill](raw, "skills")
@@ -1001,6 +1023,19 @@ func (c *Client) AdminReconcileStep(ctx context.Context, threadID, stepID string
 	return &resp, nil
 }
 
+// ReconcileStep calls owner HUMAN_ORIGIN self-rescue POST /v1/threads/{tid}/steps/{step_id}/reconcile.
+func (c *Client) ReconcileStep(ctx context.Context, threadID, stepID string, req UserReconcileStepReq) (*ReconcileStepResp, error) {
+	if req.RequestID == "" {
+		req.RequestID = NewUUIDv7()
+	}
+	path := fmt.Sprintf("/v1/threads/%s/steps/%s/reconcile", url.PathEscape(threadID), url.PathEscape(stepID))
+	var resp ReconcileStepResp
+	if err := c.doJSON(ctx, http.MethodPost, path, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // PingWorkspace probes GET /v1/workspaces/{wid}/fs/tree?path=.&limit=1 to verify that
 // the paired local ws-daemon has finished registering its reverse tunnel with Control Plane.
 func (c *Client) PingWorkspace(ctx context.Context, workspaceID string) error {
@@ -1051,15 +1086,17 @@ type MarketPackage struct {
 }
 
 type MarketInstallReq struct {
-	RequestID    string            `json:"request_id"`
-	PresetID     string            `json:"preset_id,omitempty"`
-	GitHubRef    string            `json:"github_ref,omitempty"`
-	MCPURL       string            `json:"mcp_url,omitempty"`
-	MCPName      string            `json:"mcp_name,omitempty"`
-	MCPTransport string            `json:"mcp_transport,omitempty"`
-	AuthToken    string            `json:"auth_token,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	Scope        string            `json:"scope,omitempty"`
+	RequestID      string            `json:"request_id"`
+	PresetID       string            `json:"preset_id,omitempty"`
+	GitHubRef      string            `json:"github_ref,omitempty"`
+	SourceURL      string            `json:"source_url,omitempty"`
+	MCPURL         string            `json:"mcp_url,omitempty"`
+	MCPName        string            `json:"mcp_name,omitempty"`
+	MCPTransport   string            `json:"mcp_transport,omitempty"`
+	MCPServersJSON json.RawMessage   `json:"mcp_servers_json,omitempty"`
+	AuthToken      string            `json:"auth_token,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Scope          string            `json:"scope,omitempty"`
 }
 
 type MarketInstallResp struct {

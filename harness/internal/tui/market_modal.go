@@ -346,38 +346,47 @@ func (m *AppModel) renderMarketBody(w int) (string, []string, string) {
 	case "github":
 		st.ghIn.Width = max(16, w-8)
 		body = append(body,
-			s.Muted.Render("输入任意 GitHub Skill / Plugin 仓库，一键拉取并同步至所有在线工作区："),
+			s.Muted.Render(m.t(
+				"输入任意 GitHub Skill / Plugin 仓库，一键拉取并同步至所有在线工作区：",
+				"Enter a GitHub Skill / Plugin repo to install and sync across active workspaces:",
+			)),
 			"",
 			st.ghIn.View(),
 		)
 		if m.notice != "" {
 			body = append(body, "", s.Wait.Render(clip(clean(m.notice), w-4)))
 		}
-		return "能力市场 · 安装 GitHub 仓库", body, "Enter 安装 · Esc 返回市场"
+		return m.t("能力市场 · 安装 GitHub 仓库", "Market · Install GitHub Repo"), body, m.t("Enter 安装 · Esc 返回市场", "Enter install · Esc back")
 
 	case "mcp":
 		st.mcpURLIn.Width = max(16, w-12)
 		st.mcpNameIn.Width = max(16, w-12)
 		st.mcpTokIn.Width = max(16, w-12)
 		body = append(body,
-			s.Muted.Render("高级选配：接入自定义远端 MCP（凭据 AES-256-GCM 加密存库，由 Control Plane 代理转发）："),
+			s.Muted.Render(m.t(
+				"高级选配：接入自定义远端 MCP（凭据 AES-256-GCM 加密存库，由 Control Plane 代理转发）：",
+				"Connect a custom remote MCP server (credentials encrypted at rest, proxied via Control Plane):",
+			)),
 			"",
 			"URL:   "+st.mcpURLIn.View(),
-			"名称:  "+st.mcpNameIn.View(),
+			m.t("名称:  ", "Name:  ")+st.mcpNameIn.View(),
 			"Token: "+st.mcpTokIn.View(),
 		)
 		if m.notice != "" {
 			body = append(body, "", s.Wait.Render(clip(clean(m.notice), w-4)))
 		}
-		return "能力市场 · 接入自定义远端 MCP", body, "Tab 切换字段 · Enter 接入 · Esc 返回市场"
+		return m.t("能力市场 · 接入自定义远端 MCP", "Market · Connect Custom Remote MCP"), body, m.t("Tab 切换字段 · Enter 接入 · Esc 返回市场", "Tab switch field · Enter connect · Esc back")
 
 	default:
-		body = append(body, s.Muted.Render("一键安装即生效，能力包自动跟人走（云端/本地工作区上线自动同步）："))
+		body = append(body, s.Muted.Render(m.t(
+			"一键安装即生效，能力包自动跟人走（云端/本地工作区上线自动同步）：",
+			"One-click install synced automatically across your cloud & local workspaces:",
+		)))
 		if len(st.rows) == 0 {
 			if m.busy {
-				body = append(body, "", s.Muted.Render("正在加载能力目录…"))
+				body = append(body, "", s.Muted.Render(m.t("正在加载能力目录…", "Loading catalog…")))
 			} else {
-				body = append(body, "", s.Muted.Render("暂无可用预设"))
+				body = append(body, "", s.Muted.Render(m.t("暂无可用预设", "No presets available")))
 			}
 		} else {
 			for i, row := range st.rows {
@@ -385,9 +394,9 @@ func (m *AppModel) renderMarketBody(w int) (string, []string, string) {
 				if i == st.idx {
 					prefix = "› "
 				}
-				badge := "[未安装]"
+				badge := m.t("[未安装]", "[not installed]")
 				if row.installed {
-					badge = "[已安装"
+					badge = m.t("[已安装", "[installed")
 					if row.syncStatus != "" {
 						badge += " · " + row.syncStatus
 					}
@@ -407,6 +416,8 @@ func (m *AppModel) renderMarketBody(w int) (string, []string, string) {
 		if m.notice != "" {
 			body = append(body, "", s.Wait.Render(clip(clean(m.notice), w-4)))
 		}
-		return "能力市场 (/market)", body, "↑↓ 选择 · Enter 安装/更新 · g GitHub仓 · d 卸载 · m 自定义MCP · Esc 关闭"
+		return m.t("能力市场 (/market)", "Capability Market (/market)"),
+			body,
+			m.t("↑↓ 选择 · Enter 安装/更新 · g GitHub仓 · d 卸载 · m 自定义MCP · Esc 关闭", "↑↓ select · Enter install · g GitHub · d remove · m custom MCP · Esc close")
 	}
 }

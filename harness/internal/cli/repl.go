@@ -164,6 +164,8 @@ func (r *REPL) slashCommands() []ui.SlashCommand {
 		{Name: "/model", Aliases: []string{"/models"}, Description: "Select, list, default, or remove models"},
 		{Name: "/connect", Description: "Connect an OpenAI-compatible model provider"},
 		{Name: "/market", Aliases: []string{"/plugin"}, Description: "Open capability market or manage plugins"},
+		{Name: "/skill", Aliases: []string{"/skills"}, Description: "Manage skills: bind, sync local SKILL.md, or install from URL"},
+		{Name: "/mcp", Aliases: []string{"/mcps"}, Description: "Manage MCP servers: list, add/install URL, or remove"},
 		{Name: "/bot", Aliases: []string{"/bots"}, Description: "Manage bots: list|new|use|rm|progress|hide|unhide|primary"},
 		{Name: "/workspace", Aliases: []string{"/ws", "/local", "/cloud"}, Description: "Switch workspace mode: auto|local|cloud|wake-cloud|attach-local"},
 		{Name: "/repo", Description: "Manage GitHub/Git repos: list|connect|clone|use|push|pr"},
@@ -686,10 +688,10 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 		r.printf("Snapshot created: %s (workspace=%s status=%s)\n", snap.SnapshotID, wid, emptyDash(snap.Status))
 		return false, nil
 
-	case "/skill":
+	case "/skill", "/skills":
 		return false, r.handleSkillCommand(ctx, args, rest)
 
-	case "/mcp":
+	case "/mcp", "/mcps":
 		return false, r.handleMCPCommand(ctx, args)
 
 	case "/market", "/plugin":
@@ -1057,9 +1059,13 @@ func (r *REPL) handleResumeSessionCommand(ctx context.Context, args []string) er
 				if !s.CreatedAt.IsZero() {
 					ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
 				}
+				preview := strings.TrimSpace(s.Preview)
+				if preview == "" {
+					preview = "(empty session)"
+				}
 				items = append(items, ui.SelectItem{
-					Label:       s.SessionID,
-					Description: strings.TrimSpace(emptyDash(s.Status) + "  " + ts),
+					Label:       preview,
+					Description: strings.TrimSpace(ts + "  (" + s.SessionID + ")"),
 					Value:       s.SessionID,
 					Selected:    s.SessionID == r.sessionID,
 				})
@@ -1075,7 +1081,12 @@ func (r *REPL) handleResumeSessionCommand(ctx context.Context, args []string) er
 			if !s.CreatedAt.IsZero() {
 				ts = s.CreatedAt.Local().Format("2006-01-02 15:04")
 			}
-			r.printf("  - %s (%s) %s\n", s.SessionID, emptyDash(s.Status), ts)
+			preview := strings.TrimSpace(s.Preview)
+			if preview != "" {
+				r.printf("  - %s · %s (%s)\n", preview, ts, s.SessionID)
+			} else {
+				r.printf("  - %s (%s) %s\n", s.SessionID, emptyDash(s.Status), ts)
+			}
 		}
 		return nil
 	}
@@ -1473,22 +1484,109 @@ func isHex(s string) bool {
 
 func (r *REPL) handleSkillCommand(ctx context.Context, args []string, rest string) error {
 	if len(args) == 0 || strings.ToLower(args[0]) == "list" {
-		skills, err := r.client.ListSkills(ctx)
+		r.mu.Lock()
+		botID := r.activeBotID
+		localRoot := r.localRootDir
+		r.mu.Unlock()
+		skills, err := r.client.ListSkillsForBot(ctx, botID)
 		if err != nil {
 			return err
 		}
-		if len(skills) == 0 {
+		locals := DiscoverLocalSkills(localRoot)
+		if len(skills) == 0 && len(locals) == 0 {
 			r.printf("%s\n", i18n.T(r.cfg.Lang, "no_skills"))
-			r.printf("Tip: open /market (or run 'lyonbruv plugin market') to install browser, shipwright, grill-me, or GitHub skill packs.\n")
+			r.printf("Tip: /skill install <url> · /skill add <path/to/SKILL.md> · /skill sync · /market\n")
 			return nil
 		}
 		for _, s := range skills {
-			r.printf("  - %s@%s — %s\n", s.Name, s.Version, s.Summary)
+			desc := firstNonEmpty(s.Description, s.Summary)
+			mode := firstNonEmpty(s.BindMode, s.Mode)
+			if mode != "" {
+				r.printf("  - %s [%s] — %s\n", s.Name, mode, desc)
+			} else if s.Version != "" {
+				r.printf("  - %s@%s — %s\n", s.Name, s.Version, desc)
+			} else {
+				r.printf("  - %s — %s\n", s.Name, desc)
+			}
 		}
-		r.printf("Tip: open /market to browse & install curated or GitHub skill packs.\n")
+		for _, l := range locals {
+			r.printf("  - %s [LOCAL · %s] — %s\n", l.Name, l.SourceDir, l.Description)
+		}
+		r.printf("Tip: /skill install <url> · /skill add <path/to/SKILL.md> · /skill sync\n")
 		return nil
 	}
-	if strings.ToLower(args[0]) == "publish" {
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "install":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: /skill install <url|github:owner/repo>")
+		}
+		rawURL := strings.TrimSpace(args[1])
+		req := MarketInstallReq{RequestID: NewUUIDv7()}
+		if strings.HasPrefix(strings.ToLower(rawURL), "http://") || strings.HasPrefix(strings.ToLower(rawURL), "https://") {
+			req.SourceURL = rawURL
+		} else if strings.HasPrefix(strings.ToLower(rawURL), "github:") || strings.Contains(rawURL, "/") {
+			if !strings.HasPrefix(strings.ToLower(rawURL), "github:") {
+				rawURL = "github:" + rawURL
+			}
+			req.GitHubRef = rawURL
+		} else {
+			req.SourceURL = rawURL
+		}
+		resp, err := r.client.InstallMarketPackage(ctx, req)
+		if err != nil {
+			return err
+		}
+		r.printf("Installed skill package %s (skills=%d)\n", firstNonEmpty(resp.Package.DisplayName, resp.Package.PackageID), resp.SkillsCount)
+		return nil
+	case "add":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: /skill add <path/to/SKILL.md>")
+		}
+		srcPath := strings.TrimSpace(strings.TrimPrefix(rest, args[0]))
+		sk, err := ParseLocalSkillFile(srcPath, "")
+		if err != nil {
+			return err
+		}
+		resp, err := r.client.CreateSkillV2(ctx, CreateSkillV2Req{
+			Name:          sk.Name,
+			Slug:          sk.Slug,
+			Description:   sk.Description,
+			BodyMD:        sk.BodyMD,
+			DefaultGlobal: true,
+			Source:        "USER",
+		})
+		if err != nil {
+			return err
+		}
+		r.printf("Imported skill %s (id=%s rev=%d)\n", sk.Name, emptyDash(resp.SkillID), resp.Revision)
+		return nil
+	case "sync":
+		r.mu.Lock()
+		localRoot := r.localRootDir
+		r.mu.Unlock()
+		locals := DiscoverLocalSkills(localRoot)
+		if len(locals) == 0 {
+			r.printf("No local SKILL.md files found under .agents/skills, .lyon/skills, or ~/.config/lyonbruv/skills.\n")
+			return nil
+		}
+		synced := 0
+		for _, sk := range locals {
+			if _, err := r.client.CreateSkillV2(ctx, CreateSkillV2Req{
+				Name:          sk.Name,
+				Slug:          sk.Slug,
+				Description:   sk.Description,
+				BodyMD:        sk.BodyMD,
+				DefaultGlobal: true,
+				Source:        "USER",
+			}); err != nil {
+				return fmt.Errorf("sync skill %s: %w", sk.Name, err)
+			}
+			synced++
+		}
+		r.printf("Synced %d local skill(s) to Lyon.\n", synced)
+		return nil
+	case "publish":
 		if len(args) < 4 {
 			return fmt.Errorf("usage: /skill publish <name> <version> <summary>")
 		}
@@ -1511,11 +1609,39 @@ func (r *REPL) handleSkillCommand(ctx context.Context, args []string, rest strin
 		r.printf("Published skill %s@%s (id=%s)\n", sk.Name, sk.Version, emptyDash(sk.SkillID))
 		return nil
 	}
-	return fmt.Errorf("usage: /skill list | /skill publish <name> <version> <summary>")
+	return fmt.Errorf("usage: /skill [list | install <url> | add <path/to/SKILL.md> | sync | publish <name> <version> <summary>]")
 }
 
 func (r *REPL) handleMCPCommand(ctx context.Context, args []string) error {
-	if len(args) == 0 || strings.ToLower(args[0]) == "status" {
+	if len(args) == 0 || strings.ToLower(args[0]) == "list" {
+		servers, err := r.client.ListMCPServers(ctx)
+		if err != nil {
+			// Fallback to legacy workspace status if /v1/mcp/servers is unavailable on older server
+			if isNotFoundErr(err) {
+				if wid := r.activeWorkspaceID(); wid != "" {
+					return r.handleMCPCommand(ctx, []string{"status"})
+				}
+			}
+			return err
+		}
+		if len(servers) == 0 {
+			r.printf("%s\n", i18n.T(r.cfg.Lang, "no_mcp"))
+			r.printf("Tip: /mcp add <url> [name] · /mcp install <url> · /market\n")
+			return nil
+		}
+		for _, srv := range servers {
+			st := "enabled"
+			if !srv.Enabled {
+				st = "disabled"
+			}
+			r.printf("  - %s (%s · %s · %s) %s\n", srv.Name, emptyDash(srv.Transport), emptyDash(srv.EffectivePlacement), st, srv.EndpointURL)
+		}
+		r.printf("Tip: /mcp add <url> [name] · /mcp install <url> · /mcp rm <id>\n")
+		return nil
+	}
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "status":
 		wid := r.activeWorkspaceID()
 		if wid == "" {
 			return fmt.Errorf("no active workspace")
@@ -1528,21 +1654,69 @@ func (r *REPL) handleMCPCommand(ctx context.Context, args []string) error {
 		for _, srv := range st.Servers {
 			r.printf("  - %s (%s) status=%s tools=%d\n", srv.Name, emptyDash(srv.Transport), emptyDash(srv.Status), srv.ToolCount)
 		}
-		r.printf("Tip: open /market (press 'm') to connect custom remote MCP servers or install managed capability packs.\n")
+		r.printf("Tip: /mcp add <url> [name] · /mcp install <url>\n")
 		return nil
-	}
-	if strings.ToLower(args[0]) == "bind" && len(args) >= 3 {
-		b, err := r.client.BindMCP(ctx, r.sessionID, BindMCPReq{
-			Name:        args[1],
-			EndpointURL: args[2],
+	case "add":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: /mcp add <url> [name]")
+		}
+		rawURL := strings.TrimSpace(args[1])
+		name := ""
+		if len(args) >= 3 {
+			name = strings.TrimSpace(args[2])
+		}
+		resp, err := r.client.InstallMarketPackage(ctx, MarketInstallReq{
+			RequestID: NewUUIDv7(),
+			MCPURL:    rawURL,
+			MCPName:   name,
 		})
 		if err != nil {
 			return err
 		}
-		r.printf("Bound MCP server %s (id=%s)\n", b.Name, b.BindingID)
+		r.printf("Connected MCP server %s (%s)\n", firstNonEmpty(resp.Package.DisplayName, name, rawURL), resp.Package.PackageID)
 		return nil
+	case "install":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: /mcp install <url> [name]")
+		}
+		rawURL := strings.TrimSpace(args[1])
+		name := ""
+		if len(args) >= 3 {
+			name = strings.TrimSpace(args[2])
+		}
+		resp, err := r.client.InstallMarketPackage(ctx, MarketInstallReq{
+			RequestID: NewUUIDv7(),
+			SourceURL: rawURL,
+			MCPName:   name,
+		})
+		if err != nil {
+			return err
+		}
+		r.printf("Installed MCP package %s (%s)\n", firstNonEmpty(resp.Package.DisplayName, name, resp.Package.PackageID), resp.Package.PackageID)
+		return nil
+	case "rm", "delete", "remove":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: /mcp rm <server_id>")
+		}
+		if err := r.client.DeleteMCPServer(ctx, args[1]); err != nil {
+			return err
+		}
+		r.printf("Removed MCP server %s\n", args[1])
+		return nil
+	case "bind":
+		if len(args) >= 3 {
+			b, err := r.client.BindMCP(ctx, r.sessionID, BindMCPReq{
+				Name:        args[1],
+				EndpointURL: args[2],
+			})
+			if err != nil {
+				return err
+			}
+			r.printf("Bound MCP server %s (id=%s)\n", b.Name, b.BindingID)
+			return nil
+		}
 	}
-	return fmt.Errorf("usage: /mcp status | /mcp bind <name> <endpoint_url>")
+	return fmt.Errorf("usage: /mcp [list | status | add <url> [name] | install <url> | rm <server_id> | bind <name> <endpoint_url>]")
 }
 
 func (r *REPL) handleMarketCommand(ctx context.Context, args []string) error {

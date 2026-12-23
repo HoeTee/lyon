@@ -27,6 +27,8 @@ var _ tui.PlatformBackend = (*tuiBackend)(nil)
 var _ tui.MarketBackend = (*tuiBackend)(nil)
 var _ tui.SessionBackend = (*tuiBackend)(nil)
 var _ tui.SettingsBackend = (*tuiBackend)(nil)
+var _ tui.SkillBackend = (*tuiBackend)(nil)
+var _ tui.MCPBackend = (*tuiBackend)(nil)
 
 func newTUIBackend(o REPLOptions) *tuiBackend {
 	b := &tuiBackend{color: o.Term.Color()}
@@ -336,6 +338,15 @@ func (b *tuiBackend) ResolveInbox(ctx context.Context, id, decision, comment, sh
 	_, err := b.r.client.ResolveInbox(ctx, id, req)
 	return err
 }
+
+func (b *tuiBackend) ReconcileStep(ctx context.Context, threadID, stepID, decision, reason string) error {
+	_, err := b.r.client.ReconcileStep(ctx, threadID, stepID, UserReconcileStepReq{
+		RequestID: NewUUIDv7(),
+		Decision:  decision,
+		Reason:    reason,
+	})
+	return err
+}
 func (b *tuiBackend) ListModels(ctx context.Context) ([]tui.PickerOption, error) {
 	models, err := b.r.client.ListModels(ctx)
 	var opts []tui.PickerOption
@@ -485,14 +496,16 @@ func (b *tuiBackend) ListMarketPackages(ctx context.Context) ([]tui.MarketPackag
 
 func (b *tuiBackend) InstallMarketPackage(ctx context.Context, opt tui.MarketInstallOption) (tui.MarketPackageItem, int, error) {
 	resp, err := b.r.client.InstallMarketPackage(ctx, MarketInstallReq{
-		RequestID:    NewUUIDv7(),
-		PresetID:     opt.PresetID,
-		GitHubRef:    opt.GitHubRef,
-		MCPURL:       opt.MCPURL,
-		MCPName:      opt.MCPName,
-		MCPTransport: opt.MCPTransport,
-		AuthToken:    opt.AuthToken,
-		Scope:        opt.Scope,
+		RequestID:      NewUUIDv7(),
+		PresetID:       opt.PresetID,
+		GitHubRef:      opt.GitHubRef,
+		SourceURL:      opt.SourceURL,
+		MCPURL:         opt.MCPURL,
+		MCPName:        opt.MCPName,
+		MCPTransport:   opt.MCPTransport,
+		MCPServersJSON: opt.MCPServersJSON,
+		AuthToken:      opt.AuthToken,
+		Scope:          opt.Scope,
 	})
 	if err != nil {
 		return tui.MarketPackageItem{}, 0, err
@@ -560,6 +573,7 @@ func (b *tuiBackend) ListSessions(ctx context.Context) ([]tui.SessionItem, error
 			DefaultWorkspaceID: s.DefaultWorkspaceID,
 			CloudWorkspaceID:   s.CloudWorkspaceID,
 			CreatedAt:          ts,
+			Preview:            s.Preview,
 		})
 	}
 	return out, nil
@@ -618,6 +632,171 @@ func (b *tuiBackend) SaveSettings(ctx context.Context, upd tui.SettingsUpdate) e
 			disk.Effort = upd.Effort
 		}
 	})
+}
+
+func (b *tuiBackend) ListSkills(ctx context.Context, botID string) ([]tui.SkillItem, error) {
+	cloudSkills, err := b.r.client.ListSkillsForBot(ctx, botID)
+	if err != nil {
+		return nil, err
+	}
+	b.r.mu.Lock()
+	localRoot := b.r.localRootDir
+	b.r.mu.Unlock()
+
+	var out []tui.SkillItem
+	cloudByKey := map[string]bool{}
+	for _, s := range cloudSkills {
+		mode := strings.ToUpper(strings.TrimSpace(firstNonEmpty(s.BindMode, s.Mode)))
+		if mode == "" && s.Enabled {
+			mode = "ATTACHED"
+		}
+		slug := firstNonEmpty(s.Slug, normalizeSkillSlug(s.Name))
+		if slug != "" {
+			cloudByKey[strings.ToLower(slug)] = true
+		}
+		if s.Name != "" {
+			cloudByKey[strings.ToLower(strings.TrimSpace(s.Name))] = true
+		}
+		out = append(out, tui.SkillItem{
+			SkillID:     firstNonEmpty(s.SkillID, slug, s.Name),
+			Name:        s.Name,
+			Slug:        slug,
+			Description: firstNonEmpty(s.Description, s.Summary),
+			Version:     s.Version,
+			BindMode:    mode,
+			IsLocal:     false,
+		})
+	}
+	for _, ls := range DiscoverLocalSkills(localRoot) {
+		if cloudByKey[strings.ToLower(ls.Slug)] || cloudByKey[strings.ToLower(ls.Name)] {
+			continue
+		}
+		out = append(out, tui.SkillItem{
+			Name:        ls.Name,
+			Slug:        ls.Slug,
+			Description: ls.Description,
+			IsLocal:     true,
+			LocalPath:   ls.Path,
+			LocalSource: ls.SourceDir,
+			BodyMD:      ls.BodyMD,
+		})
+	}
+	return out, nil
+}
+
+func (b *tuiBackend) CreateSkill(ctx context.Context, name, description, bodyMD string) (tui.SkillItem, error) {
+	resp, err := b.r.client.CreateSkillV2(ctx, CreateSkillV2Req{
+		Name:          name,
+		Slug:          normalizeSkillSlug(name),
+		Description:   description,
+		BodyMD:        bodyMD,
+		DefaultGlobal: true,
+		Source:        "USER",
+	})
+	if err != nil {
+		return tui.SkillItem{}, err
+	}
+	return tui.SkillItem{
+		SkillID:     resp.SkillID,
+		Name:        name,
+		Slug:        firstNonEmpty(resp.Slug, normalizeSkillSlug(name)),
+		Description: description,
+		BindMode:    "ATTACHED",
+	}, nil
+}
+
+func (b *tuiBackend) BindBotSkill(ctx context.Context, botID, skillID, mode string) error {
+	return b.r.client.BindBotSkill(ctx, botID, skillID, mode)
+}
+
+func (b *tuiBackend) InstallSkillURL(ctx context.Context, rawURL string) (string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	req := MarketInstallReq{RequestID: NewUUIDv7()}
+	if strings.HasPrefix(strings.ToLower(rawURL), "http://") || strings.HasPrefix(strings.ToLower(rawURL), "https://") {
+		req.SourceURL = rawURL
+	} else if strings.HasPrefix(strings.ToLower(rawURL), "github:") || strings.Contains(rawURL, "/") {
+		if !strings.HasPrefix(strings.ToLower(rawURL), "github:") {
+			rawURL = "github:" + rawURL
+		}
+		req.GitHubRef = rawURL
+	} else {
+		req.SourceURL = rawURL
+	}
+	resp, err := b.r.client.InstallMarketPackage(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	label := firstNonEmpty(resp.Package.DisplayName, resp.Package.PackageID, rawURL)
+	return fmt.Sprintf("%s (%d skill(s))", label, resp.SkillsCount), nil
+}
+
+func (b *tuiBackend) AddLocalSkillFile(ctx context.Context, path string) (tui.SkillItem, error) {
+	ls, err := ParseLocalSkillFile(strings.TrimSpace(path), "")
+	if err != nil {
+		return tui.SkillItem{}, err
+	}
+	return b.CreateSkill(ctx, ls.Name, ls.Description, ls.BodyMD)
+}
+
+func (b *tuiBackend) SyncLocalSkills(ctx context.Context) (int, error) {
+	b.r.mu.Lock()
+	localRoot := b.r.localRootDir
+	b.r.mu.Unlock()
+	locals := DiscoverLocalSkills(localRoot)
+	synced := 0
+	for _, ls := range locals {
+		if _, err := b.CreateSkill(ctx, ls.Name, ls.Description, ls.BodyMD); err != nil {
+			return synced, fmt.Errorf("sync %s: %w", ls.Name, err)
+		}
+		synced++
+	}
+	return synced, nil
+}
+
+func (b *tuiBackend) ListMCPServers(ctx context.Context) ([]tui.MCPServerItem, error) {
+	servers, err := b.r.client.ListMCPServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.MCPServerItem, 0, len(servers))
+	for _, s := range servers {
+		st := "enabled"
+		if !s.Enabled {
+			st = "disabled"
+		}
+		out = append(out, tui.MCPServerItem{
+			ServerID:           firstNonEmpty(s.ServerID, s.Name),
+			Name:               s.Name,
+			Transport:          s.Transport,
+			EndpointURL:        s.EndpointURL,
+			Placement:          s.Placement,
+			EffectivePlacement: s.EffectivePlacement,
+			Enabled:            s.Enabled,
+			Status:             st,
+		})
+	}
+	return out, nil
+}
+
+func (b *tuiBackend) InstallMCPURL(ctx context.Context, rawURL, name string, useSourceURL bool) (string, error) {
+	req := MarketInstallReq{
+		RequestID: NewUUIDv7(),
+		MCPName:   strings.TrimSpace(name),
+	}
+	if useSourceURL {
+		req.SourceURL = strings.TrimSpace(rawURL)
+	} else {
+		req.MCPURL = strings.TrimSpace(rawURL)
+	}
+	resp, err := b.r.client.InstallMarketPackage(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	return firstNonEmpty(resp.Package.DisplayName, name, resp.Package.PackageID, rawURL), nil
+}
+
+func (b *tuiBackend) DeleteMCPServer(ctx context.Context, serverID string) error {
+	return b.r.client.DeleteMCPServer(ctx, serverID)
 }
 
 func (b *tuiBackend) SwitchWorkspaceMode(ctx context.Context, mode string) (tui.WorkspaceSummary, error) {

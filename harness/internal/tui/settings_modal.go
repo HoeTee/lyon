@@ -40,6 +40,9 @@ func (m *AppModel) settingsKey(k tea.KeyMsg) tea.Cmd {
 	switch key {
 	case "esc":
 		m.modal = ""
+		if strings.Contains(m.notice, "config.json") {
+			m.notice = ""
+		}
 		return m.setFocus(FocusInput)
 	case "up", "k":
 		m.settingsIdx = (m.settingsIdx + settingsRowCount - 1) % settingsRowCount
@@ -69,6 +72,7 @@ func (m *AppModel) stepSetting(delta int) tea.Cmd {
 			codes = append(codes, l.Code)
 		}
 		m.Lang = cycleOption(codes, i18n.NormalizeLang(cmp.Or(m.Lang, i18n.DefaultLang)), delta)
+		m.syncInputPlaceholder()
 	case 3:
 		m.ShowThinking = !m.ShowThinking
 	case 4:
@@ -99,6 +103,7 @@ func (m *AppModel) applySettingsArgs(args []string) tea.Cmd {
 		m.Density = val
 	case "lang":
 		m.Lang = i18n.NormalizeLang(val)
+		m.syncInputPlaceholder()
 	case "thinking", "show_thinking":
 		switch strings.ToLower(val) {
 		case "on", "true", "1":
@@ -132,7 +137,10 @@ func (m *AppModel) saveSettings() tea.Cmd {
 	}
 	sb, ok := m.backend.(SettingsBackend)
 	if !ok {
-		m.notice = "设置已更新"
+		m.notice = m.t(
+			"✓ 已自动保存至 ~/.config/lyonbruv/config.json · Esc 关闭",
+			"✓ Auto-saved to ~/.config/lyonbruv/config.json · Esc close",
+		)
 		return nil
 	}
 	ctx := m.ctx
@@ -140,9 +148,12 @@ func (m *AppModel) saveSettings() tea.Cmd {
 		err := sb.SaveSettings(ctx, upd)
 		return result(func(m *AppModel) tea.Cmd {
 			if err != nil {
-				m.notice = "保存设置失败: " + err.Error()
+				m.notice = m.t("保存设置失败: ", "Failed to save settings: ") + err.Error()
 			} else {
-				m.notice = "设置已保存到 config.json"
+				m.notice = m.t(
+					"✓ 已自动保存至 ~/.config/lyonbruv/config.json · Esc 关闭",
+					"✓ Auto-saved to ~/.config/lyonbruv/config.json · Esc close",
+				)
 			}
 			return nil
 		})
@@ -163,15 +174,18 @@ func (m *AppModel) renderSettingsBody(w int) (string, []string, string) {
 		value string
 		hint  string
 	}{
-		{"主题 (theme)", cmp.Or(m.Theme, ThemeEdge), "edge | sigil"},
-		{"排版密度 (density)", cmp.Or(m.Density, "rich"), "rich | compact | plain"},
-		{"界面语言 (lang)", langLabel, "切换界面语言"},
-		{"显示思考 (thinking)", thinkingVal, "on | off"},
-		{"推理强度 (effort)", cmp.Or(m.Effort, "none"), "none | low | medium | high"},
+		{m.t("主题 (theme)", "Theme (theme)"), cmp.Or(m.Theme, ThemeEdge), "edge | sigil"},
+		{m.t("排版密度 (density)", "Density (density)"), cmp.Or(m.Density, "rich"), "rich | compact | plain"},
+		{m.t("界面语言 (lang)", "Language (lang)"), langLabel, m.t("切换界面语言", "Switch UI language")},
+		{m.t("显示思考 (thinking)", "Thinking (thinking)"), thinkingVal, "on | off"},
+		{m.t("推理强度 (effort)", "Effort (effort)"), cmp.Or(m.Effort, "none"), "none | low | medium | high"},
 	}
 
 	body := []string{
-		s.Muted.Render("所有偏好设置将持久化至 ~/.config/lyonbruv/config.json："),
+		s.Muted.Render(m.t(
+			"所有偏好设置将自动持久化至 ~/.config/lyonbruv/config.json：",
+			"All preferences auto-save to ~/.config/lyonbruv/config.json:",
+		)),
 		"",
 	}
 	for i, r := range rows {
@@ -187,5 +201,7 @@ func (m *AppModel) renderSettingsBody(w int) (string, []string, string) {
 	if m.notice != "" {
 		body = append(body, "", s.Good.Render(clip(clean(m.notice), w-4)))
 	}
-	return "设置 (/settings)", body, "↑↓ 选择 · ←→/Space/Enter 切换并持久化 · Esc 关闭"
+	return m.t("设置 (/settings)", "Settings (/settings)"),
+		body,
+		m.t("↑↓ 选择 · ←→/Space/Enter 切换并自动保存 · Esc 关闭", "↑↓ select · ←→/Space/Enter change & auto-save · Esc close")
 }

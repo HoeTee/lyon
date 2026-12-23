@@ -22,6 +22,7 @@ type Backend interface {
 	SteerTurn(context.Context, string, string, string) error
 	CancelTurn(context.Context, string, string) error
 	ResolveInbox(context.Context, string, string, string, string) error
+	ReconcileStep(context.Context, string, string, string, string) error
 	ListModels(context.Context) ([]PickerOption, error)
 	SwitchModel(context.Context, string, string) error
 	SwitchWorkspaceMode(context.Context, string) (WorkspaceSummary, error)
@@ -52,6 +53,7 @@ type SessionItem struct {
 	DefaultWorkspaceID string
 	CloudWorkspaceID   string
 	CreatedAt          string
+	Preview            string `json:"preview,omitempty"`
 }
 
 // SessionBackend is an optional Backend extension for /new and /resume session switching.
@@ -145,15 +147,17 @@ type MarketPackageItem struct {
 	SyncStatus  string
 }
 
-// MarketInstallOption submits a preset, GitHub repo, or remote MCP installation.
+// MarketInstallOption submits a preset, GitHub repo, generic URL, or remote MCP installation.
 type MarketInstallOption struct {
-	PresetID     string
-	GitHubRef    string
-	MCPURL       string
-	MCPName      string
-	MCPTransport string
-	AuthToken    string
-	Scope        string
+	PresetID       string
+	GitHubRef      string
+	SourceURL      string
+	MCPURL         string
+	MCPName        string
+	MCPTransport   string
+	MCPServersJSON json.RawMessage
+	AuthToken      string
+	Scope          string
 }
 
 // MarketBackend is an optional Backend extension for the /market capability modal.
@@ -162,6 +166,49 @@ type MarketBackend interface {
 	ListMarketPackages(context.Context) ([]MarketPackageItem, error)
 	InstallMarketPackage(context.Context, MarketInstallOption) (MarketPackageItem, int, error)
 	RemoveMarketPackage(context.Context, string) error
+}
+
+// SkillItem describes a cloud/installed skill or a local workspace SKILL.md discovered on disk.
+type SkillItem struct {
+	SkillID     string
+	Name        string
+	Slug        string
+	Description string
+	Version     string
+	BindMode    string // ATTACHED | PINNED_ALWAYS | DISABLED | ""
+	IsLocal     bool
+	LocalPath   string
+	LocalSource string
+	BodyMD      string
+}
+
+// SkillBackend is an optional Backend extension for interactive /skill management and local SKILL.md sync.
+type SkillBackend interface {
+	ListSkills(ctx context.Context, botID string) ([]SkillItem, error)
+	CreateSkill(ctx context.Context, name, description, bodyMD string) (SkillItem, error)
+	BindBotSkill(ctx context.Context, botID, skillID, mode string) error
+	InstallSkillURL(ctx context.Context, rawURL string) (string, error)
+	AddLocalSkillFile(ctx context.Context, path string) (SkillItem, error)
+	SyncLocalSkills(ctx context.Context) (int, error)
+}
+
+// MCPServerItem describes a connected/installed MCP server for the /mcp modal.
+type MCPServerItem struct {
+	ServerID           string
+	Name               string
+	Transport          string
+	EndpointURL        string
+	Placement          string
+	EffectivePlacement string
+	Enabled            bool
+	Status             string
+}
+
+// MCPBackend is an optional Backend extension for interactive /mcp management.
+type MCPBackend interface {
+	ListMCPServers(ctx context.Context) ([]MCPServerItem, error)
+	InstallMCPURL(ctx context.Context, rawURL, name string, useSourceURL bool) (string, error)
+	DeleteMCPServer(ctx context.Context, serverID string) error
 }
 type InitSnapshot struct {
 	Session
@@ -200,5 +247,7 @@ type ToolCallView struct {
 	Started                         time.Time
 	Elapsed                         time.Duration
 	Done, IsError                   bool
+	Waiting                         bool
+	WaitReason                      string
 	Completed, Total                int
 }

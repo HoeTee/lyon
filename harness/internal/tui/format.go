@@ -138,11 +138,18 @@ func FormatToolRow(t ToolCallView, width int, expanded bool, s Styles) string {
 		failed = failed || strings.HasPrefix(out, p)
 	}
 	elapsed := t.Elapsed
-	if !t.Done && !t.Started.IsZero() {
+	if !t.Done && !t.Waiting && !t.Started.IsZero() {
 		elapsed = time.Since(t.Started)
 	}
 	duration := elapsed.Round(time.Millisecond).String()
 	tone, badge := s.Wait, cmp.Or(t.Spinner, "⠋")+" "+duration
+	if !t.Done && t.Waiting {
+		if strings.EqualFold(t.WaitReason, "BLOCKED_UNKNOWN") {
+			tone, badge = s.Bad, "⚠ blocked "+duration
+		} else {
+			tone, badge = s.Wait, "⏸ waiting "+duration
+		}
+	}
 	if t.Done && name != "◐ Swarm" {
 		tone, badge = s.Good, duration+" ✓"
 		if failed {

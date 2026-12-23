@@ -324,7 +324,7 @@ func (m *AppModel) fetchInbox(open bool) tea.Cmd {
 			}
 			if open && m.resolving == "" {
 				for i, it := range items {
-					if it.ThreadID == m.main.id && it.Kind != "UNKNOWN_RECONCILE" {
+					if it.ThreadID == m.main.id {
 						m.selected = i
 						m.modal = "drawer"
 						m.panelOpen = false
@@ -382,7 +382,11 @@ func (t *thread) finishTool(p object, id string, failed bool) (*ToolCallView, bo
 	tc.IsError = failed || p["is_error"] == true
 	stillWaiting := tc.Name == "swarm_wait" && strings.EqualFold(strings.TrimSpace(tc.Output), "waiting")
 	tc.Done = !stillWaiting
-	tc.Elapsed = time.Since(tc.Started)
+	if !tc.Waiting || tc.Elapsed == 0 {
+		tc.Elapsed = time.Since(tc.Started)
+	}
+	tc.Waiting = false
+	tc.WaitReason = ""
 	if stillWaiting {
 		if idx < 0 {
 			t.liveTools = append(t.liveTools, tc)
@@ -411,10 +415,13 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 		t.turn = e.TurnID
 		t.optimistic = ""
 		if main {
-			m.turnRunning = e.Text == "RUNNING" || e.Text == "WAITING" || e.Text == "QUEUED"
-			if e.Text == "WAITING" {
+			m.turnRunning = e.Text == "RUNNING" || e.Text == "WAITING" || e.Text == "QUEUED" || e.Text == "BLOCKED_UNKNOWN"
+			m.turnWaiting = e.Text == "WAITING" || e.Text == "BLOCKED_UNKNOWN"
+			if m.turnWaiting {
+				m.turnWaitReason = e.Text
 				return m.fetchInbox(true)
 			}
+			m.turnWaitReason = ""
 		}
 		return nil
 	}
@@ -438,6 +445,10 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 					m.turnStarted = time.Now()
 				}
 				m.turnRunning = true
+				if e.Kind != "turn.waiting" {
+					m.turnWaiting = false
+					m.turnWaitReason = ""
+				}
 			}
 		}
 	}
@@ -503,7 +514,29 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 		}
 	case "swarm.worker.updated", "worker.progress", "swarm.updated", "swarm_spawn":
 		m.updateWorkers(p, t.id)
-	case "inbox.opened", "interaction.opened", "turn.waiting":
+	case "inbox.opened", "interaction.opened":
+		cmds = append(cmds, m.fetchInbox(main))
+	case "turn.waiting":
+		reason := p.str("reason")
+		for _, tc := range t.liveTools {
+			if !tc.Done && !tc.Waiting {
+				tc.Waiting = true
+				tc.WaitReason = reason
+				if !tc.Started.IsZero() {
+					tc.Elapsed = time.Since(tc.Started)
+				}
+			}
+		}
+		if main {
+			m.turnWaiting = true
+			m.turnWaitReason = reason
+			if strings.EqualFold(reason, "BLOCKED_UNKNOWN") {
+				m.notice = m.t(
+					"⚠ 工具步骤状态未知 (BLOCKED_UNKNOWN) · 按 Ctrl+Y 打开 Needs You 处理",
+					"⚠ Tool step state unknown (BLOCKED_UNKNOWN) · Press Ctrl+Y to open Needs You",
+				)
+			}
+		}
 		cmds = append(cmds, m.fetchInbox(main))
 	case "turn.succeeded", "turn.completed", "turn.done", "turn.failed", "turn_failed", "turn.cancelled", "turn.canceled", "turn.paused":
 		if t.turn != "" && e.TurnID != "" && e.TurnID != t.turn {
@@ -522,7 +555,11 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 		failedTurn := !strings.Contains(e.Kind, "succeed") && e.Kind != "turn.completed" && e.Kind != "turn.done"
 		for _, tc := range t.liveTools {
 			tc.Done = true
-			tc.Elapsed = time.Since(tc.Started)
+			if !tc.Waiting || tc.Elapsed == 0 {
+				tc.Elapsed = time.Since(tc.Started)
+			}
+			tc.Waiting = false
+			tc.WaitReason = ""
 			if failedTurn {
 				tc.IsError = true
 				if tc.Output == "" {
@@ -551,6 +588,8 @@ func (m *AppModel) threadEvent(t *thread, e ThreadMsg) tea.Cmd {
 		if main {
 			wasSynth := m.synthesizing
 			m.turnRunning = false
+			m.turnWaiting = false
+			m.turnWaitReason = ""
 			m.synthesizing = false
 			m.synthStarted = time.Time{}
 			m.turnStarted = time.Time{}

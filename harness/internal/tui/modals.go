@@ -170,6 +170,8 @@ func (m *AppModel) startNewSession() tea.Cmd {
 			m.Session = sess
 			m.main = &thread{id: sess.ThreadID}
 			m.turnRunning = false
+			m.turnWaiting = false
+			m.turnWaitReason = ""
 			m.cancelPending = false
 			m.synthesizing = false
 			m.synthStarted = time.Time{}
@@ -178,12 +180,29 @@ func (m *AppModel) startNewSession() tea.Cmd {
 			m.usage = store.UsageSnapshot{}
 			m.followBottom = true
 			m.modal = ""
-			m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
+			m.syncInputPlaceholder()
 			m.setFocus(FocusInput)
-			m.notice = "已开启新会话"
+			m.notice = m.t("已开启新会话", "Started a new session")
 			return tea.Batch(m.fetchBots(), m.fetchInbox(false), m.stream(m.main, false))
 		})
 	}
+}
+
+func shortSessionTime(ts string) string {
+	ts = strings.TrimSpace(ts)
+	// Strip leading "YYYY-" from "2006-01-02 15:04" to save horizontal space.
+	if len(ts) == 16 && ts[4] == '-' && ts[7] == '-' && ts[10] == ' ' {
+		return ts[5:]
+	}
+	return clip(ts, 14)
+}
+
+func shortSessionID(id string) string {
+	id = clean(id)
+	if len(id) <= 12 {
+		return id
+	}
+	return clip(id, 12)
 }
 
 func (m *AppModel) openResumeModal() tea.Cmd {
@@ -198,15 +217,27 @@ func (m *AppModel) openResumeModal() tea.Cmd {
 		return result(func(m *AppModel) tea.Cmd {
 			if m.modal == "/resume" {
 				if err != nil {
-					m.notice = "加载历史会话失败: " + err.Error()
+					m.notice = m.t("加载历史会话失败: ", "Failed to load sessions: ") + err.Error()
 					m.modal = ""
 					m.setFocus(FocusInput)
 					return nil
 				}
 				opts := make([]PickerOption, 0, len(sessions))
 				for _, s := range sessions {
-					meta := strings.TrimSpace(cmp.Or(s.Status, "OPEN") + " " + s.CreatedAt)
-					label := fmt.Sprintf("%-26s  [%s]", clip(s.SessionID, 26), meta)
+					preview := strings.TrimSpace(clean(s.Preview))
+					if preview == "" {
+						preview = m.t("(空会话)", "(empty session)")
+					} else {
+						preview = clip(preview, 28)
+					}
+					ts := shortSessionTime(s.CreatedAt)
+					sid := shortSessionID(s.SessionID)
+					var label string
+					if ts != "" {
+						label = fmt.Sprintf("%s  ·  %s  (%s)", preview, ts, sid)
+					} else {
+						label = fmt.Sprintf("%s  (%s)", preview, sid)
+					}
 					opts = append(opts, PickerOption{Label: label, Value: s.SessionID})
 				}
 				m.picker("/resume", opts)
@@ -250,6 +281,8 @@ func (m *AppModel) resumeSession(sessionID string) tea.Cmd {
 			}
 			m.main = &thread{id: sess.ThreadID}
 			m.turnRunning = false
+			m.turnWaiting = false
+			m.turnWaitReason = ""
 			m.cancelPending = false
 			m.synthesizing = false
 			m.synthStarted = time.Time{}
@@ -257,7 +290,7 @@ func (m *AppModel) resumeSession(sessionID string) tea.Cmd {
 			m.dispatchedBots = nil
 			m.usage = store.UsageSnapshot{}
 			m.followBottom = true
-			m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
+			m.syncInputPlaceholder()
 			return tea.Batch(m.fetchBots(), m.fetchInbox(false), m.stream(m.main, true))
 		})
 	}
@@ -341,6 +374,10 @@ func (m *AppModel) slash(line string) tea.Cmd {
 			return m.openResumeModal()
 		}
 		return m.resumeSession(fields[1])
+	case "/skill", "/skills":
+		return m.handleSkillSlash(fields, line)
+	case "/mcp", "/mcps":
+		return m.handleMCPSlash(fields, line)
 	}
 
 	if len(fields) == 1 {
@@ -507,10 +544,16 @@ func (m *AppModel) changeThread(id string) tea.Cmd {
 	m.ThreadID = id
 	m.main = &thread{id: id}
 	m.turnRunning = false
+	m.turnWaiting = false
+	m.turnWaitReason = ""
+	m.synthesizing = false
+	m.synthStarted = time.Time{}
+	m.turnStarted = time.Time{}
+	m.usage = store.UsageSnapshot{}
 	m.cancelPending = false
 	m.followBottom = true
 	delete(m.unreadDone, m.BotID)
-	m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
+	m.syncInputPlaceholder()
 	return m.stream(m.main, true)
 }
 
@@ -594,7 +637,7 @@ func (m *AppModel) fallback(line string) tea.Cmd {
 				m.Session = *state
 				delete(m.unreadDone, m.BotID)
 				// P0 #6: Always format placeholder with activeBotLabel() (Lyon Bruv for primary), never "@main".
-				m.input.SetPlaceholder("Message " + m.activeBotLabel() + "  ·  / commands  ·  Shift+Enter 换行")
+				m.syncInputPlaceholder()
 				cmds = append(cmds, m.changeThread(state.ThreadID))
 			}
 			if len(fields) > 0 {
@@ -611,6 +654,7 @@ func (m *AppModel) fallback(line string) tea.Cmd {
 				case "/lang":
 					if len(fields) > 1 {
 						m.Lang = i18n.NormalizeLang(fields[1])
+						m.syncInputPlaceholder()
 					}
 				case "/effort":
 					if len(fields) > 1 {
@@ -648,6 +692,12 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 	}
 	if m.modal == "settings" {
 		return m.settingsKey(k)
+	}
+	if m.modal == "skill" {
+		return m.skillKey(k)
+	}
+	if m.modal == "mcp" {
+		return m.mcpKey(k)
 	}
 	key := k.String()
 	if key == "esc" || (key == "tab" && m.modal == "drawer") || (key == "ctrl+b" && m.modal == "bots_dashboard") {
@@ -687,8 +737,8 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 				if bt == nil {
 					return nil
 				}
-				if bt.IsPrimary {
-					m.notice = "主 Bot @" + clean(bt.Slug) + " 不能删除"
+				if bt.IsPrimary || strings.EqualFold(clean(bt.Slug), "main") {
+					m.notice = m.t("主 Bot (Lyon Bruv) 不能删除", "Primary Bot (Lyon Bruv) cannot be deleted")
 					return nil
 				}
 				m.notice = "正在移除 @" + clean(bt.Slug) + "…"
@@ -834,6 +884,15 @@ func (m *AppModel) modalKey(k tea.KeyMsg) tea.Cmd {
 	if m.resolving != "" {
 		return nil
 	}
+	if it.Kind == "UNKNOWN_RECONCILE" {
+		switch key {
+		case "1":
+			return m.reconcileUnknown(it, "MARK_FAILED", "owner marked unknown step as failed via TUI")
+		case "2":
+			return m.reconcileUnknown(it, "MARK_COMPLETED", "owner marked unknown step as completed via TUI")
+		}
+		return nil
+	}
 	if it.Kind == "QUESTION" || it.Kind == "BOT_ESCALATION" {
 		opts := parse(it.PayloadJSON).list("options")
 		for i, v := range opts {
@@ -895,11 +954,47 @@ func (m *AppModel) resolve(it InboxItem, decision, comment string) tea.Cmd {
 	}
 }
 
-func inboxDetails(it InboxItem) (string, string) {
+func (m *AppModel) reconcileUnknown(it InboxItem, decision, reason string) tea.Cmd {
+	if m.resolving != "" {
+		return nil
+	}
+	p := parse(it.PayloadJSON)
+	stepID := p.str("step_id", "tool_step_id", "id")
+	threadID := cmp.Or(it.ThreadID, p.str("thread_id"))
+	if threadID == "" && m.main != nil {
+		threadID = m.main.id
+	}
+	if stepID == "" || threadID == "" {
+		m.notice = m.t("无法自救：缺少 thread_id 或 step_id", "Cannot reconcile: missing thread_id or step_id")
+		return nil
+	}
+	m.resolving = it.ItemID
+	ctx, b := m.ctx, m.backend
+	return func() tea.Msg {
+		err := b.ReconcileStep(ctx, threadID, stepID, decision, reason)
+		return result(func(m *AppModel) tea.Cmd {
+			m.resolving = ""
+			if err != nil {
+				m.notice = err.Error()
+				return nil
+			}
+			m.turnWaiting = false
+			m.turnWaitReason = ""
+			if m.modal == "drawer" || m.modal == "answer" {
+				m.modal = ""
+				m.setFocus(FocusInput)
+			}
+			m.notice = m.t("✓ 已处理未知步骤 · ", "✓ Reconciled step · ") + decision
+			return tea.Batch(m.fetchInbox(true), m.fetchBots())
+		})
+	}
+}
+
+func (m *AppModel) inboxDetails(it InboxItem) (string, string) {
 	p := parse(it.PayloadJSON)
 	args := parse([]byte(p.raw("args", "arguments")))
 	var details []string
-	keys := "slug instructions role_prompt cron_expr timezone prompt command question config_sha256 config_sha"
+	keys := "slug instructions role_prompt cron_expr timezone prompt command question step_id tool_name tool reason config_sha256 config_sha"
 	for _, k := range strings.Fields(keys) {
 		if v := cmp.Or(p.str(k), args.str(k)); v != "" {
 			details = append(details, k+": "+clean(v))
@@ -908,14 +1003,19 @@ func inboxDetails(it InboxItem) (string, string) {
 	for i, opt := range p.list("options") {
 		details = append(details, fmt.Sprintf("%d · %s", i+1, clean(fmt.Sprint(opt))))
 	}
-	hints := "a/Enter Confirm · d Deny"
+	hints := m.t("a/Enter 确认 · d 拒绝", "a/Enter Confirm · d Deny")
 	switch it.Kind {
 	case "APPROVAL":
-		hints = "a/Enter Allow · s Session · d Deny"
+		hints = m.t("a/Enter 允许 · s 本会话放行 · d 拒绝", "a/Enter Allow · s Session · d Deny")
 	case "QUESTION", "BOT_ESCALATION":
-		hints = "1–9 Choose · Enter Write answer"
+		hints = m.t("1–9 选择 · Enter 自定义回答", "1–9 Choose · Enter Write answer")
 	case "UNKNOWN_RECONCILE":
-		hints = "Requires admin reconcile"
+		details = append(details,
+			"",
+			m.t("[1] 标记为失败并继续 (MARK_FAILED)", "[1] Mark as Failed & Continue (MARK_FAILED)"),
+			m.t("[2] 标记为已完成 (MARK_COMPLETED)", "[2] Mark as Completed (MARK_COMPLETED)"),
+		)
+		hints = m.t("1 标记失败继续 · 2 标记已完成", "1 Mark Failed · 2 Mark Completed")
 	}
 	return strings.Join(details, "\n"), hints
 }
@@ -925,19 +1025,26 @@ func (m *AppModel) inlineModalView(avail int) string {
 	s := m.styles
 	body := []string{}
 	title := m.modal
-	footer := "↑↓ 选择 · Enter 确认 · Esc 关闭"
+	footer := m.t("↑↓ 选择 · Enter 确认 · Esc 关闭", "↑↓ select · Enter confirm · Esc close")
 	if title == "connect" {
 		title, body, footer = m.renderConnectBody(w)
 	} else if title == "market" {
 		title, body, footer = m.renderMarketBody(w)
 	} else if title == "settings" {
 		title, body, footer = m.renderSettingsBody(w)
+	} else if title == "skill" {
+		title, body, footer = m.renderSkillBody(w)
+	} else if title == "mcp" {
+		title, body, footer = m.renderMCPBody(w)
 	} else if title == "new_bot" {
-		title = "+ 新建独立 Bot"
+		title = m.t("+ 新建独立 Bot", "+ New Bot")
 		m.newBotSlug.Width = max(10, w-12)
 		m.newBotInstr.Width = max(10, w-12)
 		body = append(body,
-			s.Muted.Render("每个 Bot 拥有独立线程与记忆，创建后将常驻左侧栏并自动切换进入："),
+			s.Muted.Render(m.t(
+				"每个 Bot 拥有独立线程与记忆，创建后将常驻左侧栏并自动切换进入：",
+				"Each Bot has its own thread and memory. Created bots appear in the sidebar:",
+			)),
 			"",
 			m.newBotSlug.View(),
 			m.newBotInstr.View(),
@@ -945,16 +1052,16 @@ func (m *AppModel) inlineModalView(avail int) string {
 		if m.notice != "" {
 			body = append(body, "", s.Wait.Render(clip(clean(m.notice), w-4)))
 		}
-		footer = "Tab 切换输入框 · Enter 创建 · Esc 取消"
+		footer = m.t("Tab 切换输入框 · Enter 创建 · Esc 取消", "Tab switch field · Enter create · Esc cancel")
 	} else if title == "drawer" || title == "answer" {
 		title = "NEEDS YOU"
-		footer = "↑↓ 切换 · Esc 关闭"
+		footer = m.t("↑↓ 切换 · Esc 关闭", "↑↓ switch · Esc close")
 		if len(m.Inbox) == 0 {
-			body = append(body, "暂无待办事项")
+			body = append(body, m.t("暂无待办事项", "No pending items"))
 		} else {
 			it := m.Inbox[m.selected]
 			title += fmt.Sprintf("  %d/%d · %s", m.selected+1, len(m.Inbox), clean(it.Kind))
-			details, hints := inboxDetails(it)
+			details, hints := m.inboxDetails(it)
 			body = append(body, clean(it.Title))
 			if details != "" {
 				body = append(body, details)
@@ -962,7 +1069,7 @@ func (m *AppModel) inlineModalView(avail int) string {
 			if m.modal == "answer" {
 				m.answer.Width = max(10, w-6)
 				body = append(body, m.answer.View())
-				hints = "Enter 发送回答"
+				hints = m.t("Enter 发送回答", "Enter submit answer")
 			}
 			footer = hints + " · " + footer
 		}
@@ -982,15 +1089,17 @@ func (m *AppModel) inlineModalView(avail int) string {
 		}
 		if len(body) == 0 {
 			if title == "/resume" {
-				body = append(body, "暂无历史会话（按 Esc 关闭，或运行 /new 创建新会话）")
+				body = append(body, m.t("暂无历史会话（按 Esc 关闭，或运行 /new 创建新会话）", "No previous sessions (press Esc to close, or run /new)"))
 			} else {
-				body = append(body, "暂无可选项")
+				body = append(body, m.t("暂无可选项", "No options available"))
 			}
 		}
 		if title == "/model" {
-			footer = "↑↓ 选择 · Enter 切换 · c 接入供应商 · s 设默认 · d 删除 · Esc 关闭"
+			title = m.t("选择模型 (/model)", "Select Model (/model)")
+			footer = m.t("↑↓ 选择 · Enter 切换 · c 接入供应商 · s 设默认 · d 删除 · Esc 关闭", "↑↓ select · Enter switch · c connect · s default · d delete · Esc close")
 		} else if title == "/resume" {
-			footer = "↑↓ 选择会话 · Enter 恢复会话 · Esc 关闭"
+			title = m.t("恢复历史会话 (/resume)", "Resume Session (/resume)")
+			footer = m.t("↑↓ 选择会话 · Enter 恢复会话 · Esc 关闭", "↑↓ select session · Enter resume · Esc close")
 		}
 	}
 	text := ansi.Hardwrap(strings.Join(body, "\n"), max(12, w-4), true)

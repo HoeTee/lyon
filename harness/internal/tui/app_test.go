@@ -19,6 +19,7 @@ type fakeBackend struct {
 	inbox                                       []InboxItem
 	history                                     map[string][]HistoryEntry
 	resolvedID, resolvedDecision, switchedModel string
+	reconciledThread, reconciledStep, reconciledDecision, reconciledReason string
 	slashLines, cancelled, streamed             []string
 	submitted, steered                          []string
 	createdBots                                 []string
@@ -52,6 +53,11 @@ func (f *fakeBackend) CancelTurn(_ context.Context, _, turn string) error {
 }
 func (f *fakeBackend) ResolveInbox(_ context.Context, id, decision, _, _ string) error {
 	f.resolvedID, f.resolvedDecision = id, decision
+	f.inbox = nil
+	return nil
+}
+func (f *fakeBackend) ReconcileStep(_ context.Context, threadID, stepID, decision, reason string) error {
+	f.reconciledThread, f.reconciledStep, f.reconciledDecision, f.reconciledReason = threadID, stepID, decision, reason
 	f.inbox = nil
 	return nil
 }

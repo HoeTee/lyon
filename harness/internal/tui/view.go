@@ -85,8 +85,14 @@ func (m *AppModel) renderWelcome() string {
 	lines := []string{
 		strings.TrimRight(banner, "\n"),
 		"",
-		s.Muted.Render("  · 直接自然语言派发多个 Bot 并行调研/编码；/market 能力市场 · /connect 接入模型 · /model 切换 · /repo 挂载仓库"),
-		s.Muted.Render("  · Ctrl+B 展开/收起左侧栏 · Ctrl+N 新建独立 Bot · Ctrl+O 工具详情 · Ctrl+Y 待办审批"),
+		s.Muted.Render(m.t(
+			"  · 直接自然语言派发多个 Bot 并行调研/编码；/market 能力市场 · /skill 技能 · /mcp 服务器 · /model 切换",
+			"  · Dispatch parallel Bots in natural language; /market catalog · /skill skills · /mcp servers · /model switch",
+		)),
+		s.Muted.Render(m.t(
+			"  · Ctrl+B 展开/收起左侧栏 · Ctrl+N 新建独立 Bot · Ctrl+O 工具详情 · Ctrl+Y 待办审批",
+			"  · Ctrl+B toggle sidebar · Ctrl+N new Bot · Ctrl+O tool details · Ctrl+Y Needs You inbox",
+		)),
 	}
 	return strings.Join(lines, "\n")
 }
@@ -99,7 +105,7 @@ func (m *AppModel) renderUserBlock(text string) string {
 	} else {
 		body = ansi.Hardwrap(ui.NormalizePastedText(text), w, true)
 	}
-	return m.styles.Heading.Render("▎ 你") + "\n" + body
+	return m.styles.Heading.Render(m.t("▎ 你", "▎ You")) + "\n" + body
 }
 
 func (m *AppModel) renderAssistantBlock(text string) string {
@@ -154,7 +160,17 @@ func (m *AppModel) renderChatBody() string {
 	var blocks []string
 
 	if m.peek != nil {
-		blocks = append(blocks, s.Heading.Render("── 👁 正在围观 Swarm 工兵 · "+clean(m.workerRole)+" [Esc 返回 @"+clean(m.Slug)+"] ──"))
+		if m.peekIsBot {
+			blocks = append(blocks, s.Heading.Render(m.t(
+				"── 👁 正在查看 Bot 详情 · "+clean(m.workerRole)+" [Esc 返回 "+m.activeBotLabel()+"] ──",
+				"── 👁 Inspecting Bot · "+clean(m.workerRole)+" [Esc back to "+m.activeBotLabel()+"] ──",
+			)))
+		} else {
+			blocks = append(blocks, s.Heading.Render(m.t(
+				"── 👁 正在围观 Swarm 工兵 · "+clean(m.workerRole)+" [Esc 返回 "+m.activeBotLabel()+"] ──",
+				"── 👁 Peeking Swarm Worker · "+clean(m.workerRole)+" [Esc back to "+m.activeBotLabel()+"] ──",
+			)))
+		}
 	}
 	for _, e := range t.rows {
 		switch {
@@ -358,8 +374,8 @@ func (m *AppModel) targets() []target {
 	}
 
 	items = append(items, target{
-		label:  "+ 新建 Bot (Ctrl+N)",
-		short:  "+ 新建 Bot  Ctrl+N",
+		label:  m.t("+ 新建 Bot (Ctrl+N)", "+ New Bot (Ctrl+N)"),
+		short:  m.t("+ 新建 Bot  Ctrl+N", "+ New Bot  Ctrl+N"),
 		newBot: true,
 	})
 	items = append(items, target{
@@ -545,7 +561,10 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 		rowMap = append(rowMap, idx)
 	}
 
-	hdrText := fmt.Sprintf(" BOTS (%d) · Ctrl+B收起", len(m.Bots))
+	hdrText := m.t(
+		fmt.Sprintf(" BOTS (%d) · Ctrl+B收起", len(m.Bots)),
+		fmt.Sprintf(" BOTS (%d) · Ctrl+B hide", len(m.Bots)),
+	)
 	hdrStyle := s.Heading
 	if m.focus == FocusSidebar {
 		hdrText = fmt.Sprintf(" ▶ BOTS (%d) ↑↓/Enter", len(m.Bots))
@@ -572,13 +591,29 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 		}
 		prevSection = sec
 
-		raw := clip(it.label, max(12, sw-2))
+		rowText := it.label
+		if it.bot != "" && sw >= 34 {
+			if bt := m.findBotByID(it.bot); bt != nil && bt.ThreadID != "" {
+				shortTID := clip(clean(bt.ThreadID), 10)
+				cand := rowText + " (" + shortTID + ")"
+				if ui.DisplayWidth(cand) <= max(12, sw-2) {
+					rowText = cand
+				}
+			}
+		}
+		raw := clip(rowText, max(12, sw-2))
 		var styled string
 		switch {
 		case m.focus == FocusSidebar && i == m.sideIndex:
 			styled = s.Selected.Render("› " + raw)
 		case it.bot != "" && it.bot == m.BotID && m.peek == nil:
 			styled = s.Heading.Render("▎ " + raw)
+		case it.bot != "" && m.peek != nil && m.peekIsBot:
+			if bt := m.findBotByID(it.bot); bt != nil && bt.ThreadID == m.peek.id {
+				styled = s.Heading.Render("👁" + raw)
+			} else {
+				styled = "  " + raw
+			}
 		case it.worker != nil && m.peek != nil && m.peek.id == it.worker.thread:
 			styled = s.Heading.Render("👁" + raw)
 		case it.newBot:
@@ -594,25 +629,35 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 		}
 		push(styled, i)
 
-		// Detailed second line for each Bot: show live ProgressSummary or assigned task.
+		// Detailed second line for each Bot: show delete confirmation, or short thread ID + live ProgressSummary/instructions.
 		if it.bot != "" && len(lines) < m.height-2 {
-			detail := ""
-			if bt := m.findBotByID(it.bot); bt != nil {
-				detail = strings.TrimSpace(clean(bt.ProgressSummary))
-				if detail == "" || strings.EqualFold(detail, "idle") {
-					detail = strings.TrimSpace(clean(bt.Instructions))
-				}
-			}
-			if detail == "" {
-				for _, d := range m.dispatchedBots {
-					if d.BotID == it.bot && strings.TrimSpace(d.Task) != "" {
-						detail = strings.TrimSpace(clean(d.Task))
-						break
+			if m.confirmDeleteBotID != "" && m.confirmDeleteBotID == it.bot {
+				push(s.Bad.Render("   ⚠ "+clip(m.t("再按 d/Enter 确认删除 · Esc取消", "Press d/Enter to delete · Esc"), max(10, sw-6))), i)
+			} else {
+				detail := ""
+				shortTID := ""
+				if bt := m.findBotByID(it.bot); bt != nil {
+					if sw >= 34 && bt.ThreadID != "" {
+						shortTID = clip(clean(bt.ThreadID), 12)
+					}
+					detail = strings.TrimSpace(clean(bt.ProgressSummary))
+					if detail == "" || strings.EqualFold(detail, "idle") {
+						detail = strings.TrimSpace(clean(bt.Instructions))
 					}
 				}
-			}
-			if detail != "" {
-				push(s.Muted.Render("   ↳ "+clip(detail, max(10, sw-6))), i)
+				if detail == "" {
+					for _, d := range m.dispatchedBots {
+						if d.BotID == it.bot && strings.TrimSpace(d.Task) != "" {
+							detail = strings.TrimSpace(clean(d.Task))
+							break
+						}
+					}
+				}
+				if detail != "" {
+					push(s.Muted.Render("   ↳ "+clip(detail, max(10, sw-6))), i)
+				} else if shortTID != "" {
+					push(s.Muted.Render("   ↳ "+shortTID), i)
+				}
 			}
 		}
 	}
@@ -621,7 +666,7 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 		push("", -1)
 	}
 	if len(lines) < m.height {
-		push(s.Muted.Render(clip(" Ctrl+B收起 · Tab切栏 · Ctrl+N建Bot", sw)), -1)
+		push(s.Muted.Render(clip(m.t(" Enter 切 · v 详情 · d 删 · n 新建", " Enter use · v view · d del · n new"), sw)), -1)
 	}
 
 	m.sideRowMap = rowMap
@@ -643,12 +688,18 @@ func (m *AppModel) herdrStrip(w int) string {
 	state := s.Good.Render("○ idle")
 	if len(m.Inbox) > 0 {
 		state = s.Wait.Render(fmt.Sprintf("⚑ blocked(%d)", len(m.Inbox)))
+	} else if m.turnWaiting {
+		if strings.EqualFold(m.turnWaitReason, "BLOCKED_UNKNOWN") {
+			state = s.Bad.Render("⚠ blocked")
+		} else {
+			state = s.Wait.Render("⏸ waiting")
+		}
 	} else if m.synthesizing && m.turnRunning {
 		elapsed := ""
 		if !m.synthStarted.IsZero() {
 			elapsed = fmt.Sprintf(" %.0fs", time.Since(m.synthStarted).Seconds())
 		}
-		state = s.Heading.Render(m.spin.View() + " 汇总报告" + elapsed)
+		state = s.Heading.Render(m.spin.View() + " " + m.t("汇总报告", "synthesizing") + elapsed)
 	} else if m.turnRunning {
 		elapsed := ""
 		if !m.turnStarted.IsZero() {
@@ -669,7 +720,7 @@ func (m *AppModel) herdrStrip(w int) string {
 		if running == 0 {
 			running = len(m.dispatchedBots)
 		}
-		state = s.Wait.Render(fmt.Sprintf("%s 协作中(%d)", m.spin.View(), running))
+		state = s.Wait.Render(fmt.Sprintf("%s %s(%d)", m.spin.View(), m.t("协作中", "collab"), running))
 	}
 	prefix := "★ "
 	for _, b := range m.Bots {
@@ -753,7 +804,10 @@ func (m *AppModel) panelViewWithRows(w int) (string, map[int]int) {
 	items := m.targets()
 	var lines []string
 	rowMap := map[int]int{}
-	lines = append(lines, clip(s.Heading.Render("BOTS · SWARM")+"  "+s.Muted.Render("↑↓ 选择 · Enter 切换 · 点击可选 · Esc 关"), max(12, boxW-2)))
+	lines = append(lines, clip(s.Heading.Render("BOTS · SWARM")+"  "+s.Muted.Render(m.t(
+		"Enter 切 · v 详情 · d 删 · n 新建 · Esc 关",
+		"Enter switch · v inspect · d del · n new · Esc close",
+	)), max(12, boxW-2)))
 	maxShow := min(len(items), max(4, m.height/2))
 	start := max(0, m.sideIndex-maxShow+1)
 	for i := start; i < min(len(items), start+maxShow); i++ {
@@ -772,37 +826,41 @@ func (m *AppModel) panelViewWithRows(w int) (string, map[int]int) {
 func (m *AppModel) buildStatusLine(avail int) string {
 	var parts []string
 	if m.peek != nil {
-		parts = append(parts, "👁 围观 "+clean(m.workerRole)+" [Esc 返回]")
+		if m.peekIsBot {
+			parts = append(parts, m.t("👁 查看 "+clean(m.workerRole)+" [Esc 返回]", "👁 Inspect "+clean(m.workerRole)+" [Esc back]"))
+		} else {
+			parts = append(parts, m.t("👁 围观 "+clean(m.workerRole)+" [Esc 返回]", "👁 Peek "+clean(m.workerRole)+" [Esc back]"))
+		}
 	}
 	if !m.followBottom && m.vp.TotalLineCount() > m.vp.Height {
-		parts = append(parts, fmt.Sprintf("▲ %d%% · End 回到底部", int(m.vp.ScrollPercent()*100)))
+		parts = append(parts, fmt.Sprintf(m.t("▲ %d%% · End 回到底部", "▲ %d%% · End bottom"), int(m.vp.ScrollPercent()*100)))
 	}
 	if m.notice != "" {
 		parts = append(parts, clean(m.notice))
 	}
-	detailTag := "Ctrl+O 详情:关"
+	detailTag := m.t("Ctrl+O 详情:关", "Ctrl+O details:off")
 	if m.expanded {
-		detailTag = "Ctrl+O 详情:开"
+		detailTag = m.t("Ctrl+O 详情:开", "Ctrl+O details:on")
 	}
-	panelTag := "Ctrl+B 侧栏"
+	panelTag := m.t("Ctrl+B 侧栏", "Ctrl+B sidebar")
 	if m.sidebarVisible() || m.panelOpen {
-		panelTag = "Ctrl+B 收起侧栏"
+		panelTag = m.t("Ctrl+B 收起侧栏", "Ctrl+B hide")
 	}
-	yoloTag := "Shift+Tab 放行:关"
+	yoloTag := m.t("Shift+Tab 放行:关", "Shift+Tab yolo:off")
 	if m.AutoApprove {
-		yoloTag = "Shift+Tab 放行:开"
+		yoloTag = m.t("Shift+Tab 放行:开", "Shift+Tab yolo:on")
 	}
 	hints := []string{
 		panelTag,
 		detailTag,
 		yoloTag,
-		"Ctrl+N 新建Bot",
-		fmt.Sprintf("Ctrl+Y 待办(%d)", len(m.Inbox)),
-		"/copy 复制",
-		"Shift+拖选",
+		m.t("Ctrl+N 新建Bot", "Ctrl+N new bot"),
+		fmt.Sprintf(m.t("Ctrl+Y 待办(%d)", "Ctrl+Y inbox(%d)"), len(m.Inbox)),
+		m.t("/copy 复制", "/copy"),
+		m.t("Shift+拖选", "Shift+drag"),
 	}
 	if m.turnRunning {
-		hints = append([]string{"Enter 插话(Steer)", "Ctrl+C 中断"}, hints...)
+		hints = append([]string{m.t("Enter 插话(Steer)", "Enter steer"), m.t("Ctrl+C 中断", "Ctrl+C cancel")}, hints...)
 	}
 	line := strings.Join(parts, " · ")
 	for _, h := range hints {
@@ -887,7 +945,10 @@ func (m *AppModel) renderRightPane(rw int) string {
 
 	inputText, _, _, _ := m.input.Render(s)
 	if m.peek != nil {
-		inputText = s.Muted.Render("👁 只读围观模式 · 按 Esc 返回 " + m.activeBotLabel())
+		inputText = s.Muted.Render(m.t(
+			"👁 只读查看模式 · 按 Esc 返回 "+m.activeBotLabel(),
+			"👁 Read-only inspect mode · Press Esc to return to "+m.activeBotLabel(),
+		))
 	}
 	ruleStyle := s.Muted
 	if m.focus == FocusInput && m.modal == "" && !m.panelOpen {

@@ -62,11 +62,15 @@ type AppModel struct {
 	send                                   func(tea.Msg)
 	main, peek                             *thread
 	workerRole                             string
+	peekIsBot                              bool
 	workers                                []worker
 	width, height, sideIndex               int
 	focus                                  Focus
 	sidebarCollapsed                       bool
 	panelOpen, expanded, turnRunning, busy bool
+	turnWaiting                            bool
+	turnWaitReason                         string
+	confirmDeleteBotID                     string
 	cancelPending                          bool
 	synthesizing                           bool
 	synthStarted                           time.Time
@@ -97,6 +101,8 @@ type AppModel struct {
 	newBotField                            int
 	connect                                connectState
 	market                                 marketState
+	skillModal                             skillModalState
+	mcpModal                               mcpModalState
 	inboxVersion, botsVersion              int
 	resolving                              string
 	turnStarted                            time.Time
@@ -182,6 +188,7 @@ func NewAppModel(ctx context.Context, b Backend, s InitSnapshot) *AppModel {
 	}
 	m.main.replace(s.History)
 	m.History = nil
+	m.syncInputPlaceholder()
 	m.resize(m.width, m.height)
 	return m
 }
@@ -279,6 +286,7 @@ func (m *AppModel) leavePeek() {
 			m.peek.cancel()
 		}
 		m.peek = nil
+		m.peekIsBot = false
 		m.workerRole = ""
 		m.followBottom = true
 	}
@@ -286,14 +294,34 @@ func (m *AppModel) leavePeek() {
 
 func (m *AppModel) openWorker(w worker) tea.Cmd {
 	if w.thread == "" {
-		m.notice = "工兵线程尚未就绪"
+		m.notice = m.t("工兵线程尚未就绪", "Worker thread is not ready yet")
 		return nil
 	}
 	m.leavePeek()
 	m.panelOpen = false
+	m.confirmDeleteBotID = ""
 	delete(m.unreadDone, w.id)
 	m.peek = &thread{id: w.thread}
+	m.peekIsBot = false
 	m.workerRole = w.role
+	m.followBottom = true
+	m.setFocus(FocusInput)
+	m.refreshViewport()
+	return m.stream(m.peek, true)
+}
+
+func (m *AppModel) openBotPeek(bt BotItem) tea.Cmd {
+	if bt.ThreadID == "" {
+		m.notice = m.t("该 Bot 线程尚未就绪", "Bot thread is not ready yet")
+		return nil
+	}
+	m.leavePeek()
+	m.panelOpen = false
+	m.confirmDeleteBotID = ""
+	delete(m.unreadDone, bt.ID)
+	m.peek = &thread{id: bt.ThreadID}
+	m.peekIsBot = true
+	m.workerRole = botDisplayName(bt.Slug, bt.IsPrimary)
 	m.followBottom = true
 	m.setFocus(FocusInput)
 	m.refreshViewport()
@@ -317,7 +345,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resize(x.Width, x.Height)
 	case spinner.TickMsg:
 		m.spin, cmd = m.spin.Update(x)
-		if m.turnRunning || m.synthesizing || m.peek != nil || m.hasActiveWorkers() || m.hasWorkingBots() || m.hasActiveDispatchedBots() {
+		if (m.turnRunning && !m.turnWaiting) || m.synthesizing || m.peek != nil || m.hasActiveWorkers() || m.hasWorkingBots() || m.hasActiveDispatchedBots() {
 			m.refreshViewport()
 		}
 	case deltaFlushMsg:
@@ -340,7 +368,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if x.target != m.main && x.target != m.peek {
 			return m, nil
 		}
-		x.target.cancel()
+		if x.target.cancel != nil {
+			x.target.cancel()
+		}
 		x.target.replace(x.rows)
 		if x.err != nil {
 			m.notice = x.err.Error()
@@ -434,15 +464,18 @@ func (m *AppModel) mouse(ev tea.MouseMsg) tea.Cmd {
 		items := m.targets()
 		switch ev.Button {
 		case tea.MouseButtonWheelUp:
+			m.confirmDeleteBotID = ""
 			if len(items) > 0 {
 				m.sideIndex = max(0, m.sideIndex-1)
 			}
 		case tea.MouseButtonWheelDown:
+			m.confirmDeleteBotID = ""
 			if len(items) > 0 {
 				m.sideIndex = min(len(items)-1, m.sideIndex+1)
 			}
 		case tea.MouseButtonLeft:
 			if ev.Action == tea.MouseActionPress {
+				m.confirmDeleteBotID = ""
 				if idx, ok := m.panelRowMap[ev.Y]; ok && idx >= 0 && idx < len(items) {
 					m.sideIndex = idx
 					return m.selectSide()
@@ -458,6 +491,7 @@ func (m *AppModel) mouse(ev tea.MouseMsg) tea.Cmd {
 	switch ev.Button {
 	case tea.MouseButtonWheelUp:
 		if inSidebar {
+			m.confirmDeleteBotID = ""
 			items := m.targets()
 			if len(items) > 0 {
 				m.sideIndex = max(0, m.sideIndex-1)
@@ -469,6 +503,7 @@ func (m *AppModel) mouse(ev tea.MouseMsg) tea.Cmd {
 		return nil
 	case tea.MouseButtonWheelDown:
 		if inSidebar {
+			m.confirmDeleteBotID = ""
 			items := m.targets()
 			if len(items) > 0 {
 				m.sideIndex = min(len(items)-1, m.sideIndex+1)
@@ -483,6 +518,7 @@ func (m *AppModel) mouse(ev tea.MouseMsg) tea.Cmd {
 			return nil
 		}
 		if inSidebar {
+			m.confirmDeleteBotID = ""
 			if ev.Y == 0 {
 				return m.openBotsDashboard()
 			}
@@ -492,6 +528,7 @@ func (m *AppModel) mouse(ev tea.MouseMsg) tea.Cmd {
 			}
 			return m.setFocus(FocusSidebar)
 		}
+		m.confirmDeleteBotID = ""
 		return m.setFocus(FocusInput)
 	}
 	return nil
@@ -559,6 +596,7 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		m.panelOpen = false
 		return m.openNewBotModal()
 	case "ctrl+b":
+		m.confirmDeleteBotID = ""
 		if m.width >= 96 {
 			m.panelOpen = false
 			m.sidebarCollapsed = !m.sidebarCollapsed
@@ -585,7 +623,14 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		}
 		m.panelOpen = !m.panelOpen
 		if m.panelOpen {
-			m.sideIndex = min(m.sideIndex, max(0, len(m.targets())-1))
+			items := m.targets()
+			m.sideIndex = min(m.sideIndex, max(0, len(items)-1))
+			for i, it := range items {
+				if it.bot != "" && it.bot == m.BotID {
+					m.sideIndex = i
+					break
+				}
+			}
 			m.setFocus(FocusSidebar)
 			return m.fetchBots()
 		}
@@ -625,6 +670,11 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		}
 	}
 	if key == "esc" {
+		if m.confirmDeleteBotID != "" {
+			m.confirmDeleteBotID = ""
+			m.notice = m.t("已取消删除 Bot", "Bot deletion cancelled")
+			return nil
+		}
 		if m.panelOpen {
 			m.panelOpen = false
 			return m.setFocus(FocusInput)
@@ -635,7 +685,7 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		if m.peek != nil {
 			role := m.workerRole
 			m.leavePeek()
-			m.notice = "已退出围观 " + clean(role) + "，回到 " + m.activeBotLabel()
+			m.notice = m.t("已退出查看 ", "Exited inspect ") + clean(role) + m.t("，回到 ", ", back to ") + m.activeBotLabel()
 			return m.setFocus(FocusInput)
 		}
 		if len(m.menu()) > 0 {
@@ -644,6 +694,7 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	if key == "tab" {
+		m.confirmDeleteBotID = ""
 		if menu := m.menu(); len(menu) > 0 && m.focus == FocusInput {
 			choice := menu[m.menuIndex]
 			suffix := ""
@@ -678,17 +729,73 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		items := m.targets()
 		switch key {
 		case "up", "k":
+			m.confirmDeleteBotID = ""
 			if len(items) > 0 {
 				m.sideIndex = (m.sideIndex - 1 + len(items)) % len(items)
 			}
 		case "down", "j":
+			m.confirmDeleteBotID = ""
 			if len(items) > 0 {
 				m.sideIndex = (m.sideIndex + 1) % len(items)
 			}
 		case "n":
+			m.confirmDeleteBotID = ""
 			m.panelOpen = false
 			return m.openNewBotModal()
+		case "v":
+			m.confirmDeleteBotID = ""
+			if m.sideIndex >= 0 && m.sideIndex < len(items) {
+				item := items[m.sideIndex]
+				if item.bot != "" {
+					if bt := m.findBotByID(item.bot); bt != nil {
+						return m.openBotPeek(*bt)
+					}
+				} else if item.worker != nil {
+					return m.openWorker(*item.worker)
+				}
+			}
+		case "d", "delete":
+			if m.busy || m.sideIndex < 0 || m.sideIndex >= len(items) {
+				return nil
+			}
+			item := items[m.sideIndex]
+			if item.bot == "" {
+				m.confirmDeleteBotID = ""
+				return nil
+			}
+			bt := m.findBotByID(item.bot)
+			if bt == nil {
+				m.confirmDeleteBotID = ""
+				return nil
+			}
+			if bt.IsPrimary || strings.EqualFold(clean(bt.Slug), "main") {
+				m.confirmDeleteBotID = ""
+				m.notice = m.t("主 Bot (Lyon Bruv) 不能删除", "Primary Bot (Lyon Bruv) cannot be deleted")
+				return nil
+			}
+			if m.confirmDeleteBotID == bt.ID {
+				m.confirmDeleteBotID = ""
+				m.panelOpen = false
+				m.notice = m.t("正在删除 @", "Deleting @") + clean(bt.Slug) + "…"
+				return m.fallback("/bot rm " + bt.ID)
+			}
+			m.confirmDeleteBotID = bt.ID
+			m.notice = m.t(
+				"再次按 d / Enter 确认删除 @"+clean(bt.Slug)+"，按 Esc 取消",
+				"Press d / Enter again to confirm deleting @"+clean(bt.Slug)+", Esc to cancel",
+			)
 		case "enter":
+			if m.sideIndex >= 0 && m.sideIndex < len(items) && items[m.sideIndex].bot != "" && m.confirmDeleteBotID != "" && m.confirmDeleteBotID == items[m.sideIndex].bot {
+				bt := m.findBotByID(items[m.sideIndex].bot)
+				m.confirmDeleteBotID = ""
+				m.panelOpen = false
+				if bt != nil {
+					m.notice = m.t("正在删除 @", "Deleting @") + clean(bt.Slug) + "…"
+					return m.fallback("/bot rm " + bt.ID)
+				}
+				return nil
+			}
+			m.confirmDeleteBotID = ""
 			return m.selectSide()
 		}
 		return nil
