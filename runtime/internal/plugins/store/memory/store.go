@@ -778,19 +778,41 @@ func (s *Store) GetWorkspaceMount(ctx context.Context, userID, workspaceID, moun
 
 // --- Bots & Threads ---
 
-func (s *Store) botThreadPreviewLocked(threadID string) string {
-	if threadID == "" {
-		return ""
+func (s *Store) botThreadPreviewLocked(botID, mainThreadID string) string {
+	type cand struct {
+		threadID  string
+		createdAt time.Time
 	}
-	for _, ev := range s.events[threadID] {
-		if ev.Kind != "user_message" && ev.Kind != "user.message" && ev.Kind != "bot_message" && ev.Kind != "bot.message" {
-			continue
+	seen := map[string]bool{}
+	var cands []cand
+	for _, th := range s.threads {
+		if (botID != "" && th.OwnerBotID == botID) || (mainThreadID != "" && th.ThreadID == mainThreadID) {
+			if !seen[th.ThreadID] {
+				seen[th.ThreadID] = true
+				cands = append(cands, cand{threadID: th.ThreadID, createdAt: th.CreatedAt})
+			}
 		}
-		if ev.Status != "" && ev.Status != "COMMITTED" {
-			continue
+	}
+	if mainThreadID != "" && !seen[mainThreadID] {
+		cands = append(cands, cand{threadID: mainThreadID})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].createdAt.Equal(cands[j].createdAt) {
+			return cands[i].createdAt.After(cands[j].createdAt)
 		}
-		if preview := seams.ExtractSessionPreview(ev.Payload); preview != "" {
-			return preview
+		return cands[i].threadID > cands[j].threadID
+	})
+	for _, c := range cands {
+		for _, ev := range s.events[c.threadID] {
+			if ev.Kind != "user_message" && ev.Kind != "user.message" && ev.Kind != "bot_message" && ev.Kind != "bot.message" {
+				continue
+			}
+			if ev.Status != "" && ev.Status != "COMMITTED" {
+				continue
+			}
+			if preview := seams.ExtractSessionPreview(ev.Payload); preview != "" {
+				return preview
+			}
 		}
 	}
 	return ""
@@ -812,7 +834,7 @@ func (s *Store) ListBots(ctx context.Context, userID, sessionID string) ([]seams
 		if tid == "" {
 			tid = cp.ThreadID
 		}
-		cp.ThreadPreview = s.botThreadPreviewLocked(tid)
+		cp.ThreadPreview = s.botThreadPreviewLocked(cp.BotID, tid)
 		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {

@@ -34,7 +34,7 @@ func (s *Store) ListBotsByUser(ctx context.Context, u string, hidden bool) ([]se
 	for _, b := range s.bots {
 		if b.UserID == u && b.LifecycleStatus != "REMOVED" && (hidden || !b.Hidden) {
 			cp := cloneBot(*b)
-			cp.ThreadPreview = s.botThreadPreviewLocked(cmp.Or(cp.MainThreadID, cp.ThreadID))
+			cp.ThreadPreview = s.botThreadPreviewLocked(cp.BotID, cmp.Or(cp.MainThreadID, cp.ThreadID))
 			out = append(out, cp)
 		}
 	}

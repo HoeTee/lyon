@@ -419,11 +419,12 @@ SELECT b.bot_id, b.user_id, b.session_id, b.thread_id, b.slug, b.is_primary, b.l
   FROM bots b
   LEFT JOIN LATERAL (
       SELECT e.payload
-        FROM events e
-       WHERE e.thread_id = COALESCE(b.main_thread_id, b.thread_id)
+        FROM threads t
+        JOIN events e ON e.thread_id = t.thread_id
+       WHERE (t.owner_bot_id = b.bot_id OR t.thread_id = COALESCE(b.main_thread_id, b.thread_id))
          AND e.kind IN ('user_message', 'user.message', 'bot_message', 'bot.message')
          AND COALESCE(e.status, 'COMMITTED') = 'COMMITTED'
-       ORDER BY e.seq ASC
+       ORDER BY (t.session_id = b.session_id) DESC, t.created_at DESC, t.thread_id DESC, e.seq ASC
        LIMIT 1
   ) p ON TRUE
  WHERE b.user_id = $1 AND b.session_id = $2 AND b.lifecycle_status <> 'REMOVED'
