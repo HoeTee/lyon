@@ -155,7 +155,7 @@ type MarketInstallOption struct {
 	MCPURL         string
 	MCPName        string
 	MCPTransport   string
-	MCPServersJSON json.RawMessage
+	MCPServersJSON string
 	AuthToken      string
 	Scope          string
 }

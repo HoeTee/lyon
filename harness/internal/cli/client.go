@@ -1093,7 +1093,7 @@ type MarketInstallReq struct {
 	MCPURL         string            `json:"mcp_url,omitempty"`
 	MCPName        string            `json:"mcp_name,omitempty"`
 	MCPTransport   string            `json:"mcp_transport,omitempty"`
-	MCPServersJSON json.RawMessage   `json:"mcp_servers_json,omitempty"`
+	MCPServersJSON string            `json:"mcp_servers_json,omitempty"`
 	AuthToken      string            `json:"auth_token,omitempty"`
 	Headers        map[string]string `json:"headers,omitempty"`
 	Scope          string            `json:"scope,omitempty"`
