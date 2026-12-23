@@ -11,10 +11,11 @@
 | **[../spec/00-overview.md](../spec/00-overview.md)** ~ **[../spec/07-deploy-slices.md](../spec/07-deploy-slices.md)** | **`lyon-core` 模块化编码级规范（v4.7 / v3.0 架构基线）**：覆盖领域模型、API/CLI 契约、PG `0001–0009`（FORCE RLS）、Brain 运行时、Hands gRPC 隧道、工具面/Seam 与 K8s/Incus 部署切分 |
 | **[lyon-bruv-overhaul-plan-v3.md](./lyon-bruv-overhaul-plan-v3.md)** | **Lyon & Lyon Bruv 全面重构与泛化热插拔架构方案（v3.0 · 全部 6 PR + `dbc170e` 已落地）**：品牌与本机路径隔离、`agy` 会话与 16 规范 `/` 命令、Go `pluginbus` 单一 `Invoke()` + `jsonschema/v6` 校验、安全与 SSE 加固、`/v1` Web 前置与 `clients/lyon-bruv/web/` SPA |
 | **[env-dev-test-deploy.md](./env-dev-test-deploy.md)** | 本机开发、远程测试与 `radar-k3d`（`linyang@100.99.32.117:/home/linyang/lyon_go`）实测部署运维手册：Web SPA 构建、Fail-Closed 密钥治理、MinIO/腾讯云 COS、安全滚动重启与验收流程 |
+| **[lyonbruv-tui-manual.md](./lyonbruv-tui-manual.md)** | **`lyonbruv` TUI 中文使用手册**：覆盖快速启动与会话管理、核心快捷键速查、多 Bot 协同（侧栏 `Enter`/`v`/`d` 与 `/bot`）、本地与在线 Skills/MCP 及 `/market` 支持链接与排障、模型/设置/线程级权限、工作区与 `WORKSPACE_OFFLINE` / `UNKNOWN_RECONCILE` / 公网 HTTPS 排障 |
 
 ## 历史演进与调研归档（只读参考，已被 v3.0 / spec v4.7 取代）
 
-> 以下文档记录了早期版本架构演进、技术预研及外部产品对标分析，仅供溯源参考；当前开发与排障请一律以上方 4 份权威文档和代码基线 `dbc170e` 为准。
+> 以下文档记录了早期版本架构演进、技术预研及外部产品对标分析，仅供溯源参考；当前开发、使用与排障请一律以上方核心权威文档和代码基线为准。
 
 | 文档 | 历史阶段 / 归档说明 |
 | :--- | :--- |
