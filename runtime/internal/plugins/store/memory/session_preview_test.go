@@ -70,4 +70,19 @@ func TestListSessionsPopulatesOpeningPreview(t *testing.T) {
 	if got := byID["s_2"].Preview; got != "" {
 		t.Fatalf("s_2 preview = %q, want empty", got)
 	}
+
+	bots, err := s.ListBotsByUser(ctx, "u1", true)
+	if err != nil {
+		t.Fatalf("ListBotsByUser: %v", err)
+	}
+	botByID := map[string]seams.Bot{}
+	for _, b := range bots {
+		botByID[b.BotID] = b
+	}
+	if got := botByID["b_1"].ThreadPreview; got != "Build an online marketplace adapter" {
+		t.Fatalf("b_1 thread_preview = %q, want %q", got, "Build an online marketplace adapter")
+	}
+	if got := botByID["b_2"].ThreadPreview; got != "" {
+		t.Fatalf("b_2 thread_preview = %q, want empty", got)
+	}
 }

@@ -562,8 +562,8 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 	}
 
 	hdrText := m.t(
-		fmt.Sprintf(" BOTS (%d) · Ctrl+B收起", len(m.Bots)),
-		fmt.Sprintf(" BOTS (%d) · Ctrl+B hide", len(m.Bots)),
+		fmt.Sprintf(" BOTS (%d) · Ctrl+B操作", len(m.Bots)),
+		fmt.Sprintf(" BOTS (%d) · Ctrl+B focus", len(m.Bots)),
 	)
 	hdrStyle := s.Heading
 	if m.focus == FocusSidebar {
@@ -642,6 +642,9 @@ func (m *AppModel) renderLeftSidebar(sw int) string {
 					}
 					detail = strings.TrimSpace(clean(bt.ProgressSummary))
 					if detail == "" || strings.EqualFold(detail, "idle") {
+						detail = strings.TrimSpace(clean(bt.ThreadPreview))
+					}
+					if detail == "" {
 						detail = strings.TrimSpace(clean(bt.Instructions))
 					}
 				}

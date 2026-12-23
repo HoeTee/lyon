@@ -778,6 +778,24 @@ func (s *Store) GetWorkspaceMount(ctx context.Context, userID, workspaceID, moun
 
 // --- Bots & Threads ---
 
+func (s *Store) botThreadPreviewLocked(threadID string) string {
+	if threadID == "" {
+		return ""
+	}
+	for _, ev := range s.events[threadID] {
+		if ev.Kind != "user_message" && ev.Kind != "user.message" && ev.Kind != "bot_message" && ev.Kind != "bot.message" {
+			continue
+		}
+		if ev.Status != "" && ev.Status != "COMMITTED" {
+			continue
+		}
+		if preview := seams.ExtractSessionPreview(ev.Payload); preview != "" {
+			return preview
+		}
+	}
+	return ""
+}
+
 func (s *Store) ListBots(ctx context.Context, userID, sessionID string) ([]seams.Bot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -789,7 +807,13 @@ func (s *Store) ListBots(ctx context.Context, userID, sessionID string) ([]seams
 		if b.UserID != userID || b.SessionID != sessionID || b.LifecycleStatus == "REMOVED" {
 			continue
 		}
-		out = append(out, cloneBot(*b))
+		cp := cloneBot(*b)
+		tid := cp.MainThreadID
+		if tid == "" {
+			tid = cp.ThreadID
+		}
+		cp.ThreadPreview = s.botThreadPreviewLocked(tid)
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {

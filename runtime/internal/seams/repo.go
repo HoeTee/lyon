@@ -100,6 +100,7 @@ type Bot struct {
 	ProgressJSON    json.RawMessage `json:"progress_json"`
 	BudgetMicros    *int64          `json:"budget_micros,omitempty"`
 	CreatedAt       time.Time       `json:"created_at"`
+	ThreadPreview   string          `json:"thread_preview,omitempty" db:"-"`
 }
 
 type UserFeedEvent struct {

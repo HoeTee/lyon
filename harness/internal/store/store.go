@@ -18,6 +18,7 @@ type BotSummary struct {
 	Model            string `json:"model,omitempty"`
 	Instructions     string `json:"instructions,omitempty"`
 	ProgressSummary  string `json:"progress_summary"`
+	ThreadPreview    string `json:"thread_preview,omitempty"`
 	ActiveSwarmCount int    `json:"active_swarm_count"`
 }
 

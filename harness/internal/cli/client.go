@@ -255,6 +255,7 @@ type Bot struct {
 	LifecycleStatus  string          `json:"lifecycle_status,omitempty"`
 	ProfileJSON      json.RawMessage `json:"profile_json,omitempty"`
 	ProgressJSON     json.RawMessage `json:"progress_json,omitempty"`
+	ThreadPreview    string          `json:"thread_preview,omitempty"`
 	CreatedAt        time.Time       `json:"created_at,omitempty"`
 }
 

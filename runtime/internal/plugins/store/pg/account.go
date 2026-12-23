@@ -3,6 +3,7 @@ package pg
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,9 +68,43 @@ func rowLimit(n int) any {
 }
 
 func (s *Store) ListBotsByUser(ctx context.Context, u string, hidden bool) ([]seams.Bot, error) {
-	return list[seams.Bot](ctx, s.account(u), `SELECT bot_id,user_id,session_id,thread_id,slug,is_primary,lifecycle_status,
- profile_json,progress_json,budget_micros,created_at,hidden,COALESCE(main_thread_id,thread_id) AS main_thread_id
- FROM bots WHERE user_id=$1 AND ($2 OR NOT hidden) AND lifecycle_status <> 'REMOVED' ORDER BY created_at,bot_id`, u, hidden)
+	var out []seams.Bot
+	err := s.withUserPGX(ctx, u, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+SELECT b.bot_id, b.user_id, b.session_id, b.thread_id, b.slug, b.is_primary, b.lifecycle_status,
+       b.profile_json, b.progress_json, b.budget_micros, b.created_at, b.hidden,
+       COALESCE(b.main_thread_id, b.thread_id) AS main_thread_id,
+       p.payload
+  FROM bots b
+  LEFT JOIN LATERAL (
+      SELECT e.payload
+        FROM events e
+       WHERE e.thread_id = COALESCE(b.main_thread_id, b.thread_id)
+         AND e.kind IN ('user_message', 'user.message', 'bot_message', 'bot.message')
+         AND COALESCE(e.status, 'COMMITTED') = 'COMMITTED'
+       ORDER BY e.seq ASC
+       LIMIT 1
+  ) p ON TRUE
+ WHERE b.user_id = $1 AND ($2 OR NOT b.hidden) AND b.lifecycle_status <> 'REMOVED'
+ ORDER BY b.created_at, b.bot_id`, u, hidden)
+		if err != nil {
+			return mapPGErr(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var b seams.Bot
+			var previewPayload json.RawMessage
+			if err := rows.Scan(&b.BotID, &b.UserID, &b.SessionID, &b.ThreadID, &b.Slug, &b.IsPrimary,
+				&b.LifecycleStatus, &b.ProfileJSON, &b.ProgressJSON, &b.BudgetMicros, &b.CreatedAt, &b.Hidden,
+				&b.MainThreadID, &previewPayload); err != nil {
+				return mapPGErr(err)
+			}
+			b.ThreadPreview = seams.ExtractSessionPreview(previewPayload)
+			out = append(out, b)
+		}
+		return mapPGErr(rows.Err())
+	})
+	return out, err
 }
 
 func (s *Store) SetPrimaryBot(ctx context.Context, u, id string) error {

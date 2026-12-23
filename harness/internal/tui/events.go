@@ -281,6 +281,15 @@ func (m *AppModel) fetchBots() tea.Cmd {
 				m.notice = err.Error()
 			} else {
 				m.Bots = items
+				if m.modal == "/bot" {
+					prevIdx := m.selected
+					m.options = m.botPickerOptions()
+					if len(m.options) > 0 {
+						m.selected = min(prevIdx, len(m.options)-1)
+					} else {
+						m.selected = 0
+					}
+				}
 			}
 			return nil
 		})

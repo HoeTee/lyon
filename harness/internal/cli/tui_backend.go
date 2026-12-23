@@ -166,6 +166,7 @@ func (b *tuiBackend) ListBots(ctx context.Context) ([]tui.BotItem, error) {
 				Model:            model,
 				Instructions:     instr,
 				ProgressSummary:  summary,
+				ThreadPreview:    strings.TrimSpace(bot.ThreadPreview),
 				IsPrimary:        bot.IsPrimary,
 				ActiveSwarmCount: bot.ActiveSwarmCount,
 			})

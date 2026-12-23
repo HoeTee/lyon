@@ -119,6 +119,40 @@ func (m *AppModel) picker(title string, opts []PickerOption) {
 	m.input.Blur()
 }
 
+func (m *AppModel) botPickerOptions() []PickerOption {
+	opts := make([]PickerOption, 0, len(m.Bots)+1)
+	opts = append(opts, PickerOption{
+		Label: m.t("+ 新建 Bot (Ctrl+N)", "+ New Bot (Ctrl+N)"),
+		Value: "__new__",
+	})
+	for _, bot := range m.Bots {
+		name := botDisplayName(bot.Slug, bot.IsPrimary)
+		snippet := strings.TrimSpace(clean(bot.ThreadPreview))
+		if snippet == "" {
+			st := strings.TrimSpace(clean(bot.ProgressSummary))
+			if st != "" && !strings.EqualFold(st, "idle") {
+				snippet = st
+			}
+		}
+		if snippet == "" {
+			snippet = strings.TrimSpace(clean(bot.Instructions))
+		}
+		if snippet == "" {
+			snippet = m.t("(空对话)", "(empty thread)")
+		}
+		statusTag := ""
+		switch strings.ToUpper(clean(bot.Status)) {
+		case "RUNNING", "WORKING", "QUEUED":
+			statusTag = " [working]"
+		case "FAILED", "CANCELLED", "CANCELED", "TIMED_OUT":
+			statusTag = " [failed]"
+		}
+		label := fmt.Sprintf("%-18s%s  ·  %s", clip(name, 18), statusTag, clip(snippet, 44))
+		opts = append(opts, PickerOption{Label: label, Value: bot.ID})
+	}
+	return opts
+}
+
 func (m *AppModel) openModelPicker() tea.Cmd {
 	ctx, b := m.ctx, m.backend
 	m.picker("/model", nil)
@@ -389,10 +423,9 @@ func (m *AppModel) slash(line string) tea.Cmd {
 			return m.openModelPicker()
 		case "/bot", "/bots":
 			name = "/bot"
-			opts = append(opts, PickerOption{"+ 新建 Bot (Ctrl+N)", "__new__"})
-			for _, bot := range m.Bots {
-				opts = append(opts, PickerOption{botDisplayName(bot.Slug, bot.IsPrimary), bot.ID})
-			}
+			opts = m.botPickerOptions()
+			m.picker(name, opts)
+			return m.fetchBots()
 		case "/lang":
 			for _, lang := range i18n.AllLanguages() {
 				opts = append(opts, PickerOption{lang.NativeName + " · " + lang.Code, lang.Code})

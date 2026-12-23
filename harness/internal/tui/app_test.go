@@ -550,10 +550,15 @@ func TestWideScreenCtrlBTogglesDetailedLeftPane(t *testing.T) {
 		t.Fatalf("clicking bot_sec in left pane failed: slashLines=%v", fb.slashLines)
 	}
 
-	// 2nd Ctrl+B hides the left pane completely
+	// Clicking bot_sec moved focus to chat input; next Ctrl+B refocuses the left pane so user can keep operating,
+	// and pressing Ctrl+B once more while already focused on the left pane hides it.
+	press(m, tea.KeyCtrlB)
+	if !m.sidebarVisible() || m.focus != FocusSidebar {
+		t.Fatalf("expected Ctrl+B after selecting bot to refocus left pane, visible=%v focus=%v", m.sidebarVisible(), m.focus)
+	}
 	press(m, tea.KeyCtrlB)
 	if m.sidebarVisible() {
-		t.Fatal("2nd Ctrl+B did not hide left pane")
+		t.Fatal("Ctrl+B while already focused on left pane did not hide left pane")
 	}
 	_ = fb
 }
@@ -711,6 +716,38 @@ func TestWideScreenCtrlBFocusesSidebarAndSelectsBotAndFailedCollabMark(t *testin
 	}
 	if m.focus != FocusInput {
 		t.Fatalf("expected focus returned to FocusInput after selecting bot, got %v", m.focus)
+	}
+	// Sidebar stays open; pressing Ctrl+B again refocuses the left pane instead of hiding it!
+	press(m, tea.KeyCtrlB)
+	if m.sidebarCollapsed || m.focus != FocusSidebar {
+		t.Fatalf("expected Ctrl+B when sidebar visible & unfocused to refocus sidebar, collapsed=%v focus=%v", m.sidebarCollapsed, m.focus)
+	}
+	// Pressing 'v' peeks bot details while KEEPING focus on the left pane so user can keep operating!
+	run(m, press(m, tea.KeyRunes, 'v'))
+	if m.peek == nil || m.focus != FocusSidebar {
+		t.Fatalf("expected 'v' in wide sidebar to open peek and keep FocusSidebar, peek=%v focus=%v", m.peek, m.focus)
+	}
+	// Esc exits peek first while staying on left pane; Ctrl+B when already on FocusSidebar collapses sidebar.
+	press(m, tea.KeyEsc)
+	if m.peek != nil || m.focus != FocusSidebar {
+		t.Fatalf("expected Esc to exit peek while keeping FocusSidebar, peek=%v focus=%v", m.peek, m.focus)
+	}
+	press(m, tea.KeyCtrlB)
+	if !m.sidebarCollapsed || m.focus != FocusInput {
+		t.Fatalf("expected Ctrl+B while already on FocusSidebar to collapse sidebar, collapsed=%v focus=%v", m.sidebarCollapsed, m.focus)
+	}
+
+	// /bot picker must display each bot's ThreadPreview opening snippet!
+	m.Bots = []BotItem{
+		{ID: "bot_main", Slug: "main", ThreadID: "th_main", IsPrimary: true, Status: "IDLE", ThreadPreview: "调查下 Tailscale Funnel 配置"},
+		{ID: "bot_watch", Slug: "lauren-tan-twitter-watch", ThreadID: "th_watch", Status: "FAILED", ProgressSummary: "model error", ThreadPreview: "追踪 Lauren Tan 最近 24 小时动态"},
+	}
+	m.slash("/bot")
+	if m.modal != "/bot" || len(m.options) != 3 {
+		t.Fatalf("expected /bot modal with 3 options, got modal=%q opts=%+v", m.modal, m.options)
+	}
+	if !strings.Contains(m.options[1].Label, "调查下 Tailscale Funnel 配置") || !strings.Contains(m.options[2].Label, "追踪 Lauren Tan") {
+		t.Fatalf("expected /bot picker options to include ThreadPreview, got %+v", m.options)
 	}
 
 	// Failed dispatched bot must display ✗ (never ✓) in synthesis bar.

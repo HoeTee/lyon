@@ -178,8 +178,10 @@ func TestSlice2_SidebarDeleteConfirmAndPeekAndSwitchHistory(t *testing.T) {
 		t.Fatal("Esc did not exit bot peek")
 	}
 
-	// 5. Re-focus sidebar on @security -> 'd' then 'd' confirms deletion via /bot rm bot_sec
-	press(m, tea.KeyTab) // FocusSidebar
+	// 5. Focus remains on sidebar after exiting peek -> 'd' then 'd' immediately confirms deletion via /bot rm bot_sec
+	if m.focus != FocusSidebar {
+		t.Fatalf("expected focus to stay on FocusSidebar after exiting peek, got %v", m.focus)
+	}
 	press(m, tea.KeyRunes, 'd')
 	run(m, press(m, tea.KeyRunes, 'd'))
 	if len(sb.base.slashLines) == 0 || sb.base.slashLines[len(sb.base.slashLines)-1] != "/bot rm bot_sec" {

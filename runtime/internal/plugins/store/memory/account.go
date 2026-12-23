@@ -33,7 +33,9 @@ func (s *Store) ListBotsByUser(ctx context.Context, u string, hidden bool) ([]se
 	var out []seams.Bot
 	for _, b := range s.bots {
 		if b.UserID == u && b.LifecycleStatus != "REMOVED" && (hidden || !b.Hidden) {
-			out = append(out, cloneBot(*b))
+			cp := cloneBot(*b)
+			cp.ThreadPreview = s.botThreadPreviewLocked(cmp.Or(cp.MainThreadID, cp.ThreadID))
+			out = append(out, cp)
 		}
 	}
 	slices.SortFunc(out, func(a, b seams.Bot) int {

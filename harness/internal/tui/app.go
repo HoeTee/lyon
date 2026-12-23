@@ -305,7 +305,11 @@ func (m *AppModel) openWorker(w worker) tea.Cmd {
 	m.peekIsBot = false
 	m.workerRole = w.role
 	m.followBottom = true
-	m.setFocus(FocusInput)
+	if m.sidebarVisible() {
+		m.setFocus(FocusSidebar)
+	} else {
+		m.setFocus(FocusInput)
+	}
 	m.refreshViewport()
 	return m.stream(m.peek, true)
 }
@@ -323,7 +327,11 @@ func (m *AppModel) openBotPeek(bt BotItem) tea.Cmd {
 	m.peekIsBot = true
 	m.workerRole = botDisplayName(bt.Slug, bt.IsPrimary)
 	m.followBottom = true
-	m.setFocus(FocusInput)
+	if m.sidebarVisible() {
+		m.setFocus(FocusSidebar)
+	} else {
+		m.setFocus(FocusInput)
+	}
 	m.refreshViewport()
 	return m.stream(m.peek, true)
 }
@@ -599,14 +607,16 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 		m.confirmDeleteBotID = ""
 		if m.width >= 96 {
 			m.panelOpen = false
-			m.sidebarCollapsed = !m.sidebarCollapsed
-			if m.sidebarCollapsed {
-				if m.focus == FocusSidebar {
-					m.setFocus(FocusInput)
-				}
+			if !m.sidebarCollapsed && m.focus == FocusSidebar {
+				// Already focused on the left pane -> collapse sidebar and return to chat input.
+				m.sidebarCollapsed = true
+				m.setFocus(FocusInput)
 				m.resize(m.width, m.height)
 				return nil
 			}
+			// Either sidebar was collapsed, OR sidebar is visible while focus is in chat input:
+			// open (if needed) and move focus straight onto the left pane!
+			m.sidebarCollapsed = false
 			items := m.targets()
 			if m.sideIndex < 0 || m.sideIndex >= len(items) {
 				m.sideIndex = 0
@@ -679,13 +689,16 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 			m.panelOpen = false
 			return m.setFocus(FocusInput)
 		}
-		if m.focus == FocusSidebar {
-			return m.setFocus(FocusInput)
-		}
 		if m.peek != nil {
 			role := m.workerRole
 			m.leavePeek()
 			m.notice = m.t("已退出查看 ", "Exited inspect ") + clean(role) + m.t("，回到 ", ", back to ") + m.activeBotLabel()
+			if m.focus == FocusSidebar && m.sidebarVisible() {
+				return nil
+			}
+			return m.setFocus(FocusInput)
+		}
+		if m.focus == FocusSidebar {
 			return m.setFocus(FocusInput)
 		}
 		if len(m.menu()) > 0 {

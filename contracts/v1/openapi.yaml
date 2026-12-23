@@ -240,11 +240,12 @@ paths:
 
   /v1/bots:
     get:
-      summary: List all account-level persistent Bots (including primary flag, hidden state, and main_thread_id)
+      summary: List all account-level persistent Bots (including primary flag, hidden state, main_thread_id, and optional thread_preview snippet)
       parameters:
         - { name: include_hidden, in: query, schema: { type: boolean } }
       responses:
-        "200": { description: Account-level Bot roster }
+        "200":
+          description: Account-level Bot roster (each bot may include optional thread_preview with the opening user/bot message snippet of its main thread)
     post:
       summary: Create a persistent Bot (HUMAN_ORIGIN only; idempotent by request_id)
       responses:
