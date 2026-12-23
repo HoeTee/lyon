@@ -88,6 +88,78 @@ func TestDualWorkspaceRouting(t *testing.T) {
 	check("AUTO", "remote")
 }
 
+func TestPreDispatchWorkspaceOfflineDoesNotBlockUnknown(t *testing.T) {
+	cases := []struct {
+		name     string
+		setupErr func(e *testEnv)
+	}{
+		{
+			name: "nil_exec_host",
+			setupErr: func(e *testEnv) {
+				e.brain.ExecHost = nil
+			},
+		},
+		{
+			name: "hub_pre_dispatch_offline",
+			setupErr: func(e *testEnv) {
+				e.execHost.callFn = func(context.Context, string, *handsv1.HostFrame) (*seams.DaemonResult, error) {
+					return nil, seams.ErrWorkspaceOfflinePreDispatch
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setupTestEnv(t, "LOCAL", nil)
+			ctx := t.Context()
+			tc.setupErr(e)
+
+			callNum := 0
+			e.model.OnCall(func(_ context.Context, req seams.ModelReq, _ func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+				callNum++
+				if callNum == 1 {
+					return &seams.ModelResp{ToolCalls: []seams.ModelToolCall{{
+						ID:        "tc_write_offline",
+						Name:      "fs_write",
+						Arguments: json.RawMessage(`{"path":"out.txt","content":"hello"}`),
+					}}}, nil
+				}
+				sawOffline := false
+				for _, m := range req.Messages {
+					if m.Role == "tool" && strings.Contains(m.Content, "WORKSPACE_OFFLINE") {
+						sawOffline = true
+					}
+				}
+				if !sawOffline {
+					t.Errorf("expected model to receive WORKSPACE_OFFLINE tool result")
+				}
+				return &seams.ModelResp{Text: "workspace is offline, please connect daemon"}, nil
+			})
+
+			if err := e.brain.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer e.brain.Shutdown(context.Background())
+
+			enqueueSubmit(t, e.repo, e.userID, e.threadID, "pre_off_"+tc.name, "write a file")
+			waitUntil(t, 3*time.Second, "turn succeeds without blocking UNKNOWN", func() bool {
+				turns, _ := e.repo.ListTurnsByThread(ctx, e.threadID)
+				return len(turns) == 1 && turns[0].Status == string(TurnSucceeded)
+			})
+
+			th, _ := e.repo.GetThread(ctx, e.threadID)
+			if th.BlockedUnknown {
+				t.Fatalf("pre-dispatch offline must NOT set blocked_unknown=true")
+			}
+			unknownCount, _ := e.repo.CountUnknownStepsForThread(ctx, e.threadID)
+			if unknownCount != 0 {
+				t.Fatalf("expected 0 UNKNOWN tool steps for pre-dispatch offline, got %d", unknownCount)
+			}
+		})
+	}
+}
+
 func TestResearchSwarmProgress(t *testing.T) {
 	e := setupTestEnv(t, "LOCAL", nil)
 	ctx := t.Context()

@@ -512,6 +512,77 @@ func TestEffectSandwichCachingAndUnknown(t *testing.T) {
 	}
 }
 
+func TestEffectSandwichPreDispatchOfflineVsInFlightUnknown(t *testing.T) {
+	repo := newFakeRepo()
+
+	h := middleware.ChainTool(
+		func(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
+			switch req.ToolName {
+			case "pre_dispatch_err":
+				return nil, seams.ErrWorkspaceOfflinePreDispatch
+			case "pre_dispatch_resp":
+				return &middleware.ToolResp{
+					IsError:   true,
+					ErrorCode: "WORKSPACE_OFFLINE",
+					Output:    "workspace offline (not dispatched)",
+				}, nil
+			case "in_flight_unknown":
+				return nil, middleware.ErrStepOutcomeUnknown
+			case "in_flight_timeout":
+				return nil, context.DeadlineExceeded
+			default:
+				return &middleware.ToolResp{Output: "ok"}, nil
+			}
+		},
+		middleware.EffectSandwich(repo),
+	)
+
+	// (a) Pre-dispatch offline error on non-idempotent step -> FAILED (NOT UNKNOWN)
+	if _, err := h(context.Background(), &middleware.ToolReq{
+		UserID: "u1", ThreadID: "th1", TurnID: "tn1", RunID: "run1",
+		StepID: "st_pre_err", ToolName: "pre_dispatch_err", Idempotent: false,
+	}); !errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+		t.Fatalf("expected ErrWorkspaceOfflinePreDispatch, got %v", err)
+	}
+	if st, _ := repo.GetToolStep(context.Background(), "st_pre_err"); st.Status != "FAILED" {
+		t.Fatalf("expected FAILED for pre-dispatch offline error, got %s", st.Status)
+	}
+
+	// (b) Pre-dispatch offline deterministic ToolResp -> FAILED (NOT UNKNOWN)
+	resp, err := h(context.Background(), &middleware.ToolReq{
+		UserID: "u1", ThreadID: "th1", TurnID: "tn1", RunID: "run1",
+		StepID: "st_pre_resp", ToolName: "pre_dispatch_resp", Idempotent: false,
+	})
+	if err != nil || !resp.IsError || resp.ErrorCode != "WORKSPACE_OFFLINE" {
+		t.Fatalf("unexpected pre_dispatch_resp: resp=%+v err=%v", resp, err)
+	}
+	if st, _ := repo.GetToolStep(context.Background(), "st_pre_resp"); st.Status != "FAILED" {
+		t.Fatalf("expected FAILED for deterministic offline resp, got %s", st.Status)
+	}
+
+	// (c) In-flight ErrStepOutcomeUnknown on non-idempotent step -> STILL UNKNOWN
+	if _, err := h(context.Background(), &middleware.ToolReq{
+		UserID: "u1", ThreadID: "th1", TurnID: "tn1", RunID: "run1",
+		StepID: "st_inflight_unk", ToolName: "in_flight_unknown", Idempotent: false,
+	}); !errors.Is(err, middleware.ErrStepOutcomeUnknown) {
+		t.Fatalf("expected ErrStepOutcomeUnknown, got %v", err)
+	}
+	if st, _ := repo.GetToolStep(context.Background(), "st_inflight_unk"); st.Status != "UNKNOWN" {
+		t.Fatalf("expected UNKNOWN for ErrStepOutcomeUnknown, got %s", st.Status)
+	}
+
+	// (d) In-flight DeadlineExceeded on non-idempotent step -> STILL UNKNOWN
+	if _, err := h(context.Background(), &middleware.ToolReq{
+		UserID: "u1", ThreadID: "th1", TurnID: "tn1", RunID: "run1",
+		StepID: "st_inflight_timeout", ToolName: "in_flight_timeout", Idempotent: false,
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if st, _ := repo.GetToolStep(context.Background(), "st_inflight_timeout"); st.Status != "UNKNOWN" {
+		t.Fatalf("expected UNKNOWN for DeadlineExceeded, got %s", st.Status)
+	}
+}
+
 func TestSecretRedactionAndSpillPolicy(t *testing.T) {
 	repo := newFakeRepo()
 	artStore := newHTTPArtifactStore(t)

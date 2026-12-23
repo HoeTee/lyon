@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,30 +31,40 @@ const (
 var ghSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}$`)
 var ghRefRe = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,128}$`)
 
-// GitHubRef represents a parsed github:owner/repo[@ref] reference.
+// GitHubRef represents a parsed github:owner/repo[@ref] reference with optional subpath or skill filter.
 type GitHubRef struct {
-	Owner string
-	Repo  string
-	Ref   string
+	Owner       string
+	Repo        string
+	Ref         string
+	Subpath     string
+	SkillFilter string
 }
 
 func (r GitHubRef) Canonical() string {
 	base := fmt.Sprintf("github:%s/%s", r.Owner, r.Repo)
+	if r.Subpath != "" {
+		base += "/" + r.Subpath
+	}
 	if r.Ref != "" {
-		return base + "@" + r.Ref
+		base += "@" + r.Ref
+	}
+	if r.SkillFilter != "" {
+		base += "#" + r.SkillFilter
 	}
 	return base
 }
 
-// ParseGitHubRef parses "github:owner/repo[@ref]" or "https://github.com/owner/repo[/tree/ref]".
+// ParseGitHubRef parses "github:owner/repo[@ref]", "https://github.com/owner/repo",
+// "https://github.com/owner/repo/tree/<ref>[/<subpath>]", or
+// "https://github.com/owner/repo/blob/<ref>/[<subpath>/]SKILL.md".
 func ParseGitHubRef(raw string) (GitHubRef, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return GitHubRef{}, fmt.Errorf("empty github reference")
+		return GitHubRef{}, errUnsupportedSource("empty github reference")
 	}
 	s = strings.TrimSuffix(s, ".git")
 
-	var owner, repo, ref string
+	var owner, repo, ref, subpath string
 	switch {
 	case strings.HasPrefix(strings.ToLower(s), "github:"):
 		rest := strings.TrimSpace(s[len("github:"):])
@@ -62,13 +73,23 @@ func ParseGitHubRef(raw string) (GitHubRef, error) {
 			rest = strings.TrimSpace(rest[:at])
 		}
 		parts := strings.Split(strings.Trim(rest, "/"), "/")
-		if len(parts) != 2 {
-			return GitHubRef{}, fmt.Errorf("invalid github ref %q: expected github:owner/repo[@ref]", raw)
+		if len(parts) < 2 {
+			return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("invalid github ref %q: expected github:owner/repo[@ref]", raw))
 		}
 		owner, repo = parts[0], parts[1]
+		if len(parts) > 2 {
+			subpath = strings.Join(parts[2:], "/")
+		}
 
-	case strings.HasPrefix(s, "https://github.com/") || strings.HasPrefix(s, "http://github.com/"):
-		trimmed := strings.TrimPrefix(strings.TrimPrefix(s, "https://github.com/"), "http://github.com/")
+	case strings.HasPrefix(s, "https://github.com/") || strings.HasPrefix(s, "http://github.com/") ||
+		strings.HasPrefix(s, "https://www.github.com/") || strings.HasPrefix(s, "http://www.github.com/"):
+		trimmed := strings.TrimPrefix(s, "https://www.github.com/")
+		trimmed = strings.TrimPrefix(trimmed, "http://www.github.com/")
+		trimmed = strings.TrimPrefix(trimmed, "https://github.com/")
+		trimmed = strings.TrimPrefix(trimmed, "http://github.com/")
+		if qIdx := strings.IndexAny(trimmed, "?#"); qIdx >= 0 {
+			trimmed = trimmed[:qIdx]
+		}
 		trimmed = strings.Trim(trimmed, "/")
 		if at := strings.IndexByte(trimmed, '@'); at >= 0 {
 			ref = strings.TrimSpace(trimmed[at+1:])
@@ -76,24 +97,54 @@ func ParseGitHubRef(raw string) (GitHubRef, error) {
 		}
 		parts := strings.Split(trimmed, "/")
 		if len(parts) < 2 {
-			return GitHubRef{}, fmt.Errorf("invalid github url %q", raw)
+			return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("invalid github url %q", raw))
 		}
-		owner, repo = parts[0], parts[1]
-		if len(parts) >= 4 && parts[2] == "tree" {
-			ref = strings.Join(parts[3:], "/")
+		owner, repo = parts[0], strings.TrimSuffix(parts[1], ".git")
+		if len(parts) >= 3 {
+			switch parts[2] {
+			case "tree":
+				if len(parts) < 4 {
+					return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("invalid github tree url %q: missing branch/ref", raw))
+				}
+				ref = parts[3]
+				if len(parts) > 4 {
+					subpath = strings.Join(parts[4:], "/")
+				}
+			case "blob":
+				if len(parts) < 5 {
+					return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("invalid github blob url %q: expected /blob/<ref>/.../SKILL.md", raw))
+				}
+				ref = parts[3]
+				fileParts := parts[4:]
+				if !strings.EqualFold(fileParts[len(fileParts)-1], "SKILL.md") {
+					return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("unsupported github blob url %q: only SKILL.md blob links are supported", raw))
+				}
+				if len(fileParts) > 1 {
+					subpath = strings.Join(fileParts[:len(fileParts)-1], "/")
+				}
+			default:
+				return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("unsupported github url path %q (only repo root, /tree/<ref>/<subpath>, or /blob/<ref>/.../SKILL.md are supported)", raw))
+			}
 		}
 
 	default:
-		return GitHubRef{}, fmt.Errorf("unsupported github ref %q: expected github:owner/repo[@ref] or https://github.com/owner/repo", raw)
+		return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("unsupported github ref %q: expected github:owner/repo[@ref] or https://github.com/owner/repo", raw))
 	}
 
 	if !ghSegmentRe.MatchString(owner) || !ghSegmentRe.MatchString(repo) || owner == "." || owner == ".." || repo == "." || repo == ".." {
-		return GitHubRef{}, fmt.Errorf("invalid github owner/repo in %q", raw)
+		return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("invalid github owner/repo in %q", raw))
 	}
 	if ref != "" && (!ghRefRe.MatchString(ref) || strings.Contains(ref, "..")) {
-		return GitHubRef{}, fmt.Errorf("invalid github ref %q", ref)
+		return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("invalid github ref %q", ref))
 	}
-	return GitHubRef{Owner: owner, Repo: repo, Ref: ref}, nil
+	if subpath != "" {
+		cleanSub, err := cleanArchiveMember(subpath)
+		if err != nil || cleanSub == "" {
+			return GitHubRef{}, errUnsupportedSource(fmt.Sprintf("invalid github subpath %q", subpath))
+		}
+		subpath = cleanSub
+	}
+	return GitHubRef{Owner: owner, Repo: repo, Ref: ref, Subpath: subpath}, nil
 }
 
 // FetchOptions configures GitHub bundle fetching.
@@ -168,15 +219,107 @@ func FetchGitHubBundle(ctx context.Context, ref GitHubRef, opts FetchOptions) (*
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("fetch %s: %w", ref.Canonical(), err)
+		if errors.Is(err, netguard.ErrSSRFBlocked) {
+			return nil, errSSRFBlocked(err, fmt.Sprintf("fetch %s blocked by SSRF policy: %v", ref.Canonical(), err))
+		}
+		return nil, errInvalidPackage(fmt.Sprintf("fetch %s failed: %v", ref.Canonical(), err), err)
 	}
 
 	files, modes, err := unpackTarGzToMap(archiveRaw, true)
 	archiveRaw = nil // Release compressed download buffer before repacking
 	if err != nil {
-		return nil, fmt.Errorf("unpack %s: %w", ref.Canonical(), err)
+		return nil, errInvalidPackage(fmt.Sprintf("unpack %s failed: %v", ref.Canonical(), err), err)
 	}
-	return buildBundleFromFiles(files, modes, SanitizePackageID(ref.Repo), ref.Repo, ref.Canonical(), ref.Ref)
+
+	defaultPkgID := SanitizePackageID(ref.Repo)
+	defaultDisplayName := ref.Repo
+	if ref.Subpath != "" {
+		files, modes, err = filterFilesBySubpath(files, modes, ref.Subpath)
+		if err != nil {
+			return nil, errInvalidPackage(fmt.Sprintf("subpath %q matched 0 files/skills in %s/%s", ref.Subpath, ref.Owner, ref.Repo), err)
+		}
+		seg := path.Base(ref.Subpath)
+		defaultPkgID = SanitizePackageID(seg)
+		defaultDisplayName = seg
+	} else if ref.SkillFilter != "" {
+		files, modes, err = filterFilesBySkill(files, modes, ref.SkillFilter)
+		if err != nil {
+			return nil, errInvalidPackage(fmt.Sprintf("skill %q matched 0 skills in %s/%s", ref.SkillFilter, ref.Owner, ref.Repo), err)
+		}
+		seg := path.Base(ref.SkillFilter)
+		defaultPkgID = SanitizePackageID(seg)
+		defaultDisplayName = seg
+	}
+
+	bundle, err := buildBundleFromFiles(files, modes, defaultPkgID, defaultDisplayName, ref.Canonical(), ref.Ref)
+	if err != nil {
+		return nil, err
+	}
+	if len(bundle.Skills) == 0 && bundle.Manifest == nil && len(bundle.MCPServers) == 0 {
+		return nil, errInvalidPackage(fmt.Sprintf("repository %s contains no SKILL.md, plugin.yaml/plugin.json, or .mcp.json", ref.Canonical()), nil)
+	}
+	return bundle, nil
+}
+
+func filterFilesBySubpath(files map[string][]byte, modes map[string]int64, subpath string) (map[string][]byte, map[string]int64, error) {
+	prefix := strings.Trim(subpath, "/") + "/"
+	outFiles := make(map[string][]byte)
+	outModes := make(map[string]int64)
+	for k, v := range files {
+		if strings.HasPrefix(k, prefix) {
+			rel := strings.TrimPrefix(k, prefix)
+			if rel != "" {
+				outFiles[rel] = v
+				if modes != nil {
+					outModes[rel] = modes[k]
+				}
+			}
+		}
+	}
+	if len(outFiles) == 0 {
+		return nil, nil, fmt.Errorf("subpath %q not found", subpath)
+	}
+	return outFiles, outModes, nil
+}
+
+func filterFilesBySkill(files map[string][]byte, modes map[string]int64, filter string) (map[string][]byte, map[string]int64, error) {
+	want := strings.Trim(filter, "/")
+	if want == "" {
+		return files, modes, nil
+	}
+	// 1. Direct subpath matches: skills/<want> or <want>.
+	for _, cand := range []string{"skills/" + want, want} {
+		if subFiles, subModes, err := filterFilesBySubpath(files, modes, cand); err == nil {
+			for k := range subFiles {
+				if strings.EqualFold(path.Base(k), "SKILL.md") {
+					return subFiles, subModes, nil
+				}
+			}
+		}
+	}
+	// 2. Scan all SKILL.md entries for matching folder name or frontmatter name (case-insensitive).
+	var skillFiles []string
+	for rel := range files {
+		if strings.EqualFold(path.Base(rel), "SKILL.md") {
+			skillFiles = append(skillFiles, rel)
+		}
+	}
+	sort.Strings(skillFiles)
+	for _, rel := range skillFiles {
+		dir := path.Dir(rel)
+		dirBase := ""
+		if dir != "." && dir != "" {
+			dirBase = path.Base(dir)
+		}
+		parsed := ParseSkillMarkdown(files[rel], rel, dirBase)
+		if strings.EqualFold(dirBase, want) || strings.EqualFold(parsed.Frontmatter.Name, want) || strings.EqualFold(dir, want) {
+			if dir == "." || dir == "" {
+				return files, modes, nil
+			}
+			return filterFilesBySubpath(files, modes, dir)
+		}
+	}
+	return nil, nil, fmt.Errorf("skill %q not found", want)
 }
 
 func downloadTarball(ctx context.Context, client *http.Client, rawURL, token string) ([]byte, error) {

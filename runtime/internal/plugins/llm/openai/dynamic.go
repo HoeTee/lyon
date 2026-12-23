@@ -210,19 +210,34 @@ func (d *DynamicRegistry) reload(ctx context.Context, ver string) error {
 	return nil
 }
 
-// DefaultModelForUser returns the active default model ID for userID (user default > global default > base).
+// DefaultModelForUser returns the active default model ID for userID
+// (user default > global default > first connected user model > first global model > base).
 func (d *DynamicRegistry) DefaultModelForUser(ctx context.Context, userID string) string {
 	d.ensureFresh(ctx)
 	d.mu.RLock()
-	defer d.mu.RUnlock()
+	if id := d.preferredDBModelLocked(userID); id != "" {
+		d.mu.RUnlock()
+		return id
+	}
+	d.mu.RUnlock()
+	if list, err := d.baseList(ctx, userID); err == nil && len(list) > 0 {
+		return list[0].ID
+	}
+	return ""
+}
+
+func (d *DynamicRegistry) preferredDBModelLocked(userID string) string {
 	if id := d.userDef[userID]; id != "" {
 		return id
 	}
 	if d.globalDef != "" {
 		return d.globalDef
 	}
-	if list, err := d.baseList(ctx, userID); err == nil && len(list) > 0 {
-		return list[0].ID
+	if len(d.userOrder[userID]) > 0 {
+		return d.userOrder[userID][0]
+	}
+	if len(d.globalOrder) > 0 {
+		return d.globalOrder[0]
 	}
 	return ""
 }
@@ -240,7 +255,7 @@ func (d *DynamicRegistry) ListModels(ctx context.Context, userID string) ([]seam
 	d.mu.RLock()
 	seen := make(map[string]bool)
 	var out []seams.ModelInfo
-	activeDef := cmp.Or(d.userDef[userID], d.globalDef)
+	activeDef := d.preferredDBModelLocked(userID)
 
 	for _, id := range d.userOrder[userID] {
 		ent := d.userMap[userID][id]
@@ -294,7 +309,7 @@ func (d *DynamicRegistry) StreamChat(ctx context.Context, req seams.ModelReq, on
 
 	d.mu.RLock()
 	if modelID == "" || strings.EqualFold(modelID, "default") {
-		if def := cmp.Or(d.userDef[req.UserID], d.globalDef); def != "" {
+		if def := d.preferredDBModelLocked(req.UserID); def != "" {
 			modelID = def
 		}
 	}

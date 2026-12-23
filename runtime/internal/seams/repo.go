@@ -48,6 +48,7 @@ type Session struct {
 	ChannelJSON        json.RawMessage `json:"channel_json,omitempty"`
 	Status             string          `json:"status"` // OPEN | CLOSED
 	LastFeedSeq        int64           `json:"last_feed_seq"`
+	Preview            string          `json:"preview,omitempty"`
 	CreatedAt          time.Time       `json:"created_at"`
 }
 

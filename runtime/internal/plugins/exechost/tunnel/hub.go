@@ -160,7 +160,7 @@ func (d *connectedDaemon) enqueue(ctx context.Context, frame *handsv1.HostFrame)
 	}
 	select {
 	case <-d.done:
-		return seams.ErrWorkspaceOffline
+		return seams.ErrWorkspaceOfflinePreDispatch
 	case <-ctx.Done():
 		return ctx.Err()
 	case ch <- frame:
@@ -196,7 +196,7 @@ func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *han
 	select {
 	case <-d.done:
 		d.mu.Unlock()
-		return nil, seams.ErrWorkspaceOffline
+		return nil, seams.ErrWorkspaceOfflinePreDispatch
 	default:
 	}
 	d.pending[reqID] = respCh
@@ -881,7 +881,7 @@ func (h *Hub) Forward(stream handsv1.TunnelRelayForwardServer) error {
 			if sendErr := stream.Send(&handsv1.DaemonFrame{
 				ReqID: origReqID,
 				Error: &handsv1.ErrorFrame{
-					Code:    "WORKSPACE_OFFLINE",
+					Code:    "WORKSPACE_OFFLINE_PRE_DISPATCH",
 					Message: "workspace not connected to target control plane replica",
 				},
 			}); sendErr != nil {
@@ -894,7 +894,9 @@ func (h *Hub) Forward(stream handsv1.TunnelRelayForwardServer) error {
 		resp, err := d.dispatch(ctx, localReqID, frame)
 		if err != nil {
 			errCode := "RELAY_ERROR"
-			if errors.Is(err, seams.ErrWorkspaceOffline) {
+			if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+				errCode = "WORKSPACE_OFFLINE_PRE_DISPATCH"
+			} else if errors.Is(err, seams.ErrWorkspaceOffline) {
 				errCode = "WORKSPACE_OFFLINE"
 			}
 			if sendErr := stream.Send(&handsv1.DaemonFrame{
@@ -1075,11 +1077,11 @@ func (h *Hub) ensurePeerCleanupLoop() {
 
 func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
 	if h.cache == nil {
-		return nil, seams.ErrWorkspaceOffline
+		return nil, seams.ErrWorkspaceOfflinePreDispatch
 	}
 	peerAddr, err := h.cache.GetRoute(ctx, RouteKey(workspaceID))
 	if err != nil || peerAddr == "" || peerAddr == h.selfRelayAddr {
-		return nil, seams.ErrWorkspaceOffline
+		return nil, seams.ErrWorkspaceOfflinePreDispatch
 	}
 	cc, err := h.getPeerConn(peerAddr)
 	if err != nil {
@@ -1156,6 +1158,9 @@ func daemonFrameToResult(frame *handsv1.DaemonFrame) (*seams.DaemonResult, error
 		return nil, seams.ErrWorkspaceOffline
 	}
 	if frame.Error != nil {
+		if frame.Error.Code == "WORKSPACE_OFFLINE_PRE_DISPATCH" {
+			return nil, seams.ErrWorkspaceOfflinePreDispatch
+		}
 		if frame.Error.Code == "WORKSPACE_OFFLINE" {
 			return nil, seams.ErrWorkspaceOffline
 		}

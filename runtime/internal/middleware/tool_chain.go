@@ -349,6 +349,9 @@ func isUnknownOutcome(err error, idempotent bool) bool {
 	if idempotent || err == nil {
 		return false
 	}
+	if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+		return false
+	}
 	return errors.Is(err, ErrStepOutcomeUnknown) ||
 		errors.Is(err, seams.ErrWorkspaceOffline) ||
 		errors.Is(err, context.DeadlineExceeded)

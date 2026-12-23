@@ -455,6 +455,39 @@ func (b *Brain) matchAvailableModel(ctx context.Context, userID, requestedModel 
 	return "", false, true
 }
 
+// resolveDefaultModel resolves an empty or "default" model name to the user's
+// preferred active/connected model from the catalog before calling an unconfigured fallback.
+func (b *Brain) resolveDefaultModel(ctx context.Context, userID string) string {
+	if b.Model == nil {
+		return ""
+	}
+	models, err := b.Model.ListModels(ctx, userID)
+	if err != nil || len(models) == 0 {
+		return ""
+	}
+	for _, m := range models {
+		if m.IsDefault && strings.EqualFold(m.Source, "db") && strings.TrimSpace(m.ID) != "" {
+			return m.ID
+		}
+	}
+	for _, m := range models {
+		if m.IsDefault && strings.TrimSpace(m.ID) != "" {
+			return m.ID
+		}
+	}
+	for _, m := range models {
+		if strings.EqualFold(m.Source, "db") && strings.TrimSpace(m.ID) != "" {
+			return m.ID
+		}
+	}
+	for _, m := range models {
+		if id := strings.TrimSpace(m.ID); id != "" && !strings.EqualFold(id, "default") {
+			return id
+		}
+	}
+	return ""
+}
+
 // resolvePeerBotModel validates an LLM-supplied peer bot model against the user's
 // configured models. If the LLM leaves it blank or hallucinates an unavailable model
 // (e.g. "gpt-5.1-codex"), it inherits the parent bot's valid model or falls back to

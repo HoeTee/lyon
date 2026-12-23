@@ -79,15 +79,17 @@ type PackageView struct {
 
 // InstallRequest describes a POST /v1/market/install request body.
 type InstallRequest struct {
-	RequestID    string            `json:"request_id"`
-	PresetID     string            `json:"preset_id,omitempty"`
-	GitHubRef    string            `json:"github_ref,omitempty"`
-	MCPURL       string            `json:"mcp_url,omitempty"`
-	MCPName      string            `json:"mcp_name,omitempty"`
-	MCPTransport string            `json:"mcp_transport,omitempty"` // STREAMABLE_HTTP | HTTP_SSE
-	AuthToken    string            `json:"auth_token,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	Scope        string            `json:"scope,omitempty"` // USER | GLOBAL
+	RequestID      string            `json:"request_id"`
+	PresetID       string            `json:"preset_id,omitempty"`
+	GitHubRef      string            `json:"github_ref,omitempty"`
+	SourceURL      string            `json:"source_url,omitempty"`
+	MCPServersJSON string            `json:"mcp_servers_json,omitempty"`
+	MCPURL         string            `json:"mcp_url,omitempty"`
+	MCPName        string            `json:"mcp_name,omitempty"`
+	MCPTransport   string            `json:"mcp_transport,omitempty"` // STREAMABLE_HTTP | HTTP_SSE
+	AuthToken      string            `json:"auth_token,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Scope          string            `json:"scope,omitempty"` // USER | GLOBAL
 }
 
 // UploadRequest describes a POST /v1/market/upload operation.
@@ -197,11 +199,17 @@ func (s *Service) Install(ctx context.Context, userID string, isAdmin bool, req 
 
 	presetID := strings.TrimSpace(req.PresetID)
 	ghRefRaw := strings.TrimSpace(req.GitHubRef)
+	sourceURL := strings.TrimSpace(req.SourceURL)
+	mcpServersJSON := strings.TrimSpace(req.MCPServersJSON)
 	mcpURL := strings.TrimSpace(req.MCPURL)
 
 	switch {
 	case presetID != "":
 		return s.installPreset(ctx, userID, isAdmin, scope, presetID)
+	case mcpServersJSON != "":
+		return s.installMCPServersJSON(ctx, userID, isAdmin, scope, req)
+	case sourceURL != "":
+		return s.installSourceURL(ctx, userID, isAdmin, scope, req)
 	case ghRefRaw != "":
 		ref, err := ParseGitHubRef(ghRefRaw)
 		if err != nil {
@@ -219,7 +227,44 @@ func (s *Service) Install(ctx context.Context, userID string, isAdmin bool, req 
 	case mcpURL != "":
 		return s.installRemoteMCP(ctx, userID, scope, req)
 	default:
-		return nil, fmt.Errorf("one of preset_id, github_ref, or mcp_url is required")
+		return nil, errUnsupportedSource("one of preset_id, source_url, github_ref, mcp_url, or mcp_servers_json is required")
+	}
+}
+
+func (s *Service) installSourceURL(ctx context.Context, userID string, isAdmin bool, scope string, req InstallRequest) (*InstallResult, error) {
+	hasMCPHint := strings.TrimSpace(req.MCPTransport) != "" ||
+		strings.TrimSpace(req.MCPName) != "" ||
+		strings.TrimSpace(req.AuthToken) != "" ||
+		len(req.Headers) > 0
+	parsed, err := ParseSourceURL(req.SourceURL, hasMCPHint)
+	if err != nil {
+		return nil, err
+	}
+	switch parsed.Kind {
+	case SourceGitHub:
+		tok := s.lookupGitHubToken(ctx, userID)
+		bundle, err := FetchGitHubBundle(ctx, parsed.GitHub, FetchOptions{
+			Token:      tok,
+			HTTPClient: s.HTTPClient,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return s.commitBundle(ctx, userID, isAdmin, scope, bundle)
+	case SourceRawSkillMD:
+		bundle, err := FetchRawSkillBundle(ctx, parsed.URL, FetchOptions{
+			HTTPClient: s.HTTPClient,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return s.commitBundle(ctx, userID, isAdmin, scope, bundle)
+	case SourceRemoteMCP:
+		mcpReq := req
+		mcpReq.MCPURL = parsed.URL
+		return s.installRemoteMCP(ctx, userID, scope, mcpReq)
+	default:
+		return nil, errUnsupportedSource(fmt.Sprintf("unsupported source %q", req.SourceURL))
 	}
 }
 
@@ -284,11 +329,14 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 	rawURL := strings.TrimSpace(req.MCPURL)
 	if !strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_MCP_ENDPOINTS")), "true") {
 		if _, _, err := netguard.ValidatePublicURL(ctx, nil, rawURL); err != nil {
-			return nil, err
+			if errors.Is(err, netguard.ErrSSRFBlocked) {
+				return nil, errSSRFBlocked(err, fmt.Sprintf("blocked unsafe MCP endpoint %q: %v", rawURL, err))
+			}
+			return nil, errMCPUnreachable(fmt.Sprintf("remote MCP endpoint %q could not be resolved: %v", rawURL, err), err)
 		}
 	} else {
 		if _, err := netguard.ValidateURL(rawURL); err != nil {
-			return nil, err
+			return nil, errUnsupportedSource(fmt.Sprintf("invalid MCP URL %q: %v", rawURL, err))
 		}
 	}
 
@@ -362,10 +410,13 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 		AllowPrivateHosts: strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_MCP_ENDPOINTS")), "true"),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("remote MCP pre-commit probe failed for %q: %w", rawURL, err)
+		if errors.Is(err, netguard.ErrSSRFBlocked) {
+			return nil, errSSRFBlocked(err, fmt.Sprintf("remote MCP probe blocked by SSRF policy for %q: %v", rawURL, err))
+		}
+		return nil, errMCPUnreachable(fmt.Sprintf("remote MCP pre-commit probe failed for %q: %v%s", rawURL, err, formatMCPProbeHint(err)), err)
 	}
 	if len(discoveredTools) == 0 {
-		return nil, fmt.Errorf("remote MCP pre-commit probe rejected %q: server advertised 0 tools", rawURL)
+		return nil, errInvalidPackage(fmt.Sprintf("remote MCP pre-commit probe rejected %q: server advertised 0 tools", rawURL), nil)
 	}
 
 	srv, err := s.Repo.UpsertMCPServer(ctx, seams.MCPServer{

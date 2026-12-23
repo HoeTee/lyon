@@ -597,6 +597,11 @@ func (b *Brain) buildContextAndCompactForTurn(
 			modelName = "default"
 		}
 	}
+	if (modelName == "" || strings.EqualFold(modelName, "default")) && b.Model != nil {
+		if resolved := b.resolveDefaultModel(ctx, lt.UserID); resolved != "" {
+			modelName = resolved
+		}
+	}
 	if ctxWindow <= 0 {
 		ctxWindow = defaultContextWindowTokens
 	}

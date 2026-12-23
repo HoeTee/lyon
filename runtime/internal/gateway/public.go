@@ -394,7 +394,8 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("POST /v1/market/upload", s.handleUploadMarketPackage)
 	authed.HandleFunc("DELETE /v1/market/packages/{pkg_id}", s.handleDeleteMarketPackage)
 
-	// Privileged Admin Reconcile
+	// Thread-owner self-rescue & Privileged Admin Reconcile for D5 UNKNOWN steps
+	authed.HandleFunc("POST /v1/threads/{tid}/steps/{step_id}/reconcile", s.handleOwnerReconcile)
 	authed.HandleFunc("POST /admin/threads/{tid}/steps/{step_id}/reconcile", s.handleAdminReconcile)
 
 	// Ensure unknown /v1/* and /admin/* routes always return structured 404 JSON (never HTML fallback).

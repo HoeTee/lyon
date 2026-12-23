@@ -111,10 +111,7 @@ func (b *Brain) resolveThreadMount(ctx context.Context, wsID, threadID string) (
 
 func (b *Brain) execWorkspaceTool(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
 	if b.ExecHost == nil || req.WorkspaceID == "" {
-		if req.Idempotent {
-			return workspaceOfflineResponse(), nil
-		}
-		return nil, fmt.Errorf("%w: %v", middleware.ErrStepOutcomeUnknown, seams.ErrWorkspaceOffline)
+		return workspaceOfflineNotDispatchedResponse(), nil
 	}
 
 	tc := getToolExecCtx(ctx)
@@ -234,6 +231,9 @@ func (b *Brain) execWorkspaceTool(ctx context.Context, req *middleware.ToolReq) 
 
 	res, err := b.ExecHost.Call(ctx, req.WorkspaceID, frame)
 	if err != nil {
+		if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+			return workspaceOfflineNotDispatchedResponse(), nil
+		}
 		if req.Idempotent && errors.Is(err, seams.ErrWorkspaceOffline) {
 			return workspaceOfflineResponse(), nil
 		}

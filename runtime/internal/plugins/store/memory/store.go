@@ -418,7 +418,9 @@ func (s *Store) ListSessions(ctx context.Context, userID string) ([]seams.Sessio
 		if sess.UserID != userID || sess.Status == "DELETED" {
 			continue
 		}
-		out = append(out, cloneSession(*sess))
+		cp := cloneSession(*sess)
+		cp.Preview = s.sessionPreviewLocked(cp.SessionID)
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -427,6 +429,77 @@ func (s *Store) ListSessions(ctx context.Context, userID string) ([]seams.Sessio
 		return out[i].SessionID < out[j].SessionID
 	})
 	return out, nil
+}
+
+func (s *Store) sessionPreviewLocked(sessionID string) string {
+	type threadCand struct {
+		threadID  string
+		isPrimary bool
+		activeBot bool
+		createdAt time.Time
+	}
+	primaryThreads := make(map[string]bool)
+	activeBotThreads := make(map[string]bool)
+	for _, b := range s.bots {
+		if b.SessionID != sessionID {
+			continue
+		}
+		tid := b.MainThreadID
+		if tid == "" {
+			tid = b.ThreadID
+		}
+		if b.IsPrimary {
+			primaryThreads[tid] = true
+			if b.ThreadID != "" {
+				primaryThreads[b.ThreadID] = true
+			}
+		}
+		if b.LifecycleStatus != "REMOVED" {
+			activeBotThreads[tid] = true
+			if b.ThreadID != "" {
+				activeBotThreads[b.ThreadID] = true
+			}
+		}
+	}
+	var cands []threadCand
+	for _, th := range s.threads {
+		if th.SessionID != sessionID {
+			continue
+		}
+		cands = append(cands, threadCand{
+			threadID:  th.ThreadID,
+			isPrimary: primaryThreads[th.ThreadID],
+			activeBot: activeBotThreads[th.ThreadID],
+			createdAt: th.CreatedAt,
+		})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].isPrimary != cands[j].isPrimary {
+			return cands[i].isPrimary
+		}
+		if cands[i].activeBot != cands[j].activeBot {
+			return cands[i].activeBot
+		}
+		if !cands[i].createdAt.Equal(cands[j].createdAt) {
+			return cands[i].createdAt.Before(cands[j].createdAt)
+		}
+		return cands[i].threadID < cands[j].threadID
+	})
+	for _, c := range cands {
+		evs := s.events[c.threadID]
+		for _, ev := range evs {
+			if ev.Kind != "user_message" && ev.Kind != "user.message" {
+				continue
+			}
+			if ev.Status != "" && ev.Status != "COMMITTED" {
+				continue
+			}
+			if preview := seams.ExtractSessionPreview(ev.Payload); preview != "" {
+				return preview
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Store) GetSession(ctx context.Context, userID, sessionID string) (*seams.Session, error) {

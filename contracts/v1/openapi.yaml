@@ -53,6 +53,9 @@ components:
             cookie_auth:
               type: boolean
               description: Server supports HttpOnly lyon_session cookie authentication and optional cookie_only login/register
+            market_source_url:
+              type: boolean
+              description: Server supports unified source_url and mcp_servers_json installation in POST /v1/market/install
           additionalProperties: { type: boolean }
         routing:
           type: object
@@ -98,6 +101,36 @@ components:
         installed_version: { type: string }
         skill_count: { type: integer }
         sync_status: { type: string }
+    Session:
+      type: object
+      required: [session_id, user_id, status, created_at]
+      properties:
+        session_id: { type: string }
+        user_id: { type: string }
+        default_workspace_id: { type: string }
+        cloud_workspace_id: { type: string }
+        channel_json: { type: object, additionalProperties: true }
+        status: { type: string, enum: [OPEN, CLOSED] }
+        last_feed_seq: { type: integer }
+        preview:
+          type: string
+          description: Optional opening user message snippet from the session's primary bot thread (provenance stripped, single-line, max 48 runes)
+        created_at: { type: string, format: date-time }
+    StepReconcileReq:
+      type: object
+      properties:
+        request_id: { type: string, description: Optional client-generated UUIDv7 }
+        decision:
+          type: string
+          enum: [MARK_FAILED, MARK_COMPLETED, MARK_CANCELLED]
+          description: Reconciliation decision (alias of outcome)
+        outcome:
+          type: string
+          enum: [FAILED, COMPLETED, CANCELLED]
+          description: Reconciliation terminal outcome
+        reason: { type: string, description: Human rationale for reconciliation (alias of evidence) }
+        evidence: { type: string, description: Reconciliation evidence / audit note }
+        result_summary: { type: string, description: Optional summary attached to the reconciled tool step }
     MarketInstallReq:
       type: object
       required: [request_id]
@@ -105,6 +138,12 @@ components:
         request_id: { type: string, description: Client-generated UUIDv7 }
         preset_id: { type: string }
         github_ref: { type: string, description: "github:owner/repo[@ref] or https://github.com/owner/repo" }
+        source_url:
+          type: string
+          description: "Unified online source URL or shorthand (github:owner/repo[@ref], https://github.com/owner/repo[/tree/<ref>/<subpath>|/blob/<ref>/<subpath>/SKILL.md], https://skills.sh/<owner>/<repo>[/<skill>], <owner>/<repo>[@<skill>], direct https://.../SKILL.md, or remote MCP endpoint)"
+        mcp_servers_json:
+          type: string
+          description: "Claude/Cursor-style {\"mcpServers\": {...}} JSON snippet"
         mcp_url: { type: string, description: Remote MCP endpoint URL }
         mcp_name: { type: string }
         mcp_transport: { type: string, enum: [STREAMABLE_HTTP, HTTP_SSE] }
@@ -165,7 +204,17 @@ paths:
     get:
       summary: List sessions / workspace views for authenticated user
       responses:
-        "200": { description: Session list }
+        "200":
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: "#/components/schemas/Session" }
     post:
       summary: Create or open a session view bound to the user's resident Primary Bot & cloud/local workspace
       responses:
@@ -634,12 +683,34 @@ paths:
       responses:
         "200": { description: Saved bot MCP binding }
 
+  /v1/threads/{tid}/steps/{step_id}/reconcile:
+    post:
+      summary: Thread-owner (or admin) HUMAN_ORIGIN reconciliation for a D5 UNKNOWN tool step
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: step_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StepReconcileReq" }
+      responses:
+        "200": { description: Reconciled }
+        "400": { description: Invalid decision or request body }
+        "403": { description: Forbidden (HUMAN_ORIGIN and thread ownership or admin role required) }
+        "404": { description: Thread or step not found }
+
   /admin/threads/{tid}/steps/{step_id}/reconcile:
     post:
       summary: Privileged human-admin reconciliation for D5 UNKNOWN step
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
         - { name: step_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StepReconcileReq" }
       responses:
         "200": { description: Reconciled }
 
@@ -909,7 +980,7 @@ paths:
 
   /v1/market/install:
     post:
-      summary: Install a curated preset, GitHub plugin/skill repository, or remote MCP server (HUMAN_ORIGIN required; GLOBAL scope admin-only)
+      summary: Install a curated preset, online skill/plugin URL, GitHub repo/subpath, skills.sh link, raw SKILL.md, remote MCP server, or mcpServers JSON snippet (HUMAN_ORIGIN required; GLOBAL scope admin-only)
       requestBody:
         required: true
         content:
@@ -917,7 +988,17 @@ paths:
             schema: { $ref: "#/components/schemas/MarketInstallReq" }
       responses:
         "201": { description: Installed package and registered skills/MCP servers }
+        "400":
+          description: Invalid or unsupported source (structured APIError code: UNSUPPORTED_SOURCE | SSRF_BLOCKED | INVALID_PACKAGE | MCP_UNREACHABLE)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIError" }
         "403": { description: Forbidden (HUMAN_ORIGIN or admin scope required) }
+        "502":
+          description: Remote MCP endpoint unreachable during pre-commit ListTools probe (code MCP_UNREACHABLE)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIError" }
 
   /v1/market/upload:
     post:

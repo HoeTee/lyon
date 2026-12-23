@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -89,7 +90,7 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if item.Kind == "UNKNOWN_RECONCILE" {
-		writeError(w, r, 400, "INVALID", "UNKNOWN_RECONCILE requires /admin/threads/{tid}/steps/{step_id}/reconcile")
+		writeError(w, r, 400, "INVALID", "UNKNOWN_RECONCILE requires POST /v1/threads/{tid}/steps/{step_id}/reconcile (or /admin/threads/{tid}/steps/{step_id}/reconcile)")
 		return
 	}
 	if item.Status != "OPEN" {
@@ -216,16 +217,72 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 	writeJSON(w, 200, map[string]any{"item_id": item.ItemID, "kind": item.Kind, "status": "RESOLVED", "resolved_by": p.UserID})
 }
 
-type adminReconcileReq struct {
+type reconcileReq struct {
 	RequestID     string `json:"request_id,omitempty"`
-	Outcome       string `json:"outcome"` // COMPLETED | FAILED | CANCELLED
-	Evidence      string `json:"evidence"`
+	Outcome       string `json:"outcome,omitempty"`  // COMPLETED | FAILED | CANCELLED
+	Decision      string `json:"decision,omitempty"` // MARK_COMPLETED | MARK_FAILED | MARK_CANCELLED (or COMPLETED | FAILED | CANCELLED)
+	Evidence      string `json:"evidence,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 	ResultSummary string `json:"result_summary,omitempty"`
+}
+
+func normalizeReconcileOutcome(req reconcileReq) (string, bool) {
+	raw := strings.ToUpper(strings.TrimSpace(cmp.Or(req.Outcome, req.Decision)))
+	switch raw {
+	case "COMPLETED", "MARK_COMPLETED":
+		return "COMPLETED", true
+	case "FAILED", "MARK_FAILED":
+		return "FAILED", true
+	case "CANCELLED", "MARK_CANCELLED":
+		return "CANCELLED", true
+	default:
+		return "", false
+	}
+}
+
+func (s *PublicServer) handleOwnerReconcile(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	// Invariant I6: Only HUMAN_ORIGIN thread owner (or admin) can reconcile UNKNOWN steps.
+	if err := s.requireHumanOrigin(p); err != nil {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "HUMAN_ORIGIN required for reconciliation")
+		return
+	}
+
+	tid := r.PathValue("tid")
+	stepID := r.PathValue("step_id")
+
+	var req reconcileReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	outcome, ok := normalizeReconcileOutcome(req)
+	if !ok {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "decision/outcome must be MARK_COMPLETED/COMPLETED, MARK_FAILED/FAILED, or MARK_CANCELLED/CANCELLED")
+		return
+	}
+	evidence := strings.TrimSpace(cmp.Or(req.Reason, req.Evidence))
+	if evidence == "" {
+		evidence = "reconciled by thread owner"
+	}
+
+	ctx := r.Context()
+	th, err := s.repo.GetThread(ctx, tid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if !isAdminPrincipal(p) && th.UserID != p.UserID {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "thread ownership or admin role required for reconciliation")
+		return
+	}
+
+	s.reconcileStepCore(w, r, p, th, tid, stepID, outcome, evidence, req.ResultSummary)
 }
 
 func (s *PublicServer) handleAdminReconcile(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
-	// Invariant I6: Only HUMAN_ORIGIN admin can reconcile D5 UNKNOWN steps.
+	// Invariant I6: Only HUMAN_ORIGIN admin can reconcile D5 UNKNOWN steps via /admin.
 	if err := requireAdminPrincipal(p); err != nil {
 		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "admin HUMAN_ORIGIN required for reconciliation")
 		return
@@ -234,19 +291,18 @@ func (s *PublicServer) handleAdminReconcile(w http.ResponseWriter, r *http.Reque
 	tid := r.PathValue("tid")
 	stepID := r.PathValue("step_id")
 
-	var req adminReconcileReq
+	var req reconcileReq
 	if err := decodeStrictJSON(r, &req, false); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	outcome := strings.ToUpper(strings.TrimSpace(req.Outcome))
-	switch outcome {
-	case "COMPLETED", "FAILED", "CANCELLED":
-	default:
+	outcome, ok := normalizeReconcileOutcome(req)
+	if !ok {
 		writeError(w, r, http.StatusBadRequest, "INVALID", "outcome must be COMPLETED, FAILED, or CANCELLED")
 		return
 	}
-	if strings.TrimSpace(req.Evidence) == "" {
+	evidence := strings.TrimSpace(cmp.Or(req.Evidence, req.Reason))
+	if evidence == "" {
 		writeError(w, r, http.StatusBadRequest, "INVALID", "evidence is required")
 		return
 	}
@@ -258,7 +314,12 @@ func (s *PublicServer) handleAdminReconcile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := s.repo.ReconcileUnknownStep(ctx, tid, stepID, outcome, p.UserID, req.Evidence, req.ResultSummary); err != nil {
+	s.reconcileStepCore(w, r, p, th, tid, stepID, outcome, evidence, req.ResultSummary)
+}
+
+func (s *PublicServer) reconcileStepCore(w http.ResponseWriter, r *http.Request, p seams.Principal, th *seams.Thread, tid, stepID, outcome, evidence, resultSummary string) {
+	ctx := r.Context()
+	if err := s.repo.ReconcileUnknownStep(ctx, tid, stepID, outcome, p.UserID, evidence, resultSummary); err != nil {
 		mapError(w, r, err)
 		return
 	}

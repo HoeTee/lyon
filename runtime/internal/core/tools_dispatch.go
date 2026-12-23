@@ -329,11 +329,22 @@ func isUnknownOutcomeErr(err error) bool {
 
 // Only classify transport failures as ambiguous after dispatching a mutation.
 func ambiguousHostFailure(ctx context.Context, err error) bool {
+	if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+		return false
+	}
 	return ctx.Err() == nil || isUnknownOutcomeErr(err) || errors.Is(err, seams.ErrWorkspaceOffline) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func workspaceOfflineResponse() *middleware.ToolResp {
 	return &middleware.ToolResp{IsError: true, ErrorCode: "WORKSPACE_OFFLINE", Output: "WORKSPACE_OFFLINE: target workspace is currently offline (run /cloud to wake cloud computer, attach local workspace, or use web_search for web queries)"}
+}
+
+func workspaceOfflineNotDispatchedResponse() *middleware.ToolResp {
+	return &middleware.ToolResp{
+		IsError:   true,
+		ErrorCode: "WORKSPACE_OFFLINE",
+		Output:    "WORKSPACE_OFFLINE: workspace offline (not dispatched; start local ws-daemon or switch to /workspace cloud)",
+	}
 }
 
 func (b *Brain) executeToolFinal(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {

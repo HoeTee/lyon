@@ -4,19 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 )
 
 var (
-	ErrFenced           = errors.New("lease fenced")
-	ErrForbidden        = errors.New("forbidden")
-	ErrNotFound         = errors.New("not found")
-	ErrConflict         = errors.New("conflict")
-	ErrQuotaExceeded    = errors.New("quota exceeded")
-	ErrWorkspaceOffline = errors.New("workspace offline")
-	ErrParked           = errors.New("turn parked")
+	ErrFenced                      = errors.New("lease fenced")
+	ErrForbidden                   = errors.New("forbidden")
+	ErrNotFound                    = errors.New("not found")
+	ErrConflict                    = errors.New("conflict")
+	ErrQuotaExceeded               = errors.New("quota exceeded")
+	ErrWorkspaceOffline            = errors.New("workspace offline")
+	ErrWorkspaceOfflinePreDispatch = fmt.Errorf("%w: not dispatched", ErrWorkspaceOffline)
+	ErrParked                      = errors.New("turn parked")
 )
 
 type Origin string

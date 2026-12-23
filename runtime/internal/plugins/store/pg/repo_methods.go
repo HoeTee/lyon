@@ -106,21 +106,39 @@ func (s *Store) ListSessions(ctx context.Context, userID string) ([]seams.Sessio
 	var out []seams.Session
 	err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-SELECT session_id, user_id, COALESCE(default_workspace_id,''), COALESCE(cloud_workspace_id,''),
-       channel_json, status, last_feed_seq, created_at
-  FROM sessions
- WHERE user_id = $1 AND status <> 'DELETED'
- ORDER BY created_at DESC`, userID)
+SELECT s.session_id, s.user_id, COALESCE(s.default_workspace_id,''), COALESCE(s.cloud_workspace_id,''),
+       s.channel_json, s.status, s.last_feed_seq, s.created_at,
+       COALESCE(p.payload, '{}'::jsonb)
+  FROM sessions s
+  LEFT JOIN LATERAL (
+      SELECT e.payload
+        FROM threads t
+        LEFT JOIN bots b ON b.session_id = s.session_id AND (b.thread_id = t.thread_id OR b.main_thread_id = t.thread_id)
+        JOIN events e ON e.thread_id = t.thread_id
+       WHERE t.session_id = s.session_id
+         AND e.kind IN ('user_message', 'user.message')
+         AND e.status = 'COMMITTED'
+       ORDER BY COALESCE(b.is_primary, FALSE) DESC,
+                (COALESCE(b.lifecycle_status, 'ACTIVE') <> 'REMOVED') DESC,
+                t.created_at ASC,
+                t.thread_id ASC,
+                e.seq ASC
+       LIMIT 1
+  ) p ON TRUE
+ WHERE s.user_id = $1 AND s.status <> 'DELETED'
+ ORDER BY s.created_at DESC`, userID)
 		if err != nil {
 			return mapPGErr(err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var sess seams.Session
+			var previewPayload json.RawMessage
 			if err := rows.Scan(&sess.SessionID, &sess.UserID, &sess.DefaultWorkspaceID, &sess.CloudWorkspaceID,
-				&sess.ChannelJSON, &sess.Status, &sess.LastFeedSeq, &sess.CreatedAt); err != nil {
+				&sess.ChannelJSON, &sess.Status, &sess.LastFeedSeq, &sess.CreatedAt, &previewPayload); err != nil {
 				return mapPGErr(err)
 			}
+			sess.Preview = seams.ExtractSessionPreview(previewPayload)
 			out = append(out, sess)
 		}
 		return mapPGErr(rows.Err())

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -231,6 +232,9 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 			},
 		})
 		if err != nil {
+			if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+				return workspaceOfflineNotDispatchedResponse(), nil
+			}
 			if !req.Idempotent && ambiguousHostFailure(ctx, err) {
 				return nil, fmt.Errorf("%w: %v", middleware.ErrStepOutcomeUnknown, err)
 			}
@@ -270,6 +274,9 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 		},
 	})
 	if err != nil {
+		if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+			return workspaceOfflineNotDispatchedResponse(), nil
+		}
 		if !req.Idempotent && ambiguousHostFailure(ctx, err) {
 			return nil, fmt.Errorf("%w: %v", middleware.ErrStepOutcomeUnknown, err)
 		}

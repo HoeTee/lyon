@@ -12,6 +12,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/market"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -289,7 +290,22 @@ func (s *PublicServer) handleDeleteMarketPackage(w http.ResponseWriter, r *http.
 }
 
 func mapMarketError(w http.ResponseWriter, r *http.Request, err error) {
+	var me *market.MarketError
+	if errors.As(err, &me) {
+		status := me.HTTPStatus
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		code := me.Code
+		if code == "" {
+			code = "INVALID"
+		}
+		writeError(w, r, status, code, me.Message)
+		return
+	}
 	switch {
+	case errors.Is(err, netguard.ErrSSRFBlocked):
+		writeError(w, r, http.StatusBadRequest, market.ErrCodeSSRFBlocked, err.Error())
 	case errors.Is(err, seams.ErrForbidden):
 		writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
 	case errors.Is(err, seams.ErrNotFound):
