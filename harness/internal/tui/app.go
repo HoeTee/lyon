@@ -110,6 +110,17 @@ type AppModel struct {
 	cursorTarget                           *cursorTarget
 	cursorSync                             func()
 	lastComposerRows                       int
+	quitConfirmUntil                       time.Time
+	now                                    func() time.Time
+}
+
+const doubleCtrlCQuitWindow = 2 * time.Second
+
+func (m *AppModel) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 func RunApp(ctx context.Context, b Backend) error {
@@ -573,23 +584,35 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 	// P0 #2: Only ctrl+c is handled before modal dispatch, and it closes an open modal FIRST.
 	if key == "ctrl+c" {
 		if m.modal != "" {
+			m.quitConfirmUntil = time.Time{}
 			m.modal = ""
 			m.modelTargetBotID = ""
 			return m.setFocus(FocusInput)
 		}
 		if m.turnRunning {
+			m.quitConfirmUntil = time.Time{}
 			return m.cancelTurn()
 		}
 		if m.panelOpen {
+			m.quitConfirmUntil = time.Time{}
 			m.panelOpen = false
 			return m.setFocus(FocusInput)
 		}
 		if m.input.Value() != "" {
+			m.quitConfirmUntil = time.Time{}
 			m.input.Reset()
 			return nil
 		}
-		return tea.Quit
+		now := m.nowTime()
+		if !m.quitConfirmUntil.IsZero() && !now.After(m.quitConfirmUntil) {
+			m.quitConfirmUntil = time.Time{}
+			return tea.Quit
+		}
+		m.quitConfirmUntil = now.Add(doubleCtrlCQuitWindow)
+		m.notice = m.t("再按一次 Ctrl+C 退出", "Press Ctrl+C again to exit")
+		return nil
 	}
+	m.quitConfirmUntil = time.Time{}
 	if m.modal != "" {
 		return m.modalKey(k)
 	}
@@ -898,24 +921,7 @@ func (m *AppModel) menu() []ui.SlashCommand {
 	if m.focus != FocusInput || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \t\n") {
 		return nil
 	}
-	var opts []ui.SlashCommand
-	seen := make(map[string]bool, len(m.Commands))
-	for _, c := range m.Commands {
-		matched := strings.HasPrefix(strings.ToLower(c.Name), s)
-		if !matched {
-			for _, a := range c.Aliases {
-				if strings.HasPrefix(strings.ToLower(a), s) {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched && !seen[c.Name] {
-			seen[c.Name] = true
-			opts = append(opts, c)
-		}
-	}
-	return opts
+	return ui.FuzzyMatchCommands(s, m.Commands)
 }
 
 func (m *AppModel) submit(line string) tea.Cmd {

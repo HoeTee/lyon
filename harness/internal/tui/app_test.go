@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -807,5 +808,63 @@ func TestLyonBruvAlwaysTopNoSidebarWorkspaceAndYoloToggle(t *testing.T) {
 	run(m, m.toggleAutoApprove("on"))
 	if fb.resolvedID != "inb_exec" || fb.resolvedDecision != "ALLOW_ONCE" {
 		t.Fatalf("expected /yolo on to auto-resolve APPROVAL item, got id=%q dec=%q", fb.resolvedID, fb.resolvedDecision)
+	}
+}
+
+func TestDoubleCtrlCQuitGuard(t *testing.T) {
+	m, _ := app(t)
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	// 1. First Ctrl+C when idle arms 2s quit window and shows hint notice without quitting.
+	cmd := press(m, tea.KeyCtrlC)
+	if cmd != nil {
+		if _, isQuit := cmd().(tea.QuitMsg); isQuit {
+			t.Fatalf("first Ctrl+C should arm quit guard, not exit immediately")
+		}
+	}
+	if !strings.Contains(m.notice, "Ctrl+C") {
+		t.Fatalf("expected Ctrl+C quit hint notice, got %q", m.notice)
+	}
+	if m.quitConfirmUntil.IsZero() {
+		t.Fatalf("expected quitConfirmUntil to be armed")
+	}
+
+	// 2. Second Ctrl+C within 2s window exits cleanly.
+	now = now.Add(1500 * time.Millisecond)
+	cmd2 := press(m, tea.KeyCtrlC)
+	if cmd2 == nil {
+		t.Fatalf("expected tea.Quit cmd on second Ctrl+C within 2s")
+	}
+	if _, isQuit := cmd2().(tea.QuitMsg); !isQuit {
+		t.Fatalf("expected tea.QuitMsg on second Ctrl+C within 2s")
+	}
+
+	// 3. After >2s window expires, Ctrl+C re-arms instead of quitting.
+	cmd3 := press(m, tea.KeyCtrlC)
+	if cmd3 != nil {
+		if _, isQuit := cmd3().(tea.QuitMsg); isQuit {
+			t.Fatalf("expected fresh Ctrl+C to arm guard")
+		}
+	}
+	now = now.Add(2500 * time.Millisecond)
+	cmd4 := press(m, tea.KeyCtrlC)
+	if cmd4 != nil {
+		if _, isQuit := cmd4().(tea.QuitMsg); isQuit {
+			t.Fatalf("expected Ctrl+C after 2s expiry to re-arm instead of quitting")
+		}
+	}
+
+	// 4. Any non-Ctrl+C key disarms the quit guard.
+	press(m, tea.KeyEsc)
+	if !m.quitConfirmUntil.IsZero() {
+		t.Fatalf("expected Esc to disarm double Ctrl+C guard")
+	}
+	now = now.Add(500 * time.Millisecond)
+	cmd5 := press(m, tea.KeyCtrlC)
+	if cmd5 != nil {
+		if _, isQuit := cmd5().(tea.QuitMsg); isQuit {
+			t.Fatalf("expected Ctrl+C after disarm to arm instead of quitting")
+		}
 	}
 }

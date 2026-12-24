@@ -90,6 +90,9 @@ type REPL struct {
 	lastAssistantText string
 	history           []string
 	disablePlane1     bool
+	freefall          FreefallBridgeState
+	verbose           bool
+	copyMode          bool
 }
 
 func NewREPL(opts REPLOptions) *REPL {
@@ -158,26 +161,7 @@ func NewREPL(opts REPLOptions) *REPL {
 }
 
 func (r *REPL) slashCommands() []ui.SlashCommand {
-	return []ui.SlashCommand{
-		{Name: "/new", Aliases: []string{"/clear"}, Description: "Start a clean new session"},
-		{Name: "/resume", Description: "Resume a previous session"},
-		{Name: "/model", Aliases: []string{"/models"}, Description: "Select, list, default, or remove models"},
-		{Name: "/connect", Description: "Connect an OpenAI-compatible model provider"},
-		{Name: "/market", Aliases: []string{"/plugin"}, Description: "Open capability market or manage plugins"},
-		{Name: "/skill", Aliases: []string{"/skills"}, Description: "Manage skills: bind, sync local SKILL.md, or install from URL"},
-		{Name: "/mcp", Aliases: []string{"/mcps"}, Description: "Manage MCP servers: list, add/install URL, or remove"},
-		{Name: "/bot", Aliases: []string{"/bots"}, Description: "Manage bots: list|new|use|rm|progress|hide|unhide|primary"},
-		{Name: "/workspace", Aliases: []string{"/ws", "/local", "/cloud"}, Description: "Switch workspace mode: auto|local|cloud|wake-cloud|attach-local"},
-		{Name: "/repo", Description: "Manage GitHub/Git repos: list|connect|clone|use|push|pr"},
-		{Name: "/inbox", Aliases: []string{"/drawer"}, Description: "Open Needs You approval & question drawer [Ctrl+Y]"},
-		{Name: "/permissions", Aliases: []string{"/yolo", "/auto-approve", "/skip-permissions"}, Description: "Toggle thread-scoped auto-approve (non-catastrophic exec) [Shift+Tab]"},
-		{Name: "/settings", Aliases: []string{"/config"}, Description: "Configure theme, density, language, thinking & reasoning effort"},
-		{Name: "/compact", Description: "Compact active thread context"},
-		{Name: "/review", Description: "Trigger read-only code review (--base <ref> | --commit <sha>)"},
-		{Name: "/copy", Description: "Copy latest reply to clipboard (OSC-52)"},
-		{Name: "/logout", Description: "Sign out, revoke token, and stop local ws-daemon"},
-		{Name: "/quit", Aliases: []string{"/exit"}, Description: "Exit lyonbruv"},
-	}
+	return AlignedSlashCatalog()
 }
 
 func (r *REPL) activeWorkspaceID() string {
@@ -582,22 +566,25 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	args := fields[1:]
 
 	switch cmd {
-	case "/theme", "/density", "/effort", "/lang":
+	case "/theme", "/density", "/effort", "/lang", "/language":
+		if cmd == "/language" {
+			cmd = "/lang"
+		}
 		return false, r.preference(ctx, cmd, rest)
 	case "/settings", "/config":
 		return false, r.handleSettingsCommand(ctx, args)
-	case "/permissions", "/yolo", "/auto-approve", "/skip-permissions":
+	case "/permissions", "/perm", "/yolo", "/auto-approve", "/skip-permissions":
 		return false, r.handlePermissionsCommand(args)
 	case "/connect":
 		r.printf("Interactive provider wizard is available in full-screen TUI (/connect).\nIn inline/CLI mode, run: lyonbruv models connect --name <name> --base-url <url> [--api-key <key>] [--model m1,m2]\n")
 		return false, nil
 	case "/copy":
 		return false, r.handleCopyCommand(ctx)
-	case "/new", "/clear":
+	case "/new":
 		return false, r.createNewSession(ctx)
 	case "/memory", "/remember", "/forget", "/routine", "/webhook", "/history", "/attach", "/drawer":
 		return false, r.accountCommand(ctx, cmd, args, rest)
-	case "/quit", "/exit":
+	case "/quit", "/exit", "/q":
 		return true, nil
 	case "/logout":
 		err := r.handleLogoutCommand(ctx)
@@ -607,12 +594,11 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	case "/repo":
 		return false, r.handleRepoCommand(ctx, args)
 
-	case "/", "/help":
+	case "/", "/help", "/?":
 		r.printf("%s:\n", i18n.T(r.cfg.Lang, "help_title"))
 		for _, sc := range r.slashCommands() {
 			r.printf("  %-14s %s\n", sc.Name, sc.Description)
 		}
-		r.printf("  %-14s %s\n", "/help", "Show this command list (also supports /status, /memory, /turn, /swarm, /attach)")
 		return false, nil
 
 	case "/status":
@@ -631,7 +617,7 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	case "/cloud":
 		return false, r.cloudCommand(ctx, rest)
 
-	case "/bot", "/bots":
+	case "/bot", "/bots", "/agents":
 		return false, r.handleBotCommand(ctx, args, rest)
 
 	case "/swarm":
@@ -694,10 +680,10 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 	case "/mcp", "/mcps":
 		return false, r.handleMCPCommand(ctx, args)
 
-	case "/market", "/plugin":
+	case "/market", "/plugin", "/plugins":
 		return false, r.handleMarketCommand(ctx, args)
 
-	case "/thinking":
+	case "/thinking", "/think":
 		if len(args) > 0 {
 			switch strings.ToLower(args[0]) {
 			case "on", "true", "1":
@@ -722,6 +708,9 @@ func (r *REPL) HandleSlashCommand(ctx context.Context, raw string) (bool, error)
 		return false, nil
 
 	default:
+		if handled, err := r.handleAlignedDecoupledCommand(ctx, cmd, args, rest); handled {
+			return false, err
+		}
 		return false, fmt.Errorf("unknown command %q (type /help for commands)", cmd)
 	}
 }
