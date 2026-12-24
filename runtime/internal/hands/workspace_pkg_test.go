@@ -361,6 +361,12 @@ func TestManagedMCP5Fixes(t *testing.T) {
 		t.Skip("unix pgid & sh test")
 	}
 
+	// Disable bwrap wrapping in this test because it verifies host-level -pgid grandchild
+	// reaping via a host PID file outside cmdDir; bwrap isolation is covered separately.
+	origProbe := bwrapProbeFn
+	t.Cleanup(func() { bwrapProbeFn = origProbe })
+	bwrapProbeFn = func() bool { return false }
+
 	rootDir := t.TempDir()
 	stateDir := t.TempDir()
 
