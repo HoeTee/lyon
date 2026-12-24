@@ -107,13 +107,41 @@ func TestBuildPodManifestCompliance(t *testing.T) {
 		t.Fatalf("missing required mounts on workspace container: shm=%v cpuRO=%v dind=%v", foundShmMount, foundCPUMountRO, foundDinDMount)
 	}
 
-	// 3. Assert docker:27-dind-rootless sidecar with seccompProfile: Unconfined & /var/run/dind
+	// 3. Assert default workspace resource requests (100m / 128Mi) and limits (2 / 2Gi)
+	if mainC.Resources == nil ||
+		mainC.Resources.Requests["cpu"] != "100m" || mainC.Resources.Requests["memory"] != "128Mi" ||
+		mainC.Resources.Limits["cpu"] != "2" || mainC.Resources.Limits["memory"] != "2Gi" {
+		t.Fatalf("unexpected default workspace resources: %+v", mainC.Resources)
+	}
+
+	// 4. Assert docker:27-dind-rootless sidecar with seccompProfile: Unconfined & /var/run/dind
 	dindC := pod.Spec.Containers[1]
 	if dindC.Image != "docker:27-dind-rootless" {
 		t.Fatalf("expected docker:27-dind-rootless sidecar, got %s", dindC.Image)
 	}
 	if dindC.SecurityContext == nil || dindC.SecurityContext.SeccompProfile == nil || dindC.SecurityContext.SeccompProfile.Type != "Unconfined" {
 		t.Fatalf("expected seccompProfile Unconfined on dind sidecar, got %+v", dindC.SecurityContext)
+	}
+}
+
+func TestBuildPodManifestCustomResources(t *testing.T) {
+	prov, err := New(Config{
+		APIServer:     "https://k8s.local",
+		BearerToken:   "sa-tok",
+		CPURequest:    "150m",
+		MemoryRequest: "256Mi",
+		CPULimit:      "4",
+		MemoryLimit:   "4Gi",
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	pod := prov.BuildPodManifest(seams.WorkspaceSpec{WorkspaceID: "ws_res"})
+	res := pod.Spec.Containers[0].Resources
+	if res == nil ||
+		res.Requests["cpu"] != "150m" || res.Requests["memory"] != "256Mi" ||
+		res.Limits["cpu"] != "4" || res.Limits["memory"] != "4Gi" {
+		t.Fatalf("expected custom resource overrides, got %+v", res)
 	}
 }
 

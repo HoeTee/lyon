@@ -84,7 +84,7 @@ func (c *BrainConfig) applyDefaults() {
 		c.LeaseBatchSize = 8
 	}
 	if c.MaxConcurrentRuns <= 0 {
-		c.MaxConcurrentRuns = 12
+		c.MaxConcurrentRuns = 40
 	}
 }
 

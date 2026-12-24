@@ -246,16 +246,11 @@ UPDATE workspaces SET status = $2, last_seen_at = now()
 	})
 }
 
-// ListIdleCloudWorkspaces returns active/creating CLOUD workspaces whose last activity
-// precedes idleBefore and that have no active thread leases, no active/waiting/paused turns,
-// and no recently updated turns across session, target_workspace_id, or user_computers bindings.
-func (s *Store) ListIdleCloudWorkspaces(ctx context.Context, idleBefore time.Time, limit int) ([]seams.Workspace, error) {
-	if limit <= 0 {
-		limit = 50
-	}
-	var out []seams.Workspace
-	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
+// sqlListIdleCloudWorkspaces finds RUNNING/CREATING CLOUD workspaces idle past $1.
+// Only ACTIVE, non-blocked_unknown threads can be claimed by Brain (matching sqlAcquireLease);
+// orphaned turns on REMOVED/QUARANTINED_UNKNOWN or blocked_unknown threads must NOT pin
+// cloud workspaces awake forever.
+const sqlListIdleCloudWorkspaces = `
 SELECT w.workspace_id, w.user_id, COALESCE(w.session_id,''), w.execution_kind, w.provisioner, w.status,
        COALESCE(w.local_root_hint,''), COALESCE(w.os_arch,''), w.policy_profile, w.last_seen_at, w.created_at
   FROM workspaces w
@@ -266,6 +261,8 @@ SELECT w.workspace_id, w.user_id, COALESCE(w.session_id,''), w.execution_kind, w
        SELECT 1
          FROM threads th
         WHERE th.user_id = w.user_id
+          AND th.lifecycle_status = 'ACTIVE'
+          AND NOT th.blocked_unknown
           AND th.lease_owner IS NOT NULL
           AND th.lease_expires_at > now()
           AND (
@@ -287,8 +284,9 @@ SELECT w.workspace_id, w.user_id, COALESCE(w.session_id,''), w.execution_kind, w
          FROM turns tu
          JOIN threads th ON th.thread_id = tu.thread_id
         WHERE tu.user_id = w.user_id
+          AND th.lifecycle_status = 'ACTIVE'
           AND (
-              tu.status IN ('QUEUED', 'RUNNING', 'WAITING', 'PAUSED')
+              (NOT th.blocked_unknown AND tu.status IN ('QUEUED', 'RUNNING', 'WAITING', 'PAUSED'))
               OR tu.updated_at >= $1
           )
           AND (
@@ -307,7 +305,19 @@ SELECT w.workspace_id, w.user_id, COALESCE(w.session_id,''), w.execution_kind, w
           )
    )
  ORDER BY COALESCE(w.last_seen_at, w.created_at) ASC
- LIMIT $2`, idleBefore, limit)
+ LIMIT $2`
+
+// ListIdleCloudWorkspaces returns active/creating CLOUD workspaces whose last activity
+// precedes idleBefore and that have no active thread leases, no active/waiting/paused turns
+// on claimable ACTIVE threads, and no recently updated turns across session,
+// target_workspace_id, or user_computers bindings.
+func (s *Store) ListIdleCloudWorkspaces(ctx context.Context, idleBefore time.Time, limit int) ([]seams.Workspace, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var out []seams.Workspace
+	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, sqlListIdleCloudWorkspaces, idleBefore, limit)
 		if err != nil {
 			return mapPGErr(err)
 		}

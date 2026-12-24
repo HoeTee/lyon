@@ -25,6 +25,10 @@ const (
 	defaultDaemonUID      = int64(10001)
 	defaultWorkspaceUID   = int64(10002)
 	defaultShmSizeLimit   = "512Mi"
+	defaultCPURequest     = "100m"
+	defaultMemoryRequest  = "128Mi"
+	defaultCPULimit       = "2"
+	defaultMemoryLimit    = "2Gi"
 	saTokenPath           = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	saCACertPath          = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	saNamespacePath       = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -60,6 +64,10 @@ type Config struct {
 	PVCStorageClass    string            // optional StorageClassName (e.g. "local-path")
 	PVCSize            string            // default "5Gi"
 	ShmSizeLimit       string            // default "512Mi" for Chromium stability
+	CPURequest         string            // default "100m"
+	MemoryRequest      string            // default "128Mi"
+	CPULimit           string            // default "2"
+	MemoryLimit        string            // default "2Gi"
 	ExtraEnv           map[string]string // optional extra env vars (forbidden keys are strictly filtered out)
 }
 
@@ -87,6 +95,10 @@ type Provisioner struct {
 	pvcStorageClass    string
 	pvcSize            string
 	shmSizeLimit       string
+	cpuRequest         string
+	memoryRequest      string
+	cpuLimit           string
+	memoryLimit        string
 	extraEnv           map[string]string
 }
 
@@ -197,6 +209,22 @@ func New(cfg Config) (*Provisioner, error) {
 	if shmSize == "" {
 		shmSize = defaultShmSizeLimit
 	}
+	cpuReq := strings.TrimSpace(cfg.CPURequest)
+	if cpuReq == "" {
+		cpuReq = defaultCPURequest
+	}
+	memReq := strings.TrimSpace(cfg.MemoryRequest)
+	if memReq == "" {
+		memReq = defaultMemoryRequest
+	}
+	cpuLim := strings.TrimSpace(cfg.CPULimit)
+	if cpuLim == "" {
+		cpuLim = defaultCPULimit
+	}
+	memLim := strings.TrimSpace(cfg.MemoryLimit)
+	if memLim == "" {
+		memLim = defaultMemoryLimit
+	}
 
 	return &Provisioner{
 		apiServer:          apiServer,
@@ -220,6 +248,10 @@ func New(cfg Config) (*Provisioner, error) {
 		pvcStorageClass:    strings.TrimSpace(cfg.PVCStorageClass),
 		pvcSize:            pvcSize,
 		shmSizeLimit:       shmSize,
+		cpuRequest:         cpuReq,
+		memoryRequest:      memReq,
+		cpuLimit:           cpuLim,
+		memoryLimit:        memLim,
 		extraEnv:           extra,
 	}, nil
 }
@@ -433,8 +465,8 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 			},
 			VolumeMounts: mainMounts,
 			Resources: &ResourceReqs{
-				Requests: map[string]string{"cpu": "250m", "memory": "512Mi"},
-				Limits:   map[string]string{"cpu": "2", "memory": "2Gi"},
+				Requests: map[string]string{"cpu": p.cpuRequest, "memory": p.memoryRequest},
+				Limits:   map[string]string{"cpu": p.cpuLimit, "memory": p.memoryLimit},
 			},
 		},
 	}

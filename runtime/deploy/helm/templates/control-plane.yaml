@@ -66,6 +66,17 @@ spec:
               value: {{ .Values.workspacePod.pvcSize | default "5Gi" | quote }}
             - name: WORKSPACE_SHM_SIZE
               value: {{ .Values.workspacePod.shmSizeLimit | default "512Mi" | quote }}
+            {{- $wsRes := .Values.workspacePod.resources | default dict }}
+            {{- $wsReq := $wsRes.requests | default dict }}
+            {{- $wsLim := $wsRes.limits | default dict }}
+            - name: WORKSPACE_CPU_REQUEST
+              value: {{ $wsReq.cpu | default "100m" | quote }}
+            - name: WORKSPACE_MEMORY_REQUEST
+              value: {{ $wsReq.memory | default "128Mi" | quote }}
+            - name: WORKSPACE_CPU_LIMIT
+              value: {{ $wsLim.cpu | default "2" | quote }}
+            - name: WORKSPACE_MEMORY_LIMIT
+              value: {{ $wsLim.memory | default "2Gi" | quote }}
             - name: WORKSPACE_IDLE_HIBERNATE_MINUTES
               value: {{ if hasKey .Values.workspacePod "idleHibernateMinutes" }}{{ .Values.workspacePod.idleHibernateMinutes | quote }}{{ else }}"30"{{ end }}
             - name: WORKSPACE_TUNNEL_ADDR

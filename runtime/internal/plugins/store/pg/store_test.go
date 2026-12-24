@@ -34,6 +34,15 @@ func TestSQLGuardClausesMatchSpec(t *testing.T) {
 	}
 }
 
+func TestListIdleCloudWorkspacesSQLFiltersNonActiveAndBlockedUnknown(t *testing.T) {
+	if strings.Count(sqlListIdleCloudWorkspaces, "th.lifecycle_status = 'ACTIVE'") < 2 {
+		t.Fatalf("ListIdleCloudWorkspaces SQL must filter th.lifecycle_status = 'ACTIVE' in both lease and turn subqueries:\n%s", sqlListIdleCloudWorkspaces)
+	}
+	if strings.Count(sqlListIdleCloudWorkspaces, "NOT th.blocked_unknown") < 2 {
+		t.Fatalf("ListIdleCloudWorkspaces SQL must exclude blocked_unknown threads from blocking leases and stale turns:\n%s", sqlListIdleCloudWorkspaces)
+	}
+}
+
 func TestMapPGErr(t *testing.T) {
 	if !errors.Is(mapPGErr(pgx.ErrNoRows), seams.ErrNotFound) {
 		t.Fatalf("expected ErrNoRows -> ErrNotFound")
