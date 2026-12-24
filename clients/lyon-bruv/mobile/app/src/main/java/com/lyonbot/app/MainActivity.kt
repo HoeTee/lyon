@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -43,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorText: TextView
+    private val backgroundColor by lazy { getColor(R.color.lyon_bg) }
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingAudioPermissionRequest: PermissionRequest? = null
@@ -92,19 +94,19 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         WindowCompat.setDecorFitsSystemWindows(window, true)
-        window.statusBarColor = Color.parseColor("#141414")
-        window.navigationBarColor = Color.parseColor("#141414")
+        window.statusBarColor = backgroundColor
+        window.navigationBarColor = backgroundColor
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#141414"))
+            setBackgroundColor(backgroundColor)
         }
 
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#141414"))
+            setBackgroundColor(backgroundColor)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -126,11 +128,15 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                webView.evaluateJavascript(
+                    """
+                    window.__lyonBackConsumed = false;
+                    window.dispatchEvent(new Event('lyon:back'));
+                    window.__lyonBackConsumed === true;
+                    """.trimIndent()
+                ) { consumed ->
+                    if (isFinishing || isDestroyed || consumed == "true") return@evaluateJavascript
+                    if (webView.canGoBack()) webView.goBack() else finish()
                 }
             }
         })
@@ -224,6 +230,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                if (pendingAudioPermissionRequest === request) pendingAudioPermissionRequest = null
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -251,7 +261,7 @@ class MainActivity : AppCompatActivity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#141414"))
+            setBackgroundColor(backgroundColor)
             setPadding(64, 64, 64, 64)
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -325,8 +335,8 @@ class MainActivity : AppCompatActivity() {
 
         try {
             val colors = CustomTabColorSchemeParams.Builder()
-                .setToolbarColor(Color.parseColor("#141414"))
-                .setNavigationBarColor(Color.parseColor("#141414"))
+                .setToolbarColor(backgroundColor)
+                .setNavigationBarColor(backgroundColor)
                 .build()
             val tabs = CustomTabsIntent.Builder()
                 .setDefaultColorSchemeParams(colors)
@@ -352,6 +362,22 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         CookieManager.getInstance().flush()
+    }
+
+    override fun onDestroy() {
+        val chooser = filePathCallback
+        filePathCallback = null
+        val audio = pendingAudioPermissionRequest
+        pendingAudioPermissionRequest = null
+        chooser?.onReceiveValue(null)
+        audio?.deny()
+
+        webView.onPause()
+        webView.stopLoading()
+        webView.removeJavascriptInterface("LyonAndroid")
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.destroy()
+        super.onDestroy()
     }
 
     inner class AndroidJsBridge {

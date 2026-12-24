@@ -337,7 +337,7 @@ export function Composer({
   return (
     <div
       ref={containerRef}
-      className="grok-chat-column relative mb-4 shrink-0"
+      className="grok-chat-column grok-composer relative pb-safe shrink-0"
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) e.preventDefault();
       }}
@@ -420,7 +420,7 @@ export function Composer({
           }}
           onKeyDown={handleKeyDown}
           placeholder={formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
-          className="min-w-0 flex-1 resize-none bg-transparent text-[15px] leading-[22px] text-white outline-none placeholder:text-[#898989]"
+          className="min-w-0 flex-1 resize-none bg-transparent text-[16px] sm:text-[15px] leading-[22px] text-white outline-none placeholder:text-[#898989]"
         />
         <button
           type="button"

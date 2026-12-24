@@ -14,7 +14,7 @@ export function SidebarSearch({ query, onChange }: { query: string; onChange: (v
     button.current?.focus();
   }
   return (
-    <div className={`sand-transition ml-auto flex h-9 min-w-0 items-center rounded-full bg-[var(--bg-elevated)] ${open ? 'w-full' : 'w-9 shrink-0'}`}
+    <div className={`sidebar-search sand-transition ml-auto flex h-9 min-w-0 items-center rounded-full bg-[var(--bg-elevated)] ${open ? 'w-full' : 'w-9 shrink-0'}`}
       onKeyDown={(e) => { if (e.key === 'Escape') close(); }}>
       <input ref={input} value={query} onChange={(e) => onChange(e.target.value)}
         placeholder={t.sidebar.searchHint} aria-label={t.sidebar.searchHint} tabIndex={open ? 0 : -1}
