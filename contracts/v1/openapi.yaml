@@ -1087,3 +1087,64 @@ paths:
         "204": { description: Uninstalled }
         "403": { description: Forbidden (HUMAN_ORIGIN or ownership required) }
         "404": { description: Package not found }
+
+  /v1/audio/transcriptions:
+    post:
+      summary: Transcribe client audio using server-managed OpenAI / ChatGPT audio models (gpt-4o-mini-transcribe, whisper-1)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                model: { type: string, example: gpt-4o-mini-transcribe }
+                language: { type: string, example: zh }
+                provider_id: { type: string }
+      responses:
+        "200":
+          description: Transcription text
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [text, model]
+                properties:
+                  text: { type: string }
+                  model: { type: string }
+                  provider: { type: string }
+        "503":
+          description: No OpenAI/ChatGPT audio provider configured
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIError" }
+
+  /v1/audio/speech:
+    post:
+      summary: Synthesize assistant speech using server-managed OpenAI / ChatGPT TTS models (gpt-4o-mini-tts, tts-1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [input]
+              properties:
+                input: { type: string }
+                model: { type: string, example: gpt-4o-mini-tts }
+                voice: { type: string, example: alloy }
+                response_format: { type: string, enum: [mp3, opus, wav], example: mp3 }
+                provider_id: { type: string }
+      responses:
+        "200":
+          description: Synthesized audio stream
+          content:
+            audio/mpeg:
+              schema: { type: string, format: binary }
+        "503":
+          description: No OpenAI/ChatGPT audio provider configured
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIError" }
