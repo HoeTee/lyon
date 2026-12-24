@@ -1,0 +1,21 @@
+id: lyon/freefall
+name: freefall
+display_name: "Freefall 语音输入与桌面控制插件"
+version: "1.0.0"
+kind: TOOL_PACK
+description: "接入开源 Freefall (walidboulanouar/freefall, MIT)：提供 /freefall (/ff) 本机语音听写与全双工免提指令（不占模型上下文），并在开启桌面控制且本机在线时按 Cordis 当步快照暴露受控桌面工具。"
+author: "Lyon"
+homepage: "https://github.com/walidboulanouar/freefall"
+license: "MIT"
+provides:
+  - "lyon/freefall@v1"
+requires:
+  - "lyon/core@v1"
+placement: shared
+cli_commands:
+  - name: "/freefall"
+    aliases: ["/ff"]
+    description: "Freefall 语音输入与桌面控制：/freefall [live|mode|observe|run|connect|stop|doctor]"
+    route: "LOCAL_BRIDGE"
+    args_mode: "optional"
+tags: ["voice", "freefall", "desktop", "builtin", "go-plugin"]
