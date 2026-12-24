@@ -503,10 +503,18 @@ done
 		t.Fatalf("host OPENAI_API_KEY leaked into managed MCP child: %q", out.Host)
 	}
 
-	// Read grandchild sleep PID before uninstall
-	pidBytes, err := os.ReadFile(childPidFile)
-	if err != nil {
-		t.Fatalf("read grandchild pid: %v", err)
+	// Read grandchild sleep PID before uninstall (poll briefly for slower CI runners)
+	var pidBytes []byte
+	var pidErr error
+	for i := 0; i < 40; i++ {
+		pidBytes, pidErr = os.ReadFile(childPidFile)
+		if pidErr == nil && strings.TrimSpace(string(pidBytes)) != "" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if pidErr != nil {
+		t.Fatalf("read grandchild pid: %v", pidErr)
 	}
 	grandchildPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
 	if err != nil || grandchildPID <= 0 {

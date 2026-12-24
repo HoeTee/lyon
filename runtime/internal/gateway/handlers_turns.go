@@ -327,6 +327,36 @@ type compactThreadReq struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
+type threadCommandReq struct {
+	Command string `json:"command"`
+	Args    string `json:"args,omitempty"`
+	Realm   string `json:"realm,omitempty"`
+	UserID  string `json:"user_id,omitempty"`
+}
+
+// POST /v1/threads/{tid}/commands
+func (s *PublicServer) handleThreadCommand(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	tid := r.PathValue("tid")
+
+	if _, err := s.getAuthorizedThread(r.Context(), p, tid); err != nil {
+		mapError(w, r, err)
+		return
+	}
+
+	var req threadCommandReq
+	if err := decodeStrictJSON(r, &req, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	cmd := strings.TrimSpace(req.Command)
+	if cmd == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "command is required")
+		return
+	}
+	writeError(w, r, http.StatusNotFound, "UNKNOWN_PLUGIN_COMMAND", "unknown plugin command: "+cmd)
+}
+
 func (s *PublicServer) handleCompactThread(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
 	tid := r.PathValue("tid")

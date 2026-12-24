@@ -328,6 +328,7 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("POST /v1/threads/{tid}/turns", s.handleCreateTurn)
 	authed.HandleFunc("POST /v1/threads/{tid}/turns/{turn_id}/control", s.handleControlTurn)
 	authed.HandleFunc("POST /v1/threads/{tid}/compact", s.handleCompactThread)
+	authed.HandleFunc("POST /v1/threads/{tid}/commands", s.handleThreadCommand)
 	authed.HandleFunc("GET /v1/threads/{tid}/snapshot", s.handleThreadSnapshot)
 	authed.HandleFunc("GET /v1/threads/{tid}/events", s.handleThreadEventsSSE)
 
