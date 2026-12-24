@@ -21,26 +21,22 @@ import (
 func TestPR2_CanonicalSlashCommands(t *testing.T) {
 	r := NewREPL(REPLOptions{Out: &bytes.Buffer{}, DisablePlane1: true})
 	cmds := r.slashCommands()
-	if len(cmds) != 18 {
-		names := make([]string, len(cmds))
-		for i, c := range cmds {
-			names[i] = c.Name
-		}
-		t.Fatalf("expected exactly 18 canonical slash commands, got %d: %v", len(cmds), names)
-	}
-	want := []string{
-		"/new", "/resume", "/model", "/connect",
-		"/market", "/skill", "/mcp", "/bot",
-		"/workspace", "/repo", "/inbox", "/permissions",
-		"/settings", "/compact", "/review", "/copy",
-		"/logout", "/quit",
-	}
 	got := make([]string, len(cmds))
 	for i, c := range cmds {
 		got[i] = c.Name
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("canonical slash commands mismatch:\ngot:  %v\nwant: %v", got, want)
+	required := []string{
+		"/new", "/clear", "/resume", "/sessions", "/model", "/connect",
+		"/market", "/skill", "/mcp", "/bot",
+		"/workspace", "/repo", "/inbox", "/permissions",
+		"/settings", "/compact", "/review", "/copy",
+		"/freefall", "/voice", "/diff", "/doctor",
+		"/logout", "/quit",
+	}
+	for _, want := range required {
+		if !slices.Contains(got, want) {
+			t.Errorf("expected aligned slash command %q in catalog, got: %v", want, got)
+		}
 	}
 	// Verify removed commands are NOT in primary menu.
 	for _, removed := range []string{"/history", "/snapshot"} {

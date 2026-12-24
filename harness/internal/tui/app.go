@@ -898,24 +898,7 @@ func (m *AppModel) menu() []ui.SlashCommand {
 	if m.focus != FocusInput || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \t\n") {
 		return nil
 	}
-	var opts []ui.SlashCommand
-	seen := make(map[string]bool, len(m.Commands))
-	for _, c := range m.Commands {
-		matched := strings.HasPrefix(strings.ToLower(c.Name), s)
-		if !matched {
-			for _, a := range c.Aliases {
-				if strings.HasPrefix(strings.ToLower(a), s) {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched && !seen[c.Name] {
-			seen[c.Name] = true
-			opts = append(opts, c)
-		}
-	}
-	return opts
+	return ui.FuzzyMatchCommands(s, m.Commands)
 }
 
 func (m *AppModel) submit(line string) tea.Cmd {

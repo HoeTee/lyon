@@ -249,10 +249,14 @@ func TestPR2_NewAndClearCreateCleanSessionAndResetYolo(t *testing.T) {
 		t.Fatalf("expected thread-scoped YOLO reset after /new, auto=%v map=%v", m.AutoApprove, m.threadAutoApprove)
 	}
 
-	// /clear alias works identically
+	// /clear MUST clear viewport ONLY without discarding the active session (lyon-business alignment).
+	m.main.append("user", "keep me on server")
 	run(m, m.slash("/clear"))
-	if fb.newSessionCount != 2 {
-		t.Fatalf("expected /clear alias to invoke CreateNewSession, got count=%d", fb.newSessionCount)
+	if fb.newSessionCount != 1 {
+		t.Fatalf("expected /clear to preserve active session (newSessionCount=1), got count=%d", fb.newSessionCount)
+	}
+	if len(m.main.rows) != 0 || m.main.id != "th_new_1" {
+		t.Fatalf("expected /clear to clear viewport while keeping th_new_1, got id=%q rows=%d", m.main.id, len(m.main.rows))
 	}
 }
 

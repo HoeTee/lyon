@@ -388,11 +388,19 @@ func (m *AppModel) slash(line string) tea.Cmd {
 		return nil
 	case "/connect":
 		return m.openConnectModal()
-	case "/new", "/clear":
+	case "/new":
 		return m.startNewSession()
+	case "/clear":
+		// Clear viewport ONLY while preserving active session & thread (lyon-business alignment).
+		if m.main != nil {
+			m.main.rows = nil
+			m.main.liveTools = nil
+		}
+		m.followBottom = true
+		return nil
 	case "/review":
 		return m.submitReview(line)
-	case "/permissions", "/yolo", "/auto-approve", "/skip-permissions":
+	case "/permissions", "/perm", "/yolo", "/auto-approve", "/skip-permissions":
 		arg := ""
 		if len(fields) > 1 {
 			arg = fields[1]
@@ -417,16 +425,17 @@ func (m *AppModel) slash(line string) tea.Cmd {
 	if len(fields) == 1 {
 		var opts []PickerOption
 		switch name {
-		case "/market", "/plugin":
+		case "/market", "/plugin", "/plugins":
 			return m.openMarketModal()
 		case "/model", "/models":
 			return m.openModelPicker()
-		case "/bot", "/bots":
+		case "/bot", "/bots", "/agents":
 			name = "/bot"
 			opts = m.botPickerOptions()
 			m.picker(name, opts)
 			return m.fetchBots()
-		case "/lang":
+		case "/lang", "/language":
+			name = "/lang"
 			for _, lang := range i18n.AllLanguages() {
 				opts = append(opts, PickerOption{lang.NativeName + " · " + lang.Code, lang.Code})
 			}
