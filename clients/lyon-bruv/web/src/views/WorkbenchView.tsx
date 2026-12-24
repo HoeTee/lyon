@@ -5,8 +5,8 @@ import {
   PanelRight,
   ArrowLeftRight,
   ChevronLeft,
+  ChevronDown,
   Loader2,
-  SlidersHorizontal,
   MessageSquare,
   Users,
   Bell,
@@ -83,7 +83,6 @@ export function WorkbenchView() {
 
   const t = getMessages(locale);
 
-  // rAF 16ms token batcher
   const batcherRef = useRef<RafDeltaBatcher | null>(null);
   if (!batcherRef.current) {
     batcherRef.current = new RafDeltaBatcher((tid, payload) => {
@@ -91,7 +90,6 @@ export function WorkbenchView() {
     });
   }
 
-  // Bootstrap account session, bots, workspaces, inbox, models, marketplace
   useEffect(() => {
     let cancelled = false;
     const boot = async () => {
@@ -135,7 +133,6 @@ export function WorkbenchView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync wouter URL param -> selectedBotId
   useEffect(() => {
     if (!matchAssistant || !params?.botId || !bots.length) return;
     if (bots.some((b) => b.bot_id === params.botId) && selectedBotId !== params.botId) {
@@ -143,7 +140,6 @@ export function WorkbenchView() {
     }
   }, [matchAssistant, params?.botId, bots, selectedBotId, selectBot]);
 
-  // Plane-1 multi-tab leader stream
   useEffect(() => {
     const stop = startPlane1Leader({
       client: api,
@@ -174,7 +170,6 @@ export function WorkbenchView() {
     ? threads[activeThreadId] || createEmptyThreadProjection(activeThreadId)
     : null;
 
-  // Plane-2 active thread hydration + SSE subscription
   useEffect(() => {
     if (!activeThreadId) return;
     let disposed = false;
@@ -226,7 +221,7 @@ export function WorkbenchView() {
               const frame = JSON.parse(msg.data) as Plane2DurableFrame;
               applyPlane2Durable(frame);
             } catch {
-              // Ignore malformed durable frame
+              // Ignore malformed frame
             }
           } else if (msg.event === 'delta') {
             try {
@@ -243,7 +238,7 @@ export function WorkbenchView() {
                 batcher.push(activeThreadId, 'thinking', chunk);
               }
             } catch {
-              // Ignore malformed delta frame
+              // Ignore malformed delta
             }
           }
         },
@@ -315,7 +310,7 @@ export function WorkbenchView() {
 
   if (bootstrapping) {
     return (
-      <div className="flex h-full items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)]">
+      <div className="flex h-full items-center justify-center bg-[var(--bg-chrome)] text-xs text-[var(--text-muted)]">
         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
         <span>{t.common.loading}</span>
       </div>
@@ -323,8 +318,8 @@ export function WorkbenchView() {
   }
 
   return (
-    <div className="flex h-full overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Desktop Left Sidebar */}
+    <div className="flex h-full overflow-hidden bg-[var(--bg-chrome)]">
+      {/* Desktop Left Sidebar sitting seamlessly on chrome */}
       <div className="hidden h-full lg:block">
         <ErrorBoundary regionName="sidebar">
           <LeftSidebar onSelectAssistant={handleSelectAssistant} />
@@ -334,7 +329,7 @@ export function WorkbenchView() {
       {/* Mobile Slide-Over Sidebar */}
       {mobileSidebarOpen && (
         <div
-          className="fixed inset-0 z-40 flex bg-black/55 backdrop-blur-xs lg:hidden"
+          className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-xs lg:hidden"
           onClick={() => setMobileSidebarOpen(false)}
         >
           <div className="h-full" onClick={(e) => e.stopPropagation()}>
@@ -345,177 +340,174 @@ export function WorkbenchView() {
         </div>
       )}
 
-      {/* Center Minimalist Chat Workspace */}
-      <main className="flex min-w-0 flex-1 flex-col pt-safe">
-        {/* Ultra-minimal Grok Bot Header */}
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-3 backdrop-blur-sm sm:px-4">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setMobileSidebarOpen(true)}
-              className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] lg:hidden"
-            >
-              <Menu className="h-4.5 w-4.5" />
-            </button>
-
-            {delegation && primaryBot && (
+      {/* Center Grok Bot Framed Floating Pane */}
+      <div className="flex min-w-0 flex-1 flex-col lg:p-2 lg:pl-0">
+        <main className="sand-pane relative flex min-h-0 flex-1 flex-col overflow-hidden lg:rounded-[16px] pt-safe">
+          {/* Grok Bot Floating Header Island (NO full-width border-b bar!) */}
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between px-3 pt-3 sm:px-4">
+            {/* Left mobile menu / back button */}
+            <div className="pointer-events-auto flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => handleSelectAssistant(primaryBot)}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                onClick={() => setMobileSidebarOpen(true)}
+                className="sand-island sand-transition flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] lg:hidden"
               >
-                <ChevronLeft className="h-3.5 w-3.5" />
-                <span>{t.chat.delegationBack}</span>
+                <Menu className="h-4 w-4" />
               </button>
-            )}
 
-            {activeBot && (
-              <button
-                type="button"
-                onClick={() => setManageBotId(activeBot.bot_id)}
-                className="sand-transition inline-flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-              >
-                {delegation && primaryBot && activeBot.bot_id !== primaryBot.bot_id ? (
-                  <>
-                    <span className="truncate font-semibold">{botDisplayName(primaryBot)}</span>
-                    <ArrowLeftRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                    <span className="truncate text-[var(--accent-blue)]">@{activeBot.slug}</span>
-                  </>
-                ) : (
-                  <>
-                    <AssistantAvatar bot={activeBot} size="sm" />
-                    <span className="truncate text-[13px] font-medium">
-                      {botDisplayName(activeBot)}
-                    </span>
-                  </>
-                )}
-              </button>
-            )}
-          </div>
+              {delegation && primaryBot && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectAssistant(primaryBot)}
+                  className="sand-island sand-transition inline-flex h-9 items-center gap-1 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>{t.chat.delegationBack}</span>
+                </button>
+              )}
+            </div>
 
-          <div className="flex items-center gap-0.5">
+            {/* Centered Floating Bot Identity Island (sand-chat-header__island) */}
             {activeBot && (
               <button
                 type="button"
                 onClick={() => setManageBotId(activeBot.bot_id)}
                 title={t.sidebar.manageBot}
-                className="sand-transition rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="sand-island sand-transition pointer-events-auto inline-flex h-9 max-w-[65%] items-center gap-2 rounded-full pr-3 pl-1.5 text-[13px] font-medium text-[var(--text-primary)] hover:scale-[1.01]"
               >
-                <SlidersHorizontal className="h-4 w-4" />
+                {delegation && primaryBot && activeBot.bot_id !== primaryBot.bot_id ? (
+                  <span className="flex items-center gap-1.5 px-1.5">
+                    <span className="truncate font-semibold">{botDisplayName(primaryBot)}</span>
+                    <ArrowLeftRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate text-[var(--accent-blue)]">@{activeBot.slug}</span>
+                  </span>
+                ) : (
+                  <>
+                    <AssistantAvatar bot={activeBot} size="sm" />
+                    <span className="truncate">{botDisplayName(activeBot)}</span>
+                    <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  </>
+                )}
               </button>
             )}
+
+            {/* Right quiet Drawer toggle island */}
+            <div className="pointer-events-auto flex items-center">
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(!drawerOpen)}
+                title={t.chat.openDetails}
+                className={`sand-island sand-transition flex h-9 w-9 items-center justify-center rounded-full ${
+                  drawerOpen
+                    ? 'text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <PanelRight className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Chat Stream + Floating Pill Composer */}
+          <ErrorBoundary regionName="chat">
+            {activeBot && activeThread ? (
+              <div className="flex min-h-0 flex-1 flex-col">
+                <MessageStream
+                  bot={activeBot}
+                  thread={activeThread}
+                  threadInboxItems={threadInboxItems}
+                  onLoadOlder={handleLoadOlder}
+                  onStarterClick={handleStarterClick}
+                />
+                <Composer
+                  bot={activeBot}
+                  threadId={activeThreadId}
+                  activeTurnId={activeThread.activeTurnId}
+                  activeTurnRevision={activeThread.activeTurnRevision}
+                  activeTurnStatus={activeThread.activeTurnStatus}
+                />
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                {t.common.empty}
+              </div>
+            )}
+          </ErrorBoundary>
+
+          {/* Mobile Bottom Tab Bar (< lg) */}
+          <nav className="grid shrink-0 grid-cols-4 border-t border-[var(--border-hairline)] bg-[var(--bg-pane)]/95 px-2 pt-1.5 pb-safe backdrop-blur-md lg:hidden">
             <button
               type="button"
-              onClick={() => setDrawerOpen(!drawerOpen)}
-              title={t.chat.openDetails}
-              className={`sand-transition rounded-lg p-1.5 ${
-                drawerOpen
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
+              onClick={() => {
+                setMobileSidebarOpen(false);
+                setDrawerOpen(false);
+              }}
+              className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-primary)]"
             >
-              <PanelRight className="h-4 w-4" />
+              <MessageSquare className="h-4 w-4" />
+              <span>{t.chat.mobileChat}</span>
             </button>
-          </div>
-        </header>
 
-        {/* Chat Stream + Composer */}
-        <ErrorBoundary regionName="chat">
-          {activeBot && activeThread ? (
-            <div className="flex min-h-0 flex-1 flex-col">
-              <MessageStream
-                bot={activeBot}
-                thread={activeThread}
-                threadInboxItems={threadInboxItems}
-                onLoadOlder={handleLoadOlder}
-                onStarterClick={handleStarterClick}
-              />
-              <Composer
-                bot={activeBot}
-                threadId={activeThreadId}
-                activeTurnId={activeThread.activeTurnId}
-                activeTurnRevision={activeThread.activeTurnRevision}
-                activeTurnStatus={activeThread.activeTurnStatus}
-              />
-            </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
-              {t.common.empty}
-            </div>
-          )}
-        </ErrorBoundary>
-
-        {/* Mobile Bottom Tab Bar (< lg) */}
-        <nav className="grid shrink-0 grid-cols-4 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-2 pt-1.5 pb-safe backdrop-blur-md lg:hidden">
-          <button
-            type="button"
-            onClick={() => {
-              setMobileSidebarOpen(false);
-              setDrawerOpen(false);
-            }}
-            className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-primary)]"
-          >
-            <MessageSquare className="h-4 w-4" />
-            <span>{t.chat.mobileChat}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen(true)}
-            className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            <Users className="h-4 w-4" />
-            <span>{t.chat.mobileAssistants}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setNeedsYouOpen(true)}
-            className="relative flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            <div className="relative">
-              <Bell className="h-4 w-4" />
-              {openInboxCount > 0 && (
-                <span className="absolute -top-1 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-orange-500 px-1 text-[9px] font-semibold text-white">
-                  {openInboxCount}
-                </span>
-              )}
-            </div>
-            <span>{t.chat.mobileInbox}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            <Settings className="h-4 w-4" />
-            <span>{t.chat.mobileSettings}</span>
-          </button>
-        </nav>
-      </main>
-
-      {/* Desktop Collapsible Details Drawer */}
-      {drawerOpen && activeBot && (
-        <div className="hidden h-full xl:block">
-          <ErrorBoundary regionName="drawer">
-            <Suspense
-              fallback={
-                <div className="flex h-full w-88 items-center justify-center border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                </div>
-              }
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
-              <DetailsDrawer bot={activeBot} />
-            </Suspense>
-          </ErrorBoundary>
+              <Users className="h-4 w-4" />
+              <span>{t.chat.mobileAssistants}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setNeedsYouOpen(true)}
+              className="relative flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <div className="relative">
+                <Bell className="h-4 w-4" />
+                {openInboxCount > 0 && (
+                  <span className="absolute -top-1 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[#ee620d] px-1 text-[9px] font-semibold text-white">
+                    {openInboxCount}
+                  </span>
+                )}
+              </div>
+              <span>{t.chat.mobileInbox}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <Settings className="h-4 w-4" />
+              <span>{t.chat.mobileSettings}</span>
+            </button>
+          </nav>
+        </main>
+      </div>
+
+      {/* Desktop Collapsible Details Drawer (inset floating pane on xl) */}
+      {drawerOpen && activeBot && (
+        <div className="hidden h-full py-2 pr-2 xl:block">
+          <div className="sand-pane h-full overflow-hidden rounded-[16px]">
+            <ErrorBoundary regionName="drawer">
+              <Suspense
+                fallback={
+                  <div className="flex h-full w-88 items-center justify-center text-xs text-[var(--text-muted)]">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  </div>
+                }
+              >
+                <DetailsDrawer bot={activeBot} />
+              </Suspense>
+            </ErrorBoundary>
+          </div>
         </div>
       )}
 
       {/* Drawer overlay on smaller screens (< xl) */}
       {drawerOpen && activeBot && (
         <div
-          className="fixed inset-0 z-40 flex justify-end bg-black/55 backdrop-blur-xs xl:hidden"
+          className="fixed inset-0 z-40 flex justify-end bg-black/45 backdrop-blur-xs xl:hidden"
           onClick={() => setDrawerOpen(false)}
         >
           <div className="h-full" onClick={(e) => e.stopPropagation()}>

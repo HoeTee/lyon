@@ -607,6 +607,55 @@ export class LyonClient {
     });
   }
 
+  // ---- ChatGPT / OpenAI Audio (STT & TTS via server-managed keys) ----
+
+  async transcribeAudio(
+    audioBlob: Blob,
+    opts?: { model?: string; language?: string; providerId?: string; filename?: string },
+  ): Promise<{ text: string; model: string; provider?: string }> {
+    const formData = new FormData();
+    const ext = audioBlob.type.includes('mp4') ? 'm4a' : audioBlob.type.includes('ogg') ? 'ogg' : 'webm';
+    formData.append('file', audioBlob, opts?.filename || `voice.${ext}`);
+    if (opts?.model) formData.append('model', opts.model);
+    if (opts?.language) formData.append('language', opts.language);
+    if (opts?.providerId) formData.append('provider_id', opts.providerId);
+    return this.request<{ text: string; model: string; provider?: string }>('POST', '/v1/audio/transcriptions', {
+      formData,
+    });
+  }
+
+  async synthesizeSpeech(input: {
+    text: string;
+    model?: string;
+    voice?: string;
+    responseFormat?: 'mp3' | 'opus' | 'wav';
+    providerId?: string;
+  }): Promise<Blob> {
+    const res = await fetch(this.buildUrl('/v1/audio/speech'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: this.buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        input: input.text,
+        model: input.model || 'gpt-4o-mini-tts',
+        voice: input.voice || 'alloy',
+        response_format: input.responseFormat || 'mp3',
+        provider_id: input.providerId || undefined,
+      }),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let parsed: Partial<APIErrorBody> = {};
+      try {
+        parsed = JSON.parse(text) as Partial<APIErrorBody>;
+      } catch {
+        // plain error text
+      }
+      throw new APIError(res.status, parsed, text || res.statusText);
+    }
+    return res.blob();
+  }
+
   // ---- Plugins / Apps Marketplace ----
 
   async listMarketPresets(): Promise<MarketPreset[]> {

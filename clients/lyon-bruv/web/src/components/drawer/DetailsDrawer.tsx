@@ -73,7 +73,7 @@ export function DetailsDrawer({ bot }: { bot: Bot }) {
   ];
 
   return (
-    <aside className="flex h-full w-88 shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+    <aside className="flex h-full w-88 shrink-0 flex-col bg-[var(--bg-pane)]">
       {/* Header */}
       <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
         <div className="min-w-0">

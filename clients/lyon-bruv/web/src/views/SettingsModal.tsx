@@ -3,6 +3,7 @@ import {
   X,
   Palette,
   Cpu,
+  Mic,
   BellRing,
   User,
   Sun,
@@ -20,7 +21,7 @@ import type { LLMProvider, ProviderPreset, UserWebhook } from '../api/types';
 import { useAppStore } from '../state/store';
 import { formatMsg, getMessages } from '../i18n';
 
-type SettingsTab = 'general' | 'models' | 'webhooks' | 'account';
+type SettingsTab = 'general' | 'models' | 'voice' | 'webhooks' | 'account';
 
 export function SettingsModal() {
   const open = useAppStore((s) => s.settingsOpen);
@@ -32,6 +33,11 @@ export function SettingsModal() {
   const user = useAppStore((s) => s.user);
   const models = useAppStore((s) => s.models);
   const setModels = useAppStore((s) => s.setModels);
+  const voiceSttModel = useAppStore((s) => s.voiceSttModel);
+  const voiceTtsModel = useAppStore((s) => s.voiceTtsModel);
+  const voiceTtsVoice = useAppStore((s) => s.voiceTtsVoice);
+  const voiceProviderId = useAppStore((s) => s.voiceProviderId);
+  const setVoiceConfig = useAppStore((s) => s.setVoiceConfig);
   const resetSessionState = useAppStore((s) => s.resetSessionState);
   const t = getMessages(locale);
 
@@ -69,7 +75,7 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (!open) return;
-    if (tab === 'models') {
+    if (tab === 'models' || tab === 'voice') {
       void refreshModelsAndProviders();
     } else if (tab === 'webhooks') {
       void api
@@ -214,6 +220,7 @@ export function SettingsModal() {
   const navItems: Array<{ id: SettingsTab; label: string; Icon: typeof Palette }> = [
     { id: 'general', label: t.settings.tabGeneral, Icon: Palette },
     { id: 'models', label: t.settings.tabModels, Icon: Cpu },
+    { id: 'voice', label: t.settings.tabVoice, Icon: Mic },
     { id: 'webhooks', label: t.settings.tabWebhooks, Icon: BellRing },
     { id: 'account', label: t.settings.tabAccount, Icon: User },
   ];
@@ -509,6 +516,110 @@ export function SettingsModal() {
                     </div>
                   )}
                 </section>
+              </div>
+            )}
+
+            {tab === 'voice' && (
+              <div className="space-y-4">
+                <div>
+                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t.settings.voiceTitle}
+                  </h3>
+                  <p className="mt-0.5 flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                    <ShieldCheck className="h-3 w-3 shrink-0" />
+                    <span>{t.settings.voiceHint}</span>
+                  </p>
+                </div>
+
+                <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      {t.settings.voiceSttLabel}
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['gpt-4o-mini-transcribe', 'gpt-4o-transcribe', 'whisper-1'] as const).map(
+                        (m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setVoiceConfig({ voiceSttModel: m })}
+                            className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] transition ${
+                              voiceSttModel === m
+                                ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                                : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ),
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      {t.settings.voiceTtsLabel}
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setVoiceConfig({ voiceTtsModel: m })}
+                          className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] transition ${
+                            voiceTtsModel === m
+                              ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                              : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      {t.settings.voiceTimbreLabel}
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                      {(['alloy', 'ash', 'coral', 'nova', 'sage', 'shimmer'] as const).map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setVoiceConfig({ voiceTtsVoice: v })}
+                          className={`rounded-lg border py-1.5 text-[11px] capitalize transition ${
+                            voiceTtsVoice === v
+                              ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                              : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          {v}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {providers.length > 0 && (
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                        {t.settings.voiceProviderLabel}
+                      </label>
+                      <select
+                        value={voiceProviderId}
+                        onChange={(e) => setVoiceConfig({ voiceProviderId: e.target.value })}
+                        className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none"
+                      >
+                        <option value="">{t.settings.voiceProviderAuto}</option>
+                        {providers.map((p) => (
+                          <option key={p.provider_id} value={p.provider_id}>
+                            {p.name} ({p.base_url})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

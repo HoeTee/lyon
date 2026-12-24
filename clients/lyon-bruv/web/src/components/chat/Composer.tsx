@@ -1,5 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Paperclip, X, Loader2, CornerDownRight, ChevronDown, Check } from 'lucide-react';
+import {
+  ArrowUp,
+  Paperclip,
+  X,
+  Loader2,
+  CornerDownRight,
+  ChevronDown,
+  Check,
+  Mic,
+  Square,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
@@ -33,8 +43,12 @@ export function Composer({
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
 
   // @ mention state
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -54,6 +68,8 @@ export function Composer({
   const setSelectedModelOverride = useAppStore((s) => s.setSelectedModelOverride);
   const reasoningEffort = useAppStore((s) => s.reasoningEffort);
   const setReasoningEffort = useAppStore((s) => s.setReasoningEffort);
+  const voiceSttModel = useAppStore((s) => s.voiceSttModel);
+  const voiceProviderId = useAppStore((s) => s.voiceProviderId);
   const appendOptimisticUserMessage = useAppStore((s) => s.appendOptimisticUserMessage);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
@@ -118,6 +134,66 @@ export function Composer({
           autoResize(el);
         }
       });
+    }
+  };
+
+  const handleToggleVoice = async () => {
+    if (recording) {
+      mediaRecorderRef.current?.stop();
+      setRecording(false);
+      return;
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      toast.error(t.chat.voiceUnsupported);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size === 0) return;
+        setTranscribing(true);
+        try {
+          const res = await api.transcribeAudio(blob, {
+            model: voiceSttModel || 'gpt-4o-mini-transcribe',
+            language: locale === 'zh-CN' ? 'zh' : 'en',
+            providerId: voiceProviderId || undefined,
+          });
+          if (res.text) {
+            setText((prev) => {
+              const next = prev ? `${prev.trimEnd()} ${res.text}` : res.text;
+              requestAnimationFrame(() => {
+                if (textareaRef.current) autoResize(textareaRef.current);
+              });
+              return next;
+            });
+          }
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : t.common.unknownError);
+        } finally {
+          setTranscribing(false);
+        }
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t.chat.voiceUnsupported);
     }
   };
 
@@ -235,7 +311,7 @@ export function Composer({
 
       <div
         ref={containerRef}
-        className="sand-transition relative mx-auto w-full max-w-3xl rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2 focus-within:border-[var(--border-strong)]"
+        className="sand-composer-shell sand-transition relative mx-auto w-full max-w-[700px] rounded-[24px] px-3 py-2"
       >
         <MentionPopover
           anchorEl={containerRef.current}
@@ -281,11 +357,11 @@ export function Composer({
           }}
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
-          className="max-h-44 w-full resize-none bg-transparent px-2.5 py-1.5 text-[14.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          className="max-h-40 w-full resize-none bg-transparent px-1.5 pt-1 pb-0.5 text-[14.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
         />
 
-        {/* Minimalist Bottom Strip: Attach + Quiet Model Pill + Send */}
-        <div className="mt-1 flex items-center justify-between gap-2 px-1">
+        {/* Minimalist Bottom Strip: Attach + ChatGPT Voice Mic + Quiet Model Pill + Send */}
+        <div className="mt-1 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1">
             <input
               ref={fileInputRef}
@@ -304,6 +380,26 @@ export function Composer({
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <Paperclip className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={transcribing}
+              onClick={() => void handleToggleVoice()}
+              title={recording ? t.chat.voiceStop : transcribing ? t.chat.voiceTranscribing : t.chat.voiceStart}
+              className={`sand-transition inline-flex h-7 w-7 items-center justify-center rounded-lg disabled:opacity-35 ${
+                recording
+                  ? 'bg-rose-500/20 text-rose-400 animate-pulse'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {transcribing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : recording ? (
+                <Square className="h-3 w-3 fill-current" />
+              ) : (
+                <Mic className="h-3.5 w-3.5" />
               )}
             </button>
 
