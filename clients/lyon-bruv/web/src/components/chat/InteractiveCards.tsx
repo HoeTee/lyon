@@ -81,7 +81,7 @@ export function ApprovalCard({ item }: { item: InboxItem }) {
   };
 
   return (
-    <div className="rounded-2xl border border-[var(--needs-you-border)] bg-[var(--needs-you-bg)] p-4 shadow-xs">
+    <div className="rounded-2xl border border-[var(--needs-you-border)] bg-[var(--needs-you-bg)] dark:bg-[#1c1c1c] p-4 shadow-xs">
       <div className="flex items-start gap-3">
         <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-orange-500/15 text-orange-600 dark:text-orange-400">
           <ShieldCheck className="h-4 w-4" />
@@ -164,7 +164,7 @@ export function QuestionCard({ item }: { item: InboxItem }) {
   };
 
   return (
-    <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4 shadow-xs dark:border-sky-500/30 dark:bg-sky-500/10">
+    <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4 shadow-xs dark:border-sky-500/30 dark:bg-[#1c1c1c]">
       <div className="flex items-start gap-3">
         <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400">
           <HelpCircle className="h-4 w-4" />
@@ -271,7 +271,7 @@ export function ProposalCard({ item }: { item: InboxItem }) {
   };
 
   return (
-    <div className="rounded-2xl border border-violet-200 bg-violet-50/70 p-4 shadow-xs dark:border-violet-500/30 dark:bg-violet-500/10">
+    <div className="rounded-2xl border border-violet-200 bg-violet-50/70 p-4 shadow-xs dark:border-violet-500/30 dark:bg-[#1c1c1c]">
       <div className="flex items-start gap-3">
         <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-500/15 text-violet-600 dark:text-violet-400">
           {isAdminOnly ? <AlertCircle className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />}
@@ -354,7 +354,7 @@ export function ArtifactCard({ artifact }: { artifact: ChatArtifactRef }) {
   };
 
   return (
-    <div className="my-2 overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-xs">
+    <div className="my-2 overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] dark:bg-[#1c1c1c] shadow-xs">
       <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
@@ -451,7 +451,7 @@ export function SwarmProgressCard({ workers }: { workers: SwarmWorkerView[] }) {
   const allDone = doneCount === workers.length;
 
   return (
-    <div className="my-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-xs">
+    <div className="my-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] dark:bg-[#1c1c1c] p-4 shadow-xs">
       <div className="mb-3 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400">

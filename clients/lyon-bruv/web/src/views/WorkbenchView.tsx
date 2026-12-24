@@ -2,10 +2,7 @@ import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useLocation, useRoute } from 'wouter';
 import {
   Menu,
-  PanelRight,
-  ArrowLeftRight,
   ChevronLeft,
-  ChevronDown,
   Loader2,
   MessageSquare,
   Users,
@@ -76,7 +73,6 @@ export function WorkbenchView() {
   const setMobileSidebarOpen = useAppStore((s) => s.setMobileSidebarOpen);
   const setNeedsYouOpen = useAppStore((s) => s.setNeedsYouOpen);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
-  const setManageBotId = useAppStore((s) => s.setManageBotId);
   const hydrateThreadHistory = useAppStore((s) => s.hydrateThreadHistory);
   const applyThreadSnapshot = useAppStore((s) => s.applyThreadSnapshot);
   const applyPlane1Event = useAppStore((s) => s.applyPlane1Event);
@@ -88,6 +84,7 @@ export function WorkbenchView() {
 
   const t = getMessages(locale);
 
+  const quoteRef = useRef<((text: string) => void) | null>(null);
   const batcherRef = useRef<RafDeltaBatcher | null>(null);
   if (!batcherRef.current) {
     batcherRef.current = new RafDeltaBatcher((tid, payload) => {
@@ -325,6 +322,22 @@ export function WorkbenchView() {
     );
   }
 
+  const shareTranscript = async () => {
+    if (!activeBot || !activeThread) return;
+    const transcript = activeThread.messages
+      .filter((m) => m.role !== 'system' && m.content.trim())
+      .slice(-20)
+      .map((m) => `**${m.role === 'user' ? t.chat.you : botDisplayName(activeBot)}**\n\n${m.content.trim()}`)
+      .join('\n\n');
+    if (!transcript) return;
+    try {
+      await navigator.clipboard.writeText(transcript);
+      toast.success(t.chat.transcriptCopied);
+    } catch {
+      toast.error(t.chat.copyFailed);
+    }
+  };
+
   const appearance = botAppearance(activeBot);
   return (
     <div
@@ -375,7 +388,7 @@ export function WorkbenchView() {
 
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
         {/* Grok Bot Floating Header Island (NO full-width border-b bar!) */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between px-3 pt-3 sm:px-4">
+        <div className="pointer-events-none absolute inset-x-0 top-[10px] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
           {/* Left mobile menu / back button */}
           <div className="pointer-events-auto flex items-center gap-1">
             <button
@@ -393,64 +406,52 @@ export function WorkbenchView() {
                 className="sand-island sand-transition inline-flex h-9 items-center gap-1 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
-                <span>{t.chat.delegationBack}</span>
+                <span className="sr-only xl:not-sr-only">{t.chat.delegationBack}</span>
               </button>
             )}
           </div>
 
-          {/* Centered Floating Bot Identity Island (sand-chat-header__island) */}
           {activeBot && (
             <button
               type="button"
-              onClick={() => setManageBotId(activeBot.bot_id)}
-              title={t.sidebar.manageBot}
-              className="sand-island sand-transition pointer-events-auto inline-flex h-9 max-w-[65%] items-center gap-2 rounded-full pr-3 pl-1.5 text-[13px] font-medium text-[var(--text-primary)] hover:scale-[1.01]"
-            >
-              {delegation && primaryBot && activeBot.bot_id !== primaryBot.bot_id ? (
-                <span className="flex items-center gap-1.5 px-1.5">
-                  <span className="truncate font-semibold">{botDisplayName(primaryBot)}</span>
-                  <ArrowLeftRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                  <span className="truncate text-[var(--accent-blue)]">@{activeBot.slug}</span>
-                </span>
-              ) : (
-                <>
-                  <AssistantAvatar bot={activeBot} size="sm" />
-                  <span className="truncate">{botDisplayName(activeBot)}</span>
-                  <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                </>
-              )}
-            </button>
-          )}
-
-          {/* Right quiet Drawer toggle island */}
-          <div className="pointer-events-auto flex items-center">
-            <button
-              type="button"
+              aria-expanded={drawerOpen}
               onClick={() => setDrawerOpen(!drawerOpen)}
               title={t.chat.openDetails}
-              className={`sand-island sand-transition flex h-9 w-9 items-center justify-center rounded-full ${
-                drawerOpen
-                  ? 'text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-              }`}
+              className="pointer-events-auto absolute left-1/2 inline-flex h-[40px] max-w-[46%] -translate-x-1/2 items-center gap-2 rounded-full bg-[#1c1c1c]/90 pr-3 pl-2 text-sm font-medium text-white shadow-[0_0_0_1px_rgba(255,255,255,0.08)] backdrop-blur-md"
             >
-              <PanelRight className="h-4 w-4" />
+              <AssistantAvatar bot={activeBot} size="sm" />
+              <span className="truncate">{botDisplayName(activeBot)}</span>
             </button>
-          </div>
+          )}
+          <button
+            type="button"
+            disabled={!activeThread?.messages.some((m) => m.role !== 'system' && m.content.trim())}
+            onClick={shareTranscript}
+            className="pointer-events-auto h-9 rounded-full bg-[#202020]/95 px-4 text-sm text-white backdrop-blur-md hover:bg-[#292929] disabled:opacity-50"
+          >
+            {t.chat.share}
+          </button>
         </div>
 
         {/* Chat Stream + Floating Pill Composer */}
         <ErrorBoundary regionName="chat">
           {activeBot && activeThread ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              <MessageStream
-                bot={activeBot}
-                thread={activeThread}
-                threadInboxItems={threadInboxItems}
-                onLoadOlder={handleLoadOlder}
-                onStarterClick={handleStarterClick}
-              />
+              <div className="relative min-h-0 flex-1">
+                <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-16 bg-linear-to-b from-[var(--bg-pane)] to-transparent" />
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />
+                <MessageStream
+                  bot={activeBot}
+                  thread={activeThread}
+                  threadInboxItems={threadInboxItems}
+                  onLoadOlder={handleLoadOlder}
+                  onStarterClick={handleStarterClick}
+                  onQuote={(text) => quoteRef.current?.(text)}
+                />
+              </div>
               <Composer
+                key={activeThreadId}
+                quoteRef={quoteRef}
                 bot={activeBot}
                 threadId={activeThreadId}
                 activeTurnId={activeThread.activeTurnId}

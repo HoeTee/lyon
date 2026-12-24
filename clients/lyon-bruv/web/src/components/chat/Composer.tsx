@@ -1,15 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  ArrowUp,
-  Paperclip,
-  X,
-  Loader2,
-  CornerDownRight,
-  ChevronDown,
-  Check,
-  Mic,
-  Square,
-} from 'lucide-react';
+import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowUp, Plus, X, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
@@ -17,11 +7,20 @@ import { useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
 import { MentionPopover, type MentionOption } from './MentionPopover';
-import { FloatingTaskBar } from './FloatingTaskBar';
 
 interface UploadedAttachment {
   artifactId: string;
-  filename: string;
+  file: File;
+}
+
+function Thumbnail({ file }: { file: File }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    const preview = URL.createObjectURL(file);
+    setUrl(preview);
+    return () => URL.revokeObjectURL(preview);
+  }, [file]);
+  return url ? <img src={url} alt="" className="size-8 rounded-md object-cover" /> : null;
 }
 
 export function Composer({
@@ -30,6 +29,8 @@ export function Composer({
   activeTurnId,
   activeTurnRevision,
   activeTurnStatus,
+  quoteRef,
+  onOpenVoiceSession,
   onSent,
 }: {
   bot: Bot;
@@ -37,6 +38,8 @@ export function Composer({
   activeTurnId: string | null;
   activeTurnRevision: number;
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
+  quoteRef?: React.Ref<(text: string) => void>;
+  onOpenVoiceSession?: () => void;
   onSent?: () => void;
 }) {
   const [text, setText] = useState('');
@@ -46,9 +49,8 @@ export function Composer({
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const requestingMic = useRef(false);
 
   // @ mention state
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -60,30 +62,36 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const modelMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const models = useAppStore((s) => s.models);
   const session = useAppStore((s) => s.session);
   const selectedModelOverride = useAppStore((s) => s.selectedModelOverride);
-  const setSelectedModelOverride = useAppStore((s) => s.setSelectedModelOverride);
   const reasoningEffort = useAppStore((s) => s.reasoningEffort);
-  const setReasoningEffort = useAppStore((s) => s.setReasoningEffort);
   const voiceSttModel = useAppStore((s) => s.voiceSttModel);
   const voiceProviderId = useAppStore((s) => s.voiceProviderId);
   const appendOptimisticUserMessage = useAppStore((s) => s.appendOptimisticUserMessage);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
-  useEffect(() => {
-    if (!modelMenuOpen) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
-        setModelMenuOpen(false);
+  useEffect(
+    () => () => {
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.onstop = null;
+        recorder.stream.getTracks().forEach((track) => track.stop());
       }
-    };
-    document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, [modelMenuOpen]);
+    },
+    [],
+  );
+
+  useImperativeHandle(
+    quoteRef,
+    () => (content: string) => {
+      setText((draft) => `${content.replace(/^/gm, '> ')}\n\n${draft}`);
+      setMentionOpen(false);
+      textareaRef.current?.focus();
+    },
+    [],
+  );
 
   const isRunning =
     activeTurnStatus === 'RUNNING' ||
@@ -91,16 +99,12 @@ export function Composer({
     activeTurnStatus === 'WAITING' ||
     activeTurnStatus === 'PAUSED';
 
-  const activeModelObj =
-    models.find((m) => m.id === (selectedModelOverride || bot.profile_json?.model)) ||
-    models.find((m) => m.is_default);
-  const activeModelLabel =
-    activeModelObj?.display_name || activeModelObj?.id || selectedModelOverride || t.chat.defaultModel;
-
-  const autoResize = (el: HTMLTextAreaElement) => {
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  };
+  }, [text]);
 
   const updateMentionState = (val: string, caret: number) => {
     const before = val.slice(0, caret);
@@ -131,7 +135,6 @@ export function Composer({
           const pos = start + opt.insertText.length;
           el.focus();
           el.setSelectionRange(pos, pos);
-          autoResize(el);
         }
       });
     }
@@ -151,21 +154,29 @@ export function Composer({
       toast.error(t.chat.voiceUnsupported);
       return;
     }
+    if (requestingMic.current) return;
+    requestingMic.current = true;
+    let input: MediaStream | undefined;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      input = stream;
+      if (!textareaRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : MediaRecorder.isTypeSupported('audio/mp4')
           ? 'audio/mp4'
           : '';
       const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-      audioChunksRef.current = [];
+      const chunks: Blob[] = [];
       recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+        if (ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onstop = async () => {
         stream.getTracks().forEach((tr) => tr.stop());
-        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
         if (blob.size === 0) return;
         setTranscribing(true);
         try {
@@ -175,13 +186,7 @@ export function Composer({
             providerId: voiceProviderId || undefined,
           });
           if (res.text) {
-            setText((prev) => {
-              const next = prev ? `${prev.trimEnd()} ${res.text}` : res.text;
-              requestAnimationFrame(() => {
-                if (textareaRef.current) autoResize(textareaRef.current);
-              });
-              return next;
-            });
+            setText((prev) => (prev ? `${prev.trimEnd()} ${res.text}` : res.text));
           }
         } catch (err) {
           toast.error(err instanceof Error ? err.message : t.common.unknownError);
@@ -193,18 +198,22 @@ export function Composer({
       recorder.start();
       setRecording(true);
     } catch (err) {
+      input?.getTracks().forEach((track) => track.stop());
       toast.error(err instanceof Error ? err.message : t.chat.voiceUnsupported);
+    } finally {
+      requestingMic.current = false;
     }
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const stageFiles = async (files: File[]) => {
+    if (uploading || isRunning || !files.length) return;
     setUploading(true);
     try {
-      const artifactId = await api.uploadFile(file, session?.session_id);
-      setAttachments((prev) => [...prev, { artifactId, filename: file.name }]);
+      for (const file of files) {
+        if (!textareaRef.current) break;
+        const artifactId = await api.uploadFile(file, session?.session_id);
+        setAttachments((prev) => [...prev, { artifactId, file }]);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.chat.uploadFailed);
     } finally {
@@ -230,7 +239,7 @@ export function Composer({
   const handleSubmit = async () => {
     const content = text.trim();
     if (!content && attachments.length === 0) return;
-    if (sending) return;
+    if (sending || stopping || uploading || (isRunning && (!activeTurnId || !content))) return;
 
     setSending(true);
     setMentionOpen(false);
@@ -242,18 +251,16 @@ export function Composer({
           expectedRevision: activeTurnRevision || undefined,
         });
         setText('');
-        if (textareaRef.current) textareaRef.current.style.height = 'auto';
         onSent?.();
       } else {
         const attachmentIds = attachments.map((a) => a.artifactId);
         const options: Record<string, unknown> = {};
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
-        const sentText = content || attachments.map((a) => `[${a.filename}]`).join(' ');
+        const sentText = content || attachments.map((a) => `[${a.file.name}]`).join(' ');
         appendOptimisticUserMessage(threadId, sentText);
         setText('');
         setAttachments([]);
-        if (textareaRef.current) textareaRef.current.style.height = 'auto';
         await api.submitTurn(threadId, {
           text: sentText,
           executionHint: 'CLOUD',
@@ -270,6 +277,7 @@ export function Composer({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (mentionOpen) {
       const opts = mentionOptionsRef.current;
       if (e.key === 'ArrowDown' && opts.length > 0) {
@@ -295,213 +303,161 @@ export function Composer({
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void handleSubmit();
     }
   };
 
-  const placeholder = isRunning
-    ? t.chat.steerPlaceholder
-    : formatMsg(t.chat.placeholder, { name: botDisplayName(bot) });
+  const hasInput = Boolean(text.trim()) || (!isRunning && attachments.length > 0);
+  const micTitle = recording
+    ? t.chat.voiceStop
+    : transcribing
+      ? t.chat.voiceTranscribing
+      : t.chat.voiceStart;
+  const actionTitle = isRunning
+    ? hasInput
+      ? t.chat.steer
+      : t.chat.stop
+    : hasInput
+      ? t.chat.send
+      : micTitle;
+  const primaryAction = hasInput
+    ? handleSubmit
+    : isRunning
+      ? handleStop
+      : (onOpenVoiceSession ?? handleToggleVoice);
 
   return (
-    <div className="shrink-0 px-3 pb-3 pt-1 sm:px-6 sm:pb-4">
-      <FloatingTaskBar status={activeTurnStatus} stopping={stopping} onStop={handleStop} />
+    <div
+      ref={containerRef}
+      className="grok-chat-column relative mb-4 shrink-0"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer.files.length) return;
+        e.preventDefault();
+        void stageFiles(Array.from(e.dataTransfer.files));
+      }}
+      onPaste={(e) => {
+        const images = Array.from(e.clipboardData.files).filter((file) =>
+          file.type.startsWith('image/'),
+        );
+        if (!images.length) return;
+        e.preventDefault();
+        void stageFiles(images);
+      }}
+    >
+      <MentionPopover
+        anchorEl={containerRef.current}
+        query={mentionQuery}
+        open={mentionOpen}
+        activeIndex={mentionIndex}
+        onSelect={handleSelectMention}
+        onOptionsChange={(opts) => {
+          mentionOptionsRef.current = opts;
+        }}
+      />
 
-      <div
-        ref={containerRef}
-        className="sand-composer-shell sand-transition relative mx-auto w-full max-w-[700px] rounded-[24px] px-3 py-2"
-      >
-        <MentionPopover
-          anchorEl={containerRef.current}
-          query={mentionQuery}
-          open={mentionOpen}
-          activeIndex={mentionIndex}
-          onSelect={handleSelectMention}
-          onOptionsChange={(opts) => {
-            mentionOptionsRef.current = opts;
+      {attachments.length > 0 && (
+        <div className="mb-1.5 flex max-h-28 flex-wrap overflow-y-auto gap-1.5 px-2 pt-1">
+          {attachments.map((att) => (
+            <span
+              key={att.artifactId}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
+            >
+              {att.file.type.startsWith('image/') && <Thumbnail file={att.file} />}
+              <span className="max-w-40 truncate">{att.file.name}</span>
+              <button
+                type="button"
+                title={t.chat.removeAttachment}
+                onClick={() =>
+                  setAttachments((prev) => prev.filter((x) => x.artifactId !== att.artifactId))
+                }
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="flex min-h-[44px] items-center gap-1.5 rounded-[22px] bg-[#202020] px-2 py-1.5 text-[#a0a0a0] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            void stageFiles(Array.from(e.target.files ?? []));
+            e.target.value = '';
           }}
         />
-
-        {attachments.length > 0 && (
-          <div className="mb-1.5 flex flex-wrap gap-1.5 px-2 pt-1">
-            {attachments.map((att) => (
-              <span
-                key={att.artifactId}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
-              >
-                <span className="max-w-40 truncate">{att.filename}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setAttachments((prev) => prev.filter((x) => x.artifactId !== att.artifactId))
-                  }
-                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
+        <button
+          type="button"
+          disabled={uploading || isRunning}
+          onClick={() => fileInputRef.current?.click()}
+          title={t.chat.attachFile}
+          className="grid size-[30px] shrink-0 place-items-center rounded-full bg-white/5 hover:text-white disabled:opacity-40"
+        >
+          {uploading ? <Loader2 size={16} className="animate-spin" /> : <Plus size={20} />}
+        </button>
         <textarea
           ref={textareaRef}
           rows={1}
           value={text}
           onChange={(e) => {
             setText(e.target.value);
-            autoResize(e.target);
-            updateMentionState(e.target.value, e.target.selectionStart ?? e.target.value.length);
+            updateMentionState(e.target.value, e.target.selectionStart);
           }}
           onKeyDown={handleKeyDown}
-          placeholder={placeholder}
-          className="max-h-40 w-full resize-none bg-transparent px-1.5 pt-1 pb-0.5 text-[14.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          placeholder={formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
+          className="min-w-0 flex-1 resize-none bg-transparent text-[15px] leading-[22px] text-white outline-none placeholder:text-[#898989]"
         />
-
-        {/* Minimalist Bottom Strip: Attach + ChatGPT Voice Mic + Quiet Model Pill + Send */}
-        <div className="mt-1 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
-            <input
-              ref={fileInputRef}
-              type="file"
-              className="hidden"
-              onChange={handleFileChange}
-            />
-            <button
-              type="button"
-              disabled={uploading || isRunning}
-              onClick={() => fileInputRef.current?.click()}
-              title={t.chat.attachFile}
-              className="sand-transition inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
-            >
-              {uploading ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Paperclip className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={transcribing}
-              onClick={() => void handleToggleVoice()}
-              title={recording ? t.chat.voiceStop : transcribing ? t.chat.voiceTranscribing : t.chat.voiceStart}
-              className={`sand-transition inline-flex h-7 w-7 items-center justify-center rounded-lg disabled:opacity-35 ${
-                recording
-                  ? 'bg-rose-500/20 text-rose-400 animate-pulse'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {transcribing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : recording ? (
-                <Square className="h-3 w-3 fill-current" />
-              ) : (
-                <Mic className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            {/* Quiet Model & Depth Popover Pill */}
-            <div ref={modelMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setModelMenuOpen((v) => !v)}
-                aria-label={t.chat.modelSelector}
-                className="sand-transition inline-flex max-w-44 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span className="truncate">{activeModelLabel}</span>
-                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-              </button>
-
-              {modelMenuOpen && (
-                <div
-                  className="absolute bottom-full left-0 z-40 mb-2 w-64 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
-                  style={{ boxShadow: 'var(--shadow-elevated)' }}
-                >
-                  {models.length > 0 && (
-                    <div className="max-h-48 space-y-0.5 overflow-y-auto pb-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedModelOverride('');
-                          setModelMenuOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                      >
-                        <span className="truncate">{t.chat.defaultModel}</span>
-                        {!selectedModelOverride && <Check className="h-3.5 w-3.5 text-[var(--accent-blue)]" />}
-                      </button>
-                      {models.map((m) => (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedModelOverride(m.id);
-                            setModelMenuOpen(false);
-                          }}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                        >
-                          <span className="truncate">{m.display_name || m.id}</span>
-                          {selectedModelOverride === m.id && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-blue)]" />
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="border-t border-[var(--border-hairline)] pt-1.5">
-                    <div className="px-2 pb-1 text-[10px] font-medium text-[var(--text-muted)]">
-                      {t.chat.effortLabel}
-                    </div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {(
-                        [
-                          ['low', t.chat.effortLow],
-                          ['medium', t.chat.effortMedium],
-                          ['high', t.chat.effortHigh],
-                        ] as const
-                      ).map(([lvl, label]) => (
-                        <button
-                          key={lvl}
-                          type="button"
-                          onClick={() => setReasoningEffort(lvl)}
-                          className={`rounded-lg py-1 text-[11px] font-medium transition ${
-                            reasoningEffort === lvl
-                              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={sending || (!text.trim() && attachments.length === 0)}
-            onClick={handleSubmit}
-            className="sand-transition inline-flex h-8 items-center justify-center gap-1 rounded-full bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-25"
-          >
-            {sending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : isRunning ? (
-              <>
-                <CornerDownRight className="h-3.5 w-3.5" />
-                <span>{t.chat.steer}</span>
-              </>
+        <button
+          type="button"
+          disabled={transcribing}
+          onClick={handleToggleVoice}
+          title={micTitle}
+          className={`grid size-8 shrink-0 place-items-center rounded-full hover:text-white ${recording ? 'animate-pulse bg-rose-500/20 text-rose-400' : 'bg-white/5'}`}
+        >
+          {transcribing ? (
+            <Loader2 size={16} className="animate-spin" />
+          ) : recording ? (
+            <Square size={12} className="fill-current" />
+          ) : (
+            <Mic size={16} />
+          )}
+        </button>
+        <button
+          type="button"
+          disabled={
+            sending ||
+            stopping ||
+            uploading ||
+            (isRunning && !activeTurnId) ||
+            (!hasInput && !isRunning && transcribing)
+          }
+          onClick={primaryAction}
+          title={actionTitle}
+          className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--bot-accent)] text-white hover:brightness-110 disabled:opacity-50"
+        >
+          {sending || stopping ? (
+            <Loader2 size={16} className="animate-spin" />
+          ) : isRunning ? (
+            hasInput ? (
+              <CornerDownRight size={18} />
             ) : (
-              <ArrowUp className="h-4 w-4" />
-            )}
-          </button>
-        </div>
+              <Square size={13} className="fill-current" />
+            )
+          ) : hasInput ? (
+            <ArrowUp size={19} />
+          ) : (
+            <AudioLines size={18} />
+          )}
+        </button>
       </div>
     </div>
   );

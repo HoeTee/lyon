@@ -1,13 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
-import { ChevronDown, ChevronRight, ArrowUpRight, Volume2, Square, Loader2 } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
+import {
+  ArrowDown,
+  Copy,
+  Reply,
+  ChevronDown,
+  ChevronRight,
+  ArrowUpRight,
+  Volume2,
+  Square,
+  Loader2,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot, InboxItem } from '../../api/types';
 import { useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
-import { AssistantAvatar, botDisplayName } from '../common/Avatar';
+import { messageGrouping } from '../../utils/messageGrouping';
+import { botDisplayName } from '../common/Avatar';
 import { ChunkedMarkdown } from './ChunkedMarkdown';
+import { FloatingTaskBar } from './FloatingTaskBar';
 import { ToolProgressPill } from './ToolProgressPill';
 import { ArtifactCard, InboxItemCard, SwarmProgressCard } from './InteractiveCards';
 
@@ -39,6 +51,7 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
 
 function SpeakButton({ text }: { text: string }) {
   const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
+  const mounted = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const urlRef = useRef<string | null>(null);
   const voiceTtsModel = useAppStore((s) => s.voiceTtsModel);
@@ -48,7 +61,9 @@ function SpeakButton({ text }: { text: string }) {
   const t = getMessages(locale);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       audioRef.current?.pause();
       if (urlRef.current) URL.revokeObjectURL(urlRef.current);
     };
@@ -78,6 +93,7 @@ function SpeakButton({ text }: { text: string }) {
         voice: voiceTtsVoice || 'alloy',
         providerId: voiceProviderId || undefined,
       });
+      if (!mounted.current) return;
       const objectUrl = URL.createObjectURL(blob);
       urlRef.current = objectUrl;
       const audio = new Audio(objectUrl);
@@ -97,7 +113,6 @@ function SpeakButton({ text }: { text: string }) {
       type="button"
       onClick={() => void toggle()}
       title={state === 'playing' ? t.chat.voiceStopPlay : t.chat.voicePlay}
-      className="sand-transition mt-1.5 inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] opacity-60 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] hover:opacity-100"
     >
       {state === 'loading' ? (
         <Loader2 className="h-3 w-3 animate-spin" />
@@ -110,97 +125,196 @@ function SpeakButton({ text }: { text: string }) {
   );
 }
 
-function MessageBubble({ message, bot }: { message: ChatMessage; bot: Bot }) {
-  if (message.role === 'user') {
-    return (
-      <div className="flex justify-end py-1.5">
-        <div className="max-w-[78%] rounded-[20px] rounded-br-[6px] bg-[var(--bubble-user-bg)] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--bubble-user-fg)] whitespace-pre-wrap break-words">
-          {message.content}
-        </div>
-      </div>
-    );
-  }
-
+function MessageBubble({
+  message,
+  group,
+  streaming,
+  onQuote,
+}: {
+  message: ChatMessage;
+  group: ReturnType<typeof messageGrouping>[number];
+  streaming: boolean;
+  onQuote: (text: string) => void;
+}) {
+  const user = message.role === 'user';
+  const t = getMessages(useAppStore((s) => s.locale));
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      toast.success(t.chat.codeCopied);
+    } catch {
+      toast.error(t.chat.copyFailed);
+    }
+  };
   return (
-    <div className="group flex items-start gap-3 py-3">
-      <div className="mt-0.5 hidden sm:block">
-        <AssistantAvatar bot={bot} size="sm" />
-      </div>
-      <div className="min-w-0 flex-1">
-        {message.thinking && <ThinkingAccordion thinking={message.thinking} />}
-        {message.tools && message.tools.length > 0 && <ToolProgressPill tools={message.tools} />}
-        {message.content && <ChunkedMarkdown content={message.content} />}
-        {message.artifacts?.map((art) => (
-          <ArtifactCard key={art.artifactId} artifact={art} />
-        ))}
-        {message.content && <SpeakButton text={message.content} />}
+    <div className={`flex ${user ? 'justify-end' : ''} ${group.gapClass}`}>
+      <div
+        style={group.corners}
+        className={`group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[15px] leading-[22px] [overflow-wrap:anywhere] ${
+          user
+            ? 'bg-[var(--bot-bubble-bg)] text-white'
+            : 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+        }`}
+      >
+        {user ? (
+          <div className="whitespace-pre-wrap">{message.content}</div>
+        ) : (
+          <>
+            {message.thinking && <ThinkingAccordion thinking={message.thinking} />}
+            {message.tools?.length ? <ToolProgressPill tools={message.tools} /> : null}
+            {message.content && <ChunkedMarkdown content={message.content} streaming={streaming} />}
+            {message.artifacts?.map((art) => (
+              <ArtifactCard key={art.artifactId} artifact={art} />
+            ))}
+          </>
+        )}
+        {message.content && (
+          <div
+            className={`pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)] ${
+              user ? 'right-full pr-1.5' : 'left-full pl-1.5'
+            }`}
+          >
+            <button type="button" title={t.common.copy} onClick={copy}>
+              <Copy size={14} />
+            </button>
+            <SpeakButton text={message.content} />
+            <button type="button" title={t.chat.quote} onClick={() => onQuote(message.content)}>
+              <Reply size={14} />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-export function MessageStream({
-  bot,
-  thread,
-  threadInboxItems,
-  onLoadOlder,
-  onStarterClick,
-}: {
+interface StreamProps {
   bot: Bot;
   thread: ThreadProjection;
   threadInboxItems: InboxItem[];
   onLoadOlder: () => void;
   onStarterClick: (prompt: string) => void;
-}) {
-  const parentRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
+  onQuote: (text: string) => void;
+}
+
+type Position = { offset: number; measurements: VirtualItem[]; unreadAfter?: string };
+
+export function MessageStream(props: StreamProps) {
+  const positions = useRef(new Map<string, Position>());
+  return <ThreadStream key={props.thread.threadId} {...props} positions={positions.current} />;
+}
+
+function ThreadStream({
+  bot,
+  thread,
+  threadInboxItems,
+  onLoadOlder,
+  onStarterClick,
+  onQuote,
+  positions,
+}: StreamProps & { positions: Map<string, Position> }) {
+  const parentRef = useRef<HTMLDivElement>(null);
+  const [saved] = useState(() => positions.get(thread.threadId));
+  const [showJump, setShowJump] = useState(false);
+  const [unreadAfter, setUnreadAfter] = useState(saved?.unreadAfter);
   const starterPrompts = useAppStore((s) => s.starterPrompts);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
   const defaultStarters =
-    starterPrompts.length > 0
-      ? starterPrompts.slice(0, 3)
-      : [...t.onboarding.templates.daily.starters];
+    starterPrompts.length > 0 ? starterPrompts.slice(0, 3) : [...t.onboarding.templates.daily.starters];
 
-  const hasStreaming = Boolean(
-    thread.streamingText || thread.streamingThinking || thread.activeTools.length > 0,
-  );
+  const messages = thread.messages.slice();
+  if (thread.streamingText || thread.streamingThinking) {
+    messages.push({
+      id: 'stream',
+      seq: 0,
+      role: 'assistant',
+      content: thread.streamingText,
+      thinking: thread.streamingThinking,
+    });
+  }
   const hasSwarm = thread.swarmWorkers.length > 0;
-  const totalVirtualItems =
-    thread.messages.length +
-    (hasSwarm ? 1 : 0) +
-    (hasStreaming ? 1 : 0) +
-    threadInboxItems.length;
-
+  const keys = messages.map((m) => m.id);
+  const swarmIndex = hasSwarm ? messages.length : -1;
+  if (hasSwarm) keys.push('swarm');
+  const inboxStartIndex = keys.length;
+  keys.push(...threadInboxItems.map((item) => `inbox-${item.item_id}`));
+  const running = thread.activeTurnStatus !== 'IDLE' && thread.activeTurnStatus !== 'FAILED';
+  const taskIndex =
+    running || thread.activeTools.some((step) => step.status === 'running') ? keys.length : -1;
+  if (taskIndex !== -1) keys.push(`task-${thread.activeTurnId}`);
+  const totalVirtualItems = keys.length;
+  const previousIndex = messages.findIndex((m) => m.id === unreadAfter);
+  const divider = previousIndex >= 0 ? previousIndex + 1 : -1;
+  const groups = messageGrouping(messages, divider);
   const virtualizer = useVirtualizer({
     count: totalVirtualItems,
+    getItemKey: (index) => keys[index],
     getScrollElement: () => parentRef.current,
     estimateSize: () => 96,
     overscan: 6,
+    paddingStart: thread.nextBeforeSeq > 0 ? 100 : 48,
+    paddingEnd: 16,
+    anchorTo: 'end',
+    scrollEndThreshold: 4,
+    initialOffset: saved?.offset,
+    initialMeasurementsCache: saved?.measurements,
   });
 
-  useEffect(() => {
-    const el = parentRef.current;
-    if (!el || !stickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [
-    thread.messages.length,
-    thread.streamingText.length,
-    thread.activeTools.length,
-    threadInboxItems.length,
-  ]);
+  const lastFinal = thread.messages.at(-1)?.id;
+  const lastSeen = useRef(saved?.unreadAfter ?? lastFinal);
+  const atBottom = useRef(!saved);
+  const streaming = messages.length > thread.messages.length;
+  useLayoutEffect(() => {
+    if (!totalVirtualItems) return;
+    if (atBottom.current) {
+      lastSeen.current = lastFinal;
+      // A streaming bubble is inserted before the live task, so the last key may not change.
+      virtualizer.scrollToEnd();
+    } else if (lastSeen.current && !unreadAfter) {
+      setUnreadAfter(lastSeen.current);
+    }
+  }, [lastFinal, streaming, totalVirtualItems, unreadAfter, virtualizer]);
 
-  const handleScroll = () => {
+  useLayoutEffect(
+    () => () => {
+      if (atBottom.current) positions.delete(thread.threadId);
+      else
+        positions.set(thread.threadId, {
+          offset: virtualizer.scrollOffset ?? 0,
+          measurements: virtualizer.takeSnapshot(),
+          unreadAfter: lastSeen.current,
+        });
+    },
+    [positions, thread.threadId, virtualizer],
+  );
+
+  const hasRows = totalVirtualItems > 0;
+  useLayoutEffect(() => {
     const el = parentRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom < 120;
+    const updateJump = () => setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight > 160);
+    const observer = new ResizeObserver(updateJump);
+    observer.observe(el);
+    observer.observe(el.firstElementChild!);
+    return () => observer.disconnect();
+  }, [hasRows]);
+
+  const handleScroll = () => {
+    const el = parentRef.current!;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    atBottom.current = distance <= 4;
+    setShowJump(distance > 160);
+    if (atBottom.current) {
+      lastSeen.current = lastFinal;
+      setUnreadAfter(undefined);
+    }
   };
 
   if (totalVirtualItems === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 pt-16 pb-6">
+      <div className="flex h-full flex-col items-center justify-center overflow-y-auto px-5 pt-16 pb-6">
         <div className="w-full max-w-xl space-y-6 text-center">
           <div className="flex flex-col items-center gap-2">
             <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[26px]">
@@ -229,95 +343,76 @@ export function MessageStream({
     );
   }
 
-  const msgCount = thread.messages.length;
-  const swarmIndex = hasSwarm ? msgCount : -1;
-  const streamIndex = hasStreaming ? msgCount + (hasSwarm ? 1 : 0) : -1;
-  const inboxStartIndex = msgCount + (hasSwarm ? 1 : 0) + (hasStreaming ? 1 : 0);
-
   return (
-    <div
-      ref={parentRef}
-      onScroll={handleScroll}
-      className="flex-1 overflow-y-auto px-3 pt-16 pb-4 sm:px-6"
-    >
-      <div className="mx-auto w-full max-w-3xl">
-        {thread.nextBeforeSeq > 0 && (
-          <div className="mb-4 flex justify-center">
-            <button
-              type="button"
-              onClick={onLoadOlder}
-              className="sand-transition rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-            >
-              {t.chat.loadOlder}
-            </button>
-          </div>
-        )}
+    <>
+      <div
+        ref={parentRef}
+        onScroll={handleScroll}
+        className="h-full overflow-y-auto [overflow-anchor:none]"
+      >
+        <div className="grok-chat-column relative" style={{ height: virtualizer.getTotalSize() }}>
+          {thread.nextBeforeSeq > 0 && (
+            <div className="absolute inset-x-0 top-16 flex justify-center">
+              <button
+                type="button"
+                onClick={onLoadOlder}
+                className="sand-transition rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                {t.chat.loadOlder}
+              </button>
+            </div>
+          )}
 
-        <div
-          style={{
-            height: `${virtualizer.getTotalSize()}px`,
-            width: '100%',
-            position: 'relative',
-          }}
-        >
-          {virtualizer.getVirtualItems().map((vRow) => {
-            const idx = vRow.index;
-            let content: React.ReactNode = null;
-
-            if (idx < msgCount) {
-              const msg = thread.messages[idx]!;
-              content = <MessageBubble message={msg} bot={bot} />;
-            } else if (idx === swarmIndex) {
-              content = <SwarmProgressCard workers={thread.swarmWorkers} />;
-            } else if (idx === streamIndex) {
-              content = (
-                <div className="flex items-start gap-3 py-3">
-                  <div className="mt-0.5 hidden sm:block">
-                    <AssistantAvatar bot={bot} size="sm" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    {thread.streamingThinking && (
-                      <ThinkingAccordion thinking={thread.streamingThinking} />
-                    )}
-                    {thread.activeTools.length > 0 && (
-                      <ToolProgressPill tools={thread.activeTools} />
-                    )}
-                    {thread.streamingText && (
-                      <ChunkedMarkdown content={thread.streamingText} streaming />
-                    )}
-                  </div>
-                </div>
-              );
-            } else {
-              const item = threadInboxItems[idx - inboxStartIndex];
-              if (item) {
-                content = (
-                  <div className="py-2">
-                    <InboxItemCard item={item} />
-                  </div>
-                );
-              }
-            }
-
+          {virtualizer.getVirtualItems().map(({ index, key, start }) => {
+            const message = messages[index];
             return (
               <div
-                key={vRow.key}
-                data-index={idx}
+                key={key}
+                data-index={index}
                 ref={virtualizer.measureElement}
-                style={{
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
-                  width: '100%',
-                  transform: `translateY(${vRow.start}px)`,
-                }}
+                className="absolute top-0 left-0 flow-root w-full"
+                style={{ transform: `translateY(${start}px)` }}
               >
-                {content}
+                {message ? (
+                  <>
+                    {index === divider && (
+                      <div className="mt-4 flex items-center gap-2 text-[10px] font-medium text-[var(--bot-accent)]">
+                        <span className="h-px flex-1 bg-current opacity-25" />
+                        {t.chat.newMessages}
+                        <span className="h-px flex-1 bg-current opacity-25" />
+                      </div>
+                    )}
+                    <MessageBubble
+                      message={message}
+                      group={groups[index]}
+                      streaming={message.id === 'stream'}
+                      onQuote={onQuote}
+                    />
+                  </>
+                ) : index === taskIndex ? (
+                  <FloatingTaskBar bot={bot} thread={thread} />
+                ) : index === swarmIndex ? (
+                  <SwarmProgressCard workers={thread.swarmWorkers} />
+                ) : (
+                  <div className="py-2">
+                    <InboxItemCard item={threadInboxItems[index - inboxStartIndex]} />
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
       </div>
-    </div>
+      {showJump && (
+        <button
+          type="button"
+          title={t.chat.scrollLatest}
+          onClick={() => virtualizer.scrollToEnd()}
+          className="absolute bottom-3 left-1/2 z-20 grid size-8 -translate-x-1/2 place-items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-md"
+        >
+          <ArrowDown size={16} />
+        </button>
+      )}
+    </>
   );
 }
