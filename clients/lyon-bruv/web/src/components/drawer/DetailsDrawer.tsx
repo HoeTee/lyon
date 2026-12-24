@@ -11,22 +11,19 @@ import {
   Folder,
   ArrowLeft,
   Power,
-  Laptop,
+  Settings,
+  AudioLines,
   Copy,
   Check,
   Loader2,
   RefreshCw,
-  Maximize2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot, FSTreeEntry, LocalPairResp } from '../../api/types';
-import { useAppStore, type DrawerTab } from '../../state/store';
+import { useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
-import { botDisplayName } from '../common/Avatar';
-import { ChunkedMarkdown } from '../chat/ChunkedMarkdown';
-import { highlightCode } from '../../utils/highlight';
-
+import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 function buildCron(
   freq: 'daily' | 'weekly' | 'monthly',
   hour: number,
@@ -58,95 +55,184 @@ async function describeCronHuman(expr: string, locale: 'zh-CN' | 'en-US'): Promi
   }
 }
 
-export function DetailsDrawer({ bot }: { bot: Bot }) {
-  const drawerTab = useAppStore((s) => s.drawerTab);
-  const setDrawerTab = useAppStore((s) => s.setDrawerTab);
-  const setDrawerOpen = useAppStore((s) => s.setDrawerOpen);
-  const locale = useAppStore((s) => s.locale);
-  const t = getMessages(locale);
+const card = 'overflow-hidden rounded-xl bg-[var(--bg-subtle)] dark:bg-[#1B1B1B]';
+const row =
+  'flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] hover:bg-[var(--bg-hover)]';
 
-  const tabs: Array<{ id: DrawerTab; label: string; icon: typeof BookOpen }> = [
-    { id: 'overview', label: t.drawer.tabs.overview, icon: BookOpen },
-    { id: 'files', label: t.drawer.tabs.files, icon: FolderOpen },
-    { id: 'schedules', label: t.drawer.tabs.schedules, icon: Clock },
-    { id: 'computer', label: t.drawer.tabs.computer, icon: Monitor },
-  ];
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section>
+      <h3 className="mb-2 px-3 text-[13px] text-[var(--text-secondary)]">{title}</h3>
+      <div className={card}>{children}</div>
+    </section>
+  );
+}
+
+export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void }) {
+  const tab = useAppStore((s) => s.drawerTab);
+  const { setDrawerTab, setDrawerOpen, setManageBotId, setNeedsYouOpen, setFullscreenFile } =
+    useAppStore.getState();
+  const t = getMessages(useAppStore((s) => s.locale));
+  const stt = useAppStore((s) => s.voiceSttModel);
+  const tts = useAppStore((s) => s.voiceTtsModel);
+  const tid = bot.main_thread_id || bot.thread_id;
+  const messages = useAppStore((s) => s.threads[tid]?.messages);
+  const artifacts = new Map(messages?.flatMap((m) => m.artifacts ?? []).map((a) => [a.artifactId, a]));
+  const approvals = useAppStore((s) => s.inboxItems).filter(
+    (i) =>
+      i.status === 'OPEN' &&
+      (i.kind === 'APPROVAL' || i.kind === 'MCP_TRUST') &&
+      (i.thread_id === tid || i.bot_id === bot.bot_id),
+  );
+  const [expanded, setExpanded] = useState<'routine' | 'memory' | null>(null);
+  const schedules = useAppStore((s) => s.schedulesByBot[bot.bot_id]);
+  useEffect(() => {
+    let active = true;
+    void api
+      .listSchedules(bot.bot_id)
+      .then((items) => {
+        if (active) useAppStore.getState().setBotSchedules(bot.bot_id, items);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [bot.bot_id]);
 
   return (
-    <aside className="flex h-full w-88 shrink-0 flex-col bg-[var(--bg-pane)]">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
-        <div className="min-w-0">
-          <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
-            {botDisplayName(bot)}
-          </div>
-          <div className="text-[11px] text-[var(--text-muted)]">{t.drawer.title}</div>
-        </div>
+    <aside className="h-full overflow-y-auto border-l border-black/5 bg-white px-4 pb-6 text-[var(--text-primary)] dark:border-white/5 dark:bg-[#121212]">
+      <header className="flex items-center justify-between py-3">
         <button
-          type="button"
-          onClick={() => setDrawerOpen(false)}
-          className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+          aria-label={t.botManage.title}
+          onClick={() => setManageBotId(bot.bot_id)}
+          className="grid size-9 place-items-center rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]"
         >
-          <X className="h-4 w-4" />
+          <Settings size={17} />
         </button>
-      </div>
-
-      {/* 4 Tabs */}
-      <div className="grid grid-cols-4 gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-1.5">
-        {tabs.map((tab) => {
-          const Icon = tab.icon;
-          const active = drawerTab === tab.id;
-          return (
+        <button
+          aria-label={t.common.close}
+          onClick={() => setDrawerOpen(false)}
+          className="grid size-9 place-items-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+        >
+          <X size={16} />
+        </button>
+      </header>
+      <div className="mb-5 flex flex-col items-center gap-3 pt-2">
+        <AssistantAvatar bot={bot} size="xl" />
+        <h2 className="max-w-full truncate text-[17px] font-semibold">{botDisplayName(bot)}</h2>
+        <div className="flex rounded-full bg-black/5 p-0.5 dark:bg-black/20">
+          {(['activity', 'library'] as const).map((id) => (
             <button
-              key={tab.id}
-              type="button"
-              onClick={() => setDrawerTab(tab.id)}
-              className={`flex flex-col items-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition ${
-                active
-                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-              }`}
+              key={id}
+              aria-pressed={tab === id}
+              onClick={() => setDrawerTab(id)}
+              className="rounded-full px-3 py-1 text-[13px] text-[var(--text-secondary)] aria-pressed:bg-[var(--bg-active)] aria-pressed:text-[var(--text-primary)]"
             >
-              <Icon className="h-3.5 w-3.5" />
-              <span className="truncate">{tab.label}</span>
+              {t.inspector[id]}
             </button>
-          );
-        })}
+          ))}
+        </div>
       </div>
-
-      {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto p-4">
-        {drawerTab === 'overview' && <OverviewTab bot={bot} />}
-        {drawerTab === 'files' && <FilesTab />}
-        {drawerTab === 'schedules' && <SchedulesTab bot={bot} />}
-        {drawerTab === 'computer' && <ComputerTab />}
-      </div>
+      {tab === 'activity' ? (
+        <div className="space-y-5">
+          <Section title={t.inspector.suggested}>
+            <button
+              className={row}
+              aria-expanded={expanded === 'routine'}
+              onClick={() => setExpanded(expanded === 'routine' ? null : 'routine')}
+            >
+              <Clock size={16} />
+              {t.inspector.routine}
+            </button>
+            {expanded === 'routine' && <SchedulesTab bot={bot} builder />}
+            <button
+              className={row}
+              aria-expanded={expanded === 'memory'}
+              onClick={() => setExpanded(expanded === 'memory' ? null : 'memory')}
+            >
+              <BookOpen size={16} />
+              {t.drawer.overview.memoriesLabel}
+            </button>
+            {expanded === 'memory' && <Memories />}
+          </Section>
+          <Section title={t.drawer.tabs.computer}>
+            <ComputerTab />
+          </Section>
+          <Section title={t.voiceSession.title}>
+            <button className={row} onClick={onVoice}>
+              <AudioLines size={17} className="shrink-0" />
+              <span>
+                {t.settings.tabVoice} · ChatGPT
+                <span className="block text-[11px] text-[var(--text-secondary)]">
+                  {stt} / {tts}
+                </span>
+              </span>
+            </button>
+          </Section>
+          {approvals.length > 0 && (
+            <Section title={t.cards.approvalTitle}>
+              {approvals.map((item) => (
+                <button key={item.item_id} className={row} onClick={() => setNeedsYouOpen(true)}>
+                  {item.title}
+                </button>
+              ))}
+            </Section>
+          )}
+          {!!schedules?.length && (
+            <Section title={t.drawer.tabs.schedules}>
+              <SchedulesTab bot={bot} />
+            </Section>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-5">
+          <Section title={t.drawer.tabs.files}>
+            <div className="p-3">
+              <FilesTab />
+            </div>
+          </Section>
+          <Section title={t.inspector.artifacts}>
+            {!artifacts.size && <p className="p-3 text-xs text-[var(--text-muted)]">{t.common.empty}</p>}
+            {Array.from(artifacts.values(), (a) => (
+              <button
+                key={a.artifactId}
+                className={row}
+                onClick={async () => {
+                  try {
+                    const previewUrl = /\.(png|jpe?g|gif|webp|pdf)$/i.test(a.filename)
+                      ? api.artifactInlineUrl(a.artifactId)
+                      : undefined;
+                    const content = previewUrl ? '' : await api.fetchArtifactText(a.artifactId);
+                    setFullscreenFile({
+                      path: a.filename,
+                      content,
+                      previewUrl,
+                      downloadUrl: api.artifactDownloadUrl(a.artifactId),
+                    });
+                  } catch {
+                    toast.error(t.common.unknownError);
+                  }
+                }}
+              >
+                <FileText size={15} />
+                <span className="truncate">{a.filename}</span>
+              </button>
+            ))}
+          </Section>
+        </div>
+      )}
     </aside>
   );
 }
 
-function OverviewTab({ bot }: { bot: Bot }) {
-  const locale = useAppStore((s) => s.locale);
-  const t = getMessages(locale);
-  const upsertBot = useAppStore((s) => s.upsertBot);
-  const packages = useAppStore((s) => s.packages);
+function Memories() {
+  const t = getMessages(useAppStore((s) => s.locale));
   const memories = useAppStore((s) => s.memories);
   const setMemories = useAppStore((s) => s.setMemories);
 
-  const initialInstructions =
-    (typeof bot.profile_json?.instructions === 'string' && bot.profile_json.instructions) ||
-    (typeof bot.profile_json?.system_prompt === 'string' && bot.profile_json.system_prompt) ||
-    '';
-
-  const [instructions, setInstructions] = useState(initialInstructions);
-  const [savingRole, setSavingRole] = useState(false);
   const [memKey, setMemKey] = useState('');
   const [memContent, setMemContent] = useState('');
   const [addingMem, setAddingMem] = useState(false);
-
-  useEffect(() => {
-    setInstructions(initialInstructions);
-  }, [bot.bot_id, initialInstructions]);
 
   useEffect(() => {
     void api
@@ -154,19 +240,6 @@ function OverviewTab({ bot }: { bot: Bot }) {
       .then(setMemories)
       .catch(() => {});
   }, [setMemories]);
-
-  const handleSaveRole = async () => {
-    setSavingRole(true);
-    try {
-      const updated = await api.patchBot(bot.bot_id, { instructions });
-      upsertBot(updated);
-      toast.success(t.drawer.overview.roleSaved);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t.common.unknownError);
-    } finally {
-      setSavingRole(false);
-    }
-  };
 
   const handleAddMemory = async () => {
     if (!memKey.trim() || !memContent.trim()) return;
@@ -199,53 +272,7 @@ function OverviewTab({ bot }: { bot: Bot }) {
   };
 
   return (
-    <div className="space-y-6">
-      {/* Role instructions */}
-      <section className="space-y-2">
-        <label className="text-xs font-semibold text-[var(--text-primary)]">
-          {t.drawer.overview.roleLabel}
-        </label>
-        <textarea
-          rows={4}
-          value={instructions}
-          onChange={(e) => setInstructions(e.target.value)}
-          placeholder={t.drawer.overview.rolePlaceholder}
-          className="w-full rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs leading-relaxed text-[var(--text-primary)] outline-none focus:border-amber-500"
-        />
-        <button
-          type="button"
-          disabled={savingRole}
-          onClick={handleSaveRole}
-          className="rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
-        >
-          {savingRole ? t.common.saving : t.drawer.overview.saveRole}
-        </button>
-      </section>
-
-      {/* Capabilities */}
-      <section className="space-y-2">
-        <h4 className="text-xs font-semibold text-[var(--text-primary)]">
-          {t.drawer.overview.capabilitiesLabel}
-        </h4>
-        {packages.length === 0 ? (
-          <p className="rounded-xl border border-dashed border-[var(--border-hairline)] p-3 text-xs text-[var(--text-muted)]">
-            {t.drawer.overview.noCapabilities}
-          </p>
-        ) : (
-          <div className="flex flex-wrap gap-1.5">
-            {packages.map((pkg) => (
-              <span
-                key={pkg.package_id}
-                className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
-              >
-                {pkg.display_name || pkg.package_id}
-              </span>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Memories CRUD */}
+    <div className="p-2">
       <section className="space-y-2.5">
         <h4 className="text-xs font-semibold text-[var(--text-primary)]">
           {t.drawer.overview.memoriesLabel}
@@ -308,8 +335,15 @@ function OverviewTab({ bot }: { bot: Bot }) {
   );
 }
 
+function useSessionWorkspaces() {
+  const session = useAppStore((s) => s.session);
+  return useAppStore((s) => s.workspaces).filter(
+    (w) => w.status !== 'DELETED' && (!w.session_id || w.session_id === session?.session_id),
+  );
+}
+
 function FilesTab() {
-  const workspaces = useAppStore((s) => s.workspaces);
+  const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const setFullscreenFile = useAppStore((s) => s.setFullscreenFile);
   const session = useAppStore((s) => s.session);
@@ -317,6 +351,7 @@ function FilesTab() {
   const t = getMessages(locale);
 
   const activeWs =
+    workspaces.find((w) => w.workspace_id === session?.default_workspace_id) ||
     workspaces.find((w) => w.status === 'RUNNING') ||
     workspaces.find((w) => w.execution_kind === 'CLOUD') ||
     workspaces[0];
@@ -324,7 +359,6 @@ function FilesTab() {
   const [currentPath, setCurrentPath] = useState('');
   const [entries, setEntries] = useState<FSTreeEntry[]>([]);
   const [loadingTree, setLoadingTree] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<{ path: string; content: string } | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [waking, setWaking] = useState(false);
 
@@ -365,14 +399,13 @@ function FilesTab() {
     if (!activeWs) return;
     const isDir = entry.is_dir || entry.type === 'dir';
     if (isDir) {
-      setSelectedFile(null);
       await loadDir(activeWs.workspace_id, entry.path || entry.name);
       return;
     }
     setLoadingFile(true);
     try {
       const fileRes = await api.readWorkspaceFile(activeWs.workspace_id, entry.path || entry.name);
-      setSelectedFile({ path: fileRes.path, content: fileRes.content });
+      setFullscreenFile({ path: fileRes.path, content: fileRes.content });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
     } finally {
@@ -384,10 +417,12 @@ function FilesTab() {
     return (
       <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border-hairline)] p-6 text-center">
         <FolderOpen className="h-8 w-8 text-[var(--text-muted)]" />
-        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{t.drawer.files.noWorkspace}</p>
+        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+          {activeWs?.status === 'CREATING' ? t.common.starting : t.inspector.sleeping}
+        </p>
         <button
           type="button"
-          disabled={waking}
+          disabled={waking || activeWs?.status === 'CREATING'}
           onClick={handleWake}
           className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
         >
@@ -401,12 +436,8 @@ function FilesTab() {
   const goParent = () => {
     const parts = currentPath.split('/').filter(Boolean);
     parts.pop();
-    setSelectedFile(null);
     void loadDir(activeWs.workspace_id, parts.join('/'));
   };
-
-  const isHtmlFile = selectedFile?.path.toLowerCase().endsWith('.html') || selectedFile?.path.toLowerCase().endsWith('.htm');
-  const isMdFile = selectedFile?.path.toLowerCase().endsWith('.md');
 
   return (
     <div className="space-y-3">
@@ -463,61 +494,15 @@ function FilesTab() {
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           {t.common.loading}
         </div>
-      ) : selectedFile ? (
-        <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
-              {selectedFile.path}
-            </div>
-            <button
-              type="button"
-              onClick={() => setFullscreenFile(selectedFile)}
-              title={t.drawer.files.fullscreen}
-              className="sand-transition inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <Maximize2 className="h-3 w-3" />
-              <span>{t.drawer.files.fullscreen}</span>
-            </button>
-          </div>
-          {isHtmlFile ? (
-            <div className="space-y-1">
-              <p className="text-[10px] text-[var(--text-muted)]">{t.cards.artifactHtmlSandboxNote}</p>
-              <iframe
-                title={selectedFile.path}
-                sandbox="allow-scripts"
-                referrerPolicy="no-referrer"
-                srcDoc={selectedFile.content}
-                className="h-72 w-full rounded-xl border border-[var(--border-hairline)] bg-white"
-              />
-            </div>
-          ) : isMdFile ? (
-            <div className="max-h-72 overflow-y-auto">
-              <ChunkedMarkdown content={selectedFile.content} />
-            </div>
-          ) : (
-            <pre className="max-h-72 overflow-auto rounded-lg bg-[var(--code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--code-text)]">
-              <code
-                dangerouslySetInnerHTML={{
-                  __html: highlightCode(
-                    selectedFile.content,
-                    selectedFile.path.split('.').pop(),
-                  ),
-                }}
-              />
-            </pre>
-          )}
-        </div>
-      ) : (
-        <p className="text-center text-[11px] text-[var(--text-muted)]">{t.drawer.files.selectFileHint}</p>
-      )}
+      ) : null}
     </div>
   );
 }
 
-function SchedulesTab({ bot }: { bot: Bot }) {
+function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean }) {
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
-  const schedules = useAppStore((s) => s.schedulesByBot[bot.bot_id] || []);
+  const schedules = useAppStore((s) => s.schedulesByBot[bot.bot_id]) ?? [];
   const setBotSchedules = useAppStore((s) => s.setBotSchedules);
 
   const [freq, setFreq] = useState<'daily' | 'weekly' | 'monthly'>('daily');
@@ -533,18 +518,12 @@ function SchedulesTab({ bot }: { bot: Bot }) {
   const cronExpr = buildCron(freq, hour, minute, weekday, dayOfMonth);
 
   useEffect(() => {
-    void describeCronHuman(cronExpr, locale).then(setPreviewText);
-  }, [cronExpr, locale]);
-
-  useEffect(() => {
-    void api
-      .listSchedules(bot.bot_id)
-      .then((items) => setBotSchedules(bot.bot_id, items))
-      .catch(() => {});
-  }, [bot.bot_id, setBotSchedules]);
+    if (builder) void describeCronHuman(cronExpr, locale).then(setPreviewText);
+  }, [builder, cronExpr, locale]);
 
   useEffect(() => {
     let active = true;
+    if (builder) return;
     void Promise.all(
       schedules.map(async (s) => [s.routine_id, await describeCronHuman(s.cron_expr, locale)] as const),
     ).then((pairs) => {
@@ -553,7 +532,7 @@ function SchedulesTab({ bot }: { bot: Bot }) {
     return () => {
       active = false;
     };
-  }, [schedules, locale]);
+  }, [builder, schedules, locale]);
 
   const handleCreate = async () => {
     if (!prompt.trim()) return;
@@ -604,9 +583,8 @@ function SchedulesTab({ bot }: { bot: Bot }) {
     }
   };
 
-  return (
-    <div className="space-y-5">
-      {/* Human-friendly builder */}
+  if (builder)
+    return (
       <div className="space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
         <div className="text-xs font-semibold text-[var(--text-primary)]">
           {t.drawer.schedules.createTitle}
@@ -709,55 +687,50 @@ function SchedulesTab({ bot }: { bot: Bot }) {
           {saving ? t.common.saving : t.drawer.schedules.createButton}
         </button>
       </div>
-
-      {/* Existing schedules */}
-      <div className="space-y-2">
-        {schedules.length === 0 ? (
-          <p className="text-center text-xs text-[var(--text-muted)]">{t.drawer.schedules.noSchedules}</p>
-        ) : (
-          schedules.map((item) => (
-            <div
-              key={item.routine_id}
-              className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-medium text-[var(--text-primary)]">
-                    {humanLabels[item.routine_id] || item.cron_expr}
-                  </div>
-                  <p className="mt-1 text-xs text-[var(--text-secondary)]">{item.prompt}</p>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => handleToggle(item.routine_id, item.enabled, item.revision)}
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                      item.enabled
-                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                        : 'bg-zinc-500/15 text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {item.enabled ? t.common.enabled : t.common.paused}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(item.routine_id)}
-                    className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-50 hover:text-rose-500 dark:hover:bg-rose-500/15"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+    );
+  return (
+    <div className="space-y-2">
+      {schedules.map((item) => (
+        <div
+          key={item.routine_id}
+          className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-[var(--text-primary)]">
+                {humanLabels[item.routine_id] || item.cron_expr}
               </div>
+              <p className="mt-1 text-xs text-[var(--text-secondary)]">{item.prompt}</p>
             </div>
-          ))
-        )}
-      </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => handleToggle(item.routine_id, item.enabled, item.revision)}
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  item.enabled
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-zinc-500/15 text-[var(--text-muted)]'
+                }`}
+              >
+                {item.enabled ? t.common.enabled : t.common.paused}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDelete(item.routine_id)}
+                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-50 hover:text-rose-500 dark:hover:bg-rose-500/15"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
 
 function ComputerTab() {
-  const workspaces = useAppStore((s) => s.workspaces);
+  const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const session = useAppStore((s) => s.session);
   const locale = useAppStore((s) => s.locale);
@@ -777,6 +750,14 @@ function ComputerTab() {
 
   const cloudWs = workspaces.find((w) => w.execution_kind === 'CLOUD');
   const cloudOnline = cloudWs?.status === 'RUNNING';
+  const starting = cloudWs?.status === 'CREATING';
+  const cloudStatus = cloudOnline
+    ? t.inspector.awake
+    : starting
+      ? t.common.starting
+      : cloudWs?.status === 'SLEEPING'
+        ? t.common.sleeping
+        : t.common.offline;
 
   const handleWakeCloud = async () => {
     setWaking(true);
@@ -816,139 +797,58 @@ function ComputerTab() {
     }
   };
 
+  const local = workspaces.some((w) => w.execution_kind === 'LOCAL' && w.status === 'RUNNING');
   return (
-    <div className="space-y-4">
-      {/* Cloud Computer Card */}
-      <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
-              <Monitor className="h-4.5 w-4.5" />
-            </div>
-            <div>
-              <div className="text-xs font-semibold text-[var(--text-primary)]">
-                {t.drawer.computer.cloudTitle}
-              </div>
-              <span
-                className={`inline-flex items-center gap-1 text-[11px] ${
-                  cloudOnline ? 'text-emerald-600 dark:text-emerald-400' : 'text-[var(--text-muted)]'
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${cloudOnline ? 'bg-emerald-500' : 'bg-zinc-400'}`}
-                />
-                {cloudOnline ? t.common.running : t.common.sleeping}
-              </span>
-            </div>
-          </div>
+    <div className="p-3 text-[13px]">
+      <div className="flex items-center gap-2">
+        <Monitor size={16} />
+        <div className="flex-1">
+          {t.drawer.computer.cloudTitle}
+          <div className="text-xs text-[var(--text-secondary)]">{cloudStatus}</div>
         </div>
-        <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-          {t.drawer.computer.cloudDesc}
-        </p>
-        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-          {t.drawer.computer.readOnlyNoWake}
-        </p>
-        <button
-          type="button"
-          disabled={waking}
-          onClick={handleWakeCloud}
-          className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] py-2 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
-        >
-          {waking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
-          {waking ? t.drawer.computer.wakingCloud : t.drawer.computer.wakeCloud}
-        </button>
-      </div>
-
-      {/* Local Computer Pairing Card */}
-      <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400">
-            <Laptop className="h-4.5 w-4.5" />
-          </div>
-          <div className="text-xs font-semibold text-[var(--text-primary)]">
-            {t.drawer.computer.localTitle}
-          </div>
-        </div>
-        <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-          {t.drawer.computer.localDesc}
-        </p>
-
-        <button
-          type="button"
-          disabled={pairing || !session?.session_id}
-          onClick={handlePairLocal}
-          className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-        >
-          {pairing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          {t.drawer.computer.pairButton}
-        </button>
-
-        {pairInfo && (
-          <div className="mt-3 space-y-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-500/30 dark:bg-sky-500/10">
-            <div className="text-[11px] font-semibold text-[var(--text-primary)]">
-              {t.drawer.computer.pairingTitle}
-            </div>
-            <p className="text-[11px] text-[var(--text-secondary)]">{t.drawer.computer.pairingHint}</p>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 truncate rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]">
-                {pairInfo.pair_token}
-              </code>
-              <button
-                type="button"
-                onClick={copyPairToken}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-fg)]"
-              >
-                {copiedToken ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                {copiedToken ? t.common.copied : t.common.copy}
-              </button>
-            </div>
-            <p className="text-[10px] text-[var(--text-muted)]">
-              {formatMsg(t.drawer.computer.pairingExpires, {
-                minutes: Math.max(1, Math.round(pairInfo.expires_in_seconds / 60)),
-              })}
-            </p>
-          </div>
+        {!cloudOnline && !starting && (
+          <button
+            disabled={waking}
+            onClick={handleWakeCloud}
+            className="rounded-full bg-[var(--bg-active)] px-3 py-1 text-xs"
+          >
+            {waking ? t.drawer.computer.wakingCloud : t.inspector.wake}
+          </button>
         )}
       </div>
-
-      {/* Connected Devices List */}
-      <div className="space-y-2">
-        <div className="text-xs font-semibold text-[var(--text-primary)]">
-          {t.drawer.computer.connectedDevices}
+      <button
+        disabled={local || pairing || !session?.session_id}
+        onClick={handlePairLocal}
+        className="mt-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+      >
+        {local ? t.inspector.local : t.inspector.pair}
+      </button>
+      {pairInfo && (
+        <div className="mt-3 space-y-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-500/30 dark:bg-sky-500/10">
+          <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+            {t.drawer.computer.pairingTitle}
+          </div>
+          <p className="text-[11px] text-[var(--text-secondary)]">{t.drawer.computer.pairingHint}</p>
+          <div className="flex items-center gap-2">
+            <code className="flex-1 truncate rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]">
+              {pairInfo.pair_token}
+            </code>
+            <button
+              type="button"
+              onClick={copyPairToken}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-fg)]"
+            >
+              {copiedToken ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+              {copiedToken ? t.common.copied : t.common.copy}
+            </button>
+          </div>
+          <p className="text-[10px] text-[var(--text-muted)]">
+            {formatMsg(t.drawer.computer.pairingExpires, {
+              minutes: Math.max(1, Math.round(pairInfo.expires_in_seconds / 60)),
+            })}
+          </p>
         </div>
-        {workspaces.length === 0 ? (
-          <p className="text-xs text-[var(--text-muted)]">{t.drawer.computer.noDevices}</p>
-        ) : (
-          workspaces.map((ws) => {
-            const isOnline = ws.status === 'RUNNING';
-            const isCloud = ws.execution_kind === 'CLOUD';
-            return (
-              <div
-                key={ws.workspace_id}
-                className="flex items-center justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                      {isCloud ? t.drawer.computer.cloudBadge : t.drawer.computer.localBadge}
-                    </span>
-                    <span className="truncate font-medium text-[var(--text-primary)]">
-                      {ws.local_root_hint || (isCloud ? t.drawer.computer.cloudTitle : ws.workspace_id)}
-                    </span>
-                  </div>
-                </div>
-                <span
-                  className={`shrink-0 text-[11px] font-medium ${
-                    isOnline ? 'text-emerald-600 dark:text-emerald-400' : 'text-[var(--text-muted)]'
-                  }`}
-                >
-                  {isOnline ? t.common.online : t.common.offline}
-                </span>
-              </div>
-            );
-          })
-        )}
-      </div>
+      )}
     </div>
   );
 }

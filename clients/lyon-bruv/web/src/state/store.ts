@@ -39,6 +39,7 @@ export interface ToolStepView {
 }
 
 export interface ChatMessage {
+  turnId?: string;
   id: string;
   seq: number;
   role: 'user' | 'assistant' | 'system';
@@ -67,6 +68,7 @@ export interface ThreadProjection {
   streamingThinking: string;
   activeTurnId: string | null;
   activeTurnRevision: number;
+  lastFinishedTurn?: { id: string; reply: string | null };
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
   activeTools: ToolStepView[];
   swarmWorkers: SwarmWorkerView[];
@@ -82,7 +84,7 @@ export interface PackageSyncState {
   updatedAt: number;
 }
 
-export type DrawerTab = 'overview' | 'files' | 'schedules' | 'computer';
+export type DrawerTab = 'activity' | 'library';
 export type ThemeMode = 'light' | 'dark';
 
 export interface DelegationContext {
@@ -197,8 +199,9 @@ export interface AppState {
   needsYouOpen: boolean;
   createAssistantOpen: boolean;
   settingsOpen: boolean;
+  settingsInitialTab?: 'models';
   manageBotId: string | null;
-  fullscreenFile: { path: string; content: string; downloadUrl?: string } | null;
+  fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
   mobileSidebarOpen: boolean;
   onboardingDismissed: boolean;
   starterPrompts: string[];
@@ -227,14 +230,14 @@ export interface AppState {
   setSimpleMode: (v: boolean) => void;
   setTheme: (theme: ThemeMode) => void;
   setLocale: (locale: Locale) => void;
-  setDrawerOpen: (open: boolean, tab?: DrawerTab) => void;
+  setDrawerOpen: (open: boolean, tab?: DrawerTab | 'computer') => void;
   setDrawerTab: (tab: DrawerTab) => void;
   setMarketplaceOpen: (open: boolean) => void;
   setNeedsYouOpen: (open: boolean) => void;
   setCreateAssistantOpen: (open: boolean) => void;
-  setSettingsOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean, tab?: 'models') => void;
   setManageBotId: (botId: string | null) => void;
-  setFullscreenFile: (file: { path: string; content: string; downloadUrl?: string } | null) => void;
+  setFullscreenFile: (file: AppState['fullscreenFile']) => void;
   setMobileSidebarOpen: (open: boolean) => void;
   dismissOnboarding: (starters?: string[]) => void;
   setSelectedModelOverride: (model: string) => void;
@@ -336,7 +339,7 @@ export const useAppStore = create<AppState>((set) => ({
   theme: initialTheme,
   locale: initialLocale,
   drawerOpen: false,
-  drawerTab: 'overview',
+  drawerTab: 'activity',
   marketplaceOpen: false,
   needsYouOpen: false,
   createAssistantOpen: false,
@@ -430,12 +433,12 @@ export const useAppStore = create<AppState>((set) => ({
   },
 
   setDrawerOpen: (drawerOpen, tab) =>
-    set((state) => ({ drawerOpen, drawerTab: tab ?? state.drawerTab })),
+    set((state) => ({ drawerOpen, drawerTab: tab === 'computer' ? 'activity' : tab ?? state.drawerTab })),
   setDrawerTab: (drawerTab) => set({ drawerTab, drawerOpen: true }),
   setMarketplaceOpen: (marketplaceOpen) => set({ marketplaceOpen }),
   setNeedsYouOpen: (needsYouOpen) => set({ needsYouOpen }),
   setCreateAssistantOpen: (createAssistantOpen) => set({ createAssistantOpen }),
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setSettingsOpen: (settingsOpen, settingsInitialTab) => set({ settingsOpen, settingsInitialTab }),
   setManageBotId: (manageBotId) => set({ manageBotId }),
   setFullscreenFile: (fullscreenFile) => set({ fullscreenFile }),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
@@ -590,6 +593,7 @@ export const useAppStore = create<AppState>((set) => ({
       let activeTurnId = existing.activeTurnId;
       let activeTurnRevision = existing.activeTurnRevision;
       let activeTurnStatus = existing.activeTurnStatus;
+      let lastFinishedTurn = existing.lastFinishedTurn;
       let activeTools = existing.activeTools;
       let usage = existing.usage;
 
@@ -632,6 +636,7 @@ export const useAppStore = create<AppState>((set) => ({
               id: `seq-${frame.seq}`,
               seq: frame.seq,
               role: 'assistant',
+              turnId: frame.turn_id || activeTurnId || undefined,
               content: text,
               thinking,
               createdAt: frame.occurred_at,
@@ -715,6 +720,7 @@ export const useAppStore = create<AppState>((set) => ({
               id: `seq-${frame.seq}-flush`,
               seq: frame.seq,
               role: 'assistant',
+              turnId: frame.turn_id || activeTurnId || undefined,
               content: streamingText,
               thinking: streamingThinking || undefined,
               tools: activeTools.length ? [...activeTools] : undefined,
@@ -727,6 +733,14 @@ export const useAppStore = create<AppState>((set) => ({
         streamingText = '';
         streamingThinking = '';
         activeTools = [];
+        const id = frame.turn_id || activeTurnId;
+        if (id) {
+          const succeeded = ['turn.succeeded', 'turn.completed', 'turn.done'].includes(kind);
+          const finalText = extractText(payload).trim() || messages.slice().reverse().find(
+            (m) => m.turnId === id && m.role === 'assistant' && m.content.trim(),
+          )?.content.trim();
+          lastFinishedTurn = { id, reply: succeeded && finalText ? finalText : null };
+        }
         activeTurnId = null;
         activeTurnStatus = kind === 'turn.failed' || kind === 'turn_failed' ? 'FAILED' : 'IDLE';
       }
@@ -744,6 +758,7 @@ export const useAppStore = create<AppState>((set) => ({
             activeTurnId,
             activeTurnRevision,
             activeTurnStatus,
+            lastFinishedTurn,
             activeTools,
             usage,
           },
@@ -936,6 +951,8 @@ export const useAppStore = create<AppState>((set) => ({
       selectedBotId: null,
       delegation: null,
       drawerOpen: false,
+      fullscreenFile: null,
+      drawerTab: 'activity',
       marketplaceOpen: false,
       needsYouOpen: false,
     }),

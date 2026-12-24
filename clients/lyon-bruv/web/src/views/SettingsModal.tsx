@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   X,
   Palette,
@@ -23,6 +23,15 @@ import { formatMsg, getMessages } from '../i18n';
 
 type SettingsTab = 'general' | 'models' | 'voice' | 'webhooks' | 'account';
 
+function SettingsRow({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <section className="min-w-0 space-y-2 rounded-xl bg-[var(--bg-subtle)] p-3">
+      <h3 className="text-xs font-medium text-[var(--text-secondary)]">{label}</h3>
+      {children}
+    </section>
+  );
+}
+
 export function SettingsModal() {
   const open = useAppStore((s) => s.settingsOpen);
   const setOpen = useAppStore((s) => s.setSettingsOpen);
@@ -41,7 +50,11 @@ export function SettingsModal() {
   const resetSessionState = useAppStore((s) => s.resetSessionState);
   const t = getMessages(locale);
 
+  const initialTab = useAppStore((s) => s.settingsInitialTab);
   const [tab, setTab] = useState<SettingsTab>('general');
+  useEffect(() => {
+    if (open && initialTab) setTab(initialTab);
+  }, [open, initialTab]);
   const [providers, setProviders] = useState<LLMProvider[]>([]);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [webhooks, setWebhooks] = useState<UserWebhook[]>([]);
@@ -51,7 +64,8 @@ export function SettingsModal() {
   const [provName, setProvName] = useState('');
   const [provPreset, setProvPreset] = useState('custom');
   const [provUrl, setProvUrl] = useState('');
-  const [provKey, setProvKey] = useState('');
+  const keyInput = useRef<HTMLInputElement>(null);
+  const openAI = presets.find((p) => p.id === 'openai');
   const [provModels, setProvModels] = useState('');
   const [probing, setProbing] = useState(false);
   const [savingProv, setSavingProv] = useState(false);
@@ -59,7 +73,7 @@ export function SettingsModal() {
   // Webhook form
   const [whChannel, setWhChannel] = useState('');
   const [whUrl, setWhUrl] = useState('');
-  const [whSecret, setWhSecret] = useState('');
+  const webhookSecret = useRef<HTMLInputElement>(null);
   const [savingWh, setSavingWh] = useState(false);
 
   const refreshModelsAndProviders = async () => {
@@ -100,6 +114,7 @@ export function SettingsModal() {
   };
 
   const handleApplyPreset = (preset: ProviderPreset) => {
+    if (keyInput.current) keyInput.current.value = '';
     setProvPreset(preset.id);
     setProvName(preset.name);
     setProvUrl(preset.base_url);
@@ -118,7 +133,7 @@ export function SettingsModal() {
         .find(Boolean);
       const res = await api.probeProvider({
         base_url: provUrl.trim(),
-        api_key: provKey.trim() || undefined,
+        api_key: keyInput.current?.value.trim() || undefined,
         test_model: firstModel,
       });
       if (res.ok) {
@@ -154,12 +169,12 @@ export function SettingsModal() {
         name: provName.trim(),
         preset: provPreset,
         base_url: provUrl.trim(),
-        api_key: provKey.trim() || undefined,
+        api_key: keyInput.current?.value.trim() || undefined,
         model_ids: modelIds,
       });
       setProvName('');
       setProvUrl('');
-      setProvKey('');
+      setProvPreset('custom');
       setProvModels('');
       setShowAddProvider(false);
       await refreshModelsAndProviders();
@@ -188,7 +203,7 @@ export function SettingsModal() {
       const saved = await api.upsertWebhook({
         channel: whChannel.trim(),
         url: whUrl.trim(),
-        secret: whSecret.trim() || undefined,
+        secret: webhookSecret.current?.value.trim() || undefined,
         enabled: true,
       });
       setWebhooks((prev) => {
@@ -197,7 +212,7 @@ export function SettingsModal() {
       });
       setWhChannel('');
       setWhUrl('');
-      setWhSecret('');
+      if (webhookSecret.current) webhookSecret.current.value = '';
       toast.success(t.settings.webhookSaved);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
@@ -227,16 +242,15 @@ export function SettingsModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-xs sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-xs sm:p-5"
       onClick={() => setOpen(false)}
     >
       <div
-        className="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-pane)] sm:flex-row"
-        style={{ boxShadow: 'var(--shadow-elevated)' }}
+        className="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-[20px] bg-white ring-1 ring-black/10 dark:bg-[#1C1C1C] dark:ring-white/[0.08] sm:flex-row"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left Navigation (horizontal strip on mobile) */}
-        <div className="flex shrink-0 flex-row items-center justify-between gap-1 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 sm:w-48 sm:flex-col sm:items-stretch sm:justify-start sm:border-r sm:border-b-0 sm:p-3">
+        <div className="flex shrink-0 flex-row items-center justify-between gap-1 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 sm:w-52 sm:flex-col sm:items-stretch sm:justify-start sm:border-r sm:border-b-0 sm:p-3">
           <div className="hidden px-2 pb-2 pt-1 text-xs font-semibold text-[var(--text-primary)] sm:block">
             {t.settings.title}
           </div>
@@ -267,7 +281,7 @@ export function SettingsModal() {
         </div>
 
         {/* Content Pane */}
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="hidden items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5 sm:flex">
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               {navItems.find((n) => n.id === tab)?.label}
@@ -284,10 +298,7 @@ export function SettingsModal() {
           <div className="flex-1 space-y-5 overflow-y-auto p-5">
             {tab === 'general' && (
               <div className="space-y-5">
-                <div className="space-y-2">
-                  <label className="text-xs font-medium text-[var(--text-secondary)]">
-                    {t.settings.themeLabel}
-                  </label>
+                <SettingsRow label={t.settings.themeLabel}>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
@@ -314,12 +325,9 @@ export function SettingsModal() {
                       <span>{t.sidebar.themeLight}</span>
                     </button>
                   </div>
-                </div>
+                </SettingsRow>
 
-                <div className="space-y-2">
-                  <label className="text-xs font-medium text-[var(--text-secondary)]">
-                    {t.settings.languageLabel}
-                  </label>
+                <SettingsRow label={t.settings.languageLabel}>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
@@ -344,26 +352,20 @@ export function SettingsModal() {
                       English
                     </button>
                   </div>
-                </div>
+                </SettingsRow>
               </div>
             )}
 
             {tab === 'models' && (
               <div className="space-y-5">
                 {/* Models List */}
-                <section className="space-y-2">
-                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                    {t.settings.modelsTitle}
-                  </h3>
+                <SettingsRow label={t.settings.modelsTitle}>
                   {models.length === 0 ? (
                     <p className="text-xs text-[var(--text-muted)]">{t.common.empty}</p>
                   ) : (
                     <div className="divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
                       {models.map((m) => (
-                        <div
-                          key={m.id}
-                          className="flex items-center justify-between gap-2 px-3.5 py-2.5"
-                        >
+                        <div key={m.id} className="flex items-center justify-between gap-2 px-3.5 py-2.5">
                           <div className="min-w-0">
                             <div className="truncate text-xs font-medium text-[var(--text-primary)]">
                               {m.display_name || m.id}
@@ -390,15 +392,12 @@ export function SettingsModal() {
                       ))}
                     </div>
                   )}
-                </section>
+                </SettingsRow>
 
                 {/* Providers */}
-                <section className="space-y-2.5">
+                <SettingsRow label={t.settings.providersTitle}>
                   <div className="flex items-center justify-between">
                     <div>
-                      <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                        {t.settings.providersTitle}
-                      </h3>
                       <p className="mt-0.5 flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
                         <ShieldCheck className="h-3 w-3 shrink-0" />
                         <span>{t.settings.providersHint}</span>
@@ -414,6 +413,19 @@ export function SettingsModal() {
                     </button>
                   </div>
 
+                  {openAI && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAddProvider(true);
+                        handleApplyPreset(openAI);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-xl bg-[var(--bot-accent-soft)] px-3 py-3 text-left text-xs font-medium text-[var(--text-primary)] hover:brightness-110"
+                    >
+                      <Mic size={16} />
+                      {t.inspector.preset}
+                    </button>
+                  )}
                   {showAddProvider && (
                     <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
                       {presets.length > 0 && (
@@ -451,8 +463,8 @@ export function SettingsModal() {
                       />
                       <input
                         type="password"
-                        value={provKey}
-                        onChange={(e) => setProvKey(e.target.value)}
+                        ref={keyInput}
+                        autoComplete="off"
                         placeholder={t.settings.providerKey}
                         className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
                       />
@@ -515,7 +527,7 @@ export function SettingsModal() {
                       ))}
                     </div>
                   )}
-                </section>
+                </SettingsRow>
               </div>
             )}
 
@@ -531,36 +543,28 @@ export function SettingsModal() {
                   </p>
                 </div>
 
-                <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                      {t.settings.voiceSttLabel}
-                    </label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(['gpt-4o-mini-transcribe', 'gpt-4o-transcribe', 'whisper-1'] as const).map(
-                        (m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setVoiceConfig({ voiceSttModel: m })}
-                            className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] transition ${
-                              voiceSttModel === m
-                                ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
-                                : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        ),
-                      )}
+                <div className="space-y-3">
+                  <SettingsRow label={t.settings.voiceSttLabel}>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['gpt-4o-mini-transcribe', 'gpt-4o-transcribe', 'whisper-1'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setVoiceConfig({ voiceSttModel: m })}
+                          className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] transition ${
+                            voiceSttModel === m
+                              ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                              : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
                     </div>
-                  </div>
+                  </SettingsRow>
 
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                      {t.settings.voiceTtsLabel}
-                    </label>
-                    <div className="grid grid-cols-3 gap-1.5">
+                  <SettingsRow label={t.settings.voiceTtsLabel}>
+                    <div className="flex flex-wrap gap-1.5">
                       {(['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd'] as const).map((m) => (
                         <button
                           key={m}
@@ -576,12 +580,9 @@ export function SettingsModal() {
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </SettingsRow>
 
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                      {t.settings.voiceTimbreLabel}
-                    </label>
+                  <SettingsRow label={t.settings.voiceTimbreLabel}>
                     <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
                       {(['alloy', 'ash', 'coral', 'nova', 'sage', 'shimmer'] as const).map((v) => (
                         <button
@@ -598,41 +599,31 @@ export function SettingsModal() {
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </SettingsRow>
 
-                  {providers.length > 0 && (
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                        {t.settings.voiceProviderLabel}
-                      </label>
-                      <select
-                        value={voiceProviderId}
-                        onChange={(e) => setVoiceConfig({ voiceProviderId: e.target.value })}
-                        className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none"
-                      >
-                        <option value="">{t.settings.voiceProviderAuto}</option>
-                        {providers.map((p) => (
-                          <option key={p.provider_id} value={p.provider_id}>
-                            {p.name} ({p.base_url})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
+                  <SettingsRow label={t.settings.voiceProviderLabel}>
+                    <select
+                      value={voiceProviderId}
+                      onChange={(e) => setVoiceConfig({ voiceProviderId: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none"
+                    >
+                      <option value="">{t.settings.voiceProviderAuto}</option>
+                      {providers.map((p) => (
+                        <option key={p.provider_id} value={p.provider_id}>
+                          {p.name} ({p.base_url})
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
                 </div>
               </div>
             )}
 
             {tab === 'webhooks' && (
               <div className="space-y-4">
-                <div>
-                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                    {t.settings.webhooksTitle}
-                  </h3>
-                  <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                    {t.settings.webhooksHint}
-                  </p>
-                </div>
+                <SettingsRow label={t.settings.webhooksTitle}>
+                  <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t.settings.webhooksHint}</p>
+                </SettingsRow>
 
                 <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
                   <input
@@ -651,8 +642,8 @@ export function SettingsModal() {
                   />
                   <input
                     type="password"
-                    value={whSecret}
-                    onChange={(e) => setWhSecret(e.target.value)}
+                    ref={webhookSecret}
+                    autoComplete="off"
                     placeholder={t.settings.webhookSecret}
                     className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
                   />
@@ -677,9 +668,7 @@ export function SettingsModal() {
                         className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5"
                       >
                         <div className="text-xs font-medium text-[var(--text-primary)]">{w.channel}</div>
-                        <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
-                          {w.url}
-                        </div>
+                        <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">{w.url}</div>
                       </div>
                     ))}
                   </div>
@@ -689,10 +678,7 @@ export function SettingsModal() {
 
             {tab === 'account' && (
               <div className="space-y-4">
-                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
-                  <div className="text-xs font-medium text-[var(--text-muted)]">
-                    {t.settings.accountTitle}
-                  </div>
+                <SettingsRow label={t.settings.accountTitle}>
                   <div className="mt-1 text-sm font-semibold text-[var(--text-primary)]">
                     {user?.display_name || user?.username}
                   </div>
@@ -701,9 +687,7 @@ export function SettingsModal() {
                   )}
                   {user?.identities && user.identities.length > 0 && (
                     <div className="mt-3 border-t border-[var(--border-hairline)] pt-3">
-                      <div className="text-[11px] text-[var(--text-muted)]">
-                        {t.settings.linkedAccounts}
-                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">{t.settings.linkedAccounts}</div>
                       <div className="mt-1.5 flex flex-wrap gap-1.5">
                         {user.identities.map((id, i) => (
                           <span
@@ -716,7 +700,7 @@ export function SettingsModal() {
                       </div>
                     </div>
                   )}
-                </div>
+                </SettingsRow>
 
                 <button
                   type="button"

@@ -234,6 +234,19 @@ export const zhCN = {
     swarmDone: '协作已完成',
     swarmProgress: '{done} / {total} 位已完成',
   },
+  voiceSession: {
+    title: '语音聊天', idle: '准备就绪', listening: '正在聆听…', transcribing: '正在转写…',
+    thinking: '正在等待回复…', speaking: '正在朗读…', start: '开始说话', send: '结束并发送',
+    denied: '请在浏览器中允许访问麦克风，然后重试。',
+    unavailable: '请前往「设置 → 模型与服务商」配置 OpenAI 语音服务。',
+    failed: '语音聊天已中断，请重试。',
+  },
+  inspector: {
+    activity: '动态', library: '资料库', suggested: '推荐', routine: '创建定时任务',
+    awake: '已唤醒', local: '本机已连接', pair: '配对本机', wake: '唤醒', artifacts: '会话产物',
+    sleeping: '云电脑休眠中，当前为只读模式。唤醒后可浏览文件。',
+    identity: '身份与外观', danger: '危险操作', preset: 'OpenAI / ChatGPT · 配置语音',
+  },
   drawer: {
     title: '助手详情',
     tabs: {
