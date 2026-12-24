@@ -115,6 +115,13 @@ export const zhCN = {
     },
   },
   sidebar: {
+    pin: '置顶助手',
+    unpin: '取消置顶',
+    collapse: '收起侧栏',
+    expand: '展开侧栏',
+    searchHint: '搜索助手和最近消息',
+    noMatches: '没有匹配的结果',
+    unread: '未读',
     assistantsTitle: '助手通讯录',
     needsYou: '待你处理',
     needsYouEmpty: '目前没有需要确认的事项',

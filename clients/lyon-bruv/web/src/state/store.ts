@@ -179,6 +179,15 @@ export interface AppState {
   // Navigation & UI Preferences
   selectedBotId: string | null;
   delegation: DelegationContext | null;
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  pinnedBotIds: string[];
+  pinsCustomized: boolean;
+  unreadByBot: Record<string, boolean>;
+  setSidebarWidth: (width: number) => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  togglePinBot: (botId: string) => void;
+  markBotRead: (botId: string) => void;
   simpleMode: boolean;
   theme: ThemeMode;
   locale: Locale;
@@ -248,10 +257,37 @@ export interface AppState {
   resetSessionState: () => void;
 }
 
+function clampWidth(width: number) {
+  return Number.isFinite(width) ? Math.max(280, Math.min(400, width)) : 340;
+}
+
+const savedPins = readStorage<unknown>('lyon-bruv:pinnedBotIds', null);
+const savedUnread = readStorage<unknown>('lyon-bruv:unreadByBot', {});
+
+function pinsFor(state: AppState, bots: Bot[]) {
+  if (!state.pinsCustomized) return bots.length >= 2 ? bots.slice(0, 4).map((b) => b.bot_id) : [];
+  return state.pinnedBotIds.filter((id) => bots.some((b) => b.bot_id === id));
+}
+
+function updateUnread(state: AppState, id: string | undefined, unread: boolean) {
+  if (!id || (unread && (!state.selectedBotId || state.selectedBotId === id)) ||
+      (state.unreadByBot[id] === true) === unread) return state.unreadByBot;
+  const next = { ...state.unreadByBot };
+  if (unread) next[id] = true;
+  else delete next[id];
+  writeStorage('lyon-bruv:unreadByBot', next);
+  return next;
+}
+
+function threadActivity(state: AppState, tid: string) {
+  const bot = state.bots.find((b) => (b.main_thread_id || b.thread_id) === tid);
+  return updateUnread(state, bot?.bot_id, true);
+}
+
 const initialTheme: ThemeMode = (() => {
   const saved = readStorage<string>('lyon-bruv:theme', '');
   if (saved === 'dark' || saved === 'light') return saved;
-  return 'light';
+  return 'dark';
 })();
 
 const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') === 'en-US' ? 'en-US' : 'zh-CN';
@@ -275,6 +311,27 @@ export const useAppStore = create<AppState>((set) => ({
 
   selectedBotId: null,
   delegation: null,
+  sidebarWidth: clampWidth(readStorage('lyon-bruv:sidebarWidth', 340)),
+  sidebarCollapsed: readStorage('lyon-bruv:sidebarCollapsed', false),
+  pinsCustomized: Array.isArray(savedPins),
+  pinnedBotIds: Array.isArray(savedPins) ? [...new Set(savedPins.filter((id) => typeof id === 'string'))].slice(0, 8) : [],
+  unreadByBot: Object.fromEntries(Object.entries(savedUnread ?? {}).filter(([, v]) => v === true)),
+  setSidebarWidth: (width) => {
+    const sidebarWidth = clampWidth(width);
+    writeStorage('lyon-bruv:sidebarWidth', sidebarWidth);
+    set({ sidebarWidth });
+  },
+  setSidebarCollapsed: (sidebarCollapsed) => {
+    writeStorage('lyon-bruv:sidebarCollapsed', sidebarCollapsed);
+    set({ sidebarCollapsed });
+  },
+  togglePinBot: (id) => set((state) => {
+    const pins = pinsFor(state, state.bots);
+    const pinnedBotIds = pins.includes(id) ? pins.filter((p) => p !== id) : [id, ...pins].slice(0, 8);
+    writeStorage('lyon-bruv:pinnedBotIds', pinnedBotIds);
+    return { pinnedBotIds, pinsCustomized: true };
+  }),
+  markBotRead: (id) => set((state) => ({ unreadByBot: updateUnread(state, id, false) })),
   simpleMode: readStorage<boolean>('lyon-bruv:simpleMode', true),
   theme: initialTheme,
   locale: initialLocale,
@@ -308,7 +365,7 @@ export const useAppStore = create<AppState>((set) => ({
       });
       const currentValid = sorted.some((b) => b.bot_id === state.selectedBotId);
       const selectedBotId = currentValid ? state.selectedBotId : sorted[0]?.bot_id ?? null;
-      return { bots: sorted, selectedBotId };
+      return { bots: sorted, selectedBotId, pinnedBotIds: sorted.length ? pinsFor(state, sorted) : state.pinnedBotIds };
     }),
 
   upsertBot: (bot) =>
@@ -316,7 +373,7 @@ export const useAppStore = create<AppState>((set) => ({
       const idx = state.bots.findIndex((b) => b.bot_id === bot.bot_id);
       const next = idx >= 0 ? state.bots.map((b, i) => (i === idx ? bot : b)) : [...state.bots, bot];
       next.sort((a, b) => (a.is_primary === b.is_primary ? 0 : a.is_primary ? -1 : 1));
-      return { bots: next };
+      return { bots: next, pinnedBotIds: pinsFor(state, next) };
     }),
 
   setWorkspaces: (workspaces) => set({ workspaces }),
@@ -347,7 +404,10 @@ export const useAppStore = create<AppState>((set) => ({
     set((state) => ({ schedulesByBot: { ...state.schedulesByBot, [botId]: schedules } })),
 
   selectBot: (selectedBotId, delegation = null) =>
-    set({ selectedBotId, delegation, mobileSidebarOpen: false }),
+    set((state) => ({
+      selectedBotId, delegation, mobileSidebarOpen: false,
+      unreadByBot: updateUnread(state, selectedBotId ?? undefined, false),
+    })),
 
   setSimpleMode: (simpleMode) => {
     writeStorage('lyon-bruv:simpleMode', simpleMode);
@@ -359,7 +419,7 @@ export const useAppStore = create<AppState>((set) => ({
     if (typeof document !== 'undefined') {
       document.documentElement.classList.toggle('dark', theme === 'dark');
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', theme === 'dark' ? '#141414' : '#f5f5f5');
+      if (meta) meta.setAttribute('content', theme === 'dark' ? '#0e0e0e' : '#f5f5f5');
     }
     set({ theme });
   },
@@ -672,6 +732,7 @@ export const useAppStore = create<AppState>((set) => ({
       }
 
       return {
+        unreadByBot: frame.seq > existing.appliedSeq ? threadActivity(state, tid) : state.unreadByBot,
         threads: {
           ...state.threads,
           [tid]: {
@@ -700,6 +761,7 @@ export const useAppStore = create<AppState>((set) => ({
         if (u) usage = u;
       }
       return {
+        unreadByBot: delta.kind === 'assistant.text.delta' ? threadActivity(state, threadId) : state.unreadByBot,
         threads: {
           ...state.threads,
           [threadId]: {
@@ -731,14 +793,14 @@ export const useAppStore = create<AppState>((set) => ({
               }
             : b,
         );
-        return { bots };
+        return { bots, unreadByBot: updateUnread(state, p.bot_id, true) };
       }
 
       if (kind === 'bot.removed' && typeof p.bot_id === 'string') {
         const bots = state.bots.filter((b) => b.bot_id !== p.bot_id);
         const selectedBotId =
           state.selectedBotId === p.bot_id ? bots[0]?.bot_id ?? null : state.selectedBotId;
-        return { bots, selectedBotId };
+        return { bots, selectedBotId, pinnedBotIds: pinsFor(state, bots), unreadByBot: updateUnread(state, p.bot_id, false) };
       }
 
       if (kind === 'workspace.status' && typeof p.workspace_id === 'string') {
@@ -786,7 +848,7 @@ export const useAppStore = create<AppState>((set) => ({
           status: 'OPEN',
           created_at: event.created_at || event.occurred_at || new Date().toISOString(),
         };
-        return { inboxItems: [item, ...state.inboxItems] };
+        return { inboxItems: [item, ...state.inboxItems], unreadByBot: updateUnread(state, item.bot_id, true) };
       }
 
       if ((kind === 'inbox.resolved' || kind === 'inbox.cancelled') && typeof p.item_id === 'string') {
