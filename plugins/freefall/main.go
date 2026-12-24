@@ -35,17 +35,34 @@ func newFreefallState(version string) *freefallState {
 	}
 }
 
-func (st *freefallState) setMode(m string) error {
-	switch strings.ToLower(strings.TrimSpace(m)) {
+const defaultVersion = "1.0.0"
+
+func normalizeMode(m string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(m))
+	switch normalized {
 	case "dry-run", "background", "drive", "guide":
-		st.mu.Lock()
-		st.mode = strings.ToLower(strings.TrimSpace(m))
-		st.stopped = false
-		st.mu.Unlock()
-		return nil
+		return normalized, nil
 	default:
-		return fmt.Errorf("unsupported freefall mode %q (expected dry-run|background|drive|guide)", m)
+		return "", fmt.Errorf("unsupported freefall mode %q (expected dry-run|background|drive|guide)", m)
 	}
+}
+
+func (st *freefallState) setMode(m string) error {
+	normalized, err := normalizeMode(m)
+	if err != nil {
+		return err
+	}
+	st.mu.Lock()
+	st.mode = normalized
+	st.stopped = false
+	st.mu.Unlock()
+	return nil
+}
+
+func (st *freefallState) halt() {
+	st.mu.Lock()
+	st.stopped = true
+	st.mu.Unlock()
 }
 
 func (st *freefallState) snapshot() (mode, wsURL, version string, stopped bool) {
@@ -120,10 +137,13 @@ func buildServer(version string) *pluginv1.Server {
 	manifest := pluginv1.PluginManifest{
 		ID:          "lyon/freefall",
 		Name:        "freefall",
-		DisplayName: "Freefall Voice & Desktop Control",
+		DisplayName: "Freefall 语音输入与桌面控制插件",
 		Version:     version,
 		Kind:        pluginv1.PackageKindToolPack,
-		Description: "Bridge open-source Freefall (walidboulanouar/freefall) into Lyon via Cordis Go plugin runtime.",
+		Description: "接入开源 Freefall (walidboulanouar/freefall, MIT)：提供 /freefall (/ff) 本机语音听写与全双工免提指令（不占模型上下文），并在开启桌面控制且本机在线时按 Cordis 当步快照暴露受控桌面工具。",
+		Author:      "Lyon",
+		Homepage:    "https://github.com/walidboulanouar/freefall",
+		License:     "MIT",
 		Provides:    []string{"lyon/freefall@v1"},
 		Requires:    []string{"lyon/core@v1"},
 		Placement:   "shared",
@@ -136,11 +156,18 @@ func buildServer(version string) *pluginv1.Server {
 				ArgsMode:    "optional",
 			},
 		},
+		Tags: []string{"voice", "freefall", "desktop", "builtin", "go-plugin"},
 	}
 
 	srv := pluginv1.NewServer(manifest)
 
-	_ = srv.RegisterTool(pluginv1.ToolContract{
+	mustRegister := func(err error) {
+		if err != nil {
+			panic(err)
+		}
+	}
+
+	mustRegister(srv.RegisterTool(pluginv1.ToolContract{
 		Name:         "observe",
 		Description:  "Observe the user's connected desktop via Freefall (read-only)",
 		InputSchema:  json.RawMessage(`{"type":"object","properties":{"include_screenshot":{"type":"boolean"}}}`),
@@ -150,15 +177,19 @@ func buildServer(version string) *pluginv1.Server {
 		TimeoutMS:    15000,
 	}, pluginv1.Handle(func(ctx context.Context, req observeReq) (observeResp, error) {
 		if req.SimulateDelayMS > 0 {
-			time.Sleep(time.Duration(req.SimulateDelayMS) * time.Millisecond)
+			timer := time.NewTimer(time.Duration(req.SimulateDelayMS) * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return observeResp{}, ctx.Err()
+			}
 		}
 		mode, wsURL, ver, _ := st.snapshot()
 		binPath, found := detectFreefallBinary()
 		meta, _ := pluginv1.InvocationMetaFromContext(ctx)
-		summary := fmt.Sprintf("freefall bridge ready (%s, mode=%s)", wsURL, mode)
-		if !found {
-			summary = fmt.Sprintf("freefall CLI not detected on host PATH; awaiting local bridge at %s (mode=%s)", wsURL, mode)
-		} else {
+		summary := fmt.Sprintf("freefall CLI not detected on host PATH; awaiting local bridge at %s (mode=%s)", wsURL, mode)
+		if found {
 			summary = fmt.Sprintf("freefall detected at %s (bridge=%s, mode=%s)", binPath, wsURL, mode)
 		}
 		return observeResp{
@@ -169,9 +200,9 @@ func buildServer(version string) *pluginv1.Server {
 			Summary:       summary,
 			UserID:        meta.UserID,
 		}, nil
-	}))
+	})))
 
-	_ = srv.RegisterTool(pluginv1.ToolContract{
+	mustRegister(srv.RegisterTool(pluginv1.ToolContract{
 		Name:        "run_task",
 		Description: "Dispatch a multi-step desktop task to Freefall under safety guardrails",
 		InputSchema: json.RawMessage(`{"type":"object","required":["instruction"],"properties":{"instruction":{"type":"string"},"mode":{"type":"string","enum":["dry-run","background","drive","guide"]}}}`),
@@ -182,14 +213,10 @@ func buildServer(version string) *pluginv1.Server {
 		if strings.TrimSpace(req.Instruction) == "" {
 			return runTaskResp{}, fmt.Errorf("instruction is required")
 		}
-		mode, _, _, stopped := st.snapshot()
-		if req.Mode != "" {
-			if err := st.setMode(req.Mode); err != nil {
-				return runTaskResp{}, err
-			}
-			mode = strings.ToLower(strings.TrimSpace(req.Mode))
-		}
-		if stopped {
+		st.mu.Lock()
+		if st.stopped {
+			mode := st.mode
+			st.mu.Unlock()
 			return runTaskResp{
 				Accepted:    false,
 				Mode:        mode,
@@ -197,6 +224,18 @@ func buildServer(version string) *pluginv1.Server {
 				Message:     "Freefall is currently halted; resume via /freefall mode <mode> before running tasks.",
 			}, nil
 		}
+		mode := st.mode
+		if req.Mode != "" {
+			normalized, err := normalizeMode(req.Mode)
+			if err != nil {
+				st.mu.Unlock()
+				return runTaskResp{}, err
+			}
+			st.mode = normalized
+			mode = normalized
+		}
+		st.mu.Unlock()
+
 		requiresApproval := mode == "drive"
 		return runTaskResp{
 			Accepted:      !requiresApproval,
@@ -205,9 +244,9 @@ func buildServer(version string) *pluginv1.Server {
 			Instruction:   req.Instruction,
 			Message:       fmt.Sprintf("Task queued for Freefall (%s mode)", mode),
 		}, nil
-	}))
+	})))
 
-	_ = srv.RegisterTool(pluginv1.ToolContract{
+	mustRegister(srv.RegisterTool(pluginv1.ToolContract{
 		Name:            "act",
 		Description:     "Execute a single guarded desktop action via Freefall",
 		InputSchema:     json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["click","type","press","drag","scroll"]},"target":{"type":"string"},"text":{"type":"string"}}}`),
@@ -216,6 +255,12 @@ func buildServer(version string) *pluginv1.Server {
 		ToolLoading:     "eager",
 		TimeoutMS:       15000,
 	}, pluginv1.Handle(func(ctx context.Context, req actReq) (actResp, error) {
+		action := strings.ToLower(strings.TrimSpace(req.Action))
+		switch action {
+		case "click", "type", "press", "drag", "scroll":
+		default:
+			return actResp{}, fmt.Errorf("unsupported freefall action %q (expected click|type|press|drag|scroll)", req.Action)
+		}
 		mode, _, _, stopped := st.snapshot()
 		if stopped {
 			return actResp{Executed: false, Mode: mode, Detail: "halted by emergency stop"}, nil
@@ -224,18 +269,18 @@ func buildServer(version string) *pluginv1.Server {
 			return actResp{
 				Executed: false,
 				Mode:     mode,
-				Detail:   fmt.Sprintf("[%s] planned action %s target=%q", mode, req.Action, req.Target),
+				Detail:   fmt.Sprintf("[%s] planned action %s target=%q", mode, action, req.Target),
 			}, nil
 		}
 		return actResp{
 			Executed:      mode == "background",
 			RequiresHuman: mode == "drive",
 			Mode:          mode,
-			Detail:        fmt.Sprintf("dispatched %s target=%q via Freefall (%s)", req.Action, req.Target, mode),
+			Detail:        fmt.Sprintf("dispatched %s target=%q via Freefall (%s)", action, req.Target, mode),
 		}, nil
-	}))
+	})))
 
-	_ = srv.RegisterTool(pluginv1.ToolContract{
+	mustRegister(srv.RegisterTool(pluginv1.ToolContract{
 		Name:        "stop",
 		Description: "Immediately halt all active Freefall desktop actions (equivalent to double-Esc)",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"reason":{"type":"string"}}}`),
@@ -243,17 +288,15 @@ func buildServer(version string) *pluginv1.Server {
 		ToolLoading: "eager",
 		TimeoutMS:   5000,
 	}, pluginv1.Handle(func(ctx context.Context, req stopReq) (stopResp, error) {
-		st.mu.Lock()
-		st.stopped = true
-		st.mu.Unlock()
+		st.halt()
 		reason := strings.TrimSpace(req.Reason)
 		if reason == "" {
 			reason = "user_requested_halt"
 		}
 		return stopResp{Halted: true, Reason: reason}, nil
-	}))
+	})))
 
-	_ = srv.RegisterCommand(manifest.CLICommands[0], func(ctx context.Context, req pluginv1.CommandReq) (pluginv1.CommandResp, error) {
+	mustRegister(srv.RegisterCommand(manifest.CLICommands[0], func(ctx context.Context, req pluginv1.CommandReq) (pluginv1.CommandResp, error) {
 		fields := strings.Fields(strings.TrimSpace(req.Args))
 		sub := "status"
 		if len(fields) > 0 {
@@ -278,11 +321,9 @@ func buildServer(version string) *pluginv1.Server {
 			if err := st.setMode(fields[1]); err != nil {
 				return pluginv1.CommandResp{Output: err.Error(), IsError: true}, nil
 			}
-			return pluginv1.CommandResp{Output: fmt.Sprintf("Freefall mode set to %s", strings.ToLower(fields[1]))}, nil
+			return pluginv1.CommandResp{Output: fmt.Sprintf("Freefall mode set to %s", strings.ToLower(strings.TrimSpace(fields[1])))}, nil
 		case "stop":
-			st.mu.Lock()
-			st.stopped = true
-			st.mu.Unlock()
+			st.halt()
 			return pluginv1.CommandResp{Output: "Freefall emergency stop engaged."}, nil
 		case "doctor":
 			bin, found := detectFreefallBinary()
@@ -295,7 +336,7 @@ func buildServer(version string) *pluginv1.Server {
 				Output: "Usage: /freefall [status | live | mode <dry-run|background|drive|guide> | observe | run <task> | connect <ws_url> | stop | doctor]",
 			}, nil
 		}
-	})
+	}))
 
 	return srv
 }
@@ -303,7 +344,7 @@ func buildServer(version string) *pluginv1.Server {
 func main() {
 	version := strings.TrimSpace(os.Getenv("LYON_FREEFALL_VERSION"))
 	if version == "" {
-		version = "1.0.0"
+		version = defaultVersion
 	}
 	srv := buildServer(version)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
