@@ -38,6 +38,7 @@ export class GoPluginProcess {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRPC>();
   private closed = false;
+  private exited = false;
   private stderrLines: string[] = [];
   private onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
 
@@ -86,12 +87,28 @@ export class GoPluginProcess {
       }
     });
 
+    child.stdin.on('error', () => {
+      // Handled via stdin.write callback and process exit/error handlers (prevents unhandled EPIPE)
+    });
+
     child.stderr.on('data', (chunk: Buffer) => {
       this.stderrLines.push(chunk.toString('utf8'));
       if (this.stderrLines.length > 50) this.stderrLines.shift();
     });
 
+    child.on('error', (err) => {
+      this.exited = true;
+      rl.close();
+      for (const [id, p] of this.pending.entries()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(`Go plugin spawn/process error while awaiting RPC #${id}: ${err.message}`));
+      }
+      this.pending.clear();
+    });
+
     child.on('exit', (code, signal) => {
+      this.exited = true;
+      rl.close();
       for (const [id, p] of this.pending.entries()) {
         clearTimeout(p.timer);
         p.reject(new Error(`Go plugin exited (${code ?? signal}) while awaiting RPC #${id}`));
@@ -103,7 +120,7 @@ export class GoPluginProcess {
     });
 
     const hs = await this.call<HandshakeResult>('plugin.handshake', {}, 10_000);
-    if (hs.protocol_version !== 'lyon-go-plugin/v1' || !hs.ready) {
+    if (!hs || hs.protocol_version !== 'lyon-go-plugin/v1' || !hs.ready || !hs.manifest?.id) {
       await this.shutdown(1000);
       throw new Error(`Invalid Go plugin handshake from ${this.binaryPath}`);
     }
@@ -111,7 +128,7 @@ export class GoPluginProcess {
   }
 
   call<T>(method: string, params: unknown, timeoutMs = 30_000): Promise<T> {
-    if (!this.proc || this.proc.killed) {
+    if (!this.proc || this.proc.killed || this.exited) {
       return Promise.reject(new Error(`Go plugin process is not running (${this.binaryPath})`));
     }
     const id = this.nextId++;
@@ -303,10 +320,25 @@ export class GoPluginLoaderService extends Service {
 
     const sha = await computeFileSha256(newOpts.binaryPath);
     const nextProc = new GoPluginProcess(newOpts.binaryPath, sha, newOpts.args, newOpts.env);
-    const hs = await nextProc.start();
+    const hs = await nextProc.start((code, signal) => {
+      const slot = this.slots.get(key);
+      if (slot && slot.process === nextProc) {
+        slot.record.status = 'FAILED';
+        slot.record.error = `process crashed (${code ?? signal})`;
+        void this.disposeSlot(key, false);
+      }
+    });
     if (hs.manifest.id !== pluginId) {
       await nextProc.shutdown(1000);
       throw new Error(`Upgrade manifest mismatch: expected ${pluginId}, got ${hs.manifest.id}`);
+    }
+
+    const missingDeps = (hs.manifest.requires ?? []).filter((req) => !this.hasCapability(req));
+    if (missingDeps.length > 0) {
+      await nextProc.shutdown(1000);
+      throw new Error(
+        `UNSATISFIED_DEPENDENCIES for ${hs.manifest.id}: missing [${missingDeps.join(', ')}]`,
+      );
     }
 
     // Mount v2 immediately so tools & CLI commands point to v2 without any gap.
@@ -324,18 +356,26 @@ export class GoPluginLoaderService extends Service {
   async unload(pluginId: string, realm = 'global', drainTimeoutMs = 5000): Promise<void> {
     const key = this.slotKey(pluginId, realm);
     const slot = this.slots.get(key);
-    if (!slot) return;
+    if (!slot || slot.record.status === 'DRAINING') return;
 
-    // First unload any dependents whose `requires` would be broken.
-    const provided = new Set(slot.record.provides);
-    for (const [depKey, depSlot] of [...this.slots.entries()]) {
-      if (depKey === key) continue;
-      if (depSlot.record.requires.some((r) => provided.has(r))) {
-        await this.unload(depSlot.record.pluginId, depSlot.record.realm, drainTimeoutMs);
+    slot.record.status = 'DRAINING';
+
+    // First unload any dependents whose `requires` would lose its last provider.
+    const lostCapabilities = new Set(
+      slot.record.provides.filter((cap) => {
+        const providers = this.providedCapabilities.get(cap);
+        return !providers || providers.size <= 1;
+      }),
+    );
+    if (lostCapabilities.size > 0) {
+      for (const [depKey, depSlot] of [...this.slots.entries()]) {
+        if (depKey === key) continue;
+        if (depSlot.record.requires.some((r) => lostCapabilities.has(r))) {
+          await this.unload(depSlot.record.pluginId, depSlot.record.realm, drainTimeoutMs);
+        }
       }
     }
 
-    slot.record.status = 'DRAINING';
     await slot.process.drain(drainTimeoutMs);
     await this.disposeSlot(key, true);
   }

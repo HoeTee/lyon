@@ -45,9 +45,17 @@ export class CoreStateService extends Service {
   private readonly tasks = new Map<string, TaskState>();
   private readonly effects = new Map<string, EffectRecord>();
   private readonly events = new Map<string, ThreadEvent[]>();
+  private readonly eventListeners = new Set<(event: ThreadEvent) => void>();
 
   constructor(ctx: Context) {
     super(ctx, 'state');
+  }
+
+  onThreadEvent(listener: (event: ThreadEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
   }
 
   claimLease(threadId: string, ownerNode: string, ttlMs = 30_000, nowMs = Date.now()): LeaseGuard {
@@ -174,6 +182,13 @@ export class CoreStateService extends Service {
       createdAt: new Date().toISOString(),
     };
     list.push(ev);
+    for (const listener of [...this.eventListeners]) {
+      try {
+        listener(ev);
+      } catch {
+        // Never allow an observer failure to break authoritative event append
+      }
+    }
     return ev;
   }
 

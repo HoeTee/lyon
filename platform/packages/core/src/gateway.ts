@@ -90,12 +90,37 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(raw);
 }
 
+export interface V1GatewayOptions {
+  /** Heartbeat interval for SSE connections in milliseconds (default: 15000). */
+  sseHeartbeatMs?: number;
+}
+
+function writeSSEFrame(
+  res: ServerResponse,
+  event: string,
+  data: unknown,
+  id?: string | number,
+): void {
+  if (res.writableEnded || res.destroyed) return;
+  let frame = '';
+  if (id !== undefined) {
+    frame += `id: ${id}\n`;
+  }
+  frame += `event: ${event}\n`;
+  frame += `data: ${JSON.stringify(data)}\n\n`;
+  res.write(frame);
+}
+
 /**
  * /v1 HTTP Gateway backed by the Cordis platform core.
  * Strictly additive to contracts/v1/openapi.yaml.
  */
-export function createV1GatewayServer(ctx: Context): Server {
-  return createServer(async (req, res) => {
+export function createV1GatewayServer(ctx: Context, opts: V1GatewayOptions = {}): Server {
+  const sseHeartbeatMs = opts.sseHeartbeatMs ?? 15_000;
+  const activeSSECleanups = new Set<() => void>();
+  let accountFeedSeq = 0;
+
+  const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const method = req.method ?? 'GET';
 
@@ -105,7 +130,105 @@ export function createV1GatewayServer(ctx: Context): Server {
           status: 'ok',
           runtime: 'lyon-platform-ts-cordis',
           plugins_active: ctx.goPlugins.listPlugins().length,
+          active_sse_streams: activeSSECleanups.size,
         });
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/v1/events/stream') {
+        const threadId = url.searchParams.get('thread_id') ?? undefined;
+        const requestedPlane = url.searchParams.get('plane');
+        const plane: 'account' | 'thread' =
+          requestedPlane === 'thread' || (requestedPlane !== 'account' && Boolean(threadId))
+            ? 'thread'
+            : 'account';
+        const realm = url.searchParams.get('realm') ?? 'global';
+        const rawCursor =
+          url.searchParams.get('cursor') ??
+          (typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : '0');
+        const parsedCursor = Number.parseInt(rawCursor, 10);
+        const cursor = Number.isFinite(parsedCursor) && parsedCursor > 0 ? parsedCursor : 0;
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        res.flushHeaders?.();
+
+        let closed = false;
+        let lastSentThreadSeq = cursor;
+
+        writeSSEFrame(res, 'connected', {
+          plane,
+          thread_id: threadId ?? null,
+          realm,
+          cursor,
+          runtime: 'lyon-platform-ts-cordis',
+          timestamp: new Date().toISOString(),
+        });
+
+        // Replay durable events on Plane 2 after the caller's cursor.
+        if (plane === 'thread' && threadId) {
+          for (const ev of ctx.state.getEvents(threadId)) {
+            if (ev.seq > lastSentThreadSeq) {
+              lastSentThreadSeq = ev.seq;
+              writeSSEFrame(res, 'durable', ev, ev.seq);
+            }
+          }
+        }
+
+        const unsubscribe = ctx.state.onThreadEvent((ev) => {
+          if (closed) return;
+          if (plane === 'thread') {
+            if (threadId && ev.threadId === threadId && ev.seq > lastSentThreadSeq) {
+              lastSentThreadSeq = ev.seq;
+              writeSSEFrame(res, 'durable', ev, ev.seq);
+            }
+          } else {
+            accountFeedSeq += 1;
+            writeSSEFrame(
+              res,
+              'user_feed',
+              {
+                feed_seq: accountFeedSeq,
+                kind: ev.kind,
+                thread_id: ev.threadId,
+                event_id: ev.eventId,
+                payload: ev.payload,
+                created_at: ev.createdAt,
+              },
+              accountFeedSeq,
+            );
+          }
+        });
+
+        const heartbeatTimer = setInterval(() => {
+          if (closed) return;
+          writeSSEFrame(res, 'heartbeat', {
+            plane,
+            timestamp: new Date().toISOString(),
+          });
+        }, sseHeartbeatMs);
+        heartbeatTimer.unref?.();
+
+        const cleanup = (): void => {
+          if (closed) return;
+          closed = true;
+          clearInterval(heartbeatTimer);
+          unsubscribe();
+          activeSSECleanups.delete(cleanup);
+          if (!res.writableEnded) {
+            res.end();
+          }
+        };
+
+        activeSSECleanups.add(cleanup);
+        req.on('close', cleanup);
+        req.on('aborted', cleanup);
+        res.on('close', cleanup);
+        res.on('error', cleanup);
         return;
       }
 
@@ -124,6 +247,7 @@ export function createV1GatewayServer(ctx: Context): Server {
             go_plugins: true,
             native_tool_snapshots: true,
             slash_commands_v2: true,
+            dual_plane_sse: true,
           },
           slash_commands: [...ALIGNED_SLASH_COMMANDS, ...dynamicCmds],
           active_plugins: ctx.goPlugins.listPlugins(realm).map((p) => ({
@@ -210,4 +334,12 @@ export function createV1GatewayServer(ctx: Context): Server {
       sendJson(res, 500, { error: 'INTERNAL_ERROR', message: msg });
     }
   });
+
+  server.on('close', () => {
+    for (const cleanup of [...activeSSECleanups]) {
+      cleanup();
+    }
+  });
+
+  return server;
 }
