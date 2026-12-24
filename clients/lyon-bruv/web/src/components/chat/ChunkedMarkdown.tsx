@@ -81,7 +81,12 @@ const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ text }: { 
     });
   }, [text]);
 
-  return <div className="bruv-md" dangerouslySetInnerHTML={{ __html: html }} />;
+  return (
+    <div
+      className="bruv-md overflow-x-auto text-[15px]! leading-[22px]! [&>:first-child]:mt-0! [&>:last-child]:mb-0! [&_td]:p-[7px]! [&_th]:p-[7px]!"
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
 });
 
 const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; lang?: string }) {
@@ -102,8 +107,8 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--code-bg)] text-[var(--code-text)]">
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--code-header)] px-3.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+    <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--code-bg)] text-[var(--code-text)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--code-header)] p-[7px] text-[11px] text-[var(--text-muted)]">
         <span className="font-mono lowercase">{lang || 'text'}</span>
         <button
           type="button"
@@ -114,7 +119,7 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
           <span>{copied ? t.chat.codeCopied : t.chat.copyCode}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed">
+      <pre className="overflow-x-auto p-[7px] font-mono text-[12.5px] leading-relaxed">
         <code dangerouslySetInnerHTML={{ __html: highlighted }} />
       </pre>
     </div>
@@ -131,7 +136,7 @@ export const ChunkedMarkdown = React.memo(function ChunkedMarkdown({
   const segments = useMemo(() => splitFrozenChunks(content), [content]);
 
   return (
-    <div className="space-y-1.5">
+    <div className="relative space-y-1.5">
       {segments.map((seg, idx) =>
         seg.type === 'code' ? (
           <CodeBlock key={`c-${idx}-${seg.lang || ''}`} code={seg.content} lang={seg.lang} />
@@ -140,7 +145,7 @@ export const ChunkedMarkdown = React.memo(function ChunkedMarkdown({
         ),
       )}
       {streaming && (
-        <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-blue)] align-middle" />
+        <span className="absolute -right-2 bottom-1 h-3.5 w-1 animate-pulse rounded-full bg-[var(--bot-accent)]" />
       )}
     </div>
   );
