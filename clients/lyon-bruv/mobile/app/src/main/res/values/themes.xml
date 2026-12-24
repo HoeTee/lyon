@@ -4,6 +4,8 @@
         <item name="android:windowBackground">@color/lyon_bg</item>
         <item name="android:statusBarColor">@color/lyon_bg</item>
         <item name="android:navigationBarColor">@color/lyon_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
     </style>
-    <color name="lyon_bg">#141414</color>
+    <color name="lyon_bg">#0E0E0E</color>
 </resources>

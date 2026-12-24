@@ -49,7 +49,7 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
   );
 }
 
-function SpeakButton({ text }: { text: string }) {
+function SpeakButton({ text, labeled }: { text: string; labeled?: boolean }) {
   const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
   const mounted = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -121,8 +121,49 @@ function SpeakButton({ text }: { text: string }) {
       ) : (
         <Volume2 className="h-3 w-3" />
       )}
+      {labeled && (state === 'playing' ? t.chat.voiceStopPlay : t.chat.voicePlay)}
     </button>
   );
+}
+
+export function MessageActions({ text, onQuote, onClose }: {
+  text: string;
+  onQuote: (text: string) => void;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const t = getMessages(useAppStore((s) => s.locale));
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return (
+    <dialog ref={dialog} onCancel={onClose}
+      onPointerDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className="fixed inset-x-0 top-auto bottom-[var(--keyboard-offset,0px)] mx-auto mb-3 w-[min(360px,92vw)] rounded-3xl bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/40">
+      <div className="pb-safe grid p-2 text-sm [&>button]:flex [&>button]:min-h-11 [&>button]:items-center [&>button]:gap-3 [&>button]:rounded-xl [&>button]:px-4 [&>button:active]:bg-[var(--bg-hover)]">
+        <button type="button" onClick={() => { void copyMessage(text, t); onClose(); }}>
+          <Copy size={16} />{t.common.copy}
+        </button>
+        <SpeakButton text={text} labeled />
+        <button type="button" onClick={() => { dialog.current?.close(); onClose(); onQuote(text); }}>
+          <Reply size={16} />{t.chat.quote}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+async function copyMessage(text: string, t: ReturnType<typeof getMessages>) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.success(t.chat.codeCopied);
+  } catch {
+    toast.error(t.chat.copyFailed);
+  }
 }
 
 function MessageBubble({
@@ -130,27 +171,44 @@ function MessageBubble({
   group,
   streaming,
   onQuote,
+  onLongPress,
 }: {
   message: ChatMessage;
   group: ReturnType<typeof messageGrouping>[number];
   streaming: boolean;
   onQuote: (text: string) => void;
+  onLongPress: (text: string) => void;
 }) {
   const user = message.role === 'user';
   const t = getMessages(useAppStore((s) => s.locale));
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(message.content);
-      toast.success(t.chat.codeCopied);
-    } catch {
-      toast.error(t.chat.copyFailed);
-    }
-  };
+  const press = useRef<AbortController | null>(null);
+  const cancelPress = () => press.current?.abort();
+  useEffect(() => () => press.current?.abort(), []);
   return (
     <div className={`flex ${user ? 'justify-end' : ''} ${group.gapClass}`}>
       <div
         style={group.corners}
-        className={`group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[15px] leading-[22px] [overflow-wrap:anywhere] ${
+        onTouchStart={(event) => {
+          cancelPress();
+          if (event.touches.length !== 1 || !message.content) return;
+          const bubble = event.currentTarget;
+          press.current = new AbortController();
+          const { signal } = press.current;
+          window.addEventListener('scroll', cancelPress, { capture: true, signal });
+          const timer = window.setTimeout(() => {
+            // Suppress the synthetic tap on the newly opened sheet at finger lift.
+            bubble.addEventListener('touchend', (end) => end.preventDefault(), { signal, passive: false });
+            onLongPress(message.content);
+          }, 450);
+          signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+        }}
+        onTouchMove={cancelPress}
+        onTouchEnd={cancelPress}
+        onTouchCancel={cancelPress}
+        onContextMenu={(event) => {
+          if (window.matchMedia('(pointer: coarse)').matches) event.preventDefault();
+        }}
+        className={`message-bubble group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[15px] leading-[22px] [overflow-wrap:anywhere] ${
           user
             ? 'bg-[var(--bot-bubble-bg)] text-white'
             : 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
@@ -170,11 +228,11 @@ function MessageBubble({
         )}
         {message.content && (
           <div
-            className={`pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)] ${
+            className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)] ${
               user ? 'right-full pr-1.5' : 'left-full pl-1.5'
             }`}
           >
-            <button type="button" title={t.common.copy} onClick={copy}>
+            <button type="button" title={t.common.copy} onClick={() => void copyMessage(message.content, t)}>
               <Copy size={14} />
             </button>
             <SpeakButton text={message.content} />
@@ -195,6 +253,7 @@ interface StreamProps {
   onLoadOlder: () => void;
   onStarterClick: (prompt: string) => void;
   onQuote: (text: string) => void;
+  onLongPress: (text: string) => void;
 }
 
 type Position = { offset: number; measurements: VirtualItem[]; unreadAfter?: string };
@@ -211,6 +270,7 @@ function ThreadStream({
   onLoadOlder,
   onStarterClick,
   onQuote,
+  onLongPress,
   positions,
 }: StreamProps & { positions: Map<string, Position> }) {
   const parentRef = useRef<HTMLDivElement>(null);
@@ -254,7 +314,7 @@ function ThreadStream({
     getScrollElement: () => parentRef.current,
     estimateSize: () => 96,
     overscan: 6,
-    paddingStart: thread.nextBeforeSeq > 0 ? 100 : 48,
+    paddingStart: thread.nextBeforeSeq > 0 ? 116 : 64,
     paddingEnd: 16,
     anchorTo: 'end',
     scrollEndThreshold: 4,
@@ -348,7 +408,7 @@ function ThreadStream({
       <div
         ref={parentRef}
         onScroll={handleScroll}
-        className="h-full overflow-y-auto [overflow-anchor:none]"
+        className="h-full overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
       >
         <div className="grok-chat-column relative" style={{ height: virtualizer.getTotalSize() }}>
           {thread.nextBeforeSeq > 0 && (
@@ -387,6 +447,7 @@ function ThreadStream({
                       group={groups[index]}
                       streaming={message.id === 'stream'}
                       onQuote={onQuote}
+                      onLongPress={onLongPress}
                     />
                   </>
                 ) : index === taskIndex ? (

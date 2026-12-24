@@ -4,10 +4,6 @@ import {
   Menu,
   ChevronLeft,
   Loader2,
-  MessageSquare,
-  Users,
-  Bell,
-  Settings,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api/client';
@@ -21,7 +17,7 @@ import { getMessages } from '../i18n';
 import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
 import { LeftSidebar } from '../components/sidebar/LeftSidebar';
-import { MessageStream } from '../components/chat/MessageStream';
+import { MessageActions, MessageStream } from '../components/chat/MessageStream';
 import { VoiceSession } from '../components/chat/VoiceSession';
 import { Composer } from '../components/chat/Composer';
 import { OnboardingModal } from './OnboardingModal';
@@ -72,8 +68,6 @@ export function WorkbenchView() {
   const selectBot = useAppStore((s) => s.selectBot);
   const setDrawerOpen = useAppStore((s) => s.setDrawerOpen);
   const setMobileSidebarOpen = useAppStore((s) => s.setMobileSidebarOpen);
-  const setNeedsYouOpen = useAppStore((s) => s.setNeedsYouOpen);
-  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const hydrateThreadHistory = useAppStore((s) => s.hydrateThreadHistory);
   const applyThreadSnapshot = useAppStore((s) => s.applyThreadSnapshot);
   const applyPlane1Event = useAppStore((s) => s.applyPlane1Event);
@@ -272,7 +266,7 @@ export function WorkbenchView() {
 
   const handleSelectAssistant = (bot: Bot) => {
     selectBot(bot.bot_id, null);
-    setLocation(`/assistant/${encodeURIComponent(bot.bot_id)}`);
+    setLocation(`/assistant/${encodeURIComponent(bot.bot_id)}`, { replace: !!history.state?.lyonOverlay });
   };
 
   const handleLoadOlder = async () => {
@@ -309,7 +303,82 @@ export function WorkbenchView() {
     Boolean(activeThread?.historyLoaded) &&
     (activeThread?.messages.length ?? 0) === 0;
 
-  const openInboxCount = inboxItems.filter((i) => i.status === 'OPEN').length;
+  const [actionText, setActionText] = useState('');
+  useEffect(() => setActionText(''), [activeThreadId]);
+  const modal = useAppStore((s) =>
+    s.createAssistantOpen ? 'create' :
+    s.needsYouOpen ? 'inbox' :
+    s.fullscreenFile ? 'viewer' :
+    s.manageBotId ? 'manage' :
+    s.settingsOpen ? 'settings' :
+    s.marketplaceOpen ? 'marketplace' : null,
+  );
+  const overlay = actionText ? 'actions' : modal ?? (
+    showOnboarding ? 'onboarding' : voiceThread ? 'voice' :
+    drawerOpen ? 'inspector' : mobileSidebarOpen ? 'sidebar' : null
+  );
+  useEffect(() => {
+    function back(event: Event) {
+      if (event instanceof KeyboardEvent && (event.key !== 'Escape' || event.isComposing)) return;
+      const bridge = window as Window & { __lyonBackConsumed?: boolean };
+      bridge.__lyonBackConsumed = !!overlay;
+      if (!overlay) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const store = useAppStore.getState();
+      switch (overlay) {
+        case 'actions': setActionText(''); break;
+        case 'create': store.setCreateAssistantOpen(false); break;
+        case 'inbox': store.setNeedsYouOpen(false); break;
+        case 'viewer': store.setFullscreenFile(null); break;
+        case 'manage': store.setManageBotId(null); break;
+        case 'settings': store.setSettingsOpen(false); break;
+        case 'marketplace': store.setMarketplaceOpen(false); break;
+        case 'onboarding': store.dismissOnboarding(); break;
+        case 'voice': setVoiceThread(null); break;
+        case 'inspector': store.setDrawerOpen(false); break;
+        case 'sidebar': store.setMobileSidebarOpen(false); break;
+      }
+    }
+    window.addEventListener('keydown', back, true);
+    window.addEventListener('lyon:back', back);
+    window.addEventListener('popstate', back);
+    return () => {
+      window.removeEventListener('keydown', back, true);
+      window.removeEventListener('lyon:back', back);
+      window.removeEventListener('popstate', back);
+    };
+  }, [overlay]);
+
+  // Keep one same-URL entry while overlays are stacked. Android dispatches back directly.
+  useEffect(() => {
+    if ('LyonAndroid' in window) return;
+    if (overlay && !history.state?.lyonOverlay) history.pushState({ ...history.state, lyonOverlay: true }, '');
+    if (!overlay && !bootstrapping && history.state?.lyonOverlay) history.back();
+  }, [overlay, bootstrapping]);
+
+  const [width, setWidth] = useState(window.innerWidth);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const resize = () => {
+      setWidth(window.innerWidth);
+      if (window.innerWidth >= 768 && useAppStore.getState().mobileSidebarOpen) setMobileSidebarOpen(false);
+      const bottom = viewport && viewport.scale === 1 ? viewport.height + viewport.offsetTop : window.innerHeight;
+      document.documentElement.style.setProperty('--keyboard-offset', `${Math.max(0, window.innerHeight - bottom)}px`);
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    viewport?.addEventListener('resize', resize);
+    viewport?.addEventListener('scroll', resize);
+    return () => {
+      window.removeEventListener('resize', resize);
+      viewport?.removeEventListener('resize', resize);
+      viewport?.removeEventListener('scroll', resize);
+      document.documentElement.style.removeProperty('--keyboard-offset');
+    };
+  }, [setMobileSidebarOpen]);
+  const rail = width < 1024 || (width < 1280 && drawerOpen);
+  const collapsed = rail || sidebarCollapsed;
   const threadInboxItems = inboxItems.filter(
     (i) =>
       i.status === 'OPEN' &&
@@ -346,11 +415,11 @@ export function WorkbenchView() {
   const appearance = botAppearance(activeBot);
   return (
     <div
-      className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] lg:grid xl:[--inspector-size:var(--drawer-width)]"
+      className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] md:grid lg:[--inspector-size:var(--drawer-width)]"
       style={{
         gridTemplateColumns: 'var(--sidebar-width) minmax(0, 1fr) var(--inspector-size, 0px)',
         '--drawer-width': `${drawerOpen && activeBot ? drawerWidth : 0}px`,
-        '--sidebar-width': `${sidebarCollapsed ? 88 : sidebarWidth}px`,
+        '--sidebar-width': `${collapsed ? 88 : width < 1280 ? 280 : sidebarWidth}px`,
         '--bot-accent': appearance.accent,
         '--bot-accent-soft': appearance.accentSoft,
         '--bot-bubble-bg': appearance.userBubbleBg,
@@ -358,11 +427,11 @@ export function WorkbenchView() {
       } as React.CSSProperties}
     >
       {/* Desktop Left Sidebar sitting seamlessly on chrome */}
-      <div className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] lg:block">
+      <div className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
         <ErrorBoundary regionName="sidebar">
-          <LeftSidebar onSelectAssistant={handleSelectAssistant} />
+          <LeftSidebar rail={rail} onSelectAssistant={handleSelectAssistant} />
         </ErrorBoundary>
-        {!sidebarCollapsed && (
+        {width >= 1280 && !collapsed && (
           <div
             role="separator" aria-orientation="vertical" aria-label={t.sidebar.assistantsTitle}
             aria-valuemin={280} aria-valuemax={400} aria-valuenow={sidebarWidth} tabIndex={0}
@@ -382,10 +451,10 @@ export function WorkbenchView() {
       {/* Mobile Slide-Over Sidebar */}
       {mobileSidebarOpen && (
         <div
-          className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-xs lg:hidden"
+          className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-xs md:hidden"
           onClick={() => setMobileSidebarOpen(false)}
         >
-          <div className="h-full" onClick={(e) => e.stopPropagation()}>
+          <div className="mobile-sidebar h-full" onClick={(e) => e.stopPropagation()}>
             <ErrorBoundary regionName="sidebar-mobile">
               <LeftSidebar mobile onSelectAssistant={handleSelectAssistant} />
             </ErrorBoundary>
@@ -395,13 +464,14 @@ export function WorkbenchView() {
 
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
         {/* Grok Bot Floating Header Island (NO full-width border-b bar!) */}
-        <div className="pointer-events-none absolute inset-x-0 top-[10px] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
+        <div className="pointer-events-none absolute inset-x-0 top-[calc(10px+env(safe-area-inset-top))] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
           {/* Left mobile menu / back button */}
           <div className="pointer-events-auto flex items-center gap-1">
             <button
               type="button"
+              aria-label={t.sidebar.assistantsTitle}
               onClick={() => setMobileSidebarOpen(true)}
-              className="sand-island sand-transition flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] lg:hidden"
+              className="sand-island sand-transition flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] md:hidden"
             >
               <Menu className="h-4 w-4" />
             </button>
@@ -434,7 +504,7 @@ export function WorkbenchView() {
             type="button"
             disabled={!activeThread?.messages.some((m) => m.role !== 'system' && m.content.trim())}
             onClick={shareTranscript}
-            className="pointer-events-auto h-9 rounded-full bg-[#202020]/95 px-4 text-sm text-white backdrop-blur-md hover:bg-[#292929] disabled:opacity-50"
+            className="pointer-events-auto hidden md:block h-9 rounded-full bg-[#202020]/95 px-4 text-sm text-white backdrop-blur-md hover:bg-[#292929] disabled:opacity-50"
           >
             {t.chat.share}
           </button>
@@ -453,6 +523,7 @@ export function WorkbenchView() {
                   threadInboxItems={threadInboxItems}
                   onLoadOlder={handleLoadOlder}
                   onStarterClick={handleStarterClick}
+                  onLongPress={setActionText}
                   onQuote={(text) => quoteRef.current?.(text)}
                 />
               </div>
@@ -474,64 +545,15 @@ export function WorkbenchView() {
             </div>
           )}
         </ErrorBoundary>
-
-        {/* Mobile Bottom Tab Bar (< lg) */}
-        <nav className="grid shrink-0 grid-cols-4 border-t border-[var(--border-hairline)] bg-[var(--bg-pane)]/95 px-2 pt-1.5 pb-safe backdrop-blur-md lg:hidden">
-          <button
-            type="button"
-            onClick={() => {
-              setMobileSidebarOpen(false);
-              setDrawerOpen(false);
-            }}
-            className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-primary)]"
-          >
-            <MessageSquare className="h-4 w-4" />
-            <span>{t.chat.mobileChat}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen(true)}
-            className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            <Users className="h-4 w-4" />
-            <span>{t.chat.mobileAssistants}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setNeedsYouOpen(true)}
-            className="relative flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            <div className="relative">
-              <Bell className="h-4 w-4" />
-              {openInboxCount > 0 && (
-                <span className="absolute -top-1 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[#ee620d] px-1 text-[9px] font-semibold text-white">
-                  {openInboxCount}
-                </span>
-              )}
-            </div>
-            <span>{t.chat.mobileInbox}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            <Settings className="h-4 w-4" />
-            <span>{t.chat.mobileSettings}</span>
-          </button>
-        </nav>
       </main>
 
       {drawerOpen && activeBot && (
-        <div className="fixed inset-0 z-40 flex justify-end bg-black/45 xl:relative xl:z-auto xl:min-w-0 xl:bg-transparent"
+        <div className="fixed inset-0 z-40 flex justify-end bg-black/45 lg:relative lg:z-auto lg:min-w-0 lg:bg-transparent"
           onClick={() => setDrawerOpen(false)}>
-          <div className="relative h-full w-[min(320px,100vw)] xl:w-full" onClick={(e) => e.stopPropagation()}>
+          <div className="relative h-full w-full md:w-[320px] lg:w-full" onClick={(e) => e.stopPropagation()}>
             <div role="separator" aria-orientation="vertical" aria-label={t.drawer.title}
               aria-valuemin={300} aria-valuemax={560} aria-valuenow={drawerWidth} tabIndex={0}
-              className="absolute inset-y-0 -left-1 z-30 hidden w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)] xl:block"
+              className="absolute inset-y-0 -left-1 z-30 hidden w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)] lg:block"
               onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
               onPointerMove={(e) => {
                 if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
@@ -542,7 +564,6 @@ export function WorkbenchView() {
               onKeyDown={(e) => {
                 if (e.key === 'ArrowLeft') setDrawerWidth(Math.min(560, drawerWidth + 10));
                 if (e.key === 'ArrowRight') setDrawerWidth(Math.max(300, drawerWidth - 10));
-                if (e.key === 'Escape') setDrawerOpen(false);
               }} />
             <ErrorBoundary regionName="drawer">
               <Suspense fallback={null}>
@@ -556,6 +577,10 @@ export function WorkbenchView() {
         <VoiceSession key={activeBot.bot_id} bot={activeBot} threadId={voiceThread} onClose={() => setVoiceThread(null)} />
       )}
 
+      {actionText && (
+        <MessageActions text={actionText} onClose={() => setActionText('')}
+          onQuote={(text) => quoteRef.current?.(text)} />
+      )}
       {/* Modals & Viewers */}
       {showOnboarding && <OnboardingModal onCompleted={() => {}} />}
       <Suspense fallback={null}>

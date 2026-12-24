@@ -9,8 +9,9 @@ import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 import { PinnedBotGrid } from './PinnedBotGrid';
 import { SidebarSearch } from './SidebarSearch';
 
-export function LeftSidebar({ mobile = false, onSelectAssistant }: {
+export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }: {
   mobile?: boolean;
+  rail?: boolean;
   onSelectAssistant: (bot: Bot) => void;
 }) {
   const [query, setQuery] = useState('');
@@ -21,7 +22,7 @@ export function LeftSidebar({ mobile = false, onSelectAssistant }: {
   const selected = useAppStore((s) => s.selectedBotId);
   const pins = useAppStore((s) => s.pinnedBotIds);
   const togglePin = useAppStore((s) => s.togglePinBot);
-  const collapsed = useAppStore((s) => !mobile && s.sidebarCollapsed);
+  const collapsed = useAppStore((s) => !mobile && (rail || s.sidebarCollapsed));
   const setCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const inboxCount = useAppStore((s) => s.inboxItems.filter((i) => i.status === 'OPEN').length);
   const cloud = useAppStore((s) => s.workspaces.find((w) => w.execution_kind === 'CLOUD'));
@@ -30,7 +31,7 @@ export function LeftSidebar({ mobile = false, onSelectAssistant }: {
     setManageBotId, setMobileSidebarOpen, setDrawerOpen } = useAppStore.getState();
 
   const userName = user?.display_name || user?.username || t.sidebar.settings;
-  const search = query.trim().toLowerCase();
+  const search = collapsed ? '' : query.trim().toLowerCase();
   const pinned = pins.map((id) => bots.find((bot) => bot.bot_id === id)).filter((b): b is Bot => !!b);
   const conversations = bots.filter((bot) => search || collapsed || !pins.includes(bot.bot_id)).map((bot) => {
     const thread = threads[bot.main_thread_id || bot.thread_id];
@@ -56,12 +57,15 @@ export function LeftSidebar({ mobile = false, onSelectAssistant }: {
     ? t.common.sleeping : cloud?.status === 'CREATING' ? t.common.starting : t.common.offline;
 
   return (
-    <aside className={`group/sidebar flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'w-[min(340px,92vw)]' : 'w-full'}`}>
+    <aside className={`group/sidebar flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'w-[min(88vw,360px)]' : 'w-full'}`}>
       <div className={`flex h-[60px] shrink-0 items-center gap-2.5 px-4 ${collapsed ? 'justify-center' : ''}`}>
         {mobile ? (
           <button type="button" className="sidebar-icon" title={t.common.close} onClick={() => setMobileSidebarOpen(false)}>
             <X size={18} />
           </button>
+        ) : rail ? (
+          <button type="button" className="sidebar-icon" title={t.sidebar.newAssistant}
+            onClick={() => setCreateAssistantOpen(true)}><Plus size={20} /></button>
         ) : (
           <button type="button" title={collapsed ? t.sidebar.expand : t.sidebar.collapse}
             className={`sidebar-icon text-[var(--text-secondary)] ${collapsed ? '' : 'opacity-0 group-hover/sidebar:opacity-100 focus-visible:opacity-100'}`}
@@ -103,7 +107,7 @@ export function LeftSidebar({ mobile = false, onSelectAssistant }: {
             )}
           </div>
         ))}
-        {collapsed && <button type="button" className="sidebar-icon mx-auto bg-[var(--bg-elevated)]" title={t.sidebar.newAssistant}
+        {collapsed && !rail && <button type="button" className="sidebar-icon mx-auto bg-[var(--bg-elevated)]" title={t.sidebar.newAssistant}
           onClick={() => setCreateAssistantOpen(true)}><Plus size={20} /></button>}
       </nav>
 

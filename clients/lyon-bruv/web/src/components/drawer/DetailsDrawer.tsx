@@ -100,7 +100,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
   }, [bot.bot_id]);
 
   return (
-    <aside className="h-full overflow-y-auto border-l border-black/5 bg-white px-4 pb-6 text-[var(--text-primary)] dark:border-white/5 dark:bg-[#121212]">
+    <aside className="pt-safe h-full overflow-x-hidden overflow-y-auto [overflow-wrap:anywhere] border-l border-black/5 bg-white px-4 pb-6 text-[var(--text-primary)] dark:border-white/5 dark:bg-[#121212]">
       <header className="flex items-center justify-between py-3">
         <button
           aria-label={t.botManage.title}

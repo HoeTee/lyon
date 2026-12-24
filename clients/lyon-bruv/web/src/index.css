@@ -305,16 +305,50 @@
 }
 
 .grok-workspace {
+  height: calc(100dvh - var(--keyboard-offset, 0px));
   --bubble-user-bg: var(--bot-bubble-bg);
   --bubble-user-fg: var(--bot-bubble-fg);
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr) auto;
   grid-template-rows: minmax(0, 1fr);
 }
 
+.grok-composer.pb-safe {
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+@media (max-width: 420px) {
+  .grok-composer { width: calc(100% - 24px); }
+  .message-bubble { max-width: 88%; }
+}
+
+@media (pointer: coarse), (width < 768px) {
+  .grok-workspace button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .grok-composer textarea {
+    min-height: 44px;
+    padding-block: 11px;
+  }
+  .message-hover-actions { display: none; }
+}
+
+@media (pointer: coarse) {
+  .message-bubble {
+    -webkit-touch-callout: none;
+    user-select: none;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
+  .mobile-sidebar { animation: sidebar-enter 200ms var(--panel-ease-out); }
   .grok-workspace:not(:has([role="separator"]:active)) {
     transition: grid-template-columns 220ms var(--panel-ease-out);
   }
+}
+
+@keyframes sidebar-enter {
+  from { transform: translateX(-100%); }
 }
 
 @media (prefers-reduced-motion: reduce) {
