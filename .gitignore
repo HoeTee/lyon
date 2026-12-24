@@ -24,3 +24,6 @@ runtime/dist/*
 !runtime/dist/.keep
 runtime/web/*
 !runtime/web/.keep
+node_modules/
+platform/packages/*/dist/
+plugins/*/bin/
