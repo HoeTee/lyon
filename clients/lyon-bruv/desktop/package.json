@@ -1,0 +1,13 @@
+{
+  "name": "lyonbot-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LyonBot lightweight desktop shell (Tauri v2 + native WebView2) producing Windows NSIS .exe installer",
+  "scripts": {
+    "tauri": "tauri",
+    "build:win": "tauri build --bundles nsis"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

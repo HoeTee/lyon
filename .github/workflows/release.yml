@@ -5,12 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag (e.g. v0.1.0) for dry-run / manual build"
+        required: false
+        default: "v0.1.0"
 
 permissions:
   contents: write
 
 jobs:
-  release-linux:
+  release-cli:
+    name: Build 5-Platform lyonbruv CLI & npm tarball
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -21,23 +27,93 @@ jobs:
         with:
           go-version-file: harness/go.mod
 
-      - name: Verify formatting, vet, and tests
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify contracts, guardrails, and npm launcher tests
         run: |
           bash .agents/skills/lyon-v1-protocol/scripts/check_contract.sh
+          (cd packages/cli-npm && npm test)
 
-      - name: Build static Linux binaries
+      - name: Build static binaries (Linux / macOS / Windows)
         run: |
           mkdir -p dist
-          (cd harness && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -trimpath -ldflags="-s -w" -o ../dist/lyonbruv-linux-amd64 ./cmd/lyonbruv)
-          (cd harness && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOWORK=off go build -trimpath -ldflags="-s -w" -o ../dist/lyonbruv-linux-arm64 ./cmd/lyonbruv)
-          (cd dist && sha256sum lyonbruv-linux-amd64 lyonbruv-linux-arm64 > SHA256SUMS)
+          for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os="${pair%/*}"
+            arch="${pair#*/}"
+            ext=""
+            [ "$os" = "windows" ] && ext=".exe"
+            (cd harness && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOWORK=off \
+              go build -trimpath -ldflags="-s -w" -o "../dist/lyonbruv-${os}-${arch}${ext}" ./cmd/lyonbruv)
+            (cd runtime && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOWORK=off \
+              go build -trimpath -ldflags="-s -w" -o "../dist/ws-daemon-${os}-${arch}${ext}" ./cmd/ws-daemon)
+          done
+          (cd harness && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off \
+            go build -trimpath -ldflags="-s -w" -o ../dist/lyonbruv-skydive-windows-amd64.exe ./cmd/lyonbruv-skydive)
+          (cd dist && sha256sum lyonbruv-* ws-daemon-* > SHA256SUMS)
+          (cd packages/cli-npm && npm pack --pack-destination ../../dist)
+
+      - name: Upload CLI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-release-assets
+          path: dist/*
+
+  release-lyonbot-exe:
+    name: Build LyonBot Windows NSIS .exe Installer (Tauri v2)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Lyon Bruv Web SPA
+        working-directory: clients/lyon-bruv/web
+        run: |
+          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+          npm run build
+
+      - name: Build LyonBot Windows NSIS .exe installer
+        working-directory: clients/lyon-bruv/desktop
+        run: |
+          npm install --no-audit --no-fund
+          npx tauri build --bundles nsis
+
+      - name: Upload LyonBot Windows .exe installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyonbot-windows-exe
+          path: clients/lyon-bruv/desktop/src-tauri/target/release/bundle/nsis/*.exe
+
+  publish-github-release:
+    name: Publish GitHub Release (CLI + LyonBot.exe)
+    needs: [release-cli, release-lyonbot-exe]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download CLI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-release-assets
+          path: release-assets
+
+      - name: Download LyonBot Windows .exe
+        uses: actions/download-artifact@v4
+        with:
+          name: lyonbot-windows-exe
+          path: release-assets
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/lyonbruv-linux-amd64
-            dist/lyonbruv-linux-arm64
-            dist/SHA256SUMS
+          files: release-assets/*
           generate_release_notes: true

@@ -1,0 +1,39 @@
+{
+  "name": "lyonbruv",
+  "version": "0.1.0",
+  "description": "Lyon Bruv developer CLI/TUI client speaking the Lyon /v1 protocol (Go static binary launcher)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HoeTee/lyon.git",
+    "directory": "packages/cli-npm"
+  },
+  "homepage": "https://github.com/HoeTee/lyon",
+  "keywords": [
+    "lyon",
+    "lyonbruv",
+    "ai",
+    "agent",
+    "cli",
+    "tui"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "lyonbruv": "bin/lyonbruv.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "scripts/",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "postinstall": "node scripts/install.js",
+    "test": "node --test test/*.test.js"
+  }
+}
