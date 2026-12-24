@@ -31,6 +31,7 @@ export function Composer({
   activeTurnStatus,
   quoteRef,
   onOpenVoiceSession,
+  voiceSessionOpen,
   onSent,
 }: {
   bot: Bot;
@@ -39,7 +40,8 @@ export function Composer({
   activeTurnRevision: number;
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
   quoteRef?: React.Ref<(text: string) => void>;
-  onOpenVoiceSession?: () => void;
+  onOpenVoiceSession: () => void;
+  voiceSessionOpen: boolean;
   onSent?: () => void;
 }) {
   const [text, setText] = useState('');
@@ -51,6 +53,7 @@ export function Composer({
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const requestingMic = useRef(false);
+  const dictationEpoch = useRef(0);
 
   // @ mention state
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -72,16 +75,18 @@ export function Composer({
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
-  useEffect(
-    () => () => {
+  useLayoutEffect(() => {
+    if (voiceSessionOpen) setRecording(false);
+    return () => {
+      dictationEpoch.current++;
       const recorder = mediaRecorderRef.current;
       if (recorder) {
         recorder.onstop = null;
         recorder.stream.getTracks().forEach((track) => track.stop());
+        mediaRecorderRef.current = null;
       }
-    },
-    [],
-  );
+    };
+  }, [voiceSessionOpen]);
 
   useImperativeHandle(
     quoteRef,
@@ -154,13 +159,14 @@ export function Composer({
       toast.error(t.chat.voiceUnsupported);
       return;
     }
-    if (requestingMic.current) return;
+    if (requestingMic.current || voiceSessionOpen) return;
+    const epoch = dictationEpoch.current;
     requestingMic.current = true;
     let input: MediaStream | undefined;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       input = stream;
-      if (!textareaRef.current) {
+      if (!textareaRef.current || epoch !== dictationEpoch.current) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
@@ -321,12 +327,12 @@ export function Composer({
       : t.chat.stop
     : hasInput
       ? t.chat.send
-      : micTitle;
+      : t.voiceSession.title;
   const primaryAction = hasInput
     ? handleSubmit
     : isRunning
       ? handleStop
-      : (onOpenVoiceSession ?? handleToggleVoice);
+      : onOpenVoiceSession;
 
   return (
     <div
@@ -438,7 +444,7 @@ export function Composer({
             stopping ||
             uploading ||
             (isRunning && !activeTurnId) ||
-            (!hasInput && !isRunning && transcribing)
+            (!hasInput && !isRunning && (recording || transcribing))
           }
           onClick={primaryAction}
           title={actionTitle}

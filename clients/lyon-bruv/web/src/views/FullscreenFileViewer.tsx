@@ -39,71 +39,77 @@ export function FullscreenFileViewer() {
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex flex-col bg-[var(--bg-canvas)] pt-safe pb-safe"
-      onClick={() => setFullscreenFile(null)}
-    >
+    <div className="fixed inset-0 z-50 flex bg-black/45 p-2 sm:p-5" onClick={() => setFullscreenFile(null)}>
       <div
-        className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4"
+        className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-[20px] bg-white ring-1 ring-black/10 dark:bg-[#1C1C1C] dark:ring-white/[0.08]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-mono text-xs font-medium text-[var(--text-primary)]">
-            {file.path}
+        <div className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4">
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-mono text-xs font-medium text-[var(--text-primary)]">
+              {file.path}
+            </div>
           </div>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={copyPath}
-            className="sand-transition inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            {copiedPath ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copiedPath ? t.drawer.files.pathCopied : t.drawer.files.copyPath}</span>
-          </button>
-          {file.downloadUrl && (
-            <a
-              href={file.downloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={copyPath}
               className="sand-transition inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <Download className="h-3.5 w-3.5" />
-              <span>{t.cards.artifactDownload}</span>
-            </a>
-          )}
-          <button
-            type="button"
-            onClick={() => setFullscreenFile(null)}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
+              {copiedPath ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              <span>{copiedPath ? t.drawer.files.pathCopied : t.drawer.files.copyPath}</span>
+            </button>
+            {file.downloadUrl && (
+              <a
+                href={file.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="sand-transition inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{t.cards.artifactDownload}</span>
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => setFullscreenFile(null)}
+              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
-      </div>
 
-      <div
-        className="flex-1 overflow-auto p-4 sm:p-6"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mx-auto max-w-5xl">
-          {isHtml ? (
-            <iframe
-              title={file.path}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              srcDoc={file.content}
-              className="h-[78vh] w-full rounded-xl border border-[var(--border-hairline)] bg-white"
-            />
-          ) : isMd ? (
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-pane)] p-6">
-              <ChunkedMarkdown content={file.content} />
-            </div>
-          ) : (
-            <pre className="overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--code-bg)] p-4 font-mono text-[13px] leading-relaxed text-[var(--code-text)]">
-              <code dangerouslySetInnerHTML={{ __html: highlighted }} />
-            </pre>
-          )}
+        <div className="flex-1 overflow-auto p-4 sm:p-6">
+          <div className="mx-auto max-w-5xl">
+            {file.previewUrl ? (
+              ext === 'pdf' ? (
+                <iframe title={file.path} src={file.previewUrl} sandbox="" className="h-[78vh] w-full" />
+              ) : (
+                <img src={file.previewUrl} alt={file.path} className="mx-auto max-h-[78vh] object-contain" />
+              )
+            ) : isHtml ? (
+              <iframe
+                title={file.path}
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                srcDoc={file.content}
+                className="h-[78vh] w-full rounded-xl border border-[var(--border-hairline)] bg-white"
+              />
+            ) : isMd ? (
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-pane)] p-6">
+                <ChunkedMarkdown content={file.content} />
+              </div>
+            ) : (
+              <pre className="overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--code-bg)] p-4 font-mono text-[13px] leading-relaxed text-[var(--code-text)]">
+                <code dangerouslySetInnerHTML={{ __html: highlighted }} />
+              </pre>
+            )}
+          </div>
         </div>
       </div>
     </div>

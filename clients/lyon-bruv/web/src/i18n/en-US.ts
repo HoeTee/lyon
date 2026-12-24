@@ -244,6 +244,19 @@ export const enUS: DeepStringify<Messages> = {
     swarmDone: 'Collaboration complete',
     swarmProgress: '{done} / {total} completed',
   },
+  voiceSession: {
+    title: 'Voice chat', idle: 'Ready to talk', listening: 'Listening…', transcribing: 'Transcribing…',
+    thinking: 'Waiting for a reply…', speaking: 'Speaking…', start: 'Start talking', send: 'Finish & send',
+    denied: 'Allow microphone access in your browser, then try again.',
+    unavailable: 'Configure OpenAI for voice in Settings → Models & Providers.',
+    failed: 'Voice chat was interrupted. Please try again.',
+  },
+  inspector: {
+    activity: 'Activity', library: 'Library', suggested: 'Suggested', routine: 'Create a routine',
+    awake: 'Awake', local: 'Local connected', pair: 'Pair local', wake: 'Wake', artifacts: 'Chat artifacts',
+    sleeping: 'Read-only while the cloud computer sleeps. Wake it to browse files.',
+    identity: 'Identity & Appearance', danger: 'Danger Zone', preset: 'OpenAI / ChatGPT · Set up voice',
+  },
   drawer: {
     title: 'Details',
     tabs: {

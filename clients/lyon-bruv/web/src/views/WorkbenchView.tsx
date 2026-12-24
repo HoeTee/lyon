@@ -22,6 +22,7 @@ import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
 import { LeftSidebar } from '../components/sidebar/LeftSidebar';
 import { MessageStream } from '../components/chat/MessageStream';
+import { VoiceSession } from '../components/chat/VoiceSession';
 import { Composer } from '../components/chat/Composer';
 import { OnboardingModal } from './OnboardingModal';
 import { NeedsYouModal } from './NeedsYouModal';
@@ -171,6 +172,10 @@ export function WorkbenchView() {
     if (!bootstrapping && selectedBotId) markBotRead(selectedBotId);
   }, [bootstrapping, selectedBotId, markBotRead]);
   const activeThreadId = activeBot ? activeBot.main_thread_id || activeBot.thread_id : '';
+  const [drawerWidth, setDrawerWidth] = useState(320);
+  const [voiceThread, setVoiceThread] = useState<string | null>(null);
+  useEffect(() => setVoiceThread(null), [activeBot?.bot_id, activeThreadId]);
+  const openVoice = () => setVoiceThread(activeThreadId);
   const activeThread = activeThreadId
     ? threads[activeThreadId] || createEmptyThreadProjection(activeThreadId)
     : null;
@@ -341,8 +346,10 @@ export function WorkbenchView() {
   const appearance = botAppearance(activeBot);
   return (
     <div
-      className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] lg:grid"
+      className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] lg:grid xl:[--inspector-size:var(--drawer-width)]"
       style={{
+        gridTemplateColumns: 'var(--sidebar-width) minmax(0, 1fr) var(--inspector-size, 0px)',
+        '--drawer-width': `${drawerOpen && activeBot ? drawerWidth : 0}px`,
         '--sidebar-width': `${sidebarCollapsed ? 88 : sidebarWidth}px`,
         '--bot-accent': appearance.accent,
         '--bot-accent-soft': appearance.accentSoft,
@@ -451,6 +458,8 @@ export function WorkbenchView() {
               </div>
               <Composer
                 key={activeThreadId}
+                voiceSessionOpen={voiceThread === activeThreadId}
+                onOpenVoiceSession={openVoice}
                 quoteRef={quoteRef}
                 bot={activeBot}
                 threadId={activeThreadId}
@@ -517,35 +526,34 @@ export function WorkbenchView() {
       </main>
 
       {drawerOpen && activeBot && (
-        <div className="hidden h-full overflow-hidden border-l border-[var(--border-hairline)] lg:block">
-          <ErrorBoundary regionName="drawer">
-            <Suspense
-              fallback={
-                <div className="flex h-full w-88 items-center justify-center text-xs text-[var(--text-muted)]">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                </div>
-              }
-            >
-              <DetailsDrawer bot={activeBot} />
-            </Suspense>
-          </ErrorBoundary>
-        </div>
-      )}
-
-      {/* Mobile drawer overlay */}
-      {drawerOpen && activeBot && (
-        <div
-          className="fixed inset-0 z-40 flex justify-end bg-black/45 backdrop-blur-xs lg:hidden"
-          onClick={() => setDrawerOpen(false)}
-        >
-          <div className="h-full" onClick={(e) => e.stopPropagation()}>
-            <ErrorBoundary regionName="drawer-overlay">
+        <div className="fixed inset-0 z-40 flex justify-end bg-black/45 xl:relative xl:z-auto xl:min-w-0 xl:bg-transparent"
+          onClick={() => setDrawerOpen(false)}>
+          <div className="relative h-full w-[min(320px,100vw)] xl:w-full" onClick={(e) => e.stopPropagation()}>
+            <div role="separator" aria-orientation="vertical" aria-label={t.drawer.title}
+              aria-valuemin={300} aria-valuemax={560} aria-valuenow={drawerWidth} tabIndex={0}
+              className="absolute inset-y-0 -left-1 z-30 hidden w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)] xl:block"
+              onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+              onPointerMove={(e) => {
+                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                const width = window.innerWidth - e.clientX;
+                if (width < 244) setDrawerOpen(false);
+                else setDrawerWidth(Math.max(300, Math.min(560, width)));
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') setDrawerWidth(Math.min(560, drawerWidth + 10));
+                if (e.key === 'ArrowRight') setDrawerWidth(Math.max(300, drawerWidth - 10));
+                if (e.key === 'Escape') setDrawerOpen(false);
+              }} />
+            <ErrorBoundary regionName="drawer">
               <Suspense fallback={null}>
-                <DetailsDrawer bot={activeBot} />
+                <DetailsDrawer key={activeBot.bot_id} bot={activeBot} onVoice={openVoice} />
               </Suspense>
             </ErrorBoundary>
           </div>
         </div>
+      )}
+      {activeBot && voiceThread && voiceThread === activeThreadId && (
+        <VoiceSession key={activeBot.bot_id} bot={activeBot} threadId={voiceThread} onClose={() => setVoiceThread(null)} />
       )}
 
       {/* Modals & Viewers */}
