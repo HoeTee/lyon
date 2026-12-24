@@ -110,6 +110,17 @@ type AppModel struct {
 	cursorTarget                           *cursorTarget
 	cursorSync                             func()
 	lastComposerRows                       int
+	quitConfirmUntil                       time.Time
+	now                                    func() time.Time
+}
+
+const doubleCtrlCQuitWindow = 2 * time.Second
+
+func (m *AppModel) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 func RunApp(ctx context.Context, b Backend) error {
@@ -573,23 +584,35 @@ func (m *AppModel) key(k tea.KeyMsg) tea.Cmd {
 	// P0 #2: Only ctrl+c is handled before modal dispatch, and it closes an open modal FIRST.
 	if key == "ctrl+c" {
 		if m.modal != "" {
+			m.quitConfirmUntil = time.Time{}
 			m.modal = ""
 			m.modelTargetBotID = ""
 			return m.setFocus(FocusInput)
 		}
 		if m.turnRunning {
+			m.quitConfirmUntil = time.Time{}
 			return m.cancelTurn()
 		}
 		if m.panelOpen {
+			m.quitConfirmUntil = time.Time{}
 			m.panelOpen = false
 			return m.setFocus(FocusInput)
 		}
 		if m.input.Value() != "" {
+			m.quitConfirmUntil = time.Time{}
 			m.input.Reset()
 			return nil
 		}
-		return tea.Quit
+		now := m.nowTime()
+		if !m.quitConfirmUntil.IsZero() && !now.After(m.quitConfirmUntil) {
+			m.quitConfirmUntil = time.Time{}
+			return tea.Quit
+		}
+		m.quitConfirmUntil = now.Add(doubleCtrlCQuitWindow)
+		m.notice = m.t("再按一次 Ctrl+C 退出", "Press Ctrl+C again to exit")
+		return nil
 	}
+	m.quitConfirmUntil = time.Time{}
 	if m.modal != "" {
 		return m.modalKey(k)
 	}

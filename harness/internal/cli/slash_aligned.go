@@ -58,14 +58,14 @@ func AlignedSlashCatalog() []ui.SlashCommand {
 		{Name: "/boost", Description: "Boost reasoning budget for next turn [BRAIN]"},
 		{Name: "/trust", Description: "Inspect or update workspace trust on Brain [BRAIN]"},
 		{Name: "/memory", Description: "Inspect lightweight saved memories on Brain [BRAIN]"},
-		{Name: "/remember", Description: "Save a lightweight memory entry on Brain [BRAIN]"},
-		{Name: "/forget", Description: "Forget a memory entry on Brain [BRAIN]"},
+		{Name: "/remember", Description: "Save a lightweight memory entry on Brain [BRAIN]", TakesArg: true},
+		{Name: "/forget", Description: "Forget a memory entry on Brain [BRAIN]", TakesArg: true},
 		{Name: "/fork", Description: "Fork active thread on Brain [BRAIN]"},
-		{Name: "/rename", Description: "Rename active thread on Brain [BRAIN]"},
-		{Name: "/handoff", Description: "Generate handoff summary on Brain [BRAIN]"},
-		{Name: "/pin", Description: "Pin item into active thread context on Brain [BRAIN]"},
-		{Name: "/unpin", Description: "Unpin item from active thread context on Brain [BRAIN]"},
-		{Name: "/btw", Description: "Ask side question without polluting main thread [BRAIN]"},
+		{Name: "/rename", Description: "Rename active thread on Brain [BRAIN]", TakesArg: true},
+		{Name: "/handoff", Description: "Generate handoff summary on Brain [BRAIN]", TakesArg: true},
+		{Name: "/pin", Description: "Pin item into active thread context on Brain [BRAIN]", TakesArg: true},
+		{Name: "/unpin", Description: "Unpin item from active thread context on Brain [BRAIN]", TakesArg: true},
+		{Name: "/btw", Description: "Ask side question without polluting main thread [BRAIN]", TakesArg: true},
 		{Name: "/timeline", Description: "Show append-only thread timeline from Brain [BRAIN]"},
 		{Name: "/context", Description: "Show context window usage from Brain [BRAIN]"},
 		{Name: "/usage", Description: "Show token & cost usage from Brain [BRAIN]"},
@@ -96,6 +96,44 @@ func AlignedSlashCatalog() []ui.SlashCommand {
 		{Name: "/logout", Description: "Sign out, revoke token, and stop local ws-daemon [BRAIN]"},
 		{Name: "/quit", Aliases: []string{"/exit", "/q"}, Description: "Exit lyonbruv [LOCAL_UI]"},
 	}
+}
+
+// AlignedSlashRoutePlane resolves a canonical command or alias to its Brain/Hands/Harness plane.
+func AlignedSlashRoutePlane(cmd string) (SlashRoutePlane, bool) {
+	q := strings.ToLower(strings.TrimSpace(cmd))
+	if q == "" {
+		return "", false
+	}
+	if !strings.HasPrefix(q, "/") {
+		q = "/" + q
+	}
+	for _, sc := range AlignedSlashCatalog() {
+		matched := strings.EqualFold(sc.Name, q)
+		if !matched {
+			for _, a := range sc.Aliases {
+				if strings.EqualFold(a, q) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, plane := range []SlashRoutePlane{
+			SlashRouteLocalUI,
+			SlashRouteLocalBridge,
+			SlashRouteBrain,
+			SlashRouteHands,
+			SlashRouteAggregate,
+		} {
+			if strings.Contains(sc.Description, "["+string(plane)+"]") {
+				return plane, true
+			}
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // handleAlignedDecoupledCommand dispatches lyon-business aligned commands strictly

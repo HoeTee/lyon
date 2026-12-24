@@ -112,6 +112,35 @@ func TestRenderBanner(t *testing.T) {
 	}
 }
 
+func TestRenderBannerTrueColorWTSession(t *testing.T) {
+	info := BannerInfo{
+		Version:    "0.12.0",
+		Model:      "demo-model",
+		API:        "v1.1",
+		Workspace:  "/workspace/sample",
+		Mode:       "AUTO",
+		Lang:       "en",
+		Width:      80,
+		Theme:      "edge",
+		Density:    "rich",
+		Configured: true,
+	}
+
+	t.Setenv("COLORTERM", "")
+	t.Setenv("TERM", "xterm")
+	t.Setenv("WT_SESSION", "00000000-1111-2222-3333-444444444444")
+	wtBanner := RenderBanner(info, true)
+	if !strings.Contains(wtBanner, "\x1b[38;2;") {
+		t.Fatalf("expected Windows Terminal WT_SESSION to emit 24-bit truecolor gradient ANSI escapes, got:\n%q", wtBanner)
+	}
+
+	t.Setenv("WT_SESSION", "")
+	fallbackBanner := RenderBanner(info, true)
+	if strings.Contains(fallbackBanner, "\x1b[38;2;") {
+		t.Fatalf("expected non-truecolor xterm without WT_SESSION/COLORTERM to avoid 24-bit escapes, got:\n%q", fallbackBanner)
+	}
+}
+
 func TestFuzzyMatchCommands(t *testing.T) {
 	cmds := []SlashCommand{
 		{Name: "connect", Aliases: []string{"conn"}, Description: "connect provider"},

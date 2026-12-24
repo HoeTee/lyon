@@ -693,7 +693,7 @@ func (m *AppModel) fallback(line string) tea.Cmd {
 					if len(fields) > 1 {
 						m.Density = fields[1]
 					}
-				case "/lang":
+				case "/lang", "/language":
 					if len(fields) > 1 {
 						m.Lang = i18n.NormalizeLang(fields[1])
 						m.syncInputPlaceholder()
@@ -702,7 +702,7 @@ func (m *AppModel) fallback(line string) tea.Cmd {
 					if len(fields) > 1 {
 						m.Effort = fields[1]
 					}
-				case "/thinking":
+				case "/thinking", "/think":
 					if state != nil {
 						m.ShowThinking = state.ShowThinking
 					} else if len(fields) > 1 {
@@ -710,7 +710,7 @@ func (m *AppModel) fallback(line string) tea.Cmd {
 					} else {
 						m.ShowThinking = !m.ShowThinking
 					}
-				case "/bot", "/bots":
+				case "/bot", "/bots", "/agents":
 					cmds = append(cmds, m.fetchBots())
 				case "/inbox", "/drawer":
 					cmds = append(cmds, m.fetchInbox(false))

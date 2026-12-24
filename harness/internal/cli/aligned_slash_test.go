@@ -5,8 +5,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/king-ly01/lyon-harness/internal/ui"
 )
 
 func TestAlignedSlashCommands_BrainHandsHarnessDecoupling(t *testing.T) {
@@ -100,6 +103,173 @@ func TestAlignedDoctorAggregatesHarnessAndBrain(t *testing.T) {
 	for _, must := range []string{"HTTP 200", "Freefall", "zero LLM API keys"} {
 		if !strings.Contains(got, must) {
 			t.Errorf("expected %q in /doctor output, got:\n%s", must, got)
+		}
+	}
+}
+
+func TestAlignedSlashParity_LyonBusinessAndFreefall(t *testing.T) {
+	// Complete parity matrix from king-ly01/lyon-business@53ce674 (internal/cli/commands.go lines 67-128)
+	// plus /freefall (/ff), mapped to ADR-0002 Brain/Hands/Harness route planes.
+	paritySpecs := []struct {
+		token string
+		plane SlashRoutePlane
+	}{
+		// LOCAL_UI
+		{"/help", SlashRouteLocalUI},
+		{"/?", SlashRouteLocalUI},
+		{"/exit", SlashRouteLocalUI},
+		{"/quit", SlashRouteLocalUI},
+		{"/q", SlashRouteLocalUI},
+		{"/clear", SlashRouteLocalUI},
+		{"/verbose", SlashRouteLocalUI},
+		{"/language", SlashRouteLocalUI},
+		{"/lang", SlashRouteLocalUI},
+		{"/theme", SlashRouteLocalUI},
+		{"/copy", SlashRouteLocalUI},
+		{"/copy-mode", SlashRouteLocalUI},
+		{"/density", SlashRouteLocalUI},
+		{"/export", SlashRouteLocalUI},
+		{"/update", SlashRouteLocalUI},
+
+		// LOCAL_BRIDGE
+		{"/freefall", SlashRouteLocalBridge},
+		{"/ff", SlashRouteLocalBridge},
+		{"/voice", SlashRouteLocalBridge},
+		{"/desktop", SlashRouteLocalBridge},
+
+		// BRAIN
+		{"/connect", SlashRouteBrain},
+		{"/list", SlashRouteBrain},
+		{"/new", SlashRouteBrain},
+		{"/models", SlashRouteBrain},
+		{"/model", SlashRouteBrain},
+		{"/effort", SlashRouteBrain},
+		{"/thinking", SlashRouteBrain},
+		{"/think", SlashRouteBrain},
+		{"/permissions", SlashRouteBrain},
+		{"/perm", SlashRouteBrain},
+		{"/trust", SlashRouteBrain},
+		{"/mode", SlashRouteBrain},
+		{"/sessions", SlashRouteBrain},
+		{"/resume", SlashRouteBrain},
+		{"/compact", SlashRouteBrain},
+		{"/skills", SlashRouteBrain},
+		{"/hooks", SlashRouteBrain},
+		{"/agents", SlashRouteBrain},
+		{"/mcps", SlashRouteBrain},
+		{"/mcp", SlashRouteBrain},
+		{"/swarm", SlashRouteBrain},
+		{"/plugins", SlashRouteBrain},
+		{"/workflow", SlashRouteBrain},
+		{"/memory", SlashRouteBrain},
+		{"/remember", SlashRouteBrain},
+		{"/forget", SlashRouteBrain},
+		{"/fork", SlashRouteBrain},
+		{"/pin", SlashRouteBrain},
+		{"/unpin", SlashRouteBrain},
+		{"/btw", SlashRouteBrain},
+		{"/rename", SlashRouteBrain},
+		{"/handoff", SlashRouteBrain},
+		{"/timeline", SlashRouteBrain},
+		{"/context", SlashRouteBrain},
+		{"/usage", SlashRouteBrain},
+		{"/boost", SlashRouteBrain},
+		{"/review", SlashRouteBrain},
+		{"/status", SlashRouteBrain},
+
+		// HANDS
+		{"/diff", SlashRouteHands},
+		{"/cd", SlashRouteHands},
+		{"/tasks", SlashRouteHands},
+		{"/undo", SlashRouteHands},
+		{"/redo", SlashRouteHands},
+		{"/worktrees", SlashRouteHands},
+		{"/worktree", SlashRouteHands},
+		{"/add-dir", SlashRouteHands},
+		{"/add_dir", SlashRouteHands},
+		{"/sandbox", SlashRouteHands},
+
+		// AGGREGATE
+		{"/doctor", SlashRouteAggregate},
+	}
+
+	catalog := AlignedSlashCatalog()
+
+	// 1. Catalog has zero duplicate command/alias tokens and every entry has a valid route plane.
+	seen := make(map[string]string, len(catalog)*2)
+	for _, sc := range catalog {
+		if sc.Name == "" || !strings.HasPrefix(sc.Name, "/") {
+			t.Fatalf("invalid catalog command name: %q", sc.Name)
+		}
+		if _, ok := AlignedSlashRoutePlane(sc.Name); !ok {
+			t.Errorf("catalog entry %q missing route plane tag in description %q", sc.Name, sc.Description)
+		}
+		tokens := append([]string{sc.Name}, sc.Aliases...)
+		for _, tok := range tokens {
+			norm := strings.ToLower(strings.TrimSpace(tok))
+			if prev, dup := seen[norm]; dup {
+				t.Errorf("duplicate slash token %q in %q and %q", norm, prev, sc.Name)
+			}
+			seen[norm] = sc.Name
+		}
+	}
+
+	// 2. Every lyon-business canonical command & alias + /freefall (/ff) exists in catalog,
+	//    matches fuzzy search, and maps to its ADR-0002 Brain/Hands/Harness plane.
+	for _, spec := range paritySpecs {
+		canon, ok := seen[spec.token]
+		if !ok {
+			t.Errorf("missing required parity command/alias %q in AlignedSlashCatalog()", spec.token)
+			continue
+		}
+		plane, ok := AlignedSlashRoutePlane(spec.token)
+		if !ok || plane != spec.plane {
+			t.Errorf("command %q (canonical %q) route plane = (%q, %v), want %q", spec.token, canon, plane, ok, spec.plane)
+		}
+		matches := ui.FuzzyMatchCommands(spec.token, catalog)
+		found := false
+		for _, m := range matches {
+			if m.Name == canon {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("ui.FuzzyMatchCommands(%q) did not return canonical %q", spec.token, canon)
+		}
+	}
+
+	// 3. Every parity token is recognized by REPL.HandleSlashCommand (never falls through to "unknown command").
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	cfg := Config{RuntimeURL: srv.URL, UserAPIKey: "tok_test", Lang: "en"}
+	var out bytes.Buffer
+	r := NewREPL(REPLOptions{
+		Client:           NewClient(cfg),
+		Config:           cfg,
+		ConfigPath:       filepath.Join(t.TempDir(), "config.json"),
+		Out:              &out,
+		SessionID:        "sess_parity",
+		ThreadID:         "thr_parity",
+		BotID:            "bot_parity",
+		LocalWorkspaceID: "ws_parity",
+		ExecutionMode:    "AUTO",
+		DisablePlane1:    true,
+	})
+	for _, spec := range paritySpecs {
+		// /review triggers RunTurn which streams SSE; verify /review routing separately without hanging SSE.
+		if spec.token == "/review" {
+			continue
+		}
+		out.Reset()
+		_, err := r.HandleSlashCommand(context.Background(), spec.token)
+		if err != nil && strings.Contains(err.Error(), "unknown command") {
+			t.Errorf("REPL.HandleSlashCommand(%q) returned unknown command: %v", spec.token, err)
 		}
 	}
 }
