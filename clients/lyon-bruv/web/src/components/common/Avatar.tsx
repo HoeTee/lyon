@@ -1,79 +1,40 @@
 import type { Bot } from '../../api/types';
+import { botAppearance } from '../../utils/botAppearance';
 
-const AVATAR_TONES = [
-  'bg-gradient-to-b from-[#2b2b2f] to-[#141416] text-white dark:from-[#f0f0f2] dark:to-[#d4d4d8] dark:text-[#141414]',
-  'bg-gradient-to-b from-[#3b82f6] to-[#1d4ed8] text-white',
-  'bg-gradient-to-b from-[#10b981] to-[#047857] text-white',
-  'bg-gradient-to-b from-[#8b5cf6] to-[#6d28d9] text-white',
-  'bg-gradient-to-b from-[#f59e0b] to-[#d97706] text-white',
-  'bg-gradient-to-b from-[#f43f5e] to-[#be123c] text-white',
-];
-
-function hashIndex(seed: string): number {
-  let h = 0;
-  for (let i = 0; i < seed.length; i++) {
-    h = (h * 31 + seed.charCodeAt(i)) >>> 0;
-  }
-  return 1 + (h % (AVATAR_TONES.length - 1));
-}
+const sizes = { xs: 20, sm: 24, md: 38, lg: 58, xl: 64 };
+const silhouettes = {
+  capsule: <rect y="11" width="64" height="42" rx="21" />,
+  'tilted-oval': <rect y="9" width="64" height="46" rx="23" />,
+  hexagon: <path d="M22 3Q26 1 30 3L51 13Q55 15 56 19L61 40Q62 45 58 48L42 60Q38 63 33 61L12 51Q8 49 7 45L3 24Q2 20 6 17Z" />,
+  squircle: <rect x="6" y="6" width="52" height="52" rx="11" />,
+  clover: <path d="M32 9C49 -3 68 16 56 32C68 49 49 67 32 55C15 67 -4 48 8 32C-4 15 15 -3 32 9Z" />,
+  blob: <path d="M8 19C15 -3 31 1 44 9S67 35 58 48S27 66 13 56S3 34 8 19Z" />,
+};
 
 export function botDisplayName(bot: Pick<Bot, 'is_primary' | 'slug' | 'profile_json'>): string {
-  if (bot.is_primary) return 'Lyon';
   const custom = bot.profile_json?.display_name;
   if (typeof custom === 'string' && custom.trim()) return custom.trim();
-  return bot.slug;
+  return bot.is_primary ? 'Lyon' : bot.slug;
 }
 
-export function AssistantAvatar({
-  bot,
-  size = 'md',
-}: {
-  bot: Pick<Bot, 'is_primary' | 'slug' | 'profile_json'>;
-  size?: 'xs' | 'sm' | 'md' | 'lg';
+export function AssistantAvatar({ bot, size = 'md', working = false }: {
+  bot: Pick<Bot, 'is_primary' | 'slug' | 'profile_json'> & Partial<Pick<Bot, 'bot_id'>>;
+  size?: keyof typeof sizes;
+  working?: boolean;
 }) {
-  const dims =
-    size === 'xs'
-      ? 'h-5 w-5 text-[10px]'
-      : size === 'sm'
-        ? 'h-6 w-6 text-[11px]'
-        : size === 'lg'
-          ? 'h-11 w-11 text-base'
-          : 'h-8 w-8 text-xs';
-
-  if (bot.is_primary) {
-    return (
-      <div
-        className={`relative flex shrink-0 items-center justify-center rounded-full shadow-2xs ${AVATAR_TONES[0]} ${dims}`}
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="currentColor"
-          className={
-            size === 'xs'
-              ? 'h-2.5 w-2.5'
-              : size === 'sm'
-                ? 'h-3 w-3'
-                : size === 'lg'
-                  ? 'h-5 w-5'
-                  : 'h-3.5 w-3.5'
-          }
-          aria-hidden="true"
-        >
-          <path d="M12 2.5L14.3 9.7L21.5 12L14.3 14.3L12 21.5L9.7 14.3L2.5 12L9.7 9.7L12 2.5Z" />
-        </svg>
-      </div>
-    );
-  }
-
-  const label = botDisplayName(bot);
-  const initial = (label.trim()[0] || 'A').toUpperCase();
-  const tone = AVATAR_TONES[hashIndex(bot.slug || label)];
-
+  const { avatarFill, shape, tiltDeg } = botAppearance(bot);
   return (
-    <div
-      className={`flex shrink-0 items-center justify-center rounded-full font-semibold tracking-tight shadow-2xs ${tone} ${dims}`}
-    >
-      {initial}
-    </div>
+    <svg aria-hidden="true" viewBox="0 0 64 64" width={sizes[size]} height={sizes[size]}
+      className={`shrink-0 ${working ? 'bot-working' : ''}`} fill={avatarFill}>
+      <g transform={`rotate(${tiltDeg} 32 32)`}>
+        {silhouettes[shape]}
+        <g fill="#090909" transform={shape === 'capsule' ? undefined : 'translate(6 -4) rotate(-10 32 32)'}>
+          <g className="bot-eyes">
+            <rect x="19" y="24" width="7" height="16" rx="3.5" />
+            <rect x="37" y="24" width="7" height="16" rx="3.5" />
+          </g>
+        </g>
+      </g>
+    </svg>
   );
 }

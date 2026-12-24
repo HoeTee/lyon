@@ -6,10 +6,10 @@ import { App } from './App';
 // Apply saved theme before first paint (external module -> 100% CSP script-src 'self' compliant)
 try {
   const saved = localStorage.getItem('lyon-bruv:theme');
-  const dark = saved ? saved === 'dark' : false;
+  const dark = saved !== 'light';
   document.documentElement.classList.toggle('dark', dark);
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', dark ? '#141414' : '#f5f5f5');
+  if (meta) meta.setAttribute('content', dark ? '#0e0e0e' : '#f5f5f5');
 } catch {
   // Ignore storage restrictions
 }

@@ -125,6 +125,13 @@ export const enUS: DeepStringify<Messages> = {
     },
   },
   sidebar: {
+    pin: 'Pin assistant',
+    unpin: 'Unpin assistant',
+    collapse: 'Collapse sidebar',
+    expand: 'Expand sidebar',
+    searchHint: 'Search assistants and recent messages',
+    noMatches: 'No matches',
+    unread: 'Unread',
     assistantsTitle: 'Assistants',
     needsYou: 'Needs you',
     needsYouEmpty: 'Nothing waiting for your review',
