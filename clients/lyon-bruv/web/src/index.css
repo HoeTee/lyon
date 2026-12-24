@@ -322,7 +322,7 @@
 }
 
 @media (pointer: coarse), (width < 768px) {
-  .grok-workspace button {
+  .grok-workspace button, .grok-workspace .sidebar-search {
     min-width: 44px;
     min-height: 44px;
   }
