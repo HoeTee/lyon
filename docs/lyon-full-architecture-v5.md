@@ -1,6 +1,6 @@
 # Lyon 完整架构设计 v5
 
-> 状态：设计定稿草案，待确认第 11 节的未决项
+> 状态：**已被 [lyon-full-architecture-v6.md](./lyon-full-architecture-v6.md) 取代**（平台核心改为 TypeScript + Cordis，插件全部用 Go）
 > 适用范围：`sdk/`、`runtime/`、`harness/`、`clients/`、`plugins/`、`contracts/v1/`
 > 定位：**完整产品，不是 MVP**。每个阶段交付的都是最终形态的正式模块，不写过渡期的临时代码。
 > 依据：当前代码（`feat/grok-bot-runtime`）、`lyon-cloud-scale-cordis-v8-architecture.md`、`最小mvp.html`、DeepSeek DSec（arXiv:2609.22978）、Cordis（arXiv:2608.25512）、`king-ly01/lyon-business@53ce674`、Grok Bot 桌面端源码 `sand v1.9.0`，以及在 `100.99.32.117` 上的实测数据。
