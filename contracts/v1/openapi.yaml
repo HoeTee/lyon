@@ -74,6 +74,32 @@ components:
             user_feed: { type: boolean }
             delta_resume: { type: boolean }
             usage_counters: { type: integer, example: 5 }
+        slash_commands:
+          type: array
+          description: Additive Brain/Hands/Harness routed slash command catalog plus active Go plugin commands
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              aliases:
+                type: array
+                items: { type: string }
+              description: { type: string }
+              route: { type: string, enum: [LOCAL_UI, LOCAL_BRIDGE, BRAIN, HANDS, AGGREGATE] }
+              args_mode: { type: string, enum: [none, optional, required] }
+              plugin_id: { type: string }
+        active_plugins:
+          type: array
+          description: Active out-of-process Go plugins registered under Cordis fibers
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              version: { type: string }
+              status: { type: string }
+              tools:
+                type: array
+                items: { type: string }
     WorkspacePackageSyncEvent:
       type: object
       description: Plane-1 user_feed SSE event (kind = workspace.package.sync)
@@ -343,6 +369,36 @@ paths:
         - { name: tid, in: path, required: true, schema: { type: string } }
       responses:
         "202": { description: Compaction queued }
+
+  /v1/threads/{tid}/commands:
+    post:
+      summary: Dispatch a Brain-side or plugin-registered slash command for the active thread
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [command]
+              properties:
+                command: { type: string }
+                args: { type: string }
+                realm: { type: string }
+                user_id: { type: string }
+      responses:
+        "200":
+          description: Command execution result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  output: { type: string }
+                  data: {}
+                  is_error: { type: boolean }
+        "404": { description: Unknown plugin command }
 
   /v1/threads/{tid}/snapshot:
     get:

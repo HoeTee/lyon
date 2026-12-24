@@ -44,6 +44,8 @@ type ToolContract struct {
 	Description     string          `json:"description,omitempty" yaml:"description,omitempty"`
 	InputSchema     json.RawMessage `json:"input_schema,omitempty" yaml:"input_schema,omitempty"`
 	OutputSchema    json.RawMessage `json:"output_schema,omitempty" yaml:"output_schema,omitempty"`
+	ToolLoading     string          `json:"tool_loading,omitempty" yaml:"tool_loading,omitempty"` // eager | on-demand
+	RiskLevel       string          `json:"risk_level,omitempty" yaml:"risk_level,omitempty"`     // safe | confirm | blocked
 	ReadOnlyHint    bool            `json:"read_only_hint,omitempty" yaml:"read_only_hint,omitempty"`
 	DestructiveHint bool            `json:"destructive_hint,omitempty" yaml:"destructive_hint,omitempty"`
 	TimeoutMS       int             `json:"timeout_ms,omitempty" yaml:"timeout_ms,omitempty"`
