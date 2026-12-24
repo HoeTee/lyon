@@ -195,6 +195,10 @@ export interface AppState {
   starterPrompts: string[];
   selectedModelOverride: string;
   reasoningEffort: 'low' | 'medium' | 'high';
+  voiceSttModel: string;
+  voiceTtsModel: string;
+  voiceTtsVoice: string;
+  voiceProviderId: string;
 
   // Actions
   setAuthState: (user: UserProfile | null, checked?: boolean) => void;
@@ -226,6 +230,12 @@ export interface AppState {
   dismissOnboarding: (starters?: string[]) => void;
   setSelectedModelOverride: (model: string) => void;
   setReasoningEffort: (effort: 'low' | 'medium' | 'high') => void;
+  setVoiceConfig: (patch: {
+    voiceSttModel?: string;
+    voiceTtsModel?: string;
+    voiceTtsVoice?: string;
+    voiceProviderId?: string;
+  }) => void;
 
   // Thread projection actions
   hydrateThreadHistory: (threadId: string, items: HistoryMessage[], nextBeforeSeq: number, prepend?: boolean) => void;
@@ -241,7 +251,7 @@ export interface AppState {
 const initialTheme: ThemeMode = (() => {
   const saved = readStorage<string>('lyon-bruv:theme', '');
   if (saved === 'dark' || saved === 'light') return saved;
-  return 'dark';
+  return 'light';
 })();
 
 const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') === 'en-US' ? 'en-US' : 'zh-CN';
@@ -281,6 +291,10 @@ export const useAppStore = create<AppState>((set) => ({
   starterPrompts: readStorage<string[]>('lyon-bruv:starters', []),
   selectedModelOverride: '',
   reasoningEffort: 'medium',
+  voiceSttModel: readStorage<string>('lyon-bruv:voiceSttModel', 'gpt-4o-mini-transcribe'),
+  voiceTtsModel: readStorage<string>('lyon-bruv:voiceTtsModel', 'gpt-4o-mini-tts'),
+  voiceTtsVoice: readStorage<string>('lyon-bruv:voiceTtsVoice', 'alloy'),
+  voiceProviderId: readStorage<string>('lyon-bruv:voiceProviderId', ''),
 
   setAuthState: (user, checked = true) => set({ user, authChecked: checked }),
   setCapabilities: (capabilities) => set({ capabilities }),
@@ -345,7 +359,7 @@ export const useAppStore = create<AppState>((set) => ({
     if (typeof document !== 'undefined') {
       document.documentElement.classList.toggle('dark', theme === 'dark');
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', theme === 'dark' ? '#141414' : '#ffffff');
+      if (meta) meta.setAttribute('content', theme === 'dark' ? '#141414' : '#f5f5f5');
     }
     set({ theme });
   },
@@ -377,6 +391,20 @@ export const useAppStore = create<AppState>((set) => ({
 
   setSelectedModelOverride: (selectedModelOverride) => set({ selectedModelOverride }),
   setReasoningEffort: (reasoningEffort) => set({ reasoningEffort }),
+  setVoiceConfig: (patch) =>
+    set((state) => {
+      const next = {
+        voiceSttModel: patch.voiceSttModel ?? state.voiceSttModel,
+        voiceTtsModel: patch.voiceTtsModel ?? state.voiceTtsModel,
+        voiceTtsVoice: patch.voiceTtsVoice ?? state.voiceTtsVoice,
+        voiceProviderId: patch.voiceProviderId ?? state.voiceProviderId,
+      };
+      writeStorage('lyon-bruv:voiceSttModel', next.voiceSttModel);
+      writeStorage('lyon-bruv:voiceTtsModel', next.voiceTtsModel);
+      writeStorage('lyon-bruv:voiceTtsVoice', next.voiceTtsVoice);
+      writeStorage('lyon-bruv:voiceProviderId', next.voiceProviderId);
+      return next;
+    }),
 
   hydrateThreadHistory: (threadId, items, nextBeforeSeq, prepend = false) =>
     set((state) => {

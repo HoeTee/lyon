@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { ChevronDown, ChevronRight, ArrowUpRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, ArrowUpRight, Volume2, Square, Loader2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../api/client';
 import type { Bot, InboxItem } from '../../api/types';
 import { useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
@@ -35,11 +37,84 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
   );
 }
 
+function SpeakButton({ text }: { text: string }) {
+  const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const urlRef = useRef<string | null>(null);
+  const voiceTtsModel = useAppStore((s) => s.voiceTtsModel);
+  const voiceTtsVoice = useAppStore((s) => s.voiceTtsVoice);
+  const voiceProviderId = useAppStore((s) => s.voiceProviderId);
+  const locale = useAppStore((s) => s.locale);
+  const t = getMessages(locale);
+
+  useEffect(() => {
+    return () => {
+      audioRef.current?.pause();
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    };
+  }, []);
+
+  const stop = () => {
+    audioRef.current?.pause();
+    audioRef.current = null;
+    if (urlRef.current) {
+      URL.revokeObjectURL(urlRef.current);
+      urlRef.current = null;
+    }
+    setState('idle');
+  };
+
+  const toggle = async () => {
+    if (state === 'playing') {
+      stop();
+      return;
+    }
+    if (state === 'loading' || !text.trim()) return;
+    setState('loading');
+    try {
+      const blob = await api.synthesizeSpeech({
+        text: text.slice(0, 4000),
+        model: voiceTtsModel || 'gpt-4o-mini-tts',
+        voice: voiceTtsVoice || 'alloy',
+        providerId: voiceProviderId || undefined,
+      });
+      const objectUrl = URL.createObjectURL(blob);
+      urlRef.current = objectUrl;
+      const audio = new Audio(objectUrl);
+      audioRef.current = audio;
+      audio.onended = () => stop();
+      audio.onerror = () => stop();
+      await audio.play();
+      setState('playing');
+    } catch (err) {
+      stop();
+      toast.error(err instanceof Error ? err.message : t.common.unknownError);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={() => void toggle()}
+      title={state === 'playing' ? t.chat.voiceStopPlay : t.chat.voicePlay}
+      className="sand-transition mt-1.5 inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] opacity-60 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] hover:opacity-100"
+    >
+      {state === 'loading' ? (
+        <Loader2 className="h-3 w-3 animate-spin" />
+      ) : state === 'playing' ? (
+        <Square className="h-3 w-3 fill-current" />
+      ) : (
+        <Volume2 className="h-3 w-3" />
+      )}
+    </button>
+  );
+}
+
 function MessageBubble({ message, bot }: { message: ChatMessage; bot: Bot }) {
   if (message.role === 'user') {
     return (
-      <div className="flex justify-end py-2">
-        <div className="max-w-[84%] rounded-2xl rounded-br-md border border-[var(--border-hairline)] bg-[var(--bg-hover)] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
+      <div className="flex justify-end py-1.5">
+        <div className="max-w-[78%] rounded-[20px] rounded-br-[6px] bg-[var(--bubble-user-bg)] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--bubble-user-fg)] whitespace-pre-wrap break-words">
           {message.content}
         </div>
       </div>
@@ -47,7 +122,7 @@ function MessageBubble({ message, bot }: { message: ChatMessage; bot: Bot }) {
   }
 
   return (
-    <div className="flex items-start gap-3 py-3">
+    <div className="group flex items-start gap-3 py-3">
       <div className="mt-0.5 hidden sm:block">
         <AssistantAvatar bot={bot} size="sm" />
       </div>
@@ -58,6 +133,7 @@ function MessageBubble({ message, bot }: { message: ChatMessage; bot: Bot }) {
         {message.artifacts?.map((art) => (
           <ArtifactCard key={art.artifactId} artifact={art} />
         ))}
+        {message.content && <SpeakButton text={message.content} />}
       </div>
     </div>
   );
@@ -124,32 +200,27 @@ export function MessageStream({
 
   if (totalVirtualItems === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-10">
-        <div className="w-full max-w-2xl space-y-7 text-center">
-          <div className="flex flex-col items-center gap-3">
-            <AssistantAvatar bot={bot} size="lg" />
-            <h2 className="text-xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-2xl">
+      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 pt-16 pb-6">
+        <div className="w-full max-w-xl space-y-6 text-center">
+          <div className="flex flex-col items-center gap-2">
+            <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[26px]">
               {formatMsg(t.chat.emptyGreeting, { name: botDisplayName(bot) })}
             </h2>
-            <p className="max-w-md text-xs leading-relaxed text-[var(--text-muted)] sm:text-sm">
+            <p className="max-w-md text-[13px] leading-relaxed text-[var(--text-muted)]">
               {t.chat.emptySubtext}
             </p>
           </div>
 
-          <div className="grid gap-2 text-left sm:grid-cols-3">
+          <div className="flex flex-wrap items-center justify-center gap-2">
             {defaultStarters.map((prompt, idx) => (
               <button
                 key={idx}
                 type="button"
                 onClick={() => onStarterClick(prompt)}
-                className="sand-transition group flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                className="sand-transition group inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-left text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <p className="text-xs leading-relaxed text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
-                  {prompt}
-                </p>
-                <div className="flex justify-end text-[var(--text-muted)]">
-                  <ArrowUpRight className="h-3.5 w-3.5 opacity-40 transition group-hover:opacity-100" />
-                </div>
+                <span className="truncate">{prompt}</span>
+                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-45 transition group-hover:opacity-100" />
               </button>
             ))}
           </div>
@@ -167,7 +238,7 @@ export function MessageStream({
     <div
       ref={parentRef}
       onScroll={handleScroll}
-      className="flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+      className="flex-1 overflow-y-auto px-3 pt-16 pb-4 sm:px-6"
     >
       <div className="mx-auto w-full max-w-3xl">
         {thread.nextBeforeSeq > 0 && (
