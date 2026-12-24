@@ -380,6 +380,8 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("GET /v1/providers", s.handleListProviders)
 	authed.HandleFunc("POST /v1/providers", s.handleUpsertProvider)
 	authed.HandleFunc("DELETE /v1/providers/{pid}", s.handleDeleteProvider)
+	authed.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
+	authed.HandleFunc("POST /v1/audio/speech", s.handleAudioSpeech)
 	authed.HandleFunc("GET /v1/workspaces/{wid}/mcp/status", s.handleWorkspaceMCPStatus)
 	authed.HandleFunc("POST /v1/sessions/{sid}/mcps", s.handleBindSessionMCP)
 	authed.HandleFunc("GET /v1/mcp/servers", s.handleListMCPServers)
