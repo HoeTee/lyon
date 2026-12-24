@@ -32,14 +32,17 @@
 
 ```text
 .
-├── contracts/                  # /v1 对外唯一铁契约（contracts/v1/openapi.yaml, v1.1.0）
+├── DESIGN.md                   # 系统架构设计与完整修改计划（唯一权威真源）
+├── adr/                        # 架构决策记录（ADR-0001 ~ ADR-0006）
+├── contracts/                  # /v1 对外唯一铁契约（contracts/v1/openapi.yaml）
 ├── sdk/                        # Go 模块 github.com/king-ly01/lyon-sdk（零外部依赖：pluginv1/redact/wirev1）
-├── runtime/                    # Go 模块 github.com/king-ly01/lyon-core（Control Plane/Brain/pluginbus/ws-daemon/migrations 0001–0009/Helm）
+├── platform/                   # TypeScript + @deepseek-ai/cordis 平台核心与 Go 插件加载器
+├── plugins/                    # 官方 Go 插件与能力预设（freefall、browser、shipwright、grill-me、skydive-win）
 ├── harness/                    # Go 模块 github.com/king-ly01/lyon-harness（cmd/lyonbruv 与 cmd/lyonbruv-skydive）
-├── clients/                    # 独立图形前端（clients/lyon-bruv/web/，零侵入 go.work 与 Dockerfile.core）
-├── plugins/                    # 内置 /market 能力预设（browser、shipwright、grill-me、skydive-win）
-├── spec/                       # 编码级架构规范（spec/00-overview.md ~ 07-deploy-slices.md）
-└── docs/                       # 架构方案、环境运维手册与历史调研归档（见 docs/README.md）
+├── runtime/                    # 现有 Go lyon-core 与 ws-daemon（过渡期在线服务，逐步拆为 Go 插件）
+├── clients/                    # 独立图形前端（clients/lyon-bruv/web/）
+├── spec/                       # 过渡期 Go runtime 编码级规范（spec/00-overview.md ~ 07-deploy-slices.md）
+└── docs/                       # 使用与运维手册（见 docs/README.md）
 ```
 
 ## 快速开始
@@ -150,8 +153,10 @@ lyonbruv-skydive.exe --panel-dir "C:\path\to\dsh-skydive-win"
 bash .agents/skills/lyon-v1-protocol/scripts/check_contract.sh
 ```
 
+- 系统架构与完整修改计划：[DESIGN.md](./DESIGN.md)
+- 架构决策记录：[adr/README.md](./adr/README.md)
 - 权威契约：[contracts/v1/openapi.yaml](./contracts/v1/openapi.yaml)
 - 文档总索引：[docs/README.md](./docs/README.md)
-- 重构与热插拔总方案（已全部落地）：[docs/lyon-bruv-overhaul-plan-v3.md](./docs/lyon-bruv-overhaul-plan-v3.md)
-- 开发、测试与 `radar-k3d` 部署运维手册：[docs/env-dev-test-deploy.md](./docs/env-dev-test-deploy.md)
-- 编码级架构规范：[spec/00-overview.md](./spec/00-overview.md) ~ [spec/07-deploy-slices.md](./spec/07-deploy-slices.md)
+- CLI / TUI 操作手册：[docs/lyonbruv-tui-manual.md](./docs/lyonbruv-tui-manual.md)
+- 开发、测试与部署运维手册：[docs/env-dev-test-deploy.md](./docs/env-dev-test-deploy.md)
+- 过渡期 Go `runtime/` 编码级规范：[spec/00-overview.md](./spec/00-overview.md) ~ [spec/07-deploy-slices.md](./spec/07-deploy-slices.md)

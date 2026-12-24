@@ -1,0 +1,152 @@
+# Lyon 系统架构设计与项目修改计划（DESIGN.md）
+
+> **状态**：定稿权威真源（取代原 `docs/` 下全部 v1–v6 历史规划文档）  
+> **架构决策记录**：见 [adr/README.md](./adr/README.md)（ADR-0001 ~ ADR-0006）  
+> **对外唯一协议契约**：[contracts/v1/openapi.yaml](./contracts/v1/openapi.yaml)  
+> **基准代码**：`feat/grok-bot-runtime` · CLI/基础工具基线 `king-ly01/lyon-business@53ce674`（v0.23.0）
+
+---
+
+## 1. 系统定位与三端解耦红线（手脑分离）
+
+Lyon 是**完整产品（非 MVP）**，严格划分为互不越界的三端：
+
+```text
+┌────────────────────────────────────────────────────────────────────────┐
+│ Harness（壳）：lyonbruv CLI/TUI（Go）· Web · Desktop · Skydive          │
+│   职责：UI 渲染、用户输入、本机外设采集（剪贴板/麦克风/Freefall 桥接）    │
+│   红线：零明文 LLM Key · 零第二套本地权威状态 · 禁止直连 runtime/internal │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │ 唯一协议：contracts/v1/openapi.yaml + 双平面 SSE
+┌──────────────────────────────────▼─────────────────────────────────────┐
+│ Brain（脑）：platform/（TypeScript, Node 24+ + @deepseek-ai/cordis）     │
+│   职责：唯一会话/任务/租约/工具快照/审批/插件编排/审计权威（无状态可扩）   │
+│   TS 核心插件：agent 循环 · 7 状态任务机 + Lease + EffectSandwich        │
+│               每步工具快照与溯源 · 策略与审批闸门 · Go 插件加载器         │
+└───────────────┬──────────────────────────────────────────┬─────────────┘
+                │ 本机 NDJSON JSON-RPC (sdk/pluginv1)      │ handsv1 gRPC 隧道
+┌───────────────▼────────────────────────┐  ┌──────────────▼─────────────┐
+│ Go 业务插件（plugins/*，独立进程）       │  │ Hands（手）：ws-daemon（Go）│
+│   模型路由与适配 · Freefall · 云电脑调度 │  │   跑在云电脑或用户本机      │
+│   MCP & OAuth · 浏览器 · 消息渠道       │  │   唯一接触文件/Git/Shell/  │
+│   密钥与出网代理 · 存储与观测 · 用户插件  │  │   沙箱的执行面（空载 ~15MB）│
+└────────────────────────────────────────┘  └────────────────────────────┘
+```
+
+---
+
+## 2. 仓库文件夹责任区（Folder-Bounded Ownership）
+
+借鉴 Grok Android 工程秩序（见 [ADR-0006](./adr/0006-folder-bounded-agent-workflow.md)），仓库按文件夹划清 5 个边界，并行开发时使用临时 `git worktree` 隔离，跨区变更必须走公共契约，禁止跨目录顺手修改：
+
+| 责任区 | 目录范围 | 职责与边界 |
+| :--- | :--- | :--- |
+| **区 1：契约与 SDK** | `contracts/v1/`、`sdk/` | OpenAPI `/v1` 铁契约与零外依 Go `sdk/pluginv1`（只增不破，冻结后下游全并行） |
+| **区 2：TS 平台核心** | `platform/` | `@deepseek-ai/cordis` 内核、Go 插件加载器、工具快照与溯源、状态机与租约、`/v1` 网关 |
+| **区 3：Go 插件工厂** | `plugins/*` | 每个插件独立子目录与 `go.mod`，基于 `sdk/pluginv1` 编译静态二进制（严禁打入 `GOCACHE`） |
+| **区 4：端侧 CLI 与 Hands** | `harness/`、`ws-daemon` | `lyonbruv` 1:1 对齐 `lyon-business` `/` 指令 + `/freefall` 桥接；`ws-daemon` 沙箱执行面 |
+| **区 5：运维、容量与部署** | `deploy/`、`scripts/`、`100.99.32.117` | 空闲回收修复、压测工具、v2rayN 出网代理、K8s / Helm 部署与可观测性 |
+
+> 现有 `runtime/`（Go 单体核心，约 8.1 万行）在迁移期继续在线提供服务，不一次性硬切，按 M0–M4 逐模块迁移至 `platform/` + `plugins/*` 后再下线旧 Go Brain 与网关。
+
+---
+
+## 3. 核心子系统设计
+
+### 3.1 TS Cordis 核心 + Go 插件宿主（[ADR-0001](./adr/0001-ts-cordis-core-with-go-plugins.md)）
+- **内核**：直接依赖 `@deepseek-ai/cordis`（MIT），负责 Fiber 生命周期、服务依赖图、LIFO 自动清理栈与多租户作用域（`global` / `user:<id>`）。
+- **Go 插件协议（`sdk/pluginv1`）**：纯标准库 NDJSON JSON-RPC 2.0 over stdio/UDS，提供 `plugin.handshake`、`plugin.health`、`tool.invoke`、`command.invoke`、`plugin.drain`、`plugin.shutdown`。
+- **零停机热升级**：启动并握手新版本二进制 → 原子切换 Cordis Fiber 与活跃槽位 → 对旧进程执行 `plugin.drain` 等全部在途调用完成后再退出旧进程；新版本握手失败时旧版本不受任何影响。
+- **进程放置**：官方 Go 插件 `shared`（多用户共用进程，调用带用户身份）；用户上传插件 `tenant`（每用户独立沙箱容器，冷启动空闲休眠）；密钥均不落插件，由出网代理插件在出口注入。
+
+### 3.2 模型基础工具 vs 人类 `/` 指令（[ADR-0002](./adr/0002-brain-hands-harness-slash-routing.md)、[ADR-0003](./adr/0003-native-tool-snapshots-and-minimal-memory.md)）
+- **模型基础工具（Tools，占上下文）**：
+  - 沿用 `king-ly01/lyon-business@53ce674` 的 **27 个精简实用基础工具**（文件/补丁/Office/看图 10、Shell/后台任务 3、桌面感知 3、联网/浏览器 3、待办/技能/提问/轻量 `remember`+`recall_memory` 6、子 Agent `delegate`+`orchestrate` 2）。
+  - **不额外建设重型三路融合向量记忆库引擎**，不新增额外 Embedding 模型依赖。
+  - **淘汰 `tools_search`、`tools_describe`、`plugin_invoke`**：每步推理前按当前 Cordis 状态生成不可变 `ToolSnapshot`（内置工具固定在前，在线 Go 插件工具按 `插件__工具` 排序在后以稳住 Prompt Cache）；每次调用写入完整溯源记录（`snapshot_id`、`fiber_uid`、`plugin_id/version/sha256`、`realm`、`policy_applied`、`caller_chain`、`args_digest`、`result_digest`）。
+- **人类 `/` 指令（Slash Commands，不进模型 Tool Schema）**：
+  - CLI 只对齐 **`king-ly01/lyon-business@53ce674` 的全部 `/` 指令 + 新增 `/freefall`（`/ff`）**。
+  - 按手脑分离归属分为四类路由：
+    1. **`LOCAL_UI`（Harness 本地直办）**：`/help`(`/?`)、`/exit`(`quit`,`/q`)、`/clear`（**只清屏、保留会话**）、`/theme`、`/density`、`/language`(`lang`)、`/verbose`、`/copy`、`/copy-mode`、`/export`、`/update`；
+    2. **`LOCAL_BRIDGE`（本机外设采集 → `/v1`）**：`/freefall`(`ff`)、`/voice`（`Alt+V`）、`/desktop`；
+    3. **`BRAIN`（Harness 薄壳 → `/v1` → Brain）**：`/new`、`/sessions`(`list`)、`/resume`、`/fork`、`/rename`、`/compact`、`/handoff`、`/pin`、`/unpin`、`/btw`、`/timeline`、`/context`、`/usage`、`/status`、`/models`(`model`)、`/effort`、`/thinking`(`think`)、`/mode`、`/boost`、`/connect`（凭据托管服务端，本地零密钥）、`/permissions`(`perm`)、`/trust`、`/memory`、`/remember`、`/forget`、`/skills`(`skill`)、`/mcps`(`mcp`)、`/plugins`(`market`)、`/hooks`、`/agents`(`bot`)、`/swarm`、`/workflow`、`/review`、`/<技能名>`；
+    4. **`HANDS`（Harness → `/v1` → Brain 鉴权/只读不唤醒 → `ws-daemon`）**：`/diff`、`/cd`、`/add-dir`、`/worktrees`(`worktree`)、`/undo`、`/redo`、`/tasks`、`/sandbox`；
+    5. **`AGGREGATE`（三端聚合诊断）**：`/doctor`。
+  - 菜单恢复模糊匹配 + 每页 6 项分页（`[1-6/N]`），支持通过 `GET /v1/capabilities` 动态加载插件声明的 `/` 指令；两次 `Ctrl+C` 退出；补齐 `WT_SESSION` 真彩色、13 色色板与 12 语种提示。
+
+### 3.3 `lyon/freefall` Go 插件（[ADR-0004](./adr/0004-freefall-voice-and-desktop-plugin.md)）
+- 对接开源 `walidboulanouar/freefall`（MIT），作为首个官方 Go 插件样板（`plugins/freefall/`）。
+- **`/freefall`（`/ff`）指令**：支持 `status`、`live`（全双工免提语音听写，口令打断触发 `STEER`/`stop`）、`mode [dry-run|background|drive|guide]`（`drive` 强制二次确认审批）、`observe`、`run <task>`、`connect [ws://...]`、`stop`（等价双击 `Esc` 急停）、`doctor`。
+- **工具隔离**：用户仅用语音听写时（`exposeTools: false`），**模型工具列表零新增**；仅当显式开启桌面控屏且本机 Freefall 在线时，才在当步快照暴露 `lyon__freefall__observe`/`run_task`/`act`/`stop`。
+
+### 3.4 可靠性、云电脑冷启动与容量目标（[ADR-0005](./adr/0005-lease-fencing-and-cold-start-workspaces.md)）
+- **防脑裂底线**：保留 `LeaseGuard` + 单调递增 `LeaseEpoch` 围栏令牌（涵盖 DB 写入与 `ws-daemon`）、7 状态任务机、`EffectSandwich`（含 `UNKNOWN` 对账）、只追加事件流；领取任务改 **Redis 唤醒为主 + PG 租约落锁**。
+- **云电脑冷启动与 DSec 加固**：
+  - 6 状态（未创建 / 启动中 / 运行中 / 休眠 / 归档 / 失败）；休眠文件写回 COS/S3（忽略 `node_modules`/`.venv`/`target/`）后删容器并吊销凭证（0 CPU/内存/本地盘）；
+  - 只读操作（查状态、列/读文件、`/diff`）直读对象存储不唤醒；打开会话/发消息并行首轮 LLM/定时任务前 1 分钟提前触发冷启动；公共空白池默认 `0`；
+  - DSec 越权防护：限制命令总输出字节数；禁止 agent 访问 `ws-daemon` 接口/配置/日志；单云电脑独立出网白名单；子任务权限/预算严格 ≤ 父任务；高危命令放一次性沙箱即焚。
+- **容量与网络**：
+  - `100.99.32.117`（20 核 / 31 GB / 可用 ~19.8 GB）：目标 **100 个 Agent 同时执行文件类工作**；Pod 预留 `250m/512Mi → 100m/128Mi`（实测空闲 ~15 MB）；准入上限：执行 Agent `100`（超出排队）、云电脑 `100`、重负载名额 `16`；通过用户提供的 **v2rayN** 代理打通 GitHub / Docker Hub 与国外模型出网；
+  - 扩展到 **1 万在线**（约 10% 同时执行）：TS 核心无状态扩缩、PgBouncer、`events` 表分区 + 只读副本、Redis 集群、多模型账号池。
+
+---
+
+## 4. 完整项目修改计划（分阶段不停服执行）
+
+> **执行模式**：按文件夹划区 + 临时 `git worktree` 并行 + 硬门禁脚本自动拦截 + 真实环境闭环验证（非 Mock）；特例授权在全部硬门禁与 AI Review 通过后自动合并 PR。
+
+### Phase 0：秩序底座与硬门禁（先立护栏）
+- **范围**：`DESIGN.md`、`adr/`、`AGENTS.md`（精简 1 页）、`scripts/verify-guardrails.sh`。
+- **交付**：
+  1. 文档清理完成（根目录 `DESIGN.md` + `adr/0001–0006`，移除 `docs/` 下 13 份过时冗余文档与 `docs.tar.gz`）；
+  2. 固化自动化硬门禁 `scripts/verify-guardrails.sh`：目录边界检查、手脑分离检查（`harness/` 零 `runtime/internal`、零明文 LLM Key、零 raw `git`）、工具纯净 Parity 测试（27 基础工具 + 零 `plugin_invoke`）、`lyon-business` `/` 指令 Parity 测试、Go 插件零 `GOCACHE` 校验。
+- **验收**：`scripts/verify-guardrails.sh` 在真实违规样本上必红、在合规基线上全绿。
+
+### Phase 1（M0）：`100.99.32.117` 容量止血、代理打通与压测基线
+- **范围**：`runtime/internal/hands/`（回收 bug）、`runtime/deploy/`、`scripts/` 压测工具、`100.99.32.117`。
+- **交付**：
+  1. 接入用户提供的 `v2rayN` 代理，实测打通 `github.com` / Docker Hub / 国外模型接口；
+  2. 根治 `100.99.32.117` 云电脑空闲回收失效（解决 `ws_cld_01a293154dfb7a93` 空转 4 天问题），增加回收前认领与凭证吊销；
+  3. 过渡期 Brain 并发 `12 → 40`，云电脑 Pod 预留 `512Mi → 128Mi`，加 100 并发准入队列与 16 重负载限流；
+  4. 编写 Mock LLM 压测工具，在 `100.99.32.117` 上跑 10 → 200 并发阶梯压测。
+- **验收**：空闲云电脑按时休眠并释放资源；产出 `100.99.32.117` 实测并发容量曲线。
+
+### Phase 2（M1）：公共契约冻结 + TS Cordis 平台核心 + `lyon/freefall` 黄金样板
+- **范围**：`contracts/v1/openapi.yaml`、`sdk/pluginv1/`、`platform/`、`plugins/freefall/`。
+- **交付**：
+  1. 冻结 `/v1` 增量契约（`/v1/capabilities` 动态返回对齐 `/` 指令与插件 `cli_commands`；`/v1/threads/{id}/commands`）与 `sdk/pluginv1` NDJSON JSON-RPC `Server`；
+  2. 完成 `platform/`（`@deepseek-ai/cordis` + Go 插件加载器 + 每步工具快照与溯源 + `Lease/LeaseEpoch` + 7 状态任务机 + `EffectSandwich` + `/v1` 网关）；
+  3. 完成首个官方 Go 插件黄金样板 `plugins/freefall/`（编译独立二进制，支持 `/freefall` 与 4 个受控桌面工具）。
+- **验收**：真实编译 Go 二进制并拉起子进程跑通端到端验证：**热加载 → 工具快照与调用溯源 → 在途请求不中断热升级（v1→v2）→ 热卸载自动清理 → 纯听写模式零模型工具新增**；全套 `-race` 与 TS 测试全绿。
+
+### Phase 3（M2，可与 Phase 1/2 并行）：CLI 1:1 对齐 `lyon-business` + `/freefall`（严守手脑分离）
+- **范围**：`harness/`（绝不触碰 `runtime/internal`）。
+- **交付**：
+  1. 按四类手脑分离路由补齐 `lyon-business@53ce674` 全部 `/` 指令与别名；修复 `/clear` 仅清屏不丢会话；
+  2. 恢复模糊匹配 + 6 项分页菜单、两次 `Ctrl+C` 退出、`WT_SESSION` 真彩色、13 色色板、12 语种提示、非密钥 CLI 启动参数；
+  3. 接入 `/freefall`（`/ff`）本机桥接与 `lyon-business` 纯 Go `/voice` 2.0 本地采集（仅回填文本到 `/v1`，零本机密钥）。
+- **验收**：自动化 Parity 测试覆盖全部 54 条 `/` 指令与别名；真实 PTY TUI 交互测试与手脑分离门禁全绿。
+
+### Phase 4（M3）：旧 Go `runtime/` 业务能力拆插件与不停服切流
+- **范围**：`plugins/*`、`platform/`、`runtime/`。
+- **交付**：
+  1. 将现有 `runtime/` 核心业务逐个拆为独立 Go 插件（每插件一个独立目录 + `go.mod` + worktree）：模型供应商适配与分档路由、MCP 与一键 OAuth、密钥与出网代理、云电脑调度、市场与插件安装、存储与观测；
+  2. 流量按租户/路由灰度从旧 Go 核心切至 `platform/` TS Cordis 核心；
+  3. 全量验证无回归后下线旧 Go Brain 与网关。
+- **验收**：现有 `lyonbruv` 与 `Lyon Bruv` 网页端在新核心上 100% 功能通过，过渡期零停服。
+
+### Phase 5（M4）：云电脑冷启动与 DSec 越权安全加固
+- **范围**：`plugins/workspace-scheduler/`、`ws-daemon`、策略插件。
+- **交付**：
+  1. 6 状态冷启动 + COS/S3 文件清单（带版本号防覆盖）同步 + 忽略可重建目录 + 每轮一键 `/undo` 快照回滚；
+  2. 只读不唤醒 + 提前预热；
+  3. 落地全部 DSec 加固（输出总字节上限、封锁 agent 访问 `ws-daemon` 接口/日志、单电脑出网白名单、子任务降权、一次性高危沙箱）。
+- **验收**：休眠容器 0 CPU/内存/本地盘；只读 `/diff` 零唤醒；产出真实冷启动耗时与安全越权拦截实测报告。
+
+### Phase 6（M5）：生态扩展、多端体验与 1 万在线治理
+- **范围**：`plugins/browser/`、`plugins/channels/`、`clients/`、`deploy/helm/`。
+- **交付**：
+  1. 模型三档路由与预算控制（成本降 40%–65%）、浏览器实时推流与接管、飞书/企微/Slack/Telegram/Discord/邮件渠道、入站 Webhook 与固定脚本工作流；
+  2. 网页端补齐模型/仓库/PR/文件预览/推送、轻量化桌面端（~10 MB 安装包 / ≤ 60 MB 内存）；
+  3. OpenTelemetry、Prometheus、合规审计归档、PgBouncer + 分区 + Redis 集群单 Helm Chart 私有部署。
+- **验收**：各项体验与运维量化指标附实机压测与截图证据全部达标。

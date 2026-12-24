@@ -1,0 +1,28 @@
+name: Lyon Guardrails
+
+on:
+  pull_request:
+    branches: [main, feat/grok-bot-runtime]
+  push:
+    branches: [feat/grok-bot-runtime]
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install TS platform dependencies
+        if: hashFiles('platform/package.json') != ''
+        working-directory: platform
+        run: pnpm install --frozen-lockfile || pnpm install
+      - name: Run Lyon guardrails
+        run: bash scripts/verify-guardrails.sh --zone all
