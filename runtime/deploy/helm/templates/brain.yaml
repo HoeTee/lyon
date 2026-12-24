@@ -62,5 +62,7 @@ spec:
               value: "lyon-control-relay:9091"
             - name: MAX_CODEMODE_WORKERS
               value: {{ .Values.brain.maxCodemodeWorkers | quote }}
+            - name: BRAIN_MAX_CONCURRENT_RUNS
+              value: {{ .Values.brain.maxConcurrentRuns | default 40 | quote }}
           resources:
             {{- toYaml .Values.brain.resources | nindent 12 }}

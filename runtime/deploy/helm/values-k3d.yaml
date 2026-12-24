@@ -43,6 +43,7 @@ brain:
   replicas: 3
   terminationGracePeriodSeconds: 45
   maxCodemodeWorkers: 4
+  maxConcurrentRuns: 40
   resources:
     requests:
       cpu: 100m
@@ -58,6 +59,13 @@ workspacePod:
   pvcSize: 5Gi
   shmSizeLimit: 512Mi
   idleHibernateMinutes: 30
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
   networkPolicy:
     allowInClusterMinio: true
     extraEgress:

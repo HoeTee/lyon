@@ -48,7 +48,7 @@ func startBrain(
 	}
 
 	maxCMWorkers := envInt("MAX_CODEMODE_WORKERS", 4)
-	maxConcurrentRuns := envInt("BRAIN_MAX_CONCURRENT_RUNS", 12)
+	maxConcurrentRuns := envInt("BRAIN_MAX_CONCURRENT_RUNS", 40)
 	cmSup := codemode.NewSupervisor(codemode.SupervisorConfig{
 		MaxWorkers: maxCMWorkers,
 		CPULimit:   5 * time.Second,
@@ -83,6 +83,6 @@ func startBrain(
 	if err := brain.Start(ctx); err != nil {
 		return nil, err
 	}
-	logger.Info("brain started", "node_id", nodeID, "internal_gateway", internalURL, "max_codemode_workers", maxCMWorkers)
+	logger.Info("brain started", "node_id", nodeID, "internal_gateway", internalURL, "max_codemode_workers", maxCMWorkers, "max_concurrent_runs", maxConcurrentRuns)
 	return brain, nil
 }

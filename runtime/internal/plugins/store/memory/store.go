@@ -635,8 +635,18 @@ func (s *Store) ListIdleCloudWorkspaces(ctx context.Context, idleBefore time.Tim
 			return false
 		}
 
-		// (a) Active leases directly on threads (even if no turn row exists yet).
+		threadActive := func(th *seams.Thread) bool {
+			if th == nil {
+				return false
+			}
+			return th.LifecycleStatus == "" || th.LifecycleStatus == "ACTIVE"
+		}
+
+		// (a) Active leases directly on claimable ACTIVE threads (even if no turn row exists yet).
 		for _, th := range s.threads {
+			if !threadActive(th) || th.BlockedUnknown {
+				continue
+			}
 			if th.LeaseOwner != "" && th.LeaseExpiresAt != nil && th.LeaseExpiresAt.After(now) {
 				if threadRelated(th) {
 					return true
@@ -644,12 +654,16 @@ func (s *Store) ListIdleCloudWorkspaces(ctx context.Context, idleBefore time.Tim
 			}
 		}
 
-		// (b) Queued/running/waiting/paused turns OR turns with recent activity (>= idleBefore).
+		// (b) Queued/running/waiting/paused turns on claimable ACTIVE threads OR recently updated turns on ACTIVE threads.
 		for _, tu := range s.turns {
 			if tu.UserID != ws.UserID {
 				continue
 			}
-			blockingStatus := tu.Status == "QUEUED" || tu.Status == "RUNNING" || tu.Status == "WAITING" || tu.Status == "PAUSED"
+			th := s.threads[tu.ThreadID]
+			if !threadActive(th) {
+				continue
+			}
+			blockingStatus := !th.BlockedUnknown && (tu.Status == "QUEUED" || tu.Status == "RUNNING" || tu.Status == "WAITING" || tu.Status == "PAUSED")
 			activityAt := tu.UpdatedAt
 			if activityAt.IsZero() {
 				activityAt = tu.CreatedAt
@@ -661,7 +675,7 @@ func (s *Store) ListIdleCloudWorkspaces(ctx context.Context, idleBefore time.Tim
 			if tu.TargetWorkspaceID == ws.WorkspaceID {
 				return true
 			}
-			if threadRelated(s.threads[tu.ThreadID]) {
+			if threadRelated(th) {
 				return true
 			}
 		}

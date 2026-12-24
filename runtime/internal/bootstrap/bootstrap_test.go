@@ -361,6 +361,182 @@ func TestIdleWorkspaceReaper(t *testing.T) {
 	}
 }
 
+// TestIdleWorkspaceReaper_IgnoresRemovedAndBlockedUnknownThreads reproduces the
+// 100.99.32.117 production incident where ws_cld_01a293154dfb7a93 stayed RUNNING
+// for 4+ days because a REMOVED + blocked_unknown thread (th_01a293154dfb7a8d)
+// still had an orphaned QUEUED turn (tn_01a293337fff72f3) that Brain can never claim.
+func TestIdleWorkspaceReaper_IgnoresRemovedAndBlockedUnknownThreads(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 14, 30, 0, 0, time.UTC)
+	fourDaysAgo := now.Add(-96 * time.Hour)
+	recentTime := now.Add(-5 * time.Minute)
+	leaseFuture := now.Add(5 * time.Minute)
+
+	store := memory.New()
+	store.SetClock(func() time.Time { return fourDaysAgo })
+
+	// 1. Exact reproduction of ws_cld_01a293154dfb7a93 on 100.99.32.117:
+	//    REMOVED thread + blocked_unknown=true with an orphaned 4-day-old QUEUED turn.
+	//    Brain's AcquireLease never claims non-ACTIVE or blocked_unknown threads -> MUST hibernate.
+	wsRemoved := seams.Workspace{
+		WorkspaceID:   "ws-cloud-removed-thread",
+		UserID:        "u-removed",
+		SessionID:     "sess-removed",
+		ExecutionKind: "CLOUD",
+		Provisioner:   "k8s-pod",
+		Status:        "RUNNING",
+		LastSeenAt:    &fourDaysAgo,
+		CreatedAt:     fourDaysAgo,
+	}
+	if err := store.CreateSessionWithPrimaryBot(ctx, "u-removed",
+		seams.Session{SessionID: "sess-removed", UserID: "u-removed", CloudWorkspaceID: "ws-cloud-removed-thread", DefaultWorkspaceID: "ws-cloud-removed-thread", Status: "OPEN"},
+		seams.Bot{BotID: "bot-removed", UserID: "u-removed", SessionID: "sess-removed", ThreadID: "th-removed", Slug: "main", IsPrimary: true, LifecycleStatus: "REMOVED", MainThreadID: "th-removed"},
+		seams.Thread{ThreadID: "th-removed", UserID: "u-removed", SessionID: "sess-removed", Kind: "BOT_MAIN", LifecycleStatus: "REMOVED", BlockedUnknown: true},
+		&wsRemoved,
+	); err != nil {
+		t.Fatalf("create removed-thread session/ws: %v", err)
+	}
+	if err := store.UpsertUserComputer(ctx, seams.UserComputer{
+		UserID:           "u-removed",
+		CloudWorkspaceID: "ws-cloud-removed-thread",
+		State:            "RUNNING",
+	}); err != nil {
+		t.Fatalf("upsert u-removed user_computer: %v", err)
+	}
+	if err := store.CreateTurn(ctx, nil, seams.Turn{
+		TurnID:        "tn-orphaned-queued",
+		UserID:        "u-removed",
+		ThreadID:      "th-removed",
+		Status:        "QUEUED",
+		ExecutionHint: "CLOUD",
+	}); err != nil {
+		t.Fatalf("create orphaned queued turn: %v", err)
+	}
+
+	// 2. QUARANTINED_UNKNOWN thread with stale WAITING turn and stale lease -> MUST hibernate.
+	wsQuarantined := seams.Workspace{
+		WorkspaceID:   "ws-cloud-quarantined",
+		UserID:        "u-quarantined",
+		SessionID:     "sess-quarantined",
+		ExecutionKind: "CLOUD",
+		Provisioner:   "k8s-pod",
+		Status:        "RUNNING",
+		LastSeenAt:    &fourDaysAgo,
+		CreatedAt:     fourDaysAgo,
+	}
+	if err := store.CreateSessionWithPrimaryBot(ctx, "u-quarantined",
+		seams.Session{SessionID: "sess-quarantined", UserID: "u-quarantined", CloudWorkspaceID: "ws-cloud-quarantined", Status: "OPEN"},
+		seams.Bot{BotID: "bot-quarantined", UserID: "u-quarantined", SessionID: "sess-quarantined", ThreadID: "th-quarantined", Slug: "main", IsPrimary: true, LifecycleStatus: "QUARANTINED_UNKNOWN", MainThreadID: "th-quarantined"},
+		seams.Thread{ThreadID: "th-quarantined", UserID: "u-quarantined", SessionID: "sess-quarantined", Kind: "BOT_MAIN", LifecycleStatus: "QUARANTINED_UNKNOWN", BlockedUnknown: true, LeaseOwner: "stale-brain", LeaseExpiresAt: &leaseFuture},
+		&wsQuarantined,
+	); err != nil {
+		t.Fatalf("create quarantined session/ws: %v", err)
+	}
+	if err := store.CreateTurn(ctx, nil, seams.Turn{
+		TurnID:   "tn-quarantined-waiting",
+		UserID:   "u-quarantined",
+		ThreadID: "th-quarantined",
+		Status:   "WAITING",
+	}); err != nil {
+		t.Fatalf("create quarantined waiting turn: %v", err)
+	}
+
+	// 3. ACTIVE thread with blocked_unknown=true and stale QUEUED turn -> MUST hibernate.
+	wsBlocked := seams.Workspace{
+		WorkspaceID:   "ws-cloud-blocked-stale",
+		UserID:        "u-blocked",
+		SessionID:     "sess-blocked",
+		ExecutionKind: "CLOUD",
+		Provisioner:   "k8s-pod",
+		Status:        "RUNNING",
+		LastSeenAt:    &fourDaysAgo,
+		CreatedAt:     fourDaysAgo,
+	}
+	if err := store.CreateSessionWithPrimaryBot(ctx, "u-blocked",
+		seams.Session{SessionID: "sess-blocked", UserID: "u-blocked", CloudWorkspaceID: "ws-cloud-blocked-stale", Status: "OPEN"},
+		seams.Bot{BotID: "bot-blocked", UserID: "u-blocked", SessionID: "sess-blocked", ThreadID: "th-blocked", Slug: "main", IsPrimary: true, LifecycleStatus: "ACTIVE", MainThreadID: "th-blocked"},
+		seams.Thread{ThreadID: "th-blocked", UserID: "u-blocked", SessionID: "sess-blocked", Kind: "BOT_MAIN", LifecycleStatus: "ACTIVE", BlockedUnknown: true},
+		&wsBlocked,
+	); err != nil {
+		t.Fatalf("create blocked session/ws: %v", err)
+	}
+	if err := store.CreateTurn(ctx, nil, seams.Turn{
+		TurnID:   "tn-blocked-queued",
+		UserID:   "u-blocked",
+		ThreadID: "th-blocked",
+		Status:   "QUEUED",
+	}); err != nil {
+		t.Fatalf("create blocked queued turn: %v", err)
+	}
+
+	// 4. ACTIVE thread with blocked_unknown=true BUT recent turn update (< idleTTL) -> MUST NOT hibernate yet.
+	store.SetClock(func() time.Time { return recentTime })
+	wsBlockedRecent := seams.Workspace{
+		WorkspaceID:   "ws-cloud-blocked-recent",
+		UserID:        "u-blocked-recent",
+		SessionID:     "sess-blocked-recent",
+		ExecutionKind: "CLOUD",
+		Provisioner:   "k8s-pod",
+		Status:        "RUNNING",
+		LastSeenAt:    &fourDaysAgo,
+		CreatedAt:     fourDaysAgo,
+	}
+	if err := store.CreateSessionWithPrimaryBot(ctx, "u-blocked-recent",
+		seams.Session{SessionID: "sess-blocked-recent", UserID: "u-blocked-recent", CloudWorkspaceID: "ws-cloud-blocked-recent", Status: "OPEN"},
+		seams.Bot{BotID: "bot-blocked-recent", UserID: "u-blocked-recent", SessionID: "sess-blocked-recent", ThreadID: "th-blocked-recent", Slug: "main", IsPrimary: true, LifecycleStatus: "ACTIVE", MainThreadID: "th-blocked-recent"},
+		seams.Thread{ThreadID: "th-blocked-recent", UserID: "u-blocked-recent", SessionID: "sess-blocked-recent", Kind: "BOT_MAIN", LifecycleStatus: "ACTIVE", BlockedUnknown: true},
+		&wsBlockedRecent,
+	); err != nil {
+		t.Fatalf("create blocked-recent session/ws: %v", err)
+	}
+	if err := store.CreateTurn(ctx, nil, seams.Turn{
+		TurnID:   "tn-blocked-recent",
+		UserID:   "u-blocked-recent",
+		ThreadID: "th-blocked-recent",
+		Status:   "PAUSED",
+	}); err != nil {
+		t.Fatalf("create blocked-recent turn: %v", err)
+	}
+
+	store.SetClock(func() time.Time { return now })
+	prov := &fakeProvisioner{}
+	reaper := NewIdleWorkspaceReaper(store, prov, 30*time.Minute, 10*time.Millisecond, nil)
+	reaper.SetClock(func() time.Time { return now })
+
+	count, err := reaper.ReapOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReapOnce: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("expected 3 hibernated workspaces (removed, quarantined, blocked-stale), got %d (hibernated=%v)", count, prov.hibernated)
+	}
+	gotSet := make(map[string]bool, len(prov.hibernated))
+	for _, id := range prov.hibernated {
+		gotSet[id] = true
+	}
+	for _, wantID := range []string{"ws-cloud-removed-thread", "ws-cloud-quarantined", "ws-cloud-blocked-stale"} {
+		if !gotSet[wantID] {
+			t.Fatalf("expected %s to be hibernated, got %v", wantID, prov.hibernated)
+		}
+	}
+	if gotSet["ws-cloud-blocked-recent"] {
+		t.Fatalf("expected ws-cloud-blocked-recent to stay RUNNING while turn updated within idleTTL, got %v", prov.hibernated)
+	}
+
+	wsRemAfter, err := store.GetWorkspace(ctx, "u-removed", "ws-cloud-removed-thread")
+	if err != nil || wsRemAfter.Status != "SLEEPING" {
+		t.Fatalf("expected ws-cloud-removed-thread status SLEEPING, got %+v err=%v", wsRemAfter, err)
+	}
+	ucRemAfter, err := store.GetUserComputer(ctx, "u-removed")
+	if err != nil || ucRemAfter == nil || ucRemAfter.State != "SLEEPING" {
+		t.Fatalf("expected u-removed user_computers.state=SLEEPING, got %+v err=%v", ucRemAfter, err)
+	}
+	wsRecAfter, err := store.GetWorkspace(ctx, "u-blocked-recent", "ws-cloud-blocked-recent")
+	if err != nil || wsRecAfter.Status != "RUNNING" {
+		t.Fatalf("expected ws-cloud-blocked-recent to stay RUNNING, got %+v err=%v", wsRecAfter, err)
+	}
+}
+
 func TestPR4_FailClosedSecretsAndDevModeOptIn(t *testing.T) {
 	clearSecretEnvs := func(t *testing.T) {
 		t.Helper()

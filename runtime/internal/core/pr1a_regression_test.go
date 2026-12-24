@@ -150,6 +150,14 @@ func (m *blockingModel) StreamChat(ctx context.Context, _ seams.ModelReq, _ func
 	return &seams.ModelResp{Text: "done"}, nil
 }
 
+func TestBrainConfigDefaultMaxConcurrentRuns(t *testing.T) {
+	cfg := BrainConfig{}
+	cfg.applyDefaults()
+	if cfg.MaxConcurrentRuns != 40 {
+		t.Fatalf("expected default BrainConfig.MaxConcurrentRuns == 40, got %d", cfg.MaxConcurrentRuns)
+	}
+}
+
 func TestBrainPollOnceRespectsMaxConcurrentRuns(t *testing.T) {
 	ctx := context.Background()
 	repo := memory.New()

@@ -134,6 +134,10 @@ func InitProvisioner(logger *slog.Logger) (seams.WorkspaceProvisioner, error) {
 			PVCStorageClass:   strings.TrimSpace(os.Getenv("WORKSPACE_PVC_STORAGE_CLASS")),
 			PVCSize:           envOr("WORKSPACE_PVC_SIZE", "5Gi"),
 			ShmSizeLimit:      envOr("WORKSPACE_SHM_SIZE", "512Mi"),
+			CPURequest:        envOr("WORKSPACE_CPU_REQUEST", "100m"),
+			MemoryRequest:     envOr("WORKSPACE_MEMORY_REQUEST", "128Mi"),
+			CPULimit:          envOr("WORKSPACE_CPU_LIMIT", "2"),
+			MemoryLimit:       envOr("WORKSPACE_MEMORY_LIMIT", "2Gi"),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("init k8s provisioner: %w", err)
