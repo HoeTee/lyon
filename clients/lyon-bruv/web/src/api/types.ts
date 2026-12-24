@@ -249,6 +249,50 @@ export interface ModelInfo {
   context_window?: number;
 }
 
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  base_url: string;
+  api_type?: string;
+  default_models?: string[];
+  docs_url?: string;
+}
+
+export interface LLMProvider {
+  provider_id: string;
+  slug: string;
+  name: string;
+  preset?: string;
+  scope: string;
+  base_url: string;
+  api_type: string;
+  key_hint?: string;
+  enabled: boolean;
+}
+
+export interface ProbeProviderResp {
+  ok: boolean;
+  method?: string;
+  latency_ms?: number;
+  discovered_models?: string[];
+  error?: string;
+  note?: string;
+}
+
+export interface UserWebhook {
+  webhook_id: string;
+  channel: string;
+  url: string;
+  secret_ref?: string;
+  enabled: boolean;
+}
+
+export interface OAuthPollResp {
+  status: 'pending' | 'completed' | 'failed';
+  token?: string;
+  user?: UserProfile;
+}
+
 export interface MarketPreset {
   id: string;
   name: string;

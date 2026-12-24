@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { ChevronDown, ChevronRight, Sparkles, ArrowUp } from 'lucide-react';
+import { ChevronDown, ChevronRight, ArrowUpRight } from 'lucide-react';
 import type { Bot, InboxItem } from '../../api/types';
 import { useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
@@ -21,13 +21,13 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-xs text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-secondary)]"
+        className="sand-transition inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
       >
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         <span>{t.chat.thinkingLabel}</span>
       </button>
       {open && (
-        <div className="mt-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
+        <div className="mt-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
           {thinking}
         </div>
       )}
@@ -39,7 +39,7 @@ function MessageBubble({ message, bot }: { message: ChatMessage; bot: Bot }) {
   if (message.role === 'user') {
     return (
       <div className="flex justify-end py-2">
-        <div className="max-w-[82%] rounded-3xl rounded-br-lg bg-[var(--accent)] px-4 py-2.5 text-sm leading-relaxed text-[var(--accent-fg)] shadow-xs whitespace-pre-wrap break-words">
+        <div className="max-w-[84%] rounded-2xl rounded-br-md border border-[var(--border-hairline)] bg-[var(--bg-hover)] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
           {message.content}
         </div>
       </div>
@@ -47,8 +47,10 @@ function MessageBubble({ message, bot }: { message: ChatMessage; bot: Bot }) {
   }
 
   return (
-    <div className="flex items-start gap-3 py-2.5">
-      <AssistantAvatar bot={bot} size="sm" />
+    <div className="flex items-start gap-3 py-3">
+      <div className="mt-0.5 hidden sm:block">
+        <AssistantAvatar bot={bot} size="sm" />
+      </div>
       <div className="min-w-0 flex-1">
         {message.thinking && <ThinkingAccordion thinking={message.thinking} />}
         {message.tools && message.tools.length > 0 && <ToolProgressPill tools={message.tools} />}
@@ -122,28 +124,31 @@ export function MessageStream({
 
   if (totalVirtualItems === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10">
-        <div className="w-full max-w-2xl space-y-8 text-center">
+      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-10">
+        <div className="w-full max-w-2xl space-y-7 text-center">
           <div className="flex flex-col items-center gap-3">
             <AssistantAvatar bot={bot} size="lg" />
-            <h2 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+            <h2 className="text-xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-2xl">
               {formatMsg(t.chat.emptyGreeting, { name: botDisplayName(bot) })}
             </h2>
-            <p className="max-w-md text-sm text-[var(--text-secondary)]">{t.chat.emptySubtext}</p>
+            <p className="max-w-md text-xs leading-relaxed text-[var(--text-muted)] sm:text-sm">
+              {t.chat.emptySubtext}
+            </p>
           </div>
 
-          <div className="grid gap-3 text-left sm:grid-cols-3">
+          <div className="grid gap-2 text-left sm:grid-cols-3">
             {defaultStarters.map((prompt, idx) => (
               <button
                 key={idx}
                 type="button"
                 onClick={() => onStarterClick(prompt)}
-                className="group flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 text-left shadow-xs transition hover:-translate-y-0.5 hover:border-zinc-300 hover:shadow-sm dark:hover:border-zinc-700"
+                className="sand-transition group flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
               >
-                <p className="text-xs leading-relaxed text-[var(--text-primary)]">{prompt}</p>
-                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                  <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-                  <ArrowUp className="h-3.5 w-3.5 rotate-45 opacity-0 transition group-hover:opacity-100" />
+                <p className="text-xs leading-relaxed text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
+                  {prompt}
+                </p>
+                <div className="flex justify-end text-[var(--text-muted)]">
+                  <ArrowUpRight className="h-3.5 w-3.5 opacity-40 transition group-hover:opacity-100" />
                 </div>
               </button>
             ))}
@@ -170,7 +175,7 @@ export function MessageStream({
             <button
               type="button"
               onClick={onLoadOlder}
-              className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-1 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)]"
+              className="sand-transition rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               {t.chat.loadOlder}
             </button>
@@ -195,8 +200,10 @@ export function MessageStream({
               content = <SwarmProgressCard workers={thread.swarmWorkers} />;
             } else if (idx === streamIndex) {
               content = (
-                <div className="flex items-start gap-3 py-2.5">
-                  <AssistantAvatar bot={bot} size="sm" />
+                <div className="flex items-start gap-3 py-3">
+                  <div className="mt-0.5 hidden sm:block">
+                    <AssistantAvatar bot={bot} size="sm" />
+                  </div>
                   <div className="min-w-0 flex-1">
                     {thread.streamingThinking && (
                       <ThinkingAccordion thinking={thread.streamingThinking} />

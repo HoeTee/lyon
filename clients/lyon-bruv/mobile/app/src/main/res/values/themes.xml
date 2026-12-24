@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LyonBot" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/lyon_bg</item>
+        <item name="android:statusBarColor">@color/lyon_bg</item>
+        <item name="android:navigationBarColor">@color/lyon_bg</item>
+    </style>
+    <color name="lyon_bg">#141414</color>
+</resources>

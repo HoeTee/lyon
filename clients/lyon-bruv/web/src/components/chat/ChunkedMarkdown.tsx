@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify';
 import { Check, Copy } from 'lucide-react';
 import { useAppStore } from '../../state/store';
 import { getMessages } from '../../i18n';
+import { highlightCode } from '../../utils/highlight';
 
 marked.setOptions({
   gfm: true,
@@ -88,6 +89,8 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
+  const highlighted = useMemo(() => highlightCode(code, lang), [code, lang]);
+
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(code);
@@ -99,20 +102,20 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-zinc-950 text-zinc-100">
-      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-3.5 py-1.5 text-xs text-zinc-400">
-        <span className="font-mono lowercase">{lang || 'code'}</span>
+    <div className="my-3 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--code-bg)] text-[var(--code-text)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--code-header)] px-3.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+        <span className="font-mono lowercase">{lang || 'text'}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
+          className="sand-transition inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? t.chat.codeCopied : t.chat.copyCode}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3.5 font-mono text-[13px] leading-relaxed">
-        <code>{code}</code>
+      <pre className="overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed">
+        <code dangerouslySetInnerHTML={{ __html: highlighted }} />
       </pre>
     </div>
   );
@@ -137,7 +140,7 @@ export const ChunkedMarkdown = React.memo(function ChunkedMarkdown({
         ),
       )}
       {streaming && (
-        <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-full bg-amber-500 align-middle" />
+        <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-blue)] align-middle" />
       )}
     </div>
   );

@@ -31,6 +31,8 @@ export interface ToolStepView {
   stepId: string;
   toolName: string;
   status: 'running' | 'completed' | 'failed';
+  startedAt?: number;
+  durationMs?: number;
   args?: Record<string, unknown>;
   summary?: string;
   artifact?: ChatArtifactRef;
@@ -185,6 +187,9 @@ export interface AppState {
   marketplaceOpen: boolean;
   needsYouOpen: boolean;
   createAssistantOpen: boolean;
+  settingsOpen: boolean;
+  manageBotId: string | null;
+  fullscreenFile: { path: string; content: string; downloadUrl?: string } | null;
   mobileSidebarOpen: boolean;
   onboardingDismissed: boolean;
   starterPrompts: string[];
@@ -214,6 +219,9 @@ export interface AppState {
   setMarketplaceOpen: (open: boolean) => void;
   setNeedsYouOpen: (open: boolean) => void;
   setCreateAssistantOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setManageBotId: (botId: string | null) => void;
+  setFullscreenFile: (file: { path: string; content: string; downloadUrl?: string } | null) => void;
   setMobileSidebarOpen: (open: boolean) => void;
   dismissOnboarding: (starters?: string[]) => void;
   setSelectedModelOverride: (model: string) => void;
@@ -233,10 +241,7 @@ export interface AppState {
 const initialTheme: ThemeMode = (() => {
   const saved = readStorage<string>('lyon-bruv:theme', '');
   if (saved === 'dark' || saved === 'light') return saved;
-  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
-    return 'dark';
-  }
-  return 'light';
+  return 'dark';
 })();
 
 const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') === 'en-US' ? 'en-US' : 'zh-CN';
@@ -268,6 +273,9 @@ export const useAppStore = create<AppState>((set) => ({
   marketplaceOpen: false,
   needsYouOpen: false,
   createAssistantOpen: false,
+  settingsOpen: false,
+  manageBotId: null,
+  fullscreenFile: null,
   mobileSidebarOpen: false,
   onboardingDismissed: readStorage<boolean>('lyon-bruv:onboardingDone', false),
   starterPrompts: readStorage<string[]>('lyon-bruv:starters', []),
@@ -336,6 +344,8 @@ export const useAppStore = create<AppState>((set) => ({
     writeStorage('lyon-bruv:theme', theme);
     if (typeof document !== 'undefined') {
       document.documentElement.classList.toggle('dark', theme === 'dark');
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', theme === 'dark' ? '#141414' : '#ffffff');
     }
     set({ theme });
   },
@@ -351,6 +361,9 @@ export const useAppStore = create<AppState>((set) => ({
   setMarketplaceOpen: (marketplaceOpen) => set({ marketplaceOpen }),
   setNeedsYouOpen: (needsYouOpen) => set({ needsYouOpen }),
   setCreateAssistantOpen: (createAssistantOpen) => set({ createAssistantOpen }),
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setManageBotId: (manageBotId) => set({ manageBotId }),
+  setFullscreenFile: (fullscreenFile) => set({ fullscreenFile }),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
 
   dismissOnboarding: (starters) => {
@@ -551,7 +564,7 @@ export const useAppStore = create<AppState>((set) => ({
             : undefined;
         activeTools = [
           ...activeTools.filter((t) => t.stepId !== stepId),
-          { stepId, toolName, status: 'running', args },
+          { stepId, toolName, status: 'running', startedAt: Date.now(), args },
         ];
       } else if (kind === 'tool.completed' || kind === 'tool_result' || kind === 'tool.failed') {
         const stepId = frame.step_id || String(payload.step_id || '');
@@ -567,7 +580,13 @@ export const useAppStore = create<AppState>((set) => ({
         if (matched) {
           activeTools = activeTools.map((t) =>
             t.stepId === stepId
-              ? { ...t, status: failed ? 'failed' : 'completed', summary, artifact: artifact ?? t.artifact }
+              ? {
+                  ...t,
+                  status: failed ? 'failed' : 'completed',
+                  durationMs: t.startedAt ? Math.max(1, Date.now() - t.startedAt) : undefined,
+                  summary,
+                  artifact: artifact ?? t.artifact,
+                }
               : t,
           );
         } else {
