@@ -1,8 +1,11 @@
+import { useState } from 'react';
 import { X, CheckCircle2 } from 'lucide-react';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
 import { InboxItemCard } from '../components/chat/InteractiveCards';
 import { botDisplayName } from '../components/common/Avatar';
+
+type InboxFilter = 'all' | 'approvals' | 'questions' | 'proposals';
 
 export function NeedsYouModal() {
   const open = useAppStore((s) => s.needsYouOpen);
@@ -11,45 +14,79 @@ export function NeedsYouModal() {
   const bots = useAppStore((s) => s.bots);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
+  const [filter, setFilter] = useState<InboxFilter>('all');
 
   if (!open) return null;
 
   const openItems = inboxItems.filter((i) => i.status === 'OPEN');
+  const filteredItems = openItems.filter((i) => {
+    if (filter === 'all') return true;
+    if (filter === 'approvals') return i.kind === 'APPROVAL' || i.kind === 'MCP_TRUST';
+    if (filter === 'questions') return i.kind === 'QUESTION';
+    return i.kind !== 'APPROVAL' && i.kind !== 'MCP_TRUST' && i.kind !== 'QUESTION';
+  });
+
+  const filters: Array<{ id: InboxFilter; label: string }> = [
+    { id: 'all', label: t.needsYou.filterAll },
+    { id: 'approvals', label: t.needsYou.filterApprovals },
+    { id: 'questions', label: t.needsYou.filterQuestions },
+    { id: 'proposals', label: t.needsYou.filterProposals },
+  ];
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
-        className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-3xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-pane)]"
+        style={{ boxShadow: 'var(--shadow-elevated)' }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-5 py-4">
           <div>
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">{t.needsYou.title}</h2>
-            <p className="text-xs text-[var(--text-secondary)]">{t.needsYou.subtitle}</p>
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">{t.needsYou.title}</h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">{t.needsYou.subtitle}</p>
           </div>
           <button
             type="button"
             onClick={() => setOpen(false)}
-            className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
+        {openItems.length > 0 && (
+          <div className="flex gap-1 border-b border-[var(--border-hairline)] px-5 py-2.5">
+            {filters.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setFilter(f.id)}
+                className={`sand-transition rounded-lg px-2.5 py-1 text-xs font-medium ${
+                  filter === f.id
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="flex-1 space-y-3 overflow-y-auto p-5">
-          {openItems.length === 0 ? (
+          {filteredItems.length === 0 ? (
             <div className="flex flex-col items-center gap-2 py-12 text-center">
-              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-500">
-                <CheckCircle2 className="h-6 w-6" />
+              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400">
+                <CheckCircle2 className="h-5 w-5" />
               </div>
               <p className="text-sm font-medium text-[var(--text-primary)]">{t.needsYou.emptyTitle}</p>
               <p className="text-xs text-[var(--text-muted)]">{t.needsYou.emptyDesc}</p>
             </div>
           ) : (
-            openItems.map((item) => {
+            filteredItems.map((item) => {
               const sourceBot = bots.find(
                 (b) => b.bot_id === item.bot_id || b.main_thread_id === item.thread_id,
               );

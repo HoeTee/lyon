@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { ArrowUp, Paperclip, X, Loader2, CornerDownRight, SlidersHorizontal } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowUp, Paperclip, X, Loader2, CornerDownRight, ChevronDown, Check } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
@@ -34,6 +34,7 @@ export function Composer({
   const [stopping, setStopping] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
 
   // @ mention state
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -45,8 +46,8 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const simpleMode = useAppStore((s) => s.simpleMode);
   const models = useAppStore((s) => s.models);
   const session = useAppStore((s) => s.session);
   const selectedModelOverride = useAppStore((s) => s.selectedModelOverride);
@@ -57,11 +58,28 @@ export function Composer({
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [modelMenuOpen]);
+
   const isRunning =
     activeTurnStatus === 'RUNNING' ||
     activeTurnStatus === 'QUEUED' ||
     activeTurnStatus === 'WAITING' ||
     activeTurnStatus === 'PAUSED';
+
+  const activeModelObj =
+    models.find((m) => m.id === (selectedModelOverride || bot.profile_json?.model)) ||
+    models.find((m) => m.is_default);
+  const activeModelLabel =
+    activeModelObj?.display_name || activeModelObj?.id || selectedModelOverride || t.chat.defaultModel;
 
   const autoResize = (el: HTMLTextAreaElement) => {
     el.style.height = 'auto';
@@ -153,10 +171,8 @@ export function Composer({
       } else {
         const attachmentIds = attachments.map((a) => a.artifactId);
         const options: Record<string, unknown> = {};
-        if (!simpleMode) {
-          if (selectedModelOverride) options.model = selectedModelOverride;
-          if (reasoningEffort) options.reasoning_effort = reasoningEffort;
-        }
+        if (selectedModelOverride) options.model = selectedModelOverride;
+        if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
         const sentText = content || attachments.map((a) => `[${a.filename}]`).join(' ');
         appendOptimisticUserMessage(threadId, sentText);
         setText('');
@@ -214,12 +230,12 @@ export function Composer({
     : formatMsg(t.chat.placeholder, { name: botDisplayName(bot) });
 
   return (
-    <div className="shrink-0 px-3 pb-3 pt-1 sm:px-6 sm:pb-5">
+    <div className="shrink-0 px-3 pb-3 pt-1 sm:px-6 sm:pb-4">
       <FloatingTaskBar status={activeTurnStatus} stopping={stopping} onStop={handleStop} />
 
       <div
         ref={containerRef}
-        className="relative mx-auto w-full max-w-3xl rounded-3xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 shadow-sm transition focus-within:border-zinc-400 dark:focus-within:border-zinc-600"
+        className="sand-transition relative mx-auto w-full max-w-3xl rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2 focus-within:border-[var(--border-strong)]"
       >
         <MentionPopover
           anchorEl={containerRef.current}
@@ -233,11 +249,11 @@ export function Composer({
         />
 
         {attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-1.5 px-2 pt-1">
+          <div className="mb-1.5 flex flex-wrap gap-1.5 px-2 pt-1">
             {attachments.map((att) => (
               <span
                 key={att.artifactId}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
               >
                 <span className="max-w-40 truncate">{att.filename}</span>
                 <button
@@ -265,11 +281,12 @@ export function Composer({
           }}
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
-          className="max-h-44 w-full resize-none bg-transparent px-3 py-1.5 text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          className="max-h-44 w-full resize-none bg-transparent px-2.5 py-1.5 text-[14.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
         />
 
-        <div className="mt-1 flex items-center justify-between gap-2 px-1.5">
-          <div className="flex flex-wrap items-center gap-1.5">
+        {/* Minimalist Bottom Strip: Attach + Quiet Model Pill + Send */}
+        <div className="mt-1 flex items-center justify-between gap-2 px-1">
+          <div className="flex items-center gap-1">
             <input
               ref={fileInputRef}
               type="file"
@@ -281,51 +298,104 @@ export function Composer({
               disabled={uploading || isRunning}
               onClick={() => fileInputRef.current?.click()}
               title={t.chat.attachFile}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-40"
+              className="sand-transition inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
             >
-              {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Paperclip className="h-4 w-4" />}
+              {uploading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Paperclip className="h-3.5 w-3.5" />
+              )}
             </button>
 
-            {!simpleMode && (
-              <div className="flex items-center gap-1.5">
-                <SlidersHorizontal className="ml-1 h-3.5 w-3.5 text-[var(--text-muted)]" />
-                {models.length > 0 && (
-                  <select
-                    aria-label={t.chat.modelLabel}
-                    value={selectedModelOverride}
-                    onChange={(e) => setSelectedModelOverride(e.target.value)}
-                    className="max-w-44 truncate rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none"
-                  >
-                    <option value="">{t.chat.modelLabel}: 默认</option>
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.display_name || m.id}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <select
-                  aria-label={t.chat.effortLabel}
-                  value={reasoningEffort}
-                  onChange={(e) => setReasoningEffort(e.target.value as 'low' | 'medium' | 'high')}
-                  className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none"
+            {/* Quiet Model & Depth Popover Pill */}
+            <div ref={modelMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setModelMenuOpen((v) => !v)}
+                aria-label={t.chat.modelSelector}
+                className="sand-transition inline-flex max-w-44 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span className="truncate">{activeModelLabel}</span>
+                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+              </button>
+
+              {modelMenuOpen && (
+                <div
+                  className="absolute bottom-full left-0 z-40 mb-2 w-64 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
+                  style={{ boxShadow: 'var(--shadow-elevated)' }}
                 >
-                  <option value="low">{t.chat.effortLabel}: {t.chat.effortLow}</option>
-                  <option value="medium">{t.chat.effortLabel}: {t.chat.effortMedium}</option>
-                  <option value="high">{t.chat.effortLabel}: {t.chat.effortHigh}</option>
-                </select>
-              </div>
-            )}
+                  {models.length > 0 && (
+                    <div className="max-h-48 space-y-0.5 overflow-y-auto pb-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedModelOverride('');
+                          setModelMenuOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="truncate">{t.chat.defaultModel}</span>
+                        {!selectedModelOverride && <Check className="h-3.5 w-3.5 text-[var(--accent-blue)]" />}
+                      </button>
+                      {models.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedModelOverride(m.id);
+                            setModelMenuOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <span className="truncate">{m.display_name || m.id}</span>
+                          {selectedModelOverride === m.id && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-blue)]" />
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="border-t border-[var(--border-hairline)] pt-1.5">
+                    <div className="px-2 pb-1 text-[10px] font-medium text-[var(--text-muted)]">
+                      {t.chat.effortLabel}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          ['low', t.chat.effortLow],
+                          ['medium', t.chat.effortMedium],
+                          ['high', t.chat.effortHigh],
+                        ] as const
+                      ).map(([lvl, label]) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          onClick={() => setReasoningEffort(lvl)}
+                          className={`rounded-lg py-1 text-[11px] font-medium transition ${
+                            reasoningEffort === lvl
+                              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           <button
             type="button"
             disabled={sending || (!text.trim() && attachments.length === 0)}
             onClick={handleSubmit}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 text-xs font-medium text-[var(--accent-fg)] shadow-xs transition hover:opacity-90 disabled:opacity-35"
+            className="sand-transition inline-flex h-8 items-center justify-center gap-1 rounded-full bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-25"
           >
             {sending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : isRunning ? (
               <>
                 <CornerDownRight className="h-3.5 w-3.5" />

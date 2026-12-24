@@ -13,15 +13,20 @@ import type {
   HistoryResp,
   InboxItem,
   InstalledPackage,
+  LLMProvider,
   LocalPairResp,
   MarketPreset,
   ModelInfo,
+  OAuthPollResp,
   PresignUploadResp,
+  ProbeProviderResp,
+  ProviderPreset,
   RoutineSchedule,
   Session,
   ThreadSnapshotResp,
   UserMemory,
   UserProfile,
+  UserWebhook,
   Workspace,
 } from './types';
 
@@ -200,10 +205,17 @@ export class LyonClient {
     this.bearerToken = null;
   }
 
-  async startOAuth(provider: string): Promise<{ auth_url?: string; authorize_url?: string; state?: string }> {
+  async startOAuth(
+    provider: string,
+    deviceName = 'web',
+  ): Promise<{ auth_url?: string; authorize_url?: string; state?: string }> {
     return this.request('POST', `/v1/auth/oauth/${encodeURIComponent(provider)}/start`, {
-      body: { device_name: 'web' },
+      body: { device_name: deviceName },
     });
+  }
+
+  async pollOAuth(state: string): Promise<OAuthPollResp> {
+    return this.request<OAuthPollResp>('GET', `/v1/auth/oauth-poll/${encodeURIComponent(state)}`);
   }
 
   // ---- Sessions & Assistants ----
@@ -521,11 +533,78 @@ export class LyonClient {
     return res.text();
   }
 
-  // ---- Models ----
+  // ---- Models & Providers (keys encrypted server-side) ----
 
   async listModels(): Promise<ModelInfo[]> {
     const res = await this.request<{ models: ModelInfo[] }>('GET', '/v1/models');
     return res.models || [];
+  }
+
+  async setDefaultModel(modelId: string): Promise<void> {
+    const qs = new URLSearchParams({ id: modelId });
+    await this.request('PATCH', `/v1/models/default?${qs.toString()}`);
+  }
+
+  async listProviderPresets(): Promise<ProviderPreset[]> {
+    const res = await this.request<{ presets: ProviderPreset[] }>('GET', '/v1/providers/presets');
+    return res.presets || [];
+  }
+
+  async listProviders(): Promise<LLMProvider[]> {
+    const res = await this.request<{ providers: LLMProvider[] }>('GET', '/v1/providers');
+    return res.providers || [];
+  }
+
+  async probeProvider(input: {
+    base_url: string;
+    api_key?: string;
+    api_type?: string;
+    test_model?: string;
+  }): Promise<ProbeProviderResp> {
+    return this.request<ProbeProviderResp>('POST', '/v1/providers/probe', { body: input });
+  }
+
+  async upsertProvider(input: {
+    name: string;
+    preset?: string;
+    base_url: string;
+    api_type?: string;
+    api_key?: string;
+    model_ids?: string[];
+    set_default_model?: string;
+  }): Promise<{ provider: LLMProvider }> {
+    return this.request<{ provider: LLMProvider }>('POST', '/v1/providers', {
+      body: {
+        ...input,
+        scope: 'USER',
+      },
+    });
+  }
+
+  async deleteProvider(providerId: string): Promise<void> {
+    await this.request<void>('DELETE', `/v1/providers/${encodeURIComponent(providerId)}`);
+  }
+
+  // ---- Webhooks ----
+
+  async listWebhooks(): Promise<UserWebhook[]> {
+    const res = await this.request<{ webhooks: UserWebhook[] }>('GET', '/v1/me/webhooks');
+    return res.webhooks || [];
+  }
+
+  async upsertWebhook(input: {
+    webhook_id?: string;
+    channel: string;
+    url: string;
+    secret?: string;
+    enabled?: boolean;
+  }): Promise<UserWebhook> {
+    return this.request<UserWebhook>('PUT', '/v1/me/webhooks', {
+      body: {
+        request_id: uuidv7(),
+        ...input,
+      },
+    });
   }
 
   // ---- Plugins / Apps Marketplace ----

@@ -47,7 +47,7 @@ export function App() {
       <div className="h-full w-full">
         {!authChecked ? (
           <div className="flex h-full items-center justify-center bg-[var(--bg-canvas)]">
-            <Loader2 className="h-6 w-6 animate-spin text-amber-500" />
+            <Loader2 className="h-5 w-5 animate-spin text-[var(--text-muted)]" />
           </div>
         ) : user ? (
           <WorkbenchView />

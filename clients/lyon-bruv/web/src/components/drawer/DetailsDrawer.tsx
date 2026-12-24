@@ -16,6 +16,7 @@ import {
   Check,
   Loader2,
   RefreshCw,
+  Maximize2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
@@ -24,6 +25,7 @@ import { useAppStore, type DrawerTab } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
 import { ChunkedMarkdown } from '../chat/ChunkedMarkdown';
+import { highlightCode } from '../../utils/highlight';
 
 function buildCron(
   freq: 'daily' | 'weekly' | 'monthly',
@@ -309,6 +311,7 @@ function OverviewTab({ bot }: { bot: Bot }) {
 function FilesTab() {
   const workspaces = useAppStore((s) => s.workspaces);
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
+  const setFullscreenFile = useAppStore((s) => s.setFullscreenFile);
   const session = useAppStore((s) => s.session);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
@@ -461,9 +464,20 @@ function FilesTab() {
           {t.common.loading}
         </div>
       ) : selectedFile ? (
-        <div className="space-y-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-          <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-            {selectedFile.path}
+        <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+              {selectedFile.path}
+            </div>
+            <button
+              type="button"
+              onClick={() => setFullscreenFile(selectedFile)}
+              title={t.drawer.files.fullscreen}
+              className="sand-transition inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Maximize2 className="h-3 w-3" />
+              <span>{t.drawer.files.fullscreen}</span>
+            </button>
           </div>
           {isHtmlFile ? (
             <div className="space-y-1">
@@ -481,8 +495,15 @@ function FilesTab() {
               <ChunkedMarkdown content={selectedFile.content} />
             </div>
           ) : (
-            <pre className="max-h-72 overflow-auto rounded-xl bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
-              {selectedFile.content}
+            <pre className="max-h-72 overflow-auto rounded-lg bg-[var(--code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--code-text)]">
+              <code
+                dangerouslySetInnerHTML={{
+                  __html: highlightCode(
+                    selectedFile.content,
+                    selectedFile.path.split('.').pop(),
+                  ),
+                }}
+              />
             </pre>
           )}
         </div>
@@ -823,6 +844,9 @@ function ComputerTab() {
         </div>
         <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
           {t.drawer.computer.cloudDesc}
+        </p>
+        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+          {t.drawer.computer.readOnlyNoWake}
         </p>
         <button
           type="button"

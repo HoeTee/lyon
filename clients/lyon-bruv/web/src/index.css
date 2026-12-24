@@ -4,54 +4,107 @@
 
 @layer base {
   :root {
-    --bg-canvas: #faf9f7;
-    --bg-surface: #ffffff;
-    --bg-subtle: #f3f1ed;
-    --bg-hover: #eceae4;
-    --border-hairline: #e7e4dc;
-    --text-primary: #18181b;
-    --text-secondary: #52525b;
-    --text-muted: #71717a;
-    --accent: #18181b;
+    color-scheme: light;
+    --panel-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+    /* Grok Bot (sand) Light Palette */
+    --bg-canvas: #ffffff;
+    --bg-pane: #fcfcfc;
+    --bg-surface: #f5f5f5;
+    --bg-elevated: #ffffff;
+    --bg-subtle: rgba(28, 28, 28, 0.045);
+    --bg-hover: rgba(28, 28, 28, 0.06);
+    --bg-active: rgba(28, 28, 28, 0.095);
+    --border-hairline: rgba(28, 28, 28, 0.085);
+    --border-strong: rgba(28, 28, 28, 0.16);
+    --text-primary: #1c1c1c;
+    --text-secondary: rgba(28, 28, 28, 0.64);
+    --text-muted: rgba(28, 28, 28, 0.44);
+    --accent: #1c1c1c;
     --accent-fg: #ffffff;
-    --needs-you-bg: #fff7ed;
-    --needs-you-border: #fed7aa;
+    --accent-blue: #1680f3;
+    --accent-blue-soft: rgba(22, 128, 243, 0.12);
+    --needs-you-bg: rgba(234, 88, 12, 0.07);
+    --needs-you-border: rgba(234, 88, 12, 0.22);
     --needs-you-text: #c2410c;
+    --code-bg: #f6f6f7;
+    --code-header: #ededef;
+    --code-text: #1f2328;
+    --diff-add-bg: rgba(34, 197, 94, 0.12);
+    --diff-add-text: #15803d;
+    --diff-del-bg: rgba(239, 68, 68, 0.12);
+    --diff-del-text: #b91c1c;
+    --shadow-elevated: 0 8px 30px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.04);
   }
 
   .dark {
-    --bg-canvas: #0f1012;
-    --bg-surface: #17181c;
-    --bg-subtle: #1f2026;
-    --bg-hover: #272930;
-    --border-hairline: #2a2c34;
-    --text-primary: #f4f4f5;
-    --text-secondary: #a1a1aa;
-    --text-muted: #71717a;
-    --accent: #f4f4f5;
-    --accent-fg: #111113;
-    --needs-you-bg: rgba(234, 88, 12, 0.14);
-    --needs-you-border: rgba(251, 146, 60, 0.35);
+    color-scheme: dark;
+
+    /* Grok Bot (sand) Dark Palette (#141414 chrome, #f5f5f5 base, #71aeff accent) */
+    --bg-canvas: #141414;
+    --bg-pane: #171717;
+    --bg-surface: #1b1b1b;
+    --bg-elevated: #202020;
+    --bg-subtle: rgba(245, 245, 245, 0.055);
+    --bg-hover: rgba(245, 245, 245, 0.08);
+    --bg-active: rgba(245, 245, 245, 0.115);
+    --border-hairline: rgba(245, 245, 245, 0.085);
+    --border-strong: rgba(245, 245, 245, 0.16);
+    --text-primary: #f5f5f5;
+    --text-secondary: rgba(245, 245, 245, 0.66);
+    --text-muted: rgba(245, 245, 245, 0.42);
+    --accent: #f5f5f5;
+    --accent-fg: #141414;
+    --accent-blue: #71aeff;
+    --accent-blue-soft: rgba(113, 174, 255, 0.14);
+    --needs-you-bg: rgba(251, 146, 60, 0.1);
+    --needs-you-border: rgba(251, 146, 60, 0.28);
     --needs-you-text: #fb923c;
+    --code-bg: #111111;
+    --code-header: #191919;
+    --code-text: #e6e6e6;
+    --diff-add-bg: rgba(65, 203, 126, 0.14);
+    --diff-add-text: #41cb7e;
+    --diff-del-bg: rgba(248, 113, 113, 0.14);
+    --diff-del-text: #f87171;
+    --shadow-elevated: 0 12px 36px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.25);
   }
 
   html,
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family:
       -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB",
       "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior: none;
   }
+}
+
+/* Safe-area utilities for mobile & Android WebView */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+/* Smooth panel transitions matching Grok Bot */
+.sand-transition {
+  transition-timing-function: var(--panel-ease-out);
+  transition-duration: 180ms;
 }
 
 /* Subtle custom scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
@@ -59,24 +112,24 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(113, 113, 122, 0.28);
+  background: rgba(128, 128, 128, 0.22);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(113, 113, 122, 0.45);
+  background: rgba(128, 128, 128, 0.4);
 }
 
-/* Clean Markdown Typography inside Chat Bubbles */
+/* Minimalist Editorial Markdown Typography */
 .bruv-md {
   font-size: 0.9375rem;
-  line-height: 1.7;
+  line-height: 1.68;
   color: var(--text-primary);
   word-break: break-word;
 }
 
 .bruv-md p {
-  margin: 0.45em 0;
+  margin: 0.5em 0;
 }
 
 .bruv-md p:first-child {
@@ -92,8 +145,9 @@
 .bruv-md h3,
 .bruv-md h4 {
   font-weight: 600;
+  letter-spacing: -0.015em;
   line-height: 1.35;
-  margin-top: 1em;
+  margin-top: 1.15em;
   margin-bottom: 0.4em;
 }
 
@@ -106,13 +160,13 @@
 }
 
 .bruv-md h3 {
-  font-size: 1rem;
+  font-size: 0.98rem;
 }
 
 .bruv-md ul,
 .bruv-md ol {
   margin: 0.45em 0;
-  padding-left: 1.4em;
+  padding-left: 1.35em;
 }
 
 .bruv-md ul {
@@ -128,51 +182,88 @@
 }
 
 .bruv-md a {
-  color: #2563eb;
+  color: var(--accent-blue);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
-.dark .bruv-md a {
-  color: #60a5fa;
-}
-
 .bruv-md blockquote {
-  border-left: 3px solid var(--border-hairline);
+  border-left: 2px solid var(--border-strong);
   padding-left: 0.9em;
-  margin: 0.6em 0;
+  margin: 0.65em 0;
   color: var(--text-secondary);
 }
 
 .bruv-md code:not(pre code) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.85em;
-  padding: 0.12em 0.4em;
-  border-radius: 6px;
+  font-size: 0.84em;
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
   background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
 }
 
 .bruv-md table {
   width: 100%;
   border-collapse: collapse;
-  margin: 0.6em 0;
-  font-size: 0.875rem;
+  margin: 0.7em 0;
+  font-size: 0.86rem;
 }
 
 .bruv-md th,
 .bruv-md td {
   border: 1px solid var(--border-hairline);
-  padding: 0.45rem 0.65rem;
+  padding: 0.45rem 0.7rem;
   text-align: left;
 }
 
 .bruv-md th {
   background: var(--bg-subtle);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .bruv-md hr {
   border: none;
   border-top: 1px solid var(--border-hairline);
-  margin: 0.9em 0;
+  margin: 1em 0;
+}
+
+/* Lightweight syntax highlight token classes */
+.tok-kw {
+  color: #c678dd;
+}
+.tok-str {
+  color: #7ee787;
+}
+.tok-num {
+  color: #f2a365;
+}
+.tok-com {
+  color: #7c8590;
+  font-style: italic;
+}
+.tok-fn {
+  color: #71aeff;
+}
+.tok-type {
+  color: #e5c07b;
+}
+
+:root:not(.dark) .tok-kw {
+  color: #8250df;
+}
+:root:not(.dark) .tok-str {
+  color: #0a3069;
+}
+:root:not(.dark) .tok-num {
+  color: #953800;
+}
+:root:not(.dark) .tok-com {
+  color: #6e7781;
+}
+:root:not(.dark) .tok-fn {
+  color: #0550ae;
+}
+:root:not(.dark) .tok-type {
+  color: #953800;
 }
