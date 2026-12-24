@@ -21,24 +21,41 @@ const (
 	SyncStatusFailed  = "FAILED"
 )
 
+// CLICommandSpec declares a human-facing `/` slash command contributed by a plugin.
+// Slash commands are strictly separated from LLM model tools and declare their
+// Brain/Hands/Harness routing plane explicitly.
+type CLICommandSpec struct {
+	Name        string   `json:"name" yaml:"name"`
+	Aliases     []string `json:"aliases,omitempty" yaml:"aliases,omitempty"`
+	Description string   `json:"description,omitempty" yaml:"description,omitempty"`
+	Route       string   `json:"route,omitempty" yaml:"route,omitempty"`         // LOCAL_BRIDGE | BRAIN | HANDS
+	ArgsMode    string   `json:"args_mode,omitempty" yaml:"args_mode,omitempty"` // none | optional | required
+}
+
 // PluginManifest describes a standard plugin.json / plugin.yaml package manifest.
 type PluginManifest struct {
-	ID          string          `json:"id" yaml:"id"`
-	Name        string          `json:"name" yaml:"name"`
-	DisplayName string          `json:"display_name,omitempty" yaml:"display_name,omitempty"`
-	Version     string          `json:"version,omitempty" yaml:"version,omitempty"`
-	Kind        string          `json:"kind,omitempty" yaml:"kind,omitempty"` // SKILL_PACK | TOOL_PACK
-	Description string          `json:"description,omitempty" yaml:"description,omitempty"`
-	Author      string          `json:"author,omitempty" yaml:"author,omitempty"`
-	Homepage    string          `json:"homepage,omitempty" yaml:"homepage,omitempty"`
-	License     string          `json:"license,omitempty" yaml:"license,omitempty"`
-	SourceRef   string          `json:"source_ref,omitempty" yaml:"source_ref,omitempty"`
-	Entrypoint  string          `json:"entrypoint,omitempty" yaml:"entrypoint,omitempty"`
-	Tags        []string        `json:"tags,omitempty" yaml:"tags,omitempty"`
-	Skills      []string        `json:"skills,omitempty" yaml:"skills,omitempty"`
-	MCPServers  []MCPServerSpec `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
-	Hooks       []HookSpec      `json:"hooks,omitempty" yaml:"hooks,omitempty"`
-	ChecksumSHA string          `json:"checksum_sha,omitempty" yaml:"checksum_sha,omitempty"`
+	ID              string           `json:"id" yaml:"id"`
+	Name            string           `json:"name" yaml:"name"`
+	DisplayName     string           `json:"display_name,omitempty" yaml:"display_name,omitempty"`
+	Version         string           `json:"version,omitempty" yaml:"version,omitempty"`
+	Kind            string           `json:"kind,omitempty" yaml:"kind,omitempty"` // SKILL_PACK | TOOL_PACK
+	Description     string           `json:"description,omitempty" yaml:"description,omitempty"`
+	Author          string           `json:"author,omitempty" yaml:"author,omitempty"`
+	Homepage        string           `json:"homepage,omitempty" yaml:"homepage,omitempty"`
+	License         string           `json:"license,omitempty" yaml:"license,omitempty"`
+	SourceRef       string           `json:"source_ref,omitempty" yaml:"source_ref,omitempty"`
+	Entrypoint      string           `json:"entrypoint,omitempty" yaml:"entrypoint,omitempty"`
+	Provides        []string         `json:"provides,omitempty" yaml:"provides,omitempty"`
+	Requires        []string         `json:"requires,omitempty" yaml:"requires,omitempty"`
+	Placement       string           `json:"placement,omitempty" yaml:"placement,omitempty"` // shared | tenant
+	EgressAllowlist []string         `json:"egress_allowlist,omitempty" yaml:"egress_allowlist,omitempty"`
+	SecretRefs      []string         `json:"secret_refs,omitempty" yaml:"secret_refs,omitempty"`
+	CLICommands     []CLICommandSpec `json:"cli_commands,omitempty" yaml:"cli_commands,omitempty"`
+	Tags            []string         `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Skills          []string         `json:"skills,omitempty" yaml:"skills,omitempty"`
+	MCPServers      []MCPServerSpec  `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
+	Hooks           []HookSpec       `json:"hooks,omitempty" yaml:"hooks,omitempty"`
+	ChecksumSHA     string           `json:"checksum_sha,omitempty" yaml:"checksum_sha,omitempty"`
 }
 
 // MarketIndex represents the top-level plugins/index.yaml preset catalog.
