@@ -4,7 +4,6 @@ import {
   BookOpen,
   FolderOpen,
   Clock,
-  Monitor,
   Trash2,
   Plus,
   FileText,
@@ -69,6 +68,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void }) {
+  const [previewId, setPreviewId] = useState<string>();
   const tab = useAppStore((s) => s.drawerTab);
   const { setDrawerTab, setDrawerOpen, setManageBotId, setNeedsYouOpen, setFullscreenFile } =
     useAppStore.getState();
@@ -125,7 +125,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
             <button
               key={id}
               aria-pressed={tab === id}
-              onClick={() => setDrawerTab(id)}
+              onClick={() => { setPreviewId(undefined); setDrawerTab(id); }}
               className="rounded-full px-3 py-1 text-[13px] text-[var(--text-secondary)] aria-pressed:bg-[var(--bg-active)] aria-pressed:text-[var(--text-primary)]"
             >
               {t.inspector[id]}
@@ -156,7 +156,10 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
             {expanded === 'memory' && <Memories />}
           </Section>
           <Section title={t.drawer.tabs.computer}>
-            <ComputerTab />
+            <ComputerTab bot={bot} onPreview={(id) => {
+              setPreviewId(id);
+              setDrawerTab('library');
+            }} />
           </Section>
           <Section title={t.voiceSession.title}>
             <button className={row} onClick={onVoice}>
@@ -188,7 +191,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
         <div className="space-y-5">
           <Section title={t.drawer.tabs.files}>
             <div className="p-3">
-              <FilesTab />
+              <FilesTab previewId={previewId} />
             </div>
           </Section>
           <Section title={t.inspector.artifacts}>
@@ -342,7 +345,7 @@ function useSessionWorkspaces() {
   );
 }
 
-function FilesTab() {
+function FilesTab({ previewId }: { previewId?: string }) {
   const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const setFullscreenFile = useAppStore((s) => s.setFullscreenFile);
@@ -351,6 +354,7 @@ function FilesTab() {
   const t = getMessages(locale);
 
   const activeWs =
+    workspaces.find((w) => w.workspace_id === previewId) ||
     workspaces.find((w) => w.workspace_id === session?.default_workspace_id) ||
     workspaces.find((w) => w.status === 'RUNNING') ||
     workspaces.find((w) => w.execution_kind === 'CLOUD') ||
@@ -376,7 +380,7 @@ function FilesTab() {
   };
 
   useEffect(() => {
-    if (activeWs && activeWs.status === 'RUNNING') {
+    if (activeWs && ['RUNNING', 'AWAKE'].includes(activeWs.status)) {
       void loadDir(activeWs.workspace_id, '');
     }
   }, [activeWs?.workspace_id, activeWs?.status]);
@@ -413,7 +417,7 @@ function FilesTab() {
     }
   };
 
-  if (!activeWs || activeWs.status !== 'RUNNING') {
+  if (!activeWs || !['RUNNING', 'AWAKE'].includes(activeWs.status)) {
     return (
       <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border-hairline)] p-6 text-center">
         <FolderOpen className="h-8 w-8 text-[var(--text-muted)]" />
@@ -729,7 +733,8 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
   );
 }
 
-function ComputerTab() {
+function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: (id: string) => void }) {
+  const autoWaking = useAppStore((s) => Object.values(s.threads).some((thread) => thread.cloudWaking));
   const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const session = useAppStore((s) => s.session);
@@ -749,12 +754,12 @@ function ComputerTab() {
   }, [setWorkspaces]);
 
   const cloudWs = workspaces.find((w) => w.execution_kind === 'CLOUD');
-  const cloudOnline = cloudWs?.status === 'RUNNING';
-  const starting = cloudWs?.status === 'CREATING';
+  const cloudOnline = cloudWs?.status === 'RUNNING' || cloudWs?.status === 'AWAKE';
+  const starting = waking || autoWaking || cloudWs?.status === 'CREATING' || cloudWs?.status === 'WAKING';
   const cloudStatus = cloudOnline
     ? t.inspector.awake
     : starting
-      ? t.common.starting
+      ? t.inspector.waking
       : cloudWs?.status === 'SLEEPING'
         ? t.common.sleeping
         : t.common.offline;
@@ -801,28 +806,29 @@ function ComputerTab() {
   return (
     <div className="p-3 text-[14px]">
       <div className="flex items-center gap-2">
-        <Monitor size={16} />
-        <div className="flex-1">
+        <div className="min-w-0 flex-1">
           {t.drawer.computer.cloudTitle}
-          <div className="text-[13px] text-[var(--text-secondary)]">{cloudStatus}</div>
-        </div>
-        {!cloudOnline && !starting && (
-          <button
-            disabled={waking}
-            onClick={handleWakeCloud}
-            className="rounded-full bg-[var(--bg-active)] px-3 py-1 text-[13px]"
-          >
-            {waking ? t.drawer.computer.wakingCloud : t.inspector.wake}
+          <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
+            {cloudStatus}
+            {!cloudOnline && !starting && (!cloudWs || ['SLEEPING', 'OFFLINE'].includes(cloudWs.status)) && (
+              <button onClick={handleWakeCloud} className="rounded-full bg-[var(--bg-active)] px-2 py-0.5">
+                {t.inspector.wake}
+              </button>
+            )}
+          </div>
+          <button disabled={local || pairing || !session?.session_id} onClick={handlePairLocal}
+            className="text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+            {local ? t.inspector.local : t.inspector.pair}
           </button>
-        )}
+        </div>
+        <button type="button" className="grok-computer-preview" disabled={!cloudOnline}
+          aria-label={cloudOnline ? t.drawer.tabs.files : cloudStatus}
+          data-state={cloudOnline ? 'awake' : starting ? 'waking' : 'asleep'}
+          onClick={() => cloudOnline && onPreview(cloudWs.workspace_id)}>
+          <AssistantAvatar bot={bot} size="sm" working={!cloudOnline && starting} />
+          {!cloudOnline && !starting && <span aria-hidden="true">z</span>}
+        </button>
       </div>
-      <button
-        disabled={local || pairing || !session?.session_id}
-        onClick={handlePairLocal}
-        className="mt-2 text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-      >
-        {local ? t.inspector.local : t.inspector.pair}
-      </button>
       {pairInfo && (
         <div className="mt-3 space-y-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-500/30 dark:bg-sky-500/10">
           <div className="text-[13px] font-semibold text-[var(--text-primary)]">

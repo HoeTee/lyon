@@ -71,15 +71,52 @@ export function splitFrozenChunks(source: string): ContentSegment[] {
   return segments;
 }
 
-const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ text }: { text: string }) {
+// Decorate text nodes only, preserving sanitized markup, links and existing code spans.
+function decorateText(root: DocumentFragment, streaming: boolean) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    if (node.data.trim() && !node.parentElement?.closest('pre, code, a')) nodes.push(node);
+  }
+  const paths = /(?:\/workspace\/[\w./-]+[\w-]|\b[\w-]+\.(?:csv|json|txt|md|py|tsx?|jsx?|pdf|xlsx|log)\b)/gi;
+  for (const node of nodes) {
+    const text = node.data;
+    let offset = 0;
+    for (const match of text.matchAll(paths)) {
+      const code = document.createElement('code');
+      code.textContent = match[0];
+      node.before(text.slice(offset, match.index), code);
+      offset = match.index! + match[0].length;
+    }
+    if (offset) node.data = text.slice(offset);
+  }
+  const tail = nodes.at(-1);
+  if (streaming && tail?.data.trim()) {
+    const span = document.createElement('span');
+    span.className = 'grok-stream-tail';
+    const chars = Array.from(tail.data);
+    span.textContent = chars.splice(-8).join('');
+    tail.data = chars.join('');
+    tail.after(span);
+  }
+}
+
+const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ text, streaming }: { text: string; streaming: boolean }) {
   const html = useMemo(() => {
     const raw = marked.parse(text, { async: false }) as string;
-    return DOMPurify.sanitize(raw, {
+    const fragment = DOMPurify.sanitize(raw, {
+      RETURN_DOM_FRAGMENT: true,
       USE_PROFILES: { html: true },
       FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style', 'form'],
       FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
     });
-  }, [text]);
+    if (!fragment) return '';
+    decorateText(fragment, streaming);
+    const container = document.createElement('div');
+    container.append(fragment);
+    return container.innerHTML;
+  }, [text, streaming]);
 
   return (
     <div
@@ -141,11 +178,11 @@ export const ChunkedMarkdown = React.memo(function ChunkedMarkdown({
         seg.type === 'code' ? (
           <CodeBlock key={`c-${idx}-${seg.lang || ''}`} code={seg.content} lang={seg.lang} />
         ) : (
-          <FrozenMarkdownBlock key={`m-${idx}`} text={seg.content} />
+          <FrozenMarkdownBlock key={`m-${idx}`} text={seg.content} streaming={streaming && idx === segments.length - 1} />
         ),
       )}
       {streaming && (
-        <span className="absolute -right-2 bottom-1 h-3.5 w-1 animate-pulse rounded-full bg-[var(--bot-accent)]" />
+        <span className="absolute -right-2 bottom-1 h-3.5 w-1 motion-safe:animate-pulse rounded-full bg-[var(--bot-accent)]" />
       )}
     </div>
   );

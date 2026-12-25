@@ -1,3 +1,5 @@
+import { api } from '../api/client';
+import { needsCloudComputer } from '../utils/cloudIntent';
 import { stripEnvelopeHeader } from '../utils/messageText';
 import { create } from 'zustand';
 import type {
@@ -31,6 +33,7 @@ export interface ChatArtifactRef {
 export interface ToolStepView {
   stepId: string;
   toolName: string;
+  executionKind?: 'CLOUD' | 'LOCAL';
   status: 'running' | 'completed' | 'failed';
   startedAt?: number;
   durationMs?: number;
@@ -48,6 +51,7 @@ export interface ChatMessage {
   thinking?: string;
   createdAt?: string;
   optimistic?: boolean;
+  liveAppend?: boolean;
   tools?: ToolStepView[];
   artifacts?: ChatArtifactRef[];
 }
@@ -71,6 +75,8 @@ export interface ThreadProjection {
   activeTurnRevision: number;
   lastFinishedTurn?: { id: string; reply: string | null };
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
+  cloudWaking?: boolean;
+  livePhase?: 'preparing';
   activeTools: ToolStepView[];
   swarmWorkers: SwarmWorkerView[];
   usage: UsageSnapshot | null;
@@ -380,7 +386,7 @@ export const useAppStore = create<AppState>((set) => ({
       return { bots: next, pinnedBotIds: pinsFor(state, next) };
     }),
 
-  setWorkspaces: (workspaces) => set({ workspaces }),
+  setWorkspaces: (workspaces) => set((state) => workspaceUpdate(state, workspaces)),
   setInboxItems: (inboxItems) => set({ inboxItems }),
   removeInboxItem: (itemId) =>
     set((state) => ({ inboxItems: state.inboxItems.filter((i) => i.item_id !== itemId) })),
@@ -516,6 +522,7 @@ export const useAppStore = create<AppState>((set) => ({
         role: 'user',
         content,
         optimistic: true,
+        liveAppend: true,
         createdAt: new Date().toISOString(),
       };
       return {
@@ -526,6 +533,8 @@ export const useAppStore = create<AppState>((set) => ({
             messages: [...existing.messages, msg],
             activeTurnId: turnId ?? existing.activeTurnId,
             activeTurnStatus: 'QUEUED',
+            cloudWaking: false,
+            livePhase: undefined,
             streamingText: '',
             streamingThinking: '',
           },
@@ -542,6 +551,7 @@ export const useAppStore = create<AppState>((set) => ({
           ...state.threads,
           [threadId]: {
             ...existing,
+            livePhase: undefined,
             streamingText: existing.streamingText + textDelta,
             streamingThinking: existing.streamingThinking + thinkingDelta,
             activeTurnStatus:
@@ -575,6 +585,7 @@ export const useAppStore = create<AppState>((set) => ({
             activeTurnId: mappedStatus === 'IDLE' ? null : snap.turn_id || existing.activeTurnId,
             activeTurnRevision: snap.revision ?? existing.activeTurnRevision,
             activeTurnStatus: mappedStatus,
+            ...(['IDLE', 'FAILED'].includes(mappedStatus) && { cloudWaking: false, livePhase: undefined, activeTools: [] }),
             streamingText: mappedStatus === 'IDLE' ? '' : existing.streamingText,
             streamingThinking: mappedStatus === 'IDLE' ? '' : existing.streamingThinking,
           },
@@ -602,6 +613,7 @@ export const useAppStore = create<AppState>((set) => ({
 
       if (kind === 'user.message' || kind === 'user_message') {
         const text = stripEnvelopeHeader(extractText(payload));
+        const priorCount = messages.length;
         if (text) {
           const normalized = text.trim();
           messages = messages.filter((m) => !m.optimistic || m.role !== 'user' || m.content.trim() !== normalized);
@@ -611,6 +623,7 @@ export const useAppStore = create<AppState>((set) => ({
             id: `seq-${frame.seq}`,
             seq: frame.seq,
             role: 'user',
+            liveAppend: priorCount === messages.length && frame.seq > existing.appliedSeq,
             content: text,
             createdAt: frame.occurred_at,
           }];
@@ -641,6 +654,7 @@ export const useAppStore = create<AppState>((set) => ({
               role: 'assistant',
               turnId: frame.turn_id || activeTurnId || undefined,
               content: text,
+              liveAppend: !streamingText && !streamingThinking && frame.seq > existing.appliedSeq,
               thinking,
               createdAt: frame.occurred_at,
               tools: activeTools.length ? [...activeTools] : undefined,
@@ -660,7 +674,11 @@ export const useAppStore = create<AppState>((set) => ({
             : undefined;
         activeTools = [
           ...activeTools.filter((t) => t.stepId !== stepId),
-          { stepId, toolName, status: 'running', startedAt: Date.now(), args },
+          {
+            stepId, toolName, status: 'running', startedAt: Date.now(), args,
+            executionKind: payload.execution_kind === 'CLOUD' || payload.execution_kind === 'LOCAL'
+              ? payload.execution_kind : undefined,
+          },
         ];
       } else if (kind === 'tool.completed' || kind === 'tool_result' || kind === 'tool.failed') {
         const stepId = frame.step_id || String(payload.step_id || '');
@@ -761,6 +779,7 @@ export const useAppStore = create<AppState>((set) => ({
             activeTurnId,
             activeTurnRevision,
             activeTurnStatus,
+            ...((activeTurnStatus === 'IDLE' || activeTurnStatus === 'FAILED' || activeTools.length > 0) && { cloudWaking: false, livePhase: undefined }),
             lastFinishedTurn,
             activeTools,
             usage,
@@ -830,7 +849,7 @@ export const useAppStore = create<AppState>((set) => ({
                 : w,
             )
           : state.workspaces;
-        return { workspaces };
+        return workspaceUpdate(state, workspaces);
       }
 
       if (kind === 'workspace.package.sync' && typeof p.package_id === 'string') {
@@ -960,3 +979,57 @@ export const useAppStore = create<AppState>((set) => ({
       needsYouOpen: false,
     }),
 }));
+
+function workspaceUpdate(state: AppState, workspaces: Workspace[]) {
+  const ready = workspaces.some((w) => w.execution_kind === 'CLOUD' && ['RUNNING', 'AWAKE'].includes(w.status) &&
+    (!w.session_id || w.session_id === state.session?.session_id));
+  if (!ready) return { workspaces };
+  const threads = { ...state.threads };
+  for (const [id, thread] of Object.entries(threads)) {
+    if (thread.cloudWaking) threads[id] = { ...thread, cloudWaking: false, livePhase: 'preparing' };
+  }
+  return { workspaces, threads };
+}
+
+// Keep pre-warming on the send path, never on hydration, navigation or workspace reads.
+export async function submitChatTurn(threadId: string, input: Parameters<typeof api.submitTurn>[1]) {
+  const { session, workspaces, appendOptimisticUserMessage } = useAppStore.getState();
+  appendOptimisticUserMessage(threadId, input.text);
+  const pending = useAppStore.getState().threads[threadId].messages.at(-1);
+  const cloud = workspaces.find((w) => w.execution_kind === 'CLOUD' && w.status !== 'DELETED' &&
+    (!w.session_id || w.session_id === session?.session_id));
+  if (cloud && ['SLEEPING', 'OFFLINE', 'CREATING', 'WAKING'].includes(cloud.status) && needsCloudComputer(input.text)) {
+    const alreadyWaking = Object.values(useAppStore.getState().threads).some((thread) => thread.cloudWaking);
+    useAppStore.setState(({ threads }) => ({ threads: {
+      ...threads, [threadId]: { ...threads[threadId], cloudWaking: true },
+    } }));
+    if (!alreadyWaking && ['SLEEPING', 'OFFLINE'].includes(cloud.status)) {
+      void api.wakeCloudComputer(session?.session_id).then((workspace) => {
+        const state = useAppStore.getState();
+        if (state.session !== session) return;
+        state.setWorkspaces(state.workspaces.map((w) => w.workspace_id === cloud.workspace_id ? workspace : w));
+      }).catch(() => {
+        // The turn can still execute via the server's tool-triggered wake.
+        const state = useAppStore.getState();
+        if (state.session !== session) return;
+        const threads = { ...state.threads };
+        for (const [id, thread] of Object.entries(threads)) {
+          if (thread.cloudWaking) threads[id] = { ...thread, cloudWaking: false };
+        }
+        useAppStore.setState({ threads });
+      });
+    }
+  }
+  try {
+    return await api.submitTurn(threadId, { ...input, executionHint: 'CLOUD' });
+  } catch (error) {
+    useAppStore.setState(({ threads }) => {
+      const thread = threads[threadId];
+      if (thread?.activeTurnStatus !== 'QUEUED' || thread.messages.at(-1) !== pending) return {};
+      return { threads: { ...threads, [threadId]: {
+        ...thread, activeTurnStatus: 'FAILED', cloudWaking: false, livePhase: undefined,
+      } } };
+    });
+    throw error;
+  }
+}

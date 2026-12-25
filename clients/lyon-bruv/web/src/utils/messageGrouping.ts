@@ -9,7 +9,7 @@ export function messageGrouping(messages: readonly Pick<ChatMessage, 'role'>[], 
     return {
       isFirstInGroup,
       isLastInGroup,
-      gapClass: isFirstInGroup ? 'mt-4' : 'mt-1',
+      gapClass: isFirstInGroup ? 'mt-[14px]' : 'mt-[3px]',
       corners:
         role === 'user'
           ? { borderTopRightRadius: top, borderBottomRightRadius: bottom }
