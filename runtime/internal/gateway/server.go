@@ -77,6 +77,40 @@ type ControlPlane struct {
 	wg sync.WaitGroup
 }
 
+// WakeCloudForTool uses the same account lock as the HTTP wake endpoint.
+func (cp *ControlPlane) WakeCloudForTool(ctx context.Context, userID, sessionID string) (*seams.Workspace, error) {
+	s := cp.Public
+	if s.cloudProvisioner == nil {
+		return nil, seams.ErrWorkspaceOffline
+	}
+	ws, err := func() (*seams.Workspace, error) {
+		defer s.lockAccount(userID)()
+		return s.ensureCloudWorkspaceRunning(ctx, userID, sessionID, "", "")
+	}()
+	if err != nil {
+		return nil, err
+	}
+	// Provisioning can return CREATING before Hands has paired with a hub.
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for !s.workspaceOnline(ws.WorkspaceID) {
+		if cp.cfg.Cache != nil {
+			if route, err := cp.cfg.Cache.GetRoute(ctx, tunnel.RouteKey(ws.WorkspaceID)); err == nil && route != "" && route != cp.cfg.SelfRelayAddr {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-tick.C:
+		}
+	}
+	ws.Status = "RUNNING"
+	return ws, nil
+}
+
 // NewControlPlane constructs and wires PublicServer, InternalAIServer, and Tunnel Hub.
 func NewControlPlane(cfg Config) *ControlPlane {
 	if cfg.PublicAddr == "" {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -257,6 +258,25 @@ func (b *Brain) onApprovalPark(ctx context.Context, req *middleware.ToolReq, _ s
 	return nil
 }
 
+func needsCloudWake(tool string, turn *seams.Turn, ws *seams.Workspace, err error) bool {
+	switch tool {
+	case "fs_read", "fs_tree", "fs_search", "fs_write", "apply_patch", "exec", "exec_pty":
+	default:
+		return false
+	}
+	if err != nil {
+		return errors.Is(err, seams.ErrWorkspaceOffline) || errors.Is(err, seams.ErrNotFound)
+	}
+	if ws == nil {
+		return true
+	}
+	if ws.Status != "SLEEPING" && ws.Status != "OFFLINE" {
+		return false
+	}
+	// AUTO can fall back to an offline local default when no cloud exists.
+	return ws.ExecutionKind == "CLOUD" || (ws.ExecutionKind == "LOCAL" && turn.TargetWorkspaceID == "")
+}
+
 // dispatchToolCall resolves workspace metadata and invokes the full tool onion chain.
 func (b *Brain) dispatchToolCall(
 	ctx context.Context,
@@ -273,7 +293,13 @@ func (b *Brain) dispatchToolCall(
 
 	ctx = withToolExecCtx(ctx, tc)
 	ws, err := b.resolveWorkspaceForArgs(ctx, tc.thread.UserID, tc.thread.SessionID, argsJSON)
-	if errors.Is(err, seams.ErrWorkspaceOffline) || errors.Is(err, seams.ErrNotFound) {
+	var pref struct {
+		Workspace string `json:"workspace"`
+	}
+	argsErr := json.Unmarshal(argsJSON, &pref)
+	local := strings.EqualFold(strings.TrimSpace(pref.Workspace), "LOCAL") || strings.EqualFold(tc.turn.ExecutionHint, "LOCAL")
+	wake := b.CloudWaker != nil && !local && argsErr == nil && needsCloudWake(toolName, tc.turn, ws, err)
+	if !wake && (errors.Is(err, seams.ErrWorkspaceOffline) || errors.Is(err, seams.ErrNotFound)) {
 		switch toolName {
 		case "fs_read", "fs_tree", "fs_search":
 			return workspaceOfflineResponse(), nil
@@ -282,15 +308,42 @@ func (b *Brain) dispatchToolCall(
 			err = nil
 		}
 	}
-	if tc.turn.TargetWorkspaceID != "" && err != nil {
+	if !wake && tc.turn.TargetWorkspaceID != "" && err != nil {
 		return nil, err
 	}
-	wsID := ""
 	execKind := "CLOUD"
+	if !wake && err == nil && ws != nil {
+		execKind = ws.ExecutionKind
+	} else if local {
+		execKind = "LOCAL"
+	}
+	payload, marshalErr := json.Marshal(map[string]any{
+		"step_id": stepID, "tool_name": toolName, "args": argsJSON, "execution_kind": execKind,
+	})
+	if marshalErr != nil {
+		return nil, marshalErr
+	}
+	if _, startErr := b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
+		ThreadID: tc.thread.ThreadID, UserID: tc.thread.UserID, TurnID: tc.turn.TurnID,
+		RunID: tc.activeRun.RunID, StepID: stepID, Kind: "tool.started", Status: "COMMITTED", Payload: payload,
+	}); startErr != nil {
+		return nil, startErr
+	}
+	b.publishWake(ctx, seams.WakeThreadChannel(tc.thread.ThreadID))
+
+	if wake {
+		ws, err = b.CloudWaker(ctx, tc.thread.UserID, tc.thread.SessionID)
+		if err != nil || ws == nil || ws.ExecutionKind != "CLOUD" || ws.WorkspaceID == "" {
+			return workspaceOfflineNotDispatchedResponse(), nil
+		}
+		if target := tc.turn.TargetWorkspaceID; target != "" && ws.WorkspaceID != target {
+			return workspaceOfflineNotDispatchedResponse(), nil
+		}
+	}
+	wsID := ""
 	policyProfile := "default"
 	if err == nil && ws != nil {
 		wsID = ws.WorkspaceID
-		execKind = ws.ExecutionKind
 		policyProfile = ws.PolicyProfile
 	}
 

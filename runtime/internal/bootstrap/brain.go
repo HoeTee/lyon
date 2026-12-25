@@ -80,6 +80,9 @@ func startBrain(
 		Logger:         logger,
 		PluginRegistry: pluginReg,
 	})
+	if cp != nil && cp.Public != nil {
+		brain.CloudWaker = cp.WakeCloudForTool
+	}
 	if err := brain.Start(ctx); err != nil {
 		return nil, err
 	}

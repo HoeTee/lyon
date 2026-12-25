@@ -112,7 +112,8 @@ type BrainDeps struct {
 //  5. ActiveRunRegistry
 //  6. Per-Thread RunnerSupervisor + 5s/20s Lease Watchdog + Agent Loop
 type Brain struct {
-	cfg BrainConfig
+	cfg        BrainConfig
+	CloudWaker func(ctx context.Context, userID, sessionID string) (*seams.Workspace, error)
 
 	Repo      seams.Repository
 	Cache     seams.CacheAndSignal
