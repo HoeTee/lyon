@@ -494,7 +494,7 @@ export function WorkbenchView() {
               aria-expanded={drawerOpen}
               onClick={() => setDrawerOpen(!drawerOpen)}
               title={t.chat.openDetails}
-              className="pointer-events-auto absolute left-1/2 inline-flex h-[40px] max-w-[46%] -translate-x-1/2 items-center gap-2 rounded-full bg-[#1c1c1c]/90 pr-3 pl-2 text-sm font-medium text-white shadow-[0_0_0_1px_rgba(255,255,255,0.08)] backdrop-blur-md"
+              className="pointer-events-auto absolute left-1/2 inline-flex h-[40px] max-w-[46%] -translate-x-1/2 items-center gap-2 rounded-full bg-[#1c1c1c]/90 pr-3 pl-2 text-[15px] font-medium text-white shadow-[0_0_0_1px_rgba(255,255,255,0.08)] backdrop-blur-md"
             >
               <AssistantAvatar bot={activeBot} size="sm" />
               <span className="truncate">{botDisplayName(activeBot)}</span>

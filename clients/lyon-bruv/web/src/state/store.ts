@@ -1,3 +1,4 @@
+import { stripEnvelopeHeader } from '../utils/messageText';
 import { create } from 'zustand';
 import type {
   Bot,
@@ -469,16 +470,16 @@ export const useAppStore = create<AppState>((set) => ({
       return next;
     }),
 
-  hydrateThreadHistory: (threadId, items, nextBeforeSeq, prepend = false) =>
+  hydrateThreadHistory: (threadId, items, nextBeforeSeq) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       const mapped: ChatMessage[] = items.map((m) => ({
         id: `seq-${m.seq}`,
         seq: m.seq,
         role: m.role === 'user' ? 'user' : 'assistant',
-        content: m.content,
+        content: stripEnvelopeHeader(m.content),
       }));
-      const combined = prepend ? [...mapped, ...existing.messages] : [...mapped, ...existing.messages];
+      const combined = [...mapped, ...existing.messages];
       const bySeq = new Map<number, ChatMessage>();
       const optimistic: ChatMessage[] = [];
       for (const msg of combined) {
@@ -489,6 +490,8 @@ export const useAppStore = create<AppState>((set) => ({
         }
       }
       const deduped = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      const durableTexts = new Set(deduped.filter((m) => m.role === 'user').map((m) => m.content.trim()));
+      const pending = optimistic.filter((m) => m.role !== 'user' || !durableTexts.has(m.content.trim()));
       const maxSeq = deduped.length ? deduped[deduped.length - 1]!.seq : existing.appliedSeq;
       return {
         threads: {
@@ -496,7 +499,7 @@ export const useAppStore = create<AppState>((set) => ({
           [threadId]: {
             ...existing,
             appliedSeq: Math.max(existing.appliedSeq, maxSeq),
-            messages: [...deduped, ...optimistic],
+            messages: [...deduped, ...pending],
             historyLoaded: true,
             nextBeforeSeq,
           },
@@ -598,19 +601,19 @@ export const useAppStore = create<AppState>((set) => ({
       let usage = existing.usage;
 
       if (kind === 'user.message' || kind === 'user_message') {
-        const text = extractText(payload);
+        const text = stripEnvelopeHeader(extractText(payload));
+        if (text) {
+          const normalized = text.trim();
+          messages = messages.filter((m) => !m.optimistic || m.role !== 'user' || m.content.trim() !== normalized);
+        }
         if (text && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
-          // Drop matching optimistic bubble if present
-          const optIdx = messages.findIndex((m) => m.optimistic && m.role === 'user' && m.content === text);
-          const nextMsgs = optIdx >= 0 ? messages.filter((_, i) => i !== optIdx) : [...messages];
-          nextMsgs.push({
+          messages = [...messages, {
             id: `seq-${frame.seq}`,
             seq: frame.seq,
             role: 'user',
             content: text,
             createdAt: frame.occurred_at,
-          });
-          messages = nextMsgs;
+          }];
         }
       } else if (
         kind === 'assistant.message' ||
@@ -618,7 +621,7 @@ export const useAppStore = create<AppState>((set) => ({
         kind === 'bot.message' ||
         kind === 'bot_message'
       ) {
-        const text = extractText(payload) || streamingText;
+        const text = stripEnvelopeHeader(extractText(payload) || streamingText);
         const thinking =
           (typeof payload.reasoning_content === 'string' && payload.reasoning_content) ||
           streamingThinking ||

@@ -153,8 +153,7 @@
 
 /* Editorial Markdown Typography */
 .bruv-md {
-  font-size: 0.9375rem;
-  line-height: 1.66;
+  line-height: 1.6;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -183,15 +182,15 @@
 }
 
 .bruv-md h1 {
-  font-size: 1.22rem;
+  font-size: 20px;
 }
 
 .bruv-md h2 {
-  font-size: 1.08rem;
+  font-size: 18px;
 }
 
 .bruv-md h3 {
-  font-size: 0.96rem;
+  font-size: 17px;
 }
 
 .bruv-md ul,
@@ -227,7 +226,7 @@
 
 .bruv-md code:not(pre code) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.84em;
+  font-size: 14.5px;
   padding: 0.12em 0.38em;
   border-radius: 5px;
   background: var(--bg-subtle);
@@ -396,4 +395,19 @@
   height: 8px;
   border-radius: 50%;
   background: #5b8ff9;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bot-switch { animation: bot-switch 420ms ease-out; }
+  .bot-switch .bot-eyes { animation: bot-glance 520ms ease-in-out; }
+}
+
+@keyframes bot-switch {
+  0% { transform: rotate(-12deg) scale(.9); }
+  55% { transform: rotate(5deg) scale(1.04); }
+}
+
+@keyframes bot-glance {
+  35% { transform: translate(6px, -4px); }
+  70% { transform: translate(-3px, 1px); }
 }

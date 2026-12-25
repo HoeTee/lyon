@@ -143,3 +143,50 @@ describe('Lyon Bruv state projection store', () => {
     expect(thAfterSnap.activeTurnStatus).toBe('IDLE');
   });
 });
+
+describe('REQ-UI-002 user message reconciliation', () => {
+  const content = '[From human:usr_3e277b72-0ce · submit · HUMAN_ORIGIN]\n你好';
+  const store = useAppStore.getState();
+  const messages = () => useAppStore.getState().threads.chat?.messages;
+  const history = () => store.hydrateThreadHistory('chat', [{ role: 'user', seq: 7, content }], 0);
+  const live = (kind = 'user.message') => store.applyPlane2Durable({
+    thread_id: 'chat', seq: 7, kind, payload: { content },
+  });
+
+  beforeEach(() => store.resetSessionState());
+
+  it.each(['history', 'user.message', 'user_message'])('renders one clean bubble with %s first', (first) => {
+    store.appendOptimisticUserMessage('chat', ' 你好\n');
+    if (first === 'history') history();
+    else live(first);
+    expect(messages()).toMatchObject([{ role: 'user', seq: 7, content: '你好' }]);
+    live();
+    history();
+    expect(messages()).toMatchObject([{ role: 'user', seq: 7, content: '你好' }]);
+  });
+
+  it('reconciles an optimistic bubble even when the durable event arrived before hydration', () => {
+    live();
+    store.appendOptimisticUserMessage('chat', '你好');
+    store.appendOptimisticUserMessage('chat', '再见');
+    store.hydrateThreadHistory('chat', [], 0);
+    expect(messages()).toMatchObject([{ seq: 7, content: '你好' }, { optimistic: true, content: '再见' }]);
+  });
+
+  it('retains independent durable sends of the same message', () => {
+    live();
+    store.appendOptimisticUserMessage('chat', '你好');
+    store.hydrateThreadHistory('chat', [{ role: 'user', seq: 8, content }], 0);
+    expect(messages()).toMatchObject([{ seq: 7, content: '你好' }, { seq: 8, content: '你好' }]);
+  });
+
+  it('reconciles a replay and strips internal bot headers from live replies', () => {
+    history();
+    store.appendOptimisticUserMessage('chat', '你好');
+    live();
+    store.applyPlane2Durable({
+      thread_id: 'chat', seq: 8, kind: 'bot.message', payload: { text: '[From bot:helper]\n欢迎' },
+    });
+    expect(messages()).toMatchObject([{ seq: 7, content: '你好' }, { seq: 8, content: '欢迎' }]);
+  });
+});

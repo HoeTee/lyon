@@ -420,7 +420,7 @@ export function Composer({
           }}
           onKeyDown={handleKeyDown}
           placeholder={formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
-          className="min-w-0 flex-1 resize-none bg-transparent text-[16px] sm:text-[15px] leading-[22px] text-white outline-none placeholder:text-[#898989]"
+          className="min-w-0 flex-1 resize-none bg-transparent text-[16px] leading-[24px] text-white outline-none placeholder:text-[#898989]"
         />
         <button
           type="button"

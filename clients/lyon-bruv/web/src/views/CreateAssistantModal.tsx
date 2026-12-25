@@ -1,5 +1,6 @@
-import { AssistantAvatar } from '../components/common/Avatar';
-import { botAppearance } from '../utils/botAppearance';
+import { BotPicker } from '../components/common/BotPicker';
+import type { BotStyle } from '../utils/botAppearance';
+import { buildBotSlug } from '../utils/botSlug';
 import React, { useState } from 'react';
 import { X, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -15,25 +16,22 @@ export function CreateAssistantModal() {
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
+  const [style, setStyle] = useState<BotStyle>({ shape: 'circle', hue_id: 'rose' });
   const [name, setName] = useState('');
   const [instructions, setInstructions] = useState('');
   const [busy, setBusy] = useState(false);
 
   if (!open) return null;
 
-  const preview = { slug: name.trim().toLowerCase(), is_primary: false };
-  const appearance = botAppearance(preview);
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = name
-      .trim()
-      .replace(/[^a-zA-Z0-9._-]/g, '-')
-      .toLowerCase();
-    if (!cleaned) return;
+    const display_name = name.trim();
+    if (!display_name || busy) return;
     setBusy(true);
     try {
       const bot = await api.createBot({
-        slug: cleaned,
+        slug: buildBotSlug(display_name),
+        profile_json: { display_name, ...style },
         instructions: instructions.trim() || undefined,
       });
       upsertBot(bot);
@@ -55,79 +53,32 @@ export function CreateAssistantModal() {
       onClick={() => setOpen(false)}
     >
       <div
-        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-[20px] bg-white ring-1 ring-black/10 dark:bg-[#1C1C1C] dark:ring-white/[0.08] p-6"
+        role="dialog" aria-modal="true" aria-label={t.createAssistant.title}
+        className="relative max-h-[90dvh] w-full max-w-sm overflow-y-auto rounded-[20px] bg-[#1C1C1C] p-5 text-white ring-1 ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">{t.createAssistant.title}</h2>
-            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{t.createAssistant.subtitle}</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setOpen(false)}
-            className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="mt-4 flex flex-col items-center gap-2">
-          <AssistantAvatar bot={preview} size="xl" />
-          {name.trim() && (
-            <span
-              className="max-w-full truncate rounded-full px-4 py-1.5 text-sm text-white"
-              style={{ backgroundColor: appearance.userBubbleBg }}
-            >
-              {name.trim()}
-            </span>
-          )}
-        </div>
-        <form onSubmit={handleSubmit} className="mt-5 space-y-3.5">
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-[var(--text-primary)]">
-              {t.createAssistant.nameLabel}
-            </label>
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={t.createAssistant.namePlaceholder}
-              className="w-full rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-amber-500"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-[var(--text-primary)]">
-              {t.createAssistant.instructionsLabel}
-            </label>
+        <button type="button" aria-label={t.common.close} onClick={() => setOpen(false)}
+          className="absolute top-4 right-4 rounded-full p-2 text-white/60 hover:bg-white/10">
+          <X className="size-4" />
+        </button>
+        <form onSubmit={handleSubmit} className="space-y-5">
+          <BotPicker autoFocus value={style} onChange={setStyle} name={name} onNameChange={setName} />
+          <details className="border-t border-white/10 pt-3 text-sm text-white/70">
+            <summary className="cursor-pointer">{t.createAssistant.instructionsLabel}</summary>
             <textarea
+              aria-label={t.createAssistant.instructionsLabel}
               rows={3}
               value={instructions}
               onChange={(e) => setInstructions(e.target.value)}
               placeholder={t.createAssistant.instructionsPlaceholder}
-              className="w-full rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs text-[var(--text-primary)] outline-none focus:border-amber-500"
+              className="mt-2 w-full rounded-xl bg-black/20 p-3 text-base text-white"
             />
-          </div>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="rounded-xl border border-[var(--border-hairline)] px-4 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-            >
-              {t.common.cancel}
-            </button>
-            <button
-              type="submit"
-              disabled={busy || !name.trim()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-40"
-            >
-              {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>{busy ? t.createAssistant.creating : t.createAssistant.submit}</span>
-            </button>
-          </div>
+          </details>
+          <button type="submit" disabled={busy || !name.trim()}
+            className="flex w-full items-center justify-center gap-2 rounded-full bg-white py-2.5 text-sm font-medium text-black hover:bg-white/90 disabled:opacity-40">
+            {busy && <Loader2 className="size-4 animate-spin" />}
+            {busy ? t.createAssistant.creating : t.createAssistant.submit}
+          </button>
         </form>
       </div>
     </div>

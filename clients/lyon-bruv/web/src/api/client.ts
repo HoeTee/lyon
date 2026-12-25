@@ -4,6 +4,7 @@ import type {
   AuthLoginResp,
   AuthMethodsResp,
   Bot,
+  BotProfile,
   CapabilitiesResp,
   ControlTurnResp,
   CreateSessionResp,
@@ -245,11 +246,12 @@ export class LyonClient {
     return res.bots || [];
   }
 
-  async createBot(input: { slug: string; instructions?: string; model?: string }): Promise<Bot> {
+  async createBot(input: { slug: string; profile_json?: BotProfile; instructions?: string; model?: string }): Promise<Bot> {
     return this.request<Bot>('POST', '/v1/bots', {
       body: {
         request_id: uuidv7(),
         slug: input.slug,
+        profile_json: input.profile_json,
         instructions: input.instructions || undefined,
         model: input.model || undefined,
       },
@@ -258,7 +260,7 @@ export class LyonClient {
 
   async patchBot(
     botId: string,
-    patch: { instructions?: string; model?: string; reasoning_effort?: string; hidden?: boolean },
+    patch: { profile_json?: BotProfile; instructions?: string; model?: string; reasoning_effort?: string; hidden?: boolean },
   ): Promise<Bot> {
     return this.request<Bot>('PATCH', `/v1/bots/${encodeURIComponent(botId)}`, {
       body: patch,
