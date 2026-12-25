@@ -197,6 +197,8 @@ export interface AppState {
   setSidebarCollapsed: (collapsed: boolean) => void;
   togglePinBot: (botId: string) => void;
   markBotRead: (botId: string) => void;
+  requireCtrlEnter: boolean;
+  setRequireCtrlEnter: (value: boolean) => void;
   simpleMode: boolean;
   theme: ThemeMode;
   locale: Locale;
@@ -206,7 +208,7 @@ export interface AppState {
   needsYouOpen: boolean;
   createAssistantOpen: boolean;
   settingsOpen: boolean;
-  settingsInitialTab?: 'models';
+  settingsInitialTab?: 'models' | 'voice';
   manageBotId: string | null;
   fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
   mobileSidebarOpen: boolean;
@@ -214,6 +216,7 @@ export interface AppState {
   starterPrompts: string[];
   selectedModelOverride: string;
   reasoningEffort: 'low' | 'medium' | 'high';
+  voiceEngine: 'auto' | 'browser' | 'cloud';
   voiceSttModel: string;
   voiceTtsModel: string;
   voiceTtsVoice: string;
@@ -242,7 +245,7 @@ export interface AppState {
   setMarketplaceOpen: (open: boolean) => void;
   setNeedsYouOpen: (open: boolean) => void;
   setCreateAssistantOpen: (open: boolean) => void;
-  setSettingsOpen: (open: boolean, tab?: 'models') => void;
+  setSettingsOpen: (open: boolean, tab?: 'models' | 'voice') => void;
   setManageBotId: (botId: string | null) => void;
   setFullscreenFile: (file: AppState['fullscreenFile']) => void;
   setMobileSidebarOpen: (open: boolean) => void;
@@ -250,6 +253,7 @@ export interface AppState {
   setSelectedModelOverride: (model: string) => void;
   setReasoningEffort: (effort: 'low' | 'medium' | 'high') => void;
   setVoiceConfig: (patch: {
+    voiceEngine?: 'auto' | 'browser' | 'cloud';
     voiceSttModel?: string;
     voiceTtsModel?: string;
     voiceTtsVoice?: string;
@@ -300,6 +304,7 @@ const initialTheme: ThemeMode = (() => {
   return 'dark';
 })();
 
+const savedEngine = readStorage<string>('lyon-bruv:voiceEngine', 'auto');
 const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') === 'en-US' ? 'en-US' : 'zh-CN';
 
 export const useAppStore = create<AppState>((set) => ({
@@ -342,6 +347,11 @@ export const useAppStore = create<AppState>((set) => ({
     return { pinnedBotIds, pinsCustomized: true };
   }),
   markBotRead: (id) => set((state) => ({ unreadByBot: updateUnread(state, id, false) })),
+  requireCtrlEnter: readStorage('lyon-bruv:requireCtrlEnter', false),
+  setRequireCtrlEnter: (requireCtrlEnter) => {
+    writeStorage('lyon-bruv:requireCtrlEnter', requireCtrlEnter);
+    set({ requireCtrlEnter });
+  },
   simpleMode: readStorage<boolean>('lyon-bruv:simpleMode', true),
   theme: initialTheme,
   locale: initialLocale,
@@ -358,6 +368,7 @@ export const useAppStore = create<AppState>((set) => ({
   starterPrompts: readStorage<string[]>('lyon-bruv:starters', []),
   selectedModelOverride: '',
   reasoningEffort: 'medium',
+  voiceEngine: savedEngine === 'browser' || savedEngine === 'cloud' ? savedEngine : 'auto',
   voiceSttModel: readStorage<string>('lyon-bruv:voiceSttModel', 'gpt-4o-mini-transcribe'),
   voiceTtsModel: readStorage<string>('lyon-bruv:voiceTtsModel', 'gpt-4o-mini-tts'),
   voiceTtsVoice: readStorage<string>('lyon-bruv:voiceTtsVoice', 'alloy'),
@@ -464,11 +475,13 @@ export const useAppStore = create<AppState>((set) => ({
   setVoiceConfig: (patch) =>
     set((state) => {
       const next = {
+        voiceEngine: patch.voiceEngine ?? state.voiceEngine,
         voiceSttModel: patch.voiceSttModel ?? state.voiceSttModel,
         voiceTtsModel: patch.voiceTtsModel ?? state.voiceTtsModel,
         voiceTtsVoice: patch.voiceTtsVoice ?? state.voiceTtsVoice,
         voiceProviderId: patch.voiceProviderId ?? state.voiceProviderId,
       };
+      writeStorage('lyon-bruv:voiceEngine', next.voiceEngine);
       writeStorage('lyon-bruv:voiceSttModel', next.voiceSttModel);
       writeStorage('lyon-bruv:voiceTtsModel', next.voiceTtsModel);
       writeStorage('lyon-bruv:voiceTtsVoice', next.voiceTtsVoice);

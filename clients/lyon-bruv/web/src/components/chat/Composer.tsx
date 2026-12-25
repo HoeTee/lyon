@@ -6,6 +6,7 @@ import type { Bot } from '../../api/types';
 import { submitChatTurn, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
+import { captureVoice, voiceError } from './VoiceSession';
 import { MentionPopover, type MentionOption } from './MentionPopover';
 
 interface UploadedAttachment {
@@ -51,9 +52,9 @@ export function Composer({
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const requestingMic = useRef(false);
-  const dictationEpoch = useRef(0);
+  const dictation = useRef<AbortController | null>(null);
+  const finish = useRef<() => void>(undefined);
+  const [seconds, setSeconds] = useState(0);
 
   // @ mention state
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -69,23 +70,24 @@ export function Composer({
   const session = useAppStore((s) => s.session);
   const selectedModelOverride = useAppStore((s) => s.selectedModelOverride);
   const reasoningEffort = useAppStore((s) => s.reasoningEffort);
-  const voiceSttModel = useAppStore((s) => s.voiceSttModel);
-  const voiceProviderId = useAppStore((s) => s.voiceProviderId);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
   useLayoutEffect(() => {
-    if (voiceSessionOpen) setRecording(false);
+    setRecording(false);
+    setTranscribing(false);
     return () => {
-      dictationEpoch.current++;
-      const recorder = mediaRecorderRef.current;
-      if (recorder) {
-        recorder.onstop = null;
-        recorder.stream.getTracks().forEach((track) => track.stop());
-        mediaRecorderRef.current = null;
-      }
+      dictation.current?.abort();
+      dictation.current = null;
     };
-  }, [voiceSessionOpen]);
+  }, [voiceSessionOpen, threadId]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const start = Date.now();
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [recording]);
 
   useImperativeHandle(
     quoteRef,
@@ -108,7 +110,7 @@ export function Composer({
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  }, [text]);
+  }, [text, recording]);
 
   const updateMentionState = (val: string, caret: number) => {
     const before = val.slice(0, caret);
@@ -145,68 +147,38 @@ export function Composer({
   };
 
   const handleToggleVoice = async () => {
-    if (recording) {
-      mediaRecorderRef.current?.stop();
-      setRecording(false);
-      return;
-    }
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === 'undefined'
-    ) {
-      toast.error(t.chat.voiceUnsupported);
-      return;
-    }
-    if (requestingMic.current || voiceSessionOpen) return;
-    const epoch = dictationEpoch.current;
-    requestingMic.current = true;
-    let input: MediaStream | undefined;
+    if (recording) return finish.current?.();
+    if (dictation.current || voiceSessionOpen) return;
+    const run = new AbortController();
+    dictation.current = run;
+    setMentionOpen(false);
+    setTranscribing(true);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      input = stream;
-      if (!textareaRef.current || epoch !== dictationEpoch.current) {
-        stream.getTracks().forEach((track) => track.stop());
-        return;
-      }
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/mp4')
-          ? 'audio/mp4'
-          : '';
-      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-      const chunks: Blob[] = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((tr) => tr.stop());
-        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-        if (blob.size === 0) return;
-        setTranscribing(true);
-        try {
-          const res = await api.transcribeAudio(blob, {
-            model: voiceSttModel || 'gpt-4o-mini-transcribe',
-            language: locale === 'zh-CN' ? 'zh' : 'en',
-            providerId: voiceProviderId || undefined,
-          });
-          if (res.text) {
-            setText((prev) => (prev ? `${prev.trimEnd()} ${res.text}` : res.text));
-          }
-        } catch (err) {
-          toast.error(err instanceof Error ? err.message : t.common.unknownError);
-        } finally {
+      const transcript = await captureVoice(run.signal, {
+        listening: (stop) => {
+          finish.current = stop;
+          setSeconds(0);
           setTranscribing(false);
-        }
-      };
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setRecording(true);
-    } catch (err) {
-      input?.getTracks().forEach((track) => track.stop());
-      toast.error(err instanceof Error ? err.message : t.chat.voiceUnsupported);
+          setRecording(true);
+        },
+        recorded: () => {
+          setRecording(false);
+          setTranscribing(true);
+        },
+      });
+      if (!run.signal.aborted && transcript) {
+        setText(prev => prev.trimEnd() ? `${prev.trimEnd()} ${transcript}` : transcript);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+    } catch (error) {
+      if (!run.signal.aborted) toast.error(error instanceof DOMException && error.name === 'NotSupportedError'
+        ? t.chat.voiceUnsupported : t.voiceSession[voiceError(error, error instanceof DOMException ? 'capture' : 'audio')]);
     } finally {
-      requestingMic.current = false;
+      if (dictation.current === run) {
+        dictation.current = null;
+        setRecording(false);
+        setTranscribing(false);
+      }
     }
   };
 
@@ -306,7 +278,7 @@ export function Composer({
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && (!useAppStore.getState().requireCtrlEnter || e.ctrlKey)) {
       e.preventDefault();
       void handleSubmit();
     }
@@ -407,7 +379,11 @@ export function Composer({
         >
           {uploading ? <Loader2 size={16} className="animate-spin" /> : <Plus size={20} />}
         </button>
-        <textarea
+        {recording && <div role="status" className="flex min-w-0 flex-1 items-center gap-3 px-2 text-sm text-white">
+          <span className="truncate">{t.voiceSession.listening}</span>
+          <span className="tabular-nums text-white/60">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
+        </div>}
+        <textarea hidden={recording}
           ref={textareaRef}
           rows={1}
           value={text}
@@ -421,10 +397,10 @@ export function Composer({
         />
         <button
           type="button"
-          disabled={transcribing}
+          disabled={transcribing || voiceSessionOpen}
           onClick={handleToggleVoice}
           title={micTitle}
-          className={`grid size-8 shrink-0 place-items-center rounded-full hover:text-white ${recording ? 'animate-pulse bg-rose-500/20 text-rose-400' : 'bg-white/5'}`}
+          className={`grid size-8 shrink-0 place-items-center rounded-full hover:text-white ${recording ? 'bg-rose-500/20 text-rose-400' : 'bg-white/5'}`}
         >
           {transcribing ? (
             <Loader2 size={16} className="animate-spin" />
@@ -437,11 +413,11 @@ export function Composer({
         <button
           type="button"
           disabled={
-            sending ||
+            recording || transcribing || sending ||
             stopping ||
             uploading ||
             (isRunning && !activeTurnId) ||
-            (!hasInput && !isRunning && (recording || transcribing))
+            (!hasInput && !isRunning && voiceSessionOpen)
           }
           onClick={primaryAction}
           title={actionTitle}

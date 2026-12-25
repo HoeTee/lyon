@@ -1,3 +1,4 @@
+import { useDialogExit } from './useDialogExit';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
@@ -49,7 +50,8 @@ export function MarketplaceModal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  if (!open) return null;
+  const visible = useDialogExit(open);
+  if (!visible) return null;
 
   const q = query.trim().toLowerCase();
   const filteredPresets = presets.filter((p) => {
@@ -141,15 +143,17 @@ export function MarketplaceModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+      inert={!open}
+      className="grok-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
-        className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[20px] bg-white ring-1 ring-black/10 dark:bg-[#1C1C1C] dark:ring-white/[0.08]"
+        role="dialog" aria-modal="true" aria-label={t.marketplace.title}
+        className="grok-dialog flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-4">
           <div>
             <h2 className="text-lg font-semibold text-[var(--text-primary)]">
               {t.marketplace.title}
@@ -159,6 +163,7 @@ export function MarketplaceModal() {
           <button
             type="button"
             onClick={() => setOpen(false)}
+            aria-label={t.common.close}
             className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
           >
             <X className="h-4.5 w-4.5" />
@@ -166,8 +171,8 @@ export function MarketplaceModal() {
         </div>
 
         {/* Tabs + Search */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-6 py-3">
-          <div className="flex gap-1 rounded-xl bg-[var(--bg-subtle)] p-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-3">
+          <div className="flex max-w-full gap-1 overflow-x-auto whitespace-nowrap rounded-xl bg-[var(--bg-subtle)] p-1">
             {(
               [
                 ['discover', t.marketplace.tabDiscover],
@@ -191,7 +196,7 @@ export function MarketplaceModal() {
           </div>
 
           {tab === 'discover' && (
-            <div className="relative min-w-52 flex-1 sm:max-w-xs">
+            <div className="relative min-w-0 basis-full sm:min-w-52 sm:flex-1 sm:max-w-xs">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
                 type="text"
@@ -205,7 +210,7 @@ export function MarketplaceModal() {
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
           {tab === 'discover' && (
             <div className="grid gap-3.5 sm:grid-cols-2">
               {filteredPresets.map((preset) => {
@@ -214,7 +219,7 @@ export function MarketplaceModal() {
                 return (
                   <div
                     key={preset.id}
-                    className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4"
+                    className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 transition-colors hover:border-[var(--border-strong)] dark:bg-[#1F1F1F]"
                   >
                     <div className="space-y-2">
                       <div className="flex items-start justify-between gap-2">
@@ -289,7 +294,7 @@ export function MarketplaceModal() {
                   return (
                     <div
                       key={pkg.package_id}
-                      className="flex items-center justify-between gap-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3"
+                      className="flex items-center justify-between gap-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 transition-colors hover:border-[var(--border-strong)] dark:bg-[#1F1F1F]"
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">

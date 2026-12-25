@@ -168,7 +168,18 @@ export function WorkbenchView() {
   const [drawerWidth, setDrawerWidth] = useState(320);
   const [voiceThread, setVoiceThread] = useState<string | null>(null);
   useEffect(() => setVoiceThread(null), [activeBot?.bot_id, activeThreadId]);
-  const openVoice = () => setVoiceThread(activeThreadId);
+  const island = useRef<HTMLDivElement>(null);
+  const [resizing, setResizing] = useState(false);
+  const voiceActive = !!voiceThread && voiceThread === activeThreadId;
+  const openVoice = () => {
+    if (island.current && !voiceActive && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      island.current.style.setProperty('--name-width', `${island.current.offsetWidth}px`);
+      // Establish a numeric starting width before switching the pill contents.
+      void island.current.offsetWidth;
+    }
+    if (window.innerWidth < 1024) setDrawerOpen(false);
+    setVoiceThread(activeThreadId);
+  };
   const activeThread = activeThreadId
     ? threads[activeThreadId] || createEmptyThreadProjection(activeThreadId)
     : null;
@@ -412,6 +423,7 @@ export function WorkbenchView() {
   const appearance = botAppearance(activeBot);
   return (
     <div
+      data-resizing={resizing}
       className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] md:grid lg:[--inspector-size:var(--drawer-width)]"
       style={{
         gridTemplateColumns: 'var(--sidebar-width) minmax(0, 1fr) var(--inspector-size, 0px)',
@@ -433,7 +445,8 @@ export function WorkbenchView() {
             role="separator" aria-orientation="vertical" aria-label={t.sidebar.assistantsTitle}
             aria-valuemin={280} aria-valuemax={400} aria-valuenow={sidebarWidth} tabIndex={0}
             className="absolute inset-y-0 -right-1 z-30 w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)]"
-            onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+            onPointerDown={(e) => { setResizing(true); e.currentTarget.setPointerCapture(e.pointerId); }}
+            onLostPointerCapture={() => setResizing(false)}
             onPointerMove={(e) => {
               if (e.currentTarget.hasPointerCapture(e.pointerId)) setSidebarWidth(e.clientX);
             }}
@@ -486,16 +499,18 @@ export function WorkbenchView() {
           </div>
 
           {activeBot && (
-            <button
-              type="button"
-              aria-expanded={drawerOpen}
-              onClick={() => setDrawerOpen(!drawerOpen)}
-              title={t.chat.openDetails}
-              className="pointer-events-auto absolute left-1/2 inline-flex h-[40px] max-w-[46%] -translate-x-1/2 items-center gap-2 rounded-full bg-[#1c1c1c]/90 pr-3 pl-2 text-[15px] font-medium text-white shadow-[0_0_0_1px_rgba(255,255,255,0.08)] backdrop-blur-md"
-            >
+            <div ref={island} className="voice-island" data-active={voiceActive}
+              onTransitionEnd={(e) => {
+                if (!voiceActive && e.target === e.currentTarget && e.propertyName === 'width') {
+                  e.currentTarget.style.removeProperty('--name-width');
+                }
+              }}>
               <AssistantAvatar bot={activeBot} size="sm" />
-              <span className="truncate">{botDisplayName(activeBot)}</span>
-            </button>
+              <button type="button" aria-expanded={drawerOpen} aria-hidden={voiceActive} tabIndex={voiceActive ? -1 : 0}
+                onClick={() => setDrawerOpen(!drawerOpen)} title={t.chat.openDetails}
+                className="island-name truncate text-[15px] font-medium">{botDisplayName(activeBot)}</button>
+              {voiceActive && <VoiceSession key={activeThreadId} threadId={activeThreadId} onClose={() => setVoiceThread(null)} />}
+            </div>
           )}
           <button
             type="button"
@@ -551,11 +566,12 @@ export function WorkbenchView() {
             <div role="separator" aria-orientation="vertical" aria-label={t.drawer.title}
               aria-valuemin={300} aria-valuemax={560} aria-valuenow={drawerWidth} tabIndex={0}
               className="absolute inset-y-0 -left-1 z-30 hidden w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)] lg:block"
-              onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+              onPointerDown={(e) => { setResizing(true); e.currentTarget.setPointerCapture(e.pointerId); }}
+              onLostPointerCapture={() => setResizing(false)}
               onPointerMove={(e) => {
                 if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
                 const width = window.innerWidth - e.clientX;
-                if (width < 244) setDrawerOpen(false);
+                if (width < 244) { setResizing(false); setDrawerOpen(false); }
                 else setDrawerWidth(Math.max(300, Math.min(560, width)));
               }}
               onKeyDown={(e) => {
@@ -570,10 +586,6 @@ export function WorkbenchView() {
           </div>
         </div>
       )}
-      {activeBot && voiceThread && voiceThread === activeThreadId && (
-        <VoiceSession key={activeBot.bot_id} bot={activeBot} threadId={voiceThread} onClose={() => setVoiceThread(null)} />
-      )}
-
       {actionText && (
         <MessageActions text={actionText} onClose={() => setActionText('')}
           onQuote={(text) => quoteRef.current?.(text)} />

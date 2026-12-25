@@ -1,8 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import { APIError } from '../../../api/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { api, APIError } from '../../../api/client';
 import { getMessages } from '../../../i18n';
 import { useAppStore } from '../../../state/store';
-import { finalReply, transition, voiceError, type VoiceState } from '../VoiceSession';
+import {
+  captureVoice,
+  speakVoice,
+  finalReply,
+  transition,
+  voiceError,
+  type VoiceState,
+} from '../VoiceSession';
 
 const idle: VoiceState = { phase: 'idle' };
 const phases = ['idle', 'listening', 'transcribing', 'thinking', 'speaking'] as const;
@@ -71,5 +78,170 @@ describe('voice session', () => {
     expect(finalReply(useAppStore.getState().threads[tid], 'done')).toBe('terminal reply');
     emit('next', 'turn.cancelled');
     expect(finalReply(useAppStore.getState().threads[tid], 'next')).toBeNull();
+  });
+});
+
+describe('REQ-UI-009/010 voice routing and cleanup', () => {
+  const initial = useAppStore.getState();
+  afterEach(() => {
+    useAppStore.setState(initial);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['browser', 'auto'] as const)(
+    'uses native speech with no provider in %s',
+    async (voiceEngine) => {
+      useAppStore.setState({ voiceEngine, voiceProviderId: '' });
+      const list = vi.spyOn(api, 'listProviders').mockResolvedValue([]);
+      const cloud = vi.spyOn(api, 'synthesizeSpeech');
+      const speak = vi.fn((u) => u.onend());
+      vi.stubGlobal('window', {
+        speechSynthesis: { speak, getVoices: () => [] },
+        SpeechSynthesisUtterance: class {},
+      });
+      await speakVoice('hello', new AbortController().signal);
+      expect(list).toHaveBeenCalledTimes(voiceEngine === 'auto' ? 1 : 0);
+      expect(speak).toHaveBeenCalledOnce();
+      expect(cloud).not.toHaveBeenCalled();
+    },
+  );
+
+  it('preserves custom relay options and falls back only for auto 503', async () => {
+    useAppStore.setState({
+      voiceProviderId: 'relay',
+      voiceTtsModel: 'custom/model',
+      voiceTtsVoice: 'custom-voice',
+      voiceEngine: 'auto',
+    });
+    const unavailable = new APIError(503, { code: 'UNAVAILABLE' });
+    const cloud = vi.spyOn(api, 'synthesizeSpeech').mockRejectedValue(unavailable);
+    const speak = vi.fn((u) => u.onend());
+    vi.stubGlobal('window', {
+      speechSynthesis: { speak, getVoices: () => [] },
+      SpeechSynthesisUtterance: class {},
+    });
+    const { signal } = new AbortController();
+    await speakVoice('hi', signal);
+    expect(cloud).toHaveBeenCalledWith({
+      providerId: 'relay',
+      model: 'custom/model',
+      voice: 'custom-voice',
+      text: 'hi',
+    });
+    cloud.mockRejectedValueOnce(new APIError(400, {}));
+    await expect(speakVoice('hi', signal)).rejects.toMatchObject({ status: 400 });
+    useAppStore.setState({ voiceEngine: 'cloud' });
+    await expect(speakVoice('hi', signal)).rejects.toBe(unavailable);
+    expect(speak).toHaveBeenCalledOnce();
+  });
+
+  it('mute aborts native listening and unmute can start a new capture', async () => {
+    useAppStore.setState({ voiceEngine: 'browser' });
+    const abort = vi.fn();
+    const start = vi.fn();
+    vi.stubGlobal('window', {
+      SpeechRecognition: class {
+        abort = abort;
+        start = start;
+      },
+    });
+    for (let i = 0; i < 2; i++) {
+      const run = new AbortController();
+      const capture = captureVoice(run.signal, { listening: vi.fn(), recorded: vi.fn() });
+      run.abort();
+      await expect(capture).rejects.toMatchObject({ name: 'AbortError' });
+    }
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(abort).toHaveBeenCalledTimes(2);
+  });
+
+  it('hangup stops cloud recording, releases tracks and closes the analyser', async () => {
+    useAppStore.setState({ voiceEngine: 'cloud' });
+    const run = new AbortController();
+    const stop = vi.fn();
+    const close = vi.fn();
+    const cancel = vi.fn();
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop }] }) },
+    });
+    vi.stubGlobal(
+      'MediaRecorder',
+      class {
+        state = 'recording';
+        start() {}
+        stop = cancel;
+      },
+    );
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        close = close;
+        createAnalyser() {
+          return {};
+        }
+        createMediaStreamSource() {
+          return { connect: vi.fn() };
+        }
+      },
+    );
+    vi.stubGlobal('requestAnimationFrame', vi.fn());
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    const result = captureVoice(run.signal, {
+      listening: () => run.abort(),
+      recorded: vi.fn(),
+      meter: vi.fn(),
+    });
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    for (const fn of [stop, close, cancel]) expect(fn).toHaveBeenCalledOnce();
+  });
+
+  it('restarts browser recognition on cloud transcription 503', async () => {
+    useAppStore.setState({
+      voiceEngine: 'auto',
+      voiceProviderId: 'relay',
+      voiceSttModel: 'doubao-custom',
+    });
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) },
+    });
+    vi.stubGlobal(
+      'MediaRecorder',
+      class {
+        state = 'recording';
+        onstop = vi.fn();
+        ondataavailable = vi.fn();
+        start() {}
+        stop() {
+          this.ondataavailable({ data: new Blob(['sample']) });
+          this.onstop();
+        }
+      },
+    );
+    vi.stubGlobal('window', {
+      SpeechRecognition: class {
+        onend = vi.fn();
+        onresult = vi.fn();
+        start() {}
+        stop() {
+          this.onresult({ results: [[{ transcript: 'repeat' }]] });
+          this.onend();
+        }
+      },
+    });
+    const cloud = vi
+      .spyOn(api, 'transcribeAudio')
+      .mockRejectedValue(new APIError(503, { code: 'UNAVAILABLE' }));
+    const listening = vi.fn((stop: () => void) => stop());
+    const result = await captureVoice(new AbortController().signal, {
+      listening,
+      recorded: vi.fn(),
+    });
+    expect(cloud).toHaveBeenCalledWith(
+      expect.any(Blob),
+      expect.objectContaining({ providerId: 'relay', model: 'doubao-custom' }),
+    );
+    expect(result).toBe('repeat');
+    expect(listening).toHaveBeenCalledTimes(2);
   });
 });
