@@ -53,7 +53,7 @@ export function ToolProgressPill({
   live,
 }: {
   tools: ToolStepView[];
-  live?: { bot: Bot; label: string };
+  live?: { bot: Bot; label: string; working: boolean; badge?: string };
 }) {
   const [expanded, setExpanded] = useState(false);
   const locale = useAppStore((s) => s.locale);
@@ -66,20 +66,12 @@ export function ToolProgressPill({
   const totalMs = tools.reduce((acc, item) => acc + (item.durationMs || 0), 0);
   const totalLabel = !running ? formatDuration(totalMs) : null;
 
-  const headline = live
-    ? running
-      ? friendlyToolMeta(running.toolName, t.chat.toolNames).label
-      : live.label
-    : running
-      ? formatMsg(t.chat.toolRunning, {
-          tool: friendlyToolMeta(running.toolName, t.chat.toolNames).label,
-        })
-      : tools.length === 1
-        ? t.chat.toolStepSingle
-        : formatMsg(t.chat.toolDone, { count: tools.length });
+  const headline = live?.label ?? (running
+    ? formatMsg(t.chat.toolRunning, { tool: friendlyToolMeta(running.toolName, t.chat.toolNames).label })
+    : tools.length === 1 ? t.chat.toolStepSingle : formatMsg(t.chat.toolDone, { count: tools.length }));
 
   return (
-    <div className="overflow-hidden rounded-xl">
+    <div className="min-w-0">
       <button
         type="button"
         disabled={!tools.length}
@@ -88,17 +80,22 @@ export function ToolProgressPill({
         className="flex max-w-full items-center gap-2 text-sm text-[var(--text-muted)] enabled:hover:text-[var(--text-primary)]"
       >
         {live ? (
-          <span className="size-7 shrink-0 [&>svg]:size-7">
-            <AssistantAvatar bot={live.bot} size="sm" working />
+          <span aria-hidden="true" className="flex size-8 shrink-0 items-center justify-center gap-[5px] [&>svg]:size-7">
+            {live.working ? <AssistantAvatar bot={live.bot} size="sm" working /> : (
+              <><i className="grok-dot" /><i className="grok-dot" /><i className="grok-dot" /></>
+            )}
           </span>
         ) : hasFailure ? (
           <AlertTriangle size={14} />
         ) : (
           <Check size={14} />
         )}
-        <span className="truncate">{headline}</span>
+        <span aria-live={live ? 'polite' : undefined} className="min-w-0 truncate">
+          <span key={headline} className={live ? 'grok-live-status' : undefined}>{headline}</span>
+        </span>
+        {live?.badge && <span className="grok-cloud-badge">{live.badge}</span>}
         {!live && totalLabel && <span className="text-[11px]">{totalLabel}</span>}
-        {expanded ? <ChevronDown size={14} /> : !live && <ChevronRight size={14} />}
+        {expanded ? <ChevronDown size={14} /> : tools.length > 0 && <ChevronRight size={14} />}
       </button>
 
       {expanded && (

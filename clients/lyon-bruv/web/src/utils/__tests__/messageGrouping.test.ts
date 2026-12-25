@@ -22,19 +22,19 @@ describe('messageGrouping', () => {
       { borderTopLeftRadius: 6, borderBottomLeftRadius: 6 },
       { borderTopLeftRadius: 6, borderBottomLeftRadius: 18 },
     ]);
-    expect(group.slice(1).map((g) => g.gapClass)).toEqual(['mt-1', 'mt-1']);
+    expect(group.slice(1).map((g) => g.gapClass)).toEqual(['mt-[3px]', 'mt-[3px]']);
   });
 
   it('joins only the right edge of user messages', () => {
     const group = messageGrouping([user, user]);
     expect(group[0]?.corners).toEqual({ borderTopRightRadius: 18, borderBottomRightRadius: 6 });
     expect(group[1]?.corners).toEqual({ borderTopRightRadius: 6, borderBottomRightRadius: 18 });
-    expect(group[1]?.gapClass).toBe('mt-1');
+    expect(group[1]?.gapClass).toBe('mt-[3px]');
   });
 
-  it('separates alternating speakers by 16px', () => {
+  it('separates alternating speakers by 14px', () => {
     for (const item of messageGrouping([agent, user, agent])) {
-      expect(item).toMatchObject({ isFirstInGroup: true, isLastInGroup: true, gapClass: 'mt-4' });
+      expect(item).toMatchObject({ isFirstInGroup: true, isLastInGroup: true, gapClass: 'mt-[14px]' });
     }
   });
 

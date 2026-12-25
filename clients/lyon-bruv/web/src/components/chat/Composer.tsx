@@ -3,7 +3,7 @@ import { ArrowUp, Plus, X, Loader2, CornerDownRight, AudioLines, Mic, Square } f
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
-import { useAppStore } from '../../state/store';
+import { submitChatTurn, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
 import { MentionPopover, type MentionOption } from './MentionPopover';
@@ -71,7 +71,6 @@ export function Composer({
   const reasoningEffort = useAppStore((s) => s.reasoningEffort);
   const voiceSttModel = useAppStore((s) => s.voiceSttModel);
   const voiceProviderId = useAppStore((s) => s.voiceProviderId);
-  const appendOptimisticUserMessage = useAppStore((s) => s.appendOptimisticUserMessage);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
@@ -264,12 +263,10 @@ export function Composer({
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
         const sentText = content || attachments.map((a) => `[${a.file.name}]`).join(' ');
-        appendOptimisticUserMessage(threadId, sentText);
         setText('');
         setAttachments([]);
-        await api.submitTurn(threadId, {
+        await submitChatTurn(threadId, {
           text: sentText,
-          executionHint: 'CLOUD',
           attachmentArtifactIds: attachmentIds,
           options,
         });

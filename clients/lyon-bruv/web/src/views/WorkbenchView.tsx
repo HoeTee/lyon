@@ -10,7 +10,7 @@ import { api } from '../api/client';
 import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { createEmptyThreadProjection, useAppStore } from '../state/store';
+import { createEmptyThreadProjection, submitChatTurn, useAppStore } from '../state/store';
 import { RafDeltaBatcher } from '../state/rafBatcher';
 import { botAppearance } from '../utils/botAppearance';
 import { getMessages } from '../i18n';
@@ -74,7 +74,6 @@ export function WorkbenchView() {
   const applyPlane2Durable = useAppStore((s) => s.applyPlane2Durable);
   const applyPlane2Delta = useAppStore((s) => s.applyPlane2Delta);
   const flushStreamingDelta = useAppStore((s) => s.flushStreamingDelta);
-  const appendOptimisticUserMessage = useAppStore((s) => s.appendOptimisticUserMessage);
   const resetSessionState = useAppStore((s) => s.resetSessionState);
 
   const t = getMessages(locale);
@@ -284,11 +283,9 @@ export function WorkbenchView() {
 
   const handleStarterClick = async (prompt: string) => {
     if (!activeThreadId) return;
-    appendOptimisticUserMessage(activeThreadId, prompt);
     try {
-      await api.submitTurn(activeThreadId, {
+      await submitChatTurn(activeThreadId, {
         text: prompt,
-        executionHint: 'CLOUD',
       });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);

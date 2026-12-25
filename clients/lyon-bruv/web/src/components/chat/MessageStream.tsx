@@ -170,15 +170,19 @@ function MessageBubble({
   message,
   group,
   streaming,
+  entering,
   onQuote,
   onLongPress,
 }: {
   message: ChatMessage;
   group: ReturnType<typeof messageGrouping>[number];
   streaming: boolean;
+  entering: boolean;
   onQuote: (text: string) => void;
   onLongPress: (text: string) => void;
 }) {
+  // Latch only at mount: a later delta must neither cancel nor restart the entrance.
+  const [animate] = useState(entering);
   const user = message.role === 'user';
   const t = getMessages(useAppStore((s) => s.locale));
   const press = useRef<AbortController | null>(null);
@@ -208,10 +212,10 @@ function MessageBubble({
         onContextMenu={(event) => {
           if (window.matchMedia('(pointer: coarse)').matches) event.preventDefault();
         }}
-        className={`message-bubble group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[16px] leading-[1.6] md:text-[15.5px] 2xl:text-[16.5px] [overflow-wrap:anywhere] ${
+        className={`message-bubble ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[16px] leading-[1.6] md:text-[15.5px] 2xl:text-[16.5px] [overflow-wrap:anywhere] ${
           user
             ? 'bg-[var(--bot-bubble-bg)] text-white'
-            : 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+            : 'bg-[var(--bg-surface)] dark:bg-[#1B1B1B] text-[var(--text-primary)]'
         }`}
       >
         {user ? (
@@ -228,7 +232,7 @@ function MessageBubble({
         )}
         {message.content && (
           <div
-            className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)] ${
+            className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)] ${
               user ? 'right-full pr-1.5' : 'left-full pl-1.5'
             }`}
           >
@@ -294,6 +298,13 @@ function ThreadStream({
       thinking: thread.streamingThinking,
     });
   }
+  // Only the newly appended suffix can enter. History prepends and virtual remounts stay still.
+  const previous = useRef({ messages: thread.messages, streaming: messages.length > thread.messages.length });
+  useLayoutEffect(() => {
+    previous.current = { messages: thread.messages, streaming: messages.length > thread.messages.length };
+  }, [thread.messages, messages.length]);
+  const appendedFrom = thread.messages === previous.current.messages ? thread.messages.length
+    : previous.current.messages.length ? thread.messages.lastIndexOf(previous.current.messages.at(-1)!) + 1 : 0;
   const hasSwarm = thread.swarmWorkers.length > 0;
   const keys = messages.map((m) => m.id);
   const swarmIndex = hasSwarm ? messages.length : -1;
@@ -317,7 +328,7 @@ function ThreadStream({
     paddingStart: thread.nextBeforeSeq > 0 ? 116 : 64,
     paddingEnd: 16,
     anchorTo: 'end',
-    scrollEndThreshold: 4,
+    scrollEndThreshold: 32,
     initialOffset: saved?.offset,
     initialMeasurementsCache: saved?.measurements,
   });
@@ -329,9 +340,11 @@ function ThreadStream({
   useLayoutEffect(() => {
     if (!totalVirtualItems) return;
     if (atBottom.current) {
-      lastSeen.current = lastFinal;
       // A streaming bubble is inserted before the live task, so the last key may not change.
-      virtualizer.scrollToEnd();
+      const smooth = lastSeen.current !== undefined && lastSeen.current !== lastFinal && !streaming &&
+        !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      lastSeen.current = lastFinal;
+      virtualizer.scrollToEnd({ behavior: smooth ? 'smooth' : 'auto' });
     } else if (lastSeen.current && !unreadAfter) {
       setUnreadAfter(lastSeen.current);
     }
@@ -364,7 +377,7 @@ function ThreadStream({
   const handleScroll = () => {
     const el = parentRef.current!;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    atBottom.current = distance <= 4;
+    atBottom.current = distance <= 32;
     setShowJump(distance > 160);
     if (atBottom.current) {
       lastSeen.current = lastFinal;
@@ -446,6 +459,7 @@ function ThreadStream({
                       message={message}
                       group={groups[index]}
                       streaming={message.id === 'stream'}
+                      entering={message.id === 'stream' ? !previous.current.streaming : index >= appendedFrom && !!message.liveAppend}
                       onQuote={onQuote}
                       onLongPress={onLongPress}
                     />

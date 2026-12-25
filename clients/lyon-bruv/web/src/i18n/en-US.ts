@@ -171,8 +171,14 @@ export const enUS: DeepStringify<Messages> = {
     loadOlder: 'Load earlier messages',
     emptyGreeting: 'Hi, I am {name}',
     emptySubtext: 'Tell me what you want to get done, or start from an idea below',
-    workingNow: 'Working on your request',
+    workingNow: 'Mulling it over',
     waitingYou: 'Waiting for your confirmation',
+    progress: {
+      cloud: 'Cloud', waking: 'Waking cloud computer…', preparing: 'Preparing cloud computer…',
+      search: 'Searching the web…', working: 'Working…',
+      remote: { files: 'Accessing files on cloud computer…', command: 'Running a command on cloud computer…' },
+      local: { files: 'Accessing files…', command: 'Running a command…' },
+    },
     taskPaused: 'Task paused',
     thinkingLabel: 'Reasoning',
     toolRunning: 'Using {tool}…',
@@ -253,7 +259,7 @@ export const enUS: DeepStringify<Messages> = {
   },
   inspector: {
     activity: 'Activity', library: 'Library', suggested: 'Suggested', routine: 'Create a routine',
-    awake: 'Awake', local: 'Local connected', pair: 'Pair local', wake: 'Wake', artifacts: 'Chat artifacts',
+    waking: 'Waking…', awake: 'Awake', local: 'Local connected', pair: 'Pair local', wake: 'Wake', artifacts: 'Chat artifacts',
     sleeping: 'Read-only while the cloud computer sleeps. Wake it to browse files.',
     identity: 'Identity & Appearance', danger: 'Danger Zone', preset: 'OpenAI / ChatGPT · Set up voice',
   },
@@ -313,7 +319,7 @@ export const enUS: DeepStringify<Messages> = {
       nextRun: 'Next run',
     },
     computer: {
-      cloudTitle: 'Cloud Computer',
+      cloudTitle: "Bot's computer",
       cloudDesc: 'Always-available isolated cloud environment that runs right from your browser',
       wakeCloud: 'Wake cloud computer',
       wakingCloud: 'Waking cloud computer…',
