@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,75 +32,69 @@ type resolvedAudioProvider struct {
 
 func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Principal, requestedProviderID string) (resolvedAudioProvider, error) {
 	reqID := strings.TrimSpace(requestedProviderID)
+	var providers []seams.LLMProvider
 	if ps, ok := s.platformStore(); ok && ps != nil {
-		providers, err := ps.ListLLMProviders(ctx, p.UserID, true)
-		if err == nil && len(providers) > 0 {
-			pick := func(candidates []seams.LLMProvider) (resolvedAudioProvider, bool) {
-				for _, cand := range candidates {
-					if !cand.Enabled || strings.TrimSpace(cand.BaseURL) == "" {
-						continue
-					}
-					apiKey := ""
-					if strings.TrimSpace(cand.APIKeyEnc) != "" && s.secretBox != nil {
-						if pt, derr := s.secretBox.Decrypt(cand.APIKeyEnc); derr == nil {
-							apiKey = strings.TrimSpace(pt)
-						}
-					}
-					if apiKey == "" {
-						continue
-					}
-					return resolvedAudioProvider{
-						BaseURL: strings.TrimRight(strings.TrimSpace(cand.BaseURL), "/"),
-						APIKey:  apiKey,
-						Label:   cmp.Or(cand.Name, cand.Slug, cand.ProviderID),
-					}, true
-				}
-				return resolvedAudioProvider{}, false
-			}
-
-			if reqID != "" {
-				var exact []seams.LLMProvider
-				for _, cand := range providers {
-					if cand.ProviderID == reqID || cand.Slug == reqID {
-						exact = append(exact, cand)
-					}
-				}
-				if got, ok := pick(exact); ok {
-					return got, nil
-				}
-			}
-
-			// Prefer explicit OpenAI / ChatGPT provider
-			var openaiFirst []seams.LLMProvider
-			var others []seams.LLMProvider
-			for _, cand := range providers {
-				lowerURL := strings.ToLower(cand.BaseURL)
-				if strings.EqualFold(cand.Preset, "openai") ||
-					strings.Contains(lowerURL, "api.openai.com") ||
-					strings.Contains(strings.ToLower(cand.Name), "openai") ||
-					strings.Contains(strings.ToLower(cand.Name), "chatgpt") {
-					openaiFirst = append(openaiFirst, cand)
-				} else {
-					others = append(others, cand)
-				}
-			}
-			if got, ok := pick(openaiFirst); ok {
-				return got, nil
-			}
-			if envKey := cmp.Or(strings.TrimSpace(os.Getenv("OPENAI_AUDIO_API_KEY")), strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))); envKey != "" {
-				base := strings.TrimRight(cmp.Or(
-					strings.TrimSpace(os.Getenv("OPENAI_AUDIO_BASE_URL")),
-					strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
-					"https://api.openai.com/v1",
-				), "/")
-				return resolvedAudioProvider{BaseURL: base, APIKey: envKey, Label: "openai-env"}, nil
-			}
-			if got, ok := pick(others); ok {
-				return got, nil
-			}
+		if listed, err := ps.ListLLMProviders(ctx, p.UserID, true); err == nil {
+			providers = listed
 		}
 	}
+	pick := func(candidates []seams.LLMProvider) (resolvedAudioProvider, bool) {
+		for _, cand := range candidates {
+			if !cand.Enabled || strings.TrimSpace(cand.BaseURL) == "" {
+				continue
+			}
+			apiKey := ""
+			if strings.TrimSpace(cand.APIKeyEnc) != "" && s.secretBox != nil {
+				if pt, derr := s.secretBox.Decrypt(cand.APIKeyEnc); derr == nil {
+					apiKey = strings.TrimSpace(pt)
+				}
+			}
+			if apiKey == "" {
+				continue
+			}
+			return resolvedAudioProvider{
+				BaseURL: strings.TrimRight(strings.TrimSpace(cand.BaseURL), "/"),
+				APIKey:  apiKey,
+				Label:   cmp.Or(cand.Name, cand.Slug, cand.ProviderID),
+			}, true
+		}
+		return resolvedAudioProvider{}, false
+	}
 
+	if reqID != "" {
+		var matches []seams.LLMProvider
+		for _, cand := range providers {
+			if cand.ProviderID == reqID {
+				matches = []seams.LLMProvider{cand}
+				break
+			}
+			if cand.Slug == reqID {
+				matches = append(matches, cand)
+			}
+		}
+		if got, ok := pick(matches); ok {
+			return got, nil
+		}
+		return resolvedAudioProvider{}, fmt.Errorf("requested audio provider unavailable")
+	}
+
+	// Prefer explicit OpenAI / ChatGPT provider
+	var openaiFirst []seams.LLMProvider
+	var others []seams.LLMProvider
+	for _, cand := range providers {
+		lowerURL := strings.ToLower(cand.BaseURL)
+		if strings.EqualFold(cand.Preset, "openai") ||
+			strings.Contains(lowerURL, "api.openai.com") ||
+			strings.Contains(strings.ToLower(cand.Name), "openai") ||
+			strings.Contains(strings.ToLower(cand.Name), "chatgpt") {
+			openaiFirst = append(openaiFirst, cand)
+		} else {
+			others = append(others, cand)
+		}
+	}
+	if got, ok := pick(openaiFirst); ok {
+		return got, nil
+	}
 	if envKey := cmp.Or(strings.TrimSpace(os.Getenv("OPENAI_AUDIO_API_KEY")), strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))); envKey != "" {
 		base := strings.TrimRight(cmp.Or(
 			strings.TrimSpace(os.Getenv("OPENAI_AUDIO_BASE_URL")),
@@ -109,7 +104,21 @@ func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Princip
 		return resolvedAudioProvider{BaseURL: base, APIKey: envKey, Label: "openai-env"}, nil
 	}
 
+	if got, ok := pick(others); ok {
+		return got, nil
+	}
 	return resolvedAudioProvider{}, fmt.Errorf("no OpenAI / ChatGPT audio provider configured; add an OpenAI provider in Settings -> Models & Providers")
+}
+
+func audioEndpointURL(baseURL, suffix string) string {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return ""
+	}
+	if strings.Trim(u.Path, "/") == "" {
+		u.Path = "/v1"
+	}
+	return u.JoinPath(suffix).String()
 }
 
 func newAudioHTTPClient(isAdmin bool) *http.Client {
@@ -197,7 +206,7 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 		return
 	}
 
-	upURL := prov.BaseURL + "/audio/transcriptions"
+	upURL := audioEndpointURL(prov.BaseURL, "/audio/transcriptions")
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, &body)
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "invalid upstream audio URL")
@@ -293,7 +302,7 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 		"response_format": format,
 	})
 
-	upURL := prov.BaseURL + "/audio/speech"
+	upURL := audioEndpointURL(prov.BaseURL, "/audio/speech")
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(payload))
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "invalid upstream speech URL")

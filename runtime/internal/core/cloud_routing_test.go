@@ -12,6 +12,106 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestCloudWakeAtToolDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		tool, hint, status, args string
+		wake                     bool
+	}{
+		{"exec", "CLOUD", "SLEEPING", `{"command":"pwd"}`, true},
+		{"fs_write", "AUTO", "SLEEPING", `{"path":"a","content":"b"}`, true},
+		{"fs_read", "AUTO", "SLEEPING", `{"path":"a"}`, true},
+		{"fs_tree", "CLOUD", "OFFLINE", `{}`, true},
+		{"fs_search", "CLOUD", "MISSING", `{}`, true},
+		{"apply_patch", "AUTO", "SLEEPING", `{}`, true},
+		{"exec_pty", "AUTO", "SLEEPING", `{}`, true},
+		{"web_search", "CLOUD", "SLEEPING", `{}`, false},
+		{"brain.bot_read_history", "AUTO", "SLEEPING", `{}`, false},
+		{"exec", "LOCAL", "OFFLINE", `{}`, false},
+		{"exec", "AUTO", "OFFLINE", `{"workspace":"LOCAL"}`, false},
+		{"exec", "CLOUD", "RUNNING", `{}`, false},
+		{"exec", "AUTO", "CREATING", `{}`, false},
+	} {
+		t.Run(tc.tool+"/"+tc.hint+"/"+tc.status, func(t *testing.T) {
+			kind := "CLOUD"
+			if tc.hint == "LOCAL" || strings.Contains(tc.args, "LOCAL") || tc.status == "MISSING" {
+				kind = "LOCAL"
+			}
+			e := setupTestEnv(t, kind, nil)
+			ctx := t.Context()
+			if tc.status != "MISSING" {
+				if err := e.repo.UpdateWorkspaceStatus(ctx, e.wsID, tc.status); err != nil {
+					t.Fatal(err)
+				}
+			}
+			th, err := e.repo.GetThread(ctx, e.threadID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := &toolExecCtx{thread: th, turn: &seams.Turn{TurnID: "turn", ExecutionHint: tc.hint}, activeRun: &ActiveRun{RunID: "run"}}
+			calls := 0
+			e.brain.CloudWaker = func(ctx context.Context, user, session string) (*seams.Workspace, error) {
+				calls++
+				if user != e.userID || session != e.sessionID {
+					t.Fatal("wrong wake scope")
+				}
+				return &seams.Workspace{WorkspaceID: "awake", ExecutionKind: "CLOUD", Status: "RUNNING", PolicyProfile: "strict"}, nil
+			}
+			var dispatched *middleware.ToolReq
+			e.brain.toolChain = func(_ context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
+				dispatched = req
+				return &middleware.ToolResp{}, nil
+			}
+			_, err = e.brain.dispatchToolCall(ctx, nil, exec, "step", "", 1, tc.tool, json.RawMessage(tc.args))
+			if err != nil || dispatched == nil {
+				t.Fatalf("dispatch: %v", err)
+			}
+			if tc.wake {
+				kind = "CLOUD"
+				if calls != 1 || dispatched.WorkspaceID != "awake" || dispatched.PolicyProfile != "strict" {
+					t.Fatalf("wake calls=%d, dispatch=%+v", calls, dispatched)
+				}
+			} else if calls != 0 {
+				t.Fatalf("unexpected wake calls=%d", calls)
+			}
+			events, err := e.repo.ListThreadEvents(ctx, e.threadID, 0, true, 10)
+			if err != nil || len(events) != 1 || events[0].Kind != "tool.started" {
+				t.Fatalf("events=%v err=%v", events, err)
+			}
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(events[0].Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if dispatched.ExecutionKind != kind || string(payload["execution_kind"]) != `"`+kind+`"` || string(payload["args"]) != tc.args || string(payload["tool_name"]) != `"`+tc.tool+`"` || string(payload["step_id"]) != `"step"` {
+				t.Fatalf("unexpected start: %s", events[0].Payload)
+			}
+		})
+	}
+}
+
+func TestCloudWakeFailureDoesNotDispatchMutation(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	ctx := t.Context()
+	if err := e.repo.UpdateWorkspaceStatus(ctx, e.wsID, "SLEEPING"); err != nil {
+		t.Fatal(err)
+	}
+	th, err := e.repo.GetThread(ctx, e.threadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := &toolExecCtx{thread: th, turn: &seams.Turn{TurnID: "turn", TargetWorkspaceID: e.wsID}, activeRun: &ActiveRun{RunID: "run"}}
+	e.brain.CloudWaker = func(context.Context, string, string) (*seams.Workspace, error) {
+		return nil, seams.ErrWorkspaceOffline
+	}
+	e.brain.toolChain = func(context.Context, *middleware.ToolReq) (*middleware.ToolResp, error) {
+		t.Fatal("mutation dispatched after failed wake")
+		return nil, nil
+	}
+	resp, err := e.brain.dispatchToolCall(ctx, nil, tc, "step", "", 1, "fs_write", json.RawMessage(`{"path":"a","content":"b"}`))
+	if err != nil || resp == nil || resp.ErrorCode != "WORKSPACE_OFFLINE" {
+		t.Fatalf("expected pre-dispatch offline, got %+v, %v", resp, err)
+	}
+}
+
 func TestWorkspaceOfflineTurn(t *testing.T) {
 	for _, tool := range []string{"fs_tree", "fs_write"} {
 		t.Run(tool, func(t *testing.T) {
