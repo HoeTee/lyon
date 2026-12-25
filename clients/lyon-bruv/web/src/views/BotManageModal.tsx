@@ -4,7 +4,9 @@ import { toast } from 'sonner';
 import { api } from '../api/client';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
-import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
+import { BotPicker } from '../components/common/BotPicker';
+import { BOT_HUES, botAppearance, type BotStyle } from '../utils/botAppearance';
+import { botDisplayName } from '../components/common/Avatar';
 
 export function BotManageModal() {
   const manageBotId = useAppStore((s) => s.manageBotId);
@@ -19,6 +21,8 @@ export function BotManageModal() {
 
   const bot = bots.find((b) => b.bot_id === manageBotId) || null;
 
+  const [name, setName] = useState('');
+  const [style, setStyle] = useState<BotStyle>({ shape: 'circle', hue_id: 'rose' });
   const [instructions, setInstructions] = useState('');
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState<'low' | 'medium' | 'high'>('medium');
@@ -27,6 +31,9 @@ export function BotManageModal() {
 
   useEffect(() => {
     if (!bot) return;
+    const { shape, hueId } = botAppearance(bot);
+    setName(botDisplayName(bot));
+    setStyle({ shape, hue_id: hueId });
     setInstructions(
       (typeof bot.profile_json?.instructions === 'string' && bot.profile_json.instructions) ||
         (typeof bot.profile_json?.system_prompt === 'string' && bot.profile_json.system_prompt) ||
@@ -43,6 +50,7 @@ export function BotManageModal() {
     setSaving(true);
     try {
       const updated = await api.patchBot(bot.bot_id, {
+        profile_json: { ...bot.profile_json, display_name: name.trim(), ...style },
         instructions,
         model: model || undefined,
         reasoning_effort: effort,
@@ -79,17 +87,15 @@ export function BotManageModal() {
       onClick={() => setManageBotId(null)}
     >
       <div
+        role="dialog" aria-modal="true" aria-label={t.inspector.identity}
         className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-[20px] bg-white ring-1 ring-black/10 dark:bg-[#1C1C1C] dark:ring-white/[0.08]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
-          <div className="flex items-center gap-3">
-            <AssistantAvatar bot={bot} size="lg" />
-            <div>
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">{botDisplayName(bot)}</h2>
-              <p className="text-[11px] text-[var(--text-muted)]">{t.inspector.identity}</p>
-            </div>
-          </div>
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4"
+          style={{ background: `linear-gradient(110deg, ${BOT_HUES[style.hue_id][1]}45, transparent)` }}>
+          <h2 className="truncate text-base font-semibold text-[var(--text-primary)]">
+            {name.trim() || t.inspector.identity}
+          </h2>
           <button
             type="button"
             onClick={() => setManageBotId(null)}
@@ -100,6 +106,7 @@ export function BotManageModal() {
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5">
+          <BotPicker value={style} onChange={setStyle} name={name} onNameChange={setName} />
           {/* Instructions */}
           <div className="space-y-1.5">
             <label className="block text-xs font-medium text-[var(--text-secondary)]">
@@ -225,7 +232,7 @@ export function BotManageModal() {
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || !name.trim()}
               onClick={handleSave}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-40"
             >

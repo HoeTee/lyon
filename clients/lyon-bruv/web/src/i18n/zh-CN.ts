@@ -349,8 +349,10 @@ export const zhCN = {
   createAssistant: {
     title: '新建专属助手',
     subtitle: '给助手起个名字并描述专长，随时在对话中 @ 它协作',
-    nameLabel: '助手代号',
-    namePlaceholder: '例如：researcher 或 copywriter',
+    nameLabel: '助手名称',
+    namePlaceholder: '为助手起个名字',
+    shape: '形状',
+    color: '颜色',
     instructionsLabel: '职责说明',
     instructionsPlaceholder: '例如：擅长竞品分析、结构化总结与数据对比',
     submit: '创建助手',

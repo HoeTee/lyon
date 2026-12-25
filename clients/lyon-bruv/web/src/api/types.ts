@@ -94,6 +94,8 @@ export interface Workspace {
 }
 
 export interface BotProfile {
+  shape?: string;
+  hue_id?: string;
   model?: string;
   reasoning_effort?: string;
   instructions?: string;

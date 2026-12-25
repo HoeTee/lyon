@@ -208,7 +208,7 @@ function MessageBubble({
         onContextMenu={(event) => {
           if (window.matchMedia('(pointer: coarse)').matches) event.preventDefault();
         }}
-        className={`message-bubble group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[15px] leading-[22px] [overflow-wrap:anywhere] ${
+        className={`message-bubble group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[16px] leading-[1.6] md:text-[15.5px] 2xl:text-[16.5px] [overflow-wrap:anywhere] ${
           user
             ? 'bg-[var(--bot-bubble-bg)] text-white'
             : 'bg-[var(--bg-surface)] text-[var(--text-primary)]'

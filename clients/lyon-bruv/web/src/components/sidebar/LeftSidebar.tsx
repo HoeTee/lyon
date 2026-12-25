@@ -91,7 +91,7 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
               <AssistantAvatar bot={bot} working={working} />
               {!collapsed && (
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[15px] font-medium leading-5">{name}</span>
+                  <span className="block truncate text-[14.5px] font-medium leading-5">{name}</span>
                   <span className="block truncate text-[13px] leading-5 text-[var(--text-secondary)]">{summary}</span>
                 </span>
               )}

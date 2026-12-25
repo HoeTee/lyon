@@ -57,7 +57,7 @@ async function describeCronHuman(expr: string, locale: 'zh-CN' | 'en-US'): Promi
 
 const card = 'overflow-hidden rounded-xl bg-[var(--bg-subtle)] dark:bg-[#1B1B1B]';
 const row =
-  'flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] hover:bg-[var(--bg-hover)]';
+  'flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-[14px] hover:bg-[var(--bg-hover)]';
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -119,7 +119,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
       </header>
       <div className="mb-5 flex flex-col items-center gap-3 pt-2">
         <AssistantAvatar bot={bot} size="xl" />
-        <h2 className="max-w-full truncate text-[17px] font-semibold">{botDisplayName(bot)}</h2>
+        <h2 className="max-w-full truncate text-[18px] font-semibold">{botDisplayName(bot)}</h2>
         <div className="flex rounded-full bg-black/5 p-0.5 dark:bg-black/20">
           {(['activity', 'library'] as const).map((id) => (
             <button
@@ -163,7 +163,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
               <AudioLines size={17} className="shrink-0" />
               <span>
                 {t.settings.tabVoice} · ChatGPT
-                <span className="block text-[11px] text-[var(--text-secondary)]">
+                <span className="block text-[13px] text-[var(--text-secondary)]">
                   {stt} / {tts}
                 </span>
               </span>
@@ -192,7 +192,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
             </div>
           </Section>
           <Section title={t.inspector.artifacts}>
-            {!artifacts.size && <p className="p-3 text-xs text-[var(--text-muted)]">{t.common.empty}</p>}
+            {!artifacts.size && <p className="p-3 text-[13px] text-[var(--text-muted)]">{t.common.empty}</p>}
             {Array.from(artifacts.values(), (a) => (
               <button
                 key={a.artifactId}
@@ -274,7 +274,7 @@ function Memories() {
   return (
     <div className="p-2">
       <section className="space-y-2.5">
-        <h4 className="text-xs font-semibold text-[var(--text-primary)]">
+        <h4 className="text-[13px] font-semibold text-[var(--text-primary)]">
           {t.drawer.overview.memoriesLabel}
         </h4>
 
@@ -284,20 +284,20 @@ function Memories() {
             value={memKey}
             onChange={(e) => setMemKey(e.target.value)}
             placeholder={t.drawer.overview.memoryKeyPlaceholder}
-            className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-amber-500"
+            className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[14px] text-[var(--text-primary)] outline-none focus:border-amber-500"
           />
           <textarea
             rows={2}
             value={memContent}
             onChange={(e) => setMemContent(e.target.value)}
             placeholder={t.drawer.overview.memoryContentPlaceholder}
-            className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-amber-500"
+            className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[14px] text-[var(--text-primary)] outline-none focus:border-amber-500"
           />
           <button
             type="button"
             disabled={addingMem || !memKey.trim() || !memContent.trim()}
             onClick={handleAddMemory}
-            className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" />
             {t.drawer.overview.addMemory}
@@ -305,7 +305,7 @@ function Memories() {
         </div>
 
         {memories.length === 0 ? (
-          <p className="text-xs text-[var(--text-muted)]">{t.drawer.overview.noMemories}</p>
+          <p className="text-[13px] text-[var(--text-muted)]">{t.drawer.overview.noMemories}</p>
         ) : (
           <div className="space-y-2">
             {memories.map((m) => (
@@ -314,8 +314,8 @@ function Memories() {
                 className="group flex items-start justify-between gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-medium text-[var(--text-primary)]">{m.key}</div>
-                  <p className="mt-0.5 text-xs text-[var(--text-secondary)] whitespace-pre-wrap">
+                  <div className="truncate text-[14px] font-medium text-[var(--text-primary)]">{m.key}</div>
+                  <p className="mt-0.5 text-[13px] text-[var(--text-secondary)] whitespace-pre-wrap">
                     {m.content}
                   </p>
                 </div>
@@ -417,14 +417,14 @@ function FilesTab() {
     return (
       <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border-hairline)] p-6 text-center">
         <FolderOpen className="h-8 w-8 text-[var(--text-muted)]" />
-        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+        <p className="text-[13px] leading-relaxed text-[var(--text-secondary)]">
           {activeWs?.status === 'CREATING' ? t.common.starting : t.inspector.sleeping}
         </p>
         <button
           type="button"
           disabled={waking || activeWs?.status === 'CREATING'}
           onClick={handleWake}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
         >
           {waking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
           {waking ? t.drawer.computer.wakingCloud : t.drawer.files.wakeNow}
@@ -442,7 +442,7 @@ function FilesTab() {
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+        <div className="flex min-w-0 items-center gap-1.5 text-[13px] text-[var(--text-secondary)]">
           {currentPath && (
             <button
               type="button"
@@ -465,7 +465,7 @@ function FilesTab() {
       </div>
 
       {entries.length === 0 && !loadingTree ? (
-        <p className="py-6 text-center text-xs text-[var(--text-muted)]">{t.drawer.files.emptyDir}</p>
+        <p className="py-6 text-center text-[13px] text-[var(--text-muted)]">{t.drawer.files.emptyDir}</p>
       ) : (
         <div className="max-h-56 space-y-1 overflow-y-auto rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1.5">
           {entries.map((entry) => {
@@ -475,7 +475,7 @@ function FilesTab() {
                 key={entry.path || entry.name}
                 type="button"
                 onClick={() => handleOpenEntry(entry)}
-                className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[14px] text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
               >
                 {isDir ? (
                   <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
@@ -490,7 +490,7 @@ function FilesTab() {
       )}
 
       {loadingFile ? (
-        <div className="flex items-center justify-center py-8 text-xs text-[var(--text-muted)]">
+        <div className="flex items-center justify-center py-8 text-[13px] text-[var(--text-muted)]">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           {t.common.loading}
         </div>
@@ -586,7 +586,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
   if (builder)
     return (
       <div className="space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
-        <div className="text-xs font-semibold text-[var(--text-primary)]">
+        <div className="text-[13px] font-semibold text-[var(--text-primary)]">
           {t.drawer.schedules.createTitle}
         </div>
 
@@ -596,7 +596,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
               key={f}
               type="button"
               onClick={() => setFreq(f)}
-              className={`rounded-xl py-1.5 text-xs font-medium transition ${
+              className={`rounded-xl py-1.5 text-[13px] font-medium transition ${
                 freq === f
                   ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
                   : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
@@ -609,7 +609,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
 
         <div className="grid grid-cols-2 gap-2">
           <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+            <label className="mb-1 block text-[13px] text-[var(--text-muted)]">
               {t.drawer.schedules.timeLabel}
             </label>
             <input
@@ -620,19 +620,19 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
                 if (!Number.isNaN(h)) setHour(h);
                 if (!Number.isNaN(m)) setMinute(m);
               }}
-              className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none"
+              className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[14px] text-[var(--text-primary)] outline-none"
             />
           </div>
 
           {freq === 'weekly' && (
             <div>
-              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+              <label className="mb-1 block text-[13px] text-[var(--text-muted)]">
                 {t.drawer.schedules.weekdayLabel}
               </label>
               <select
                 value={weekday}
                 onChange={(e) => setWeekday(Number(e.target.value))}
-                className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none"
+                className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[14px] text-[var(--text-primary)] outline-none"
               >
                 {t.drawer.schedules.weekdays.map((day, idx) => (
                   <option key={day} value={idx}>
@@ -645,7 +645,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
 
           {freq === 'monthly' && (
             <div>
-              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+              <label className="mb-1 block text-[13px] text-[var(--text-muted)]">
                 {t.drawer.schedules.dayOfMonthLabel}
               </label>
               <input
@@ -654,19 +654,19 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
                 max={28}
                 value={dayOfMonth}
                 onChange={(e) => setDayOfMonth(Math.min(28, Math.max(1, Number(e.target.value) || 1)))}
-                className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none"
+                className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[14px] text-[var(--text-primary)] outline-none"
               />
             </div>
           )}
         </div>
 
-        <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+        <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-[13px] text-[var(--text-secondary)]">
           <span className="font-medium text-[var(--text-primary)]">{t.drawer.schedules.previewLabel}：</span>
           <span>{previewText || cronExpr}</span>
         </div>
 
         <div>
-          <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+          <label className="mb-1 block text-[13px] text-[var(--text-muted)]">
             {t.drawer.schedules.promptLabel}
           </label>
           <textarea
@@ -674,7 +674,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             placeholder={t.drawer.schedules.promptPlaceholder}
-            className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-xs text-[var(--text-primary)] outline-none focus:border-amber-500"
+            className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[14px] text-[var(--text-primary)] outline-none focus:border-amber-500"
           />
         </div>
 
@@ -682,7 +682,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
           type="button"
           disabled={saving || !prompt.trim()}
           onClick={handleCreate}
-          className="w-full rounded-xl bg-[var(--accent)] py-2 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-40"
+          className="w-full rounded-xl bg-[var(--accent)] py-2 text-[13px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-40"
         >
           {saving ? t.common.saving : t.drawer.schedules.createButton}
         </button>
@@ -697,16 +697,16 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <div className="text-xs font-medium text-[var(--text-primary)]">
+              <div className="text-[14px] font-medium text-[var(--text-primary)]">
                 {humanLabels[item.routine_id] || item.cron_expr}
               </div>
-              <p className="mt-1 text-xs text-[var(--text-secondary)]">{item.prompt}</p>
+              <p className="mt-1 text-[13px] text-[var(--text-secondary)]">{item.prompt}</p>
             </div>
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => handleToggle(item.routine_id, item.enabled, item.revision)}
-                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                className={`rounded-full px-2 py-0.5 text-[13px] font-medium ${
                   item.enabled
                     ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                     : 'bg-zinc-500/15 text-[var(--text-muted)]'
@@ -799,18 +799,18 @@ function ComputerTab() {
 
   const local = workspaces.some((w) => w.execution_kind === 'LOCAL' && w.status === 'RUNNING');
   return (
-    <div className="p-3 text-[13px]">
+    <div className="p-3 text-[14px]">
       <div className="flex items-center gap-2">
         <Monitor size={16} />
         <div className="flex-1">
           {t.drawer.computer.cloudTitle}
-          <div className="text-xs text-[var(--text-secondary)]">{cloudStatus}</div>
+          <div className="text-[13px] text-[var(--text-secondary)]">{cloudStatus}</div>
         </div>
         {!cloudOnline && !starting && (
           <button
             disabled={waking}
             onClick={handleWakeCloud}
-            className="rounded-full bg-[var(--bg-active)] px-3 py-1 text-xs"
+            className="rounded-full bg-[var(--bg-active)] px-3 py-1 text-[13px]"
           >
             {waking ? t.drawer.computer.wakingCloud : t.inspector.wake}
           </button>
@@ -819,30 +819,30 @@ function ComputerTab() {
       <button
         disabled={local || pairing || !session?.session_id}
         onClick={handlePairLocal}
-        className="mt-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+        className="mt-2 text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
       >
         {local ? t.inspector.local : t.inspector.pair}
       </button>
       {pairInfo && (
         <div className="mt-3 space-y-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-500/30 dark:bg-sky-500/10">
-          <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+          <div className="text-[13px] font-semibold text-[var(--text-primary)]">
             {t.drawer.computer.pairingTitle}
           </div>
-          <p className="text-[11px] text-[var(--text-secondary)]">{t.drawer.computer.pairingHint}</p>
+          <p className="text-[13px] text-[var(--text-secondary)]">{t.drawer.computer.pairingHint}</p>
           <div className="flex items-center gap-2">
-            <code className="flex-1 truncate rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]">
+            <code className="flex-1 truncate rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[14px] text-[var(--text-primary)]">
               {pairInfo.pair_token}
             </code>
             <button
               type="button"
               onClick={copyPairToken}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-fg)]"
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[13px] font-medium text-[var(--accent-fg)]"
             >
               {copiedToken ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
               {copiedToken ? t.common.copied : t.common.copy}
             </button>
           </div>
-          <p className="text-[10px] text-[var(--text-muted)]">
+          <p className="text-[13px] text-[var(--text-muted)]">
             {formatMsg(t.drawer.computer.pairingExpires, {
               minutes: Math.max(1, Math.round(pairInfo.expires_in_seconds / 60)),
             })}

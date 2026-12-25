@@ -359,8 +359,10 @@ export const enUS: DeepStringify<Messages> = {
   createAssistant: {
     title: 'New assistant',
     subtitle: 'Give your assistant a short name and specialty so you can @mention it anytime',
-    nameLabel: 'Short name',
-    namePlaceholder: 'e.g. researcher or editor',
+    nameLabel: 'Bot name',
+    namePlaceholder: 'Name your Bot',
+    shape: 'Shape',
+    color: 'Color',
     instructionsLabel: 'Specialty & instructions',
     instructionsPlaceholder: 'e.g. Focus on concise market research and structured comparisons',
     submit: 'Create assistant',

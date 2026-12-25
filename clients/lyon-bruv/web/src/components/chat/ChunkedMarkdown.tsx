@@ -83,7 +83,7 @@ const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ text }: { 
 
   return (
     <div
-      className="bruv-md overflow-x-auto text-[15px]! leading-[22px]! [&>:first-child]:mt-0! [&>:last-child]:mb-0! [&_td]:p-[7px]! [&_th]:p-[7px]!"
+      className="bruv-md overflow-x-auto [&>:first-child]:mt-0! [&>:last-child]:mb-0! [&_td]:p-[7px]! [&_th]:p-[7px]!"
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
@@ -119,7 +119,7 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
           <span>{copied ? t.chat.codeCopied : t.chat.copyCode}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-[7px] font-mono text-[12.5px] leading-relaxed">
+      <pre className="overflow-x-auto p-[7px] font-mono text-[14px] leading-[21px]">
         <code dangerouslySetInnerHTML={{ __html: highlighted }} />
       </pre>
     </div>

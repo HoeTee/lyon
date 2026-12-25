@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { botAppearance } from '../botAppearance';
+import { BOT_SHAPES, BOT_HUES, botAppearance } from '../botAppearance';
 
 const peer = { is_primary: false, slug: 'helper', bot_id: 'bot-2' };
 
@@ -19,7 +19,23 @@ describe('bot appearance', () => {
   it('varies hues and shapes across peers', () => {
     const bots = Array.from({ length: 8 }, (_, i) => botAppearance({ ...peer, bot_id: `bot-${i}` }));
     expect(new Set(bots.map((b) => b.hueId)).size).toBe(8);
-    expect(new Set(bots.map((b) => b.shape)).size).toBe(6);
+    expect(new Set(bots.map((b) => b.shape)).size).toBe(8);
+  });
+
+  it('REQ-UI-003 resolves every picker combination without falling back', () => {
+    expect(new Set(BOT_SHAPES).size).toBe(13);
+    expect(Object.keys(BOT_HUES)).toHaveLength(12);
+    for (const shape of BOT_SHAPES) {
+      for (const [hue_id, [userBubbleBg, avatarFill]] of Object.entries(BOT_HUES)) {
+        expect(botAppearance({ ...peer, profile_json: { shape, hue_id } }))
+          .toMatchObject({ shape, hueId: hue_id, userBubbleBg, avatarFill });
+      }
+    }
+  });
+
+  it('recognizes legacy pink and clover profiles', () => {
+    expect(botAppearance({ ...peer, profile_json: { shape: 'clover', hue: 'pink' } }))
+      .toMatchObject({ shape: 'quad-clover', hueId: 'rose' });
   });
 
   it.each(['', '🤖/测试', '__proto__'])('returns safe colors for %j and invalid customizations', (slug) => {
