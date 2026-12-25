@@ -1,3 +1,4 @@
+import { useDialogExit } from './useDialogExit';
 import { useState } from 'react';
 import { X, CheckCircle2 } from 'lucide-react';
 import { useAppStore } from '../state/store';
@@ -16,7 +17,8 @@ export function NeedsYouModal() {
   const t = getMessages(locale);
   const [filter, setFilter] = useState<InboxFilter>('all');
 
-  if (!open) return null;
+  const visible = useDialogExit(open);
+  if (!visible) return null;
 
   const openItems = inboxItems.filter((i) => i.status === 'OPEN');
   const filteredItems = openItems.filter((i) => {
@@ -35,21 +37,24 @@ export function NeedsYouModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+      inert={!open}
+      className="grok-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
-        className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-[20px] bg-white ring-1 ring-black/10 dark:bg-[#1C1C1C] dark:ring-white/[0.08]"
+        role="dialog" aria-modal="true" aria-label={t.needsYou.title}
+        className="grok-dialog flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-5 py-4">
           <div>
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">{t.needsYou.title}</h2>
+            <h2 className="text-lg font-semibold text-[var(--text-primary)]">{t.needsYou.title}</h2>
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">{t.needsYou.subtitle}</p>
           </div>
           <button
             type="button"
             onClick={() => setOpen(false)}
+            aria-label={t.common.close}
             className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
@@ -57,13 +62,14 @@ export function NeedsYouModal() {
         </div>
 
         {openItems.length > 0 && (
-          <div className="flex gap-1 border-b border-[var(--border-hairline)] px-5 py-2.5">
+          <div className="flex gap-1 overflow-x-auto whitespace-nowrap border-b border-[var(--border-hairline)] px-5 py-2.5">
             {filters.map((f) => (
               <button
                 key={f.id}
                 type="button"
+                aria-pressed={filter === f.id}
                 onClick={() => setFilter(f.id)}
-                className={`sand-transition rounded-lg px-2.5 py-1 text-xs font-medium ${
+                className={`transition-colors rounded-full px-3 py-1.5 text-xs font-medium ${
                   filter === f.id
                     ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                     : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -90,7 +96,7 @@ export function NeedsYouModal() {
                 (b) => b.bot_id === item.bot_id || b.main_thread_id === item.thread_id,
               );
               return (
-                <div key={item.item_id} className="space-y-1">
+                <div key={item.item_id} className="space-y-2 rounded-2xl p-2 transition-colors hover:bg-[var(--bg-hover)]">
                   {sourceBot && (
                     <div className="px-1 text-[11px] text-[var(--text-muted)]">
                       {t.needsYou.fromAssistant}: {botDisplayName(sourceBot)}

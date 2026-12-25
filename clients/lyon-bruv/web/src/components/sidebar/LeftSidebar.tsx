@@ -57,7 +57,7 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
     ? t.common.sleeping : cloud?.status === 'CREATING' ? t.common.starting : t.common.offline;
 
   return (
-    <aside className={`group/sidebar flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'w-[min(88vw,360px)]' : 'w-full'}`}>
+    <aside className={`group/sidebar ${mobile ? 'grok-dialog' : ''} flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'w-[min(88vw,360px)]' : 'w-full'}`}>
       <div className={`flex h-[60px] shrink-0 items-center gap-2.5 px-4 ${collapsed ? 'justify-center' : ''}`}>
         {mobile ? (
           <button type="button" className="sidebar-icon" title={t.common.close} onClick={() => setMobileSidebarOpen(false)}>
@@ -85,7 +85,7 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
         {search && !conversations.length && <p className="p-4 text-center text-sm text-[var(--text-muted)]">{t.sidebar.noMatches}</p>}
         {conversations.map(({ bot, name, summary, working }) => (
           <div key={bot.bot_id} onContextMenu={(e) => { e.preventDefault(); togglePin(bot.bot_id); }}
-            className={`group relative mx-3 mb-1 flex h-[54px] items-center rounded-xl ${selected === bot.bot_id ? 'bg-[var(--bg-active)]' : 'hover:bg-[var(--bg-hover)]'}`}>
+            className={`group relative mx-3 mb-1 flex h-[54px] items-center rounded-xl transition-colors duration-150 ${selected === bot.bot_id ? 'bg-[var(--bg-active)]' : 'hover:bg-[var(--bg-hover)]'}`}>
             <button type="button" title={name} aria-current={selected === bot.bot_id} onClick={() => select(bot)}
               className={`flex h-full min-w-0 flex-1 items-center gap-2.5 px-2 text-left ${collapsed ? 'justify-center' : ''}`}>
               <AssistantAvatar bot={bot} working={working} />
@@ -98,7 +98,7 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
               {unread[bot.bot_id] === true && <span className={`sidebar-unread ${collapsed ? 'absolute top-2 right-2' : 'mr-1'}`} aria-label={t.sidebar.unread} />}
             </button>
             {!collapsed && (
-              <div className="pointer-events-none absolute right-1 flex rounded-full bg-[var(--bg-elevated)] opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+              <div className="pointer-events-none absolute right-1 flex rounded-full bg-[var(--bg-elevated)] opacity-0 transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                 <button type="button" className="sidebar-action" title={pins.includes(bot.bot_id) ? t.sidebar.unpin : t.sidebar.pin}
                   onClick={() => togglePin(bot.bot_id)}><Pin size={14} /></button>
                 <button type="button" className="sidebar-action" title={t.sidebar.manageBot}
@@ -114,7 +114,7 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
       <footer className="relative flex h-[68px] shrink-0 items-center gap-2 px-4 shadow-[0_-14px_16px_var(--bg-sidebar)]">
         <div className="relative min-w-0 flex-1">
           <button type="button" title={t.sidebar.settings} onClick={() => open(() => setSettingsOpen(true))}
-            className={`flex w-full items-center gap-2 text-sm text-[var(--text-secondary)] hover:text-[var(--text-primary)] ${collapsed ? 'justify-center' : ''}`}>
+            className={`flex w-full items-center gap-2.5 rounded-full transition-colors hover:bg-[var(--bg-hover)] text-sm text-[var(--text-secondary)] hover:text-[var(--text-primary)] ${collapsed ? 'justify-center' : ''}`}>
             <span className="grid size-9 shrink-0 place-items-center rounded-full bg-[var(--accent)] font-semibold text-[var(--accent-fg)]">{Array.from(userName)[0]}</span>
             {!collapsed && <span className="truncate">{userName}</span>}
           </button>

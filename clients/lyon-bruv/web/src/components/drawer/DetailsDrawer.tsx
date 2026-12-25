@@ -73,6 +73,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
   const { setDrawerTab, setDrawerOpen, setManageBotId, setNeedsYouOpen, setFullscreenFile } =
     useAppStore.getState();
   const t = getMessages(useAppStore((s) => s.locale));
+  const engine = useAppStore((s) => s.voiceEngine);
   const stt = useAppStore((s) => s.voiceSttModel);
   const tts = useAppStore((s) => s.voiceTtsModel);
   const tid = bot.main_thread_id || bot.thread_id;
@@ -165,9 +166,9 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
             <button className={row} onClick={onVoice}>
               <AudioLines size={17} className="shrink-0" />
               <span>
-                {t.settings.tabVoice} · ChatGPT
+                {t.settings.tabVoice} · {engine}
                 <span className="block text-[13px] text-[var(--text-secondary)]">
-                  {stt} / {tts}
+                  {engine === 'browser' ? t.voiceSession.start : `${stt} / ${tts}`}
                 </span>
               </span>
             </button>

@@ -12,7 +12,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../api/client';
+import { speakVoice } from './VoiceSession';
 import type { Bot, InboxItem } from '../../api/types';
 import { useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
@@ -51,60 +51,32 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
 
 function SpeakButton({ text, labeled }: { text: string; labeled?: boolean }) {
   const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
-  const mounted = useRef(false);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const urlRef = useRef<string | null>(null);
-  const voiceTtsModel = useAppStore((s) => s.voiceTtsModel);
-  const voiceTtsVoice = useAppStore((s) => s.voiceTtsVoice);
-  const voiceProviderId = useAppStore((s) => s.voiceProviderId);
-  const locale = useAppStore((s) => s.locale);
-  const t = getMessages(locale);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      audioRef.current?.pause();
-      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
-    };
-  }, []);
-
-  const stop = () => {
-    audioRef.current?.pause();
-    audioRef.current = null;
-    if (urlRef.current) {
-      URL.revokeObjectURL(urlRef.current);
-      urlRef.current = null;
-    }
-    setState('idle');
-  };
+  const current = useRef<AbortController | null>(null);
+  const t = getMessages(useAppStore((s) => s.locale));
+  useEffect(() => () => current.current?.abort(), []);
 
   const toggle = async () => {
-    if (state === 'playing') {
-      stop();
+    if (current.current) {
+      current.current.abort();
+      current.current = null;
+      setState('idle');
       return;
     }
-    if (state === 'loading' || !text.trim()) return;
+    if (!text.trim()) return;
+    const run = new AbortController();
+    current.current = run;
     setState('loading');
     try {
-      const blob = await api.synthesizeSpeech({
-        text: text.slice(0, 4000),
-        model: voiceTtsModel || 'gpt-4o-mini-tts',
-        voice: voiceTtsVoice || 'alloy',
-        providerId: voiceProviderId || undefined,
-      });
-      if (!mounted.current) return;
-      const objectUrl = URL.createObjectURL(blob);
-      urlRef.current = objectUrl;
-      const audio = new Audio(objectUrl);
-      audioRef.current = audio;
-      audio.onended = () => stop();
-      audio.onerror = () => stop();
-      await audio.play();
-      setState('playing');
-    } catch (err) {
-      stop();
-      toast.error(err instanceof Error ? err.message : t.common.unknownError);
+      await speakVoice(text.slice(0, 4000), run.signal, () => setState('playing'));
+    } catch (error) {
+      if (!run.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
+        toast.error(t.voiceSession.failed);
+      }
+    } finally {
+      if (!run.signal.aborted) {
+        current.current = null;
+        setState('idle');
+      }
     }
   };
 
