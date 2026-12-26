@@ -125,6 +125,9 @@ func TestV43DynamicToolsAndMemoryTail(t *testing.T) {
 	if err := e.repo.PublishSkill(ctx, seams.Skill{SkillID: "s", OwnerUserID: e.userID, Enabled: true, Name: "lint", Summary: "run vet"}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := e.repo.UpsertBotSkillBinding(ctx, seams.BotSkillBinding{UserID: e.userID, BotID: e.botID, SkillID: "s", Mode: "ATTACHED"}); err != nil {
+		t.Fatal(err)
+	}
 	search := call("tools_search", `{"query":"brain."}`)
 	desc := call("tools_describe", `{"names":["brain.remember","brain.recall_memory","brain.bot_read_history","brain.load_skill","brain.schedule"]}`)
 	for _, name := range []string{"brain.remember", "brain.recall_memory", "brain.bot_read_history", "brain.load_skill", "brain.schedule"} {

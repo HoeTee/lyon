@@ -37,6 +37,29 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/APIError' }
   schemas:
+    BotBundleView:
+      type: object
+      required: [id, kind, display_name, description, version, isolated, enabled, mode, tools_count]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [package, skill, mcp] }
+        display_name: { type: string }
+        description: { type: string }
+        version: { type: string }
+        isolated: { type: boolean, enum: [true] }
+        enabled: { type: boolean }
+        mode: { type: string, enum: [ATTACHED, PINNED_ALWAYS, DISABLED] }
+        tools_count: { type: integer, minimum: 0 }
+        tool_names: { type: array, items: { type: string } }
+        disabled_tools: { type: array, items: { type: string } }
+        updated_at: { type: string, format: date-time }
+    BotBundles:
+      type: object
+      required: [bot_id, mounted, available]
+      properties:
+        bot_id: { type: string }
+        mounted: { type: array, items: { $ref: '#/components/schemas/BotBundleView' } }
+        available: { type: array, items: { $ref: '#/components/schemas/BotBundleView' } }
     SpeechModel:
       type: object
       required: [id, name, kind, engine, quality, size_bytes, languages, description, status, progress, downloaded_bytes, active, local_endpoint_ready]
@@ -106,6 +129,7 @@ components:
           type: object
           properties:
             dedicated_speech: { type: boolean, description: Speech management and audio routing options supported }
+            per_bot_bundles: { type: boolean, description: Independent bot bundle mounts supported }
             cookie_auth:
               type: boolean
               description: Server supports HttpOnly lyon_session cookie authentication and optional cookie_only login/register
@@ -724,6 +748,52 @@ paths:
       responses:
         "200": { description: Reverted skill }
 
+  /v1/bots/{bid}/bundles:
+    get:
+      summary: List this bot's mounts and available account bundles
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Bundle inventory
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/BotBundles' } }
+        "404": { description: Bot not found }
+  /v1/bots/{bid}/bundles/{bundle_id}:
+    put:
+      summary: Set one bot's bundle mount (HUMAN_ORIGIN required)
+      description: Package mounts supply defaults for their skills and MCP servers. Individual bindings override package defaults.
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+        - { name: bundle_id, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 256 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+                mode: { type: string, enum: [ATTACHED, PINNED_ALWAYS, DISABLED] }
+                disabled_tools: { type: array, items: { type: string } }
+      responses:
+        "200":
+          description: Updated bundle and inventory
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BotBundles'
+                  - type: object
+                    required: [bundle]
+                    properties:
+                      bundle: { $ref: '#/components/schemas/BotBundleView' }
+        "400": { description: Invalid bundle ID or request }
+        "403": { description: Human origin required }
+        "404": { description: Bot or bundle not found }
+        "409": { description: Concurrent profile change }
   /v1/bots/{bid}/skills/{sid}:
     put:
       summary: Bind or override a skill on a Bot (ATTACHED | PINNED_ALWAYS | DISABLED)

@@ -196,51 +196,32 @@ func skillAllowsEnv(envs []string, env string) bool {
 	return false
 }
 
-// EffectiveSkills computes the exact M5 formula:
-// { s in ActiveSkills(user) | env in s.environments && ((s.default_global && binding != DISABLED) || binding in {ATTACHED, PINNED_ALWAYS}) }.
 func (b *Brain) EffectiveSkills(ctx context.Context, userID, botID, env string) []EffectiveSkill {
-	if b.Repo == nil {
-		return nil
-	}
-	skills, err := b.Repo.ListSkills(ctx, userID)
-	if err != nil || len(skills) == 0 {
-		return nil
-	}
-	bindingBySkill := map[string]seams.BotSkillBinding{}
-	if botID != "" {
-		if bindings, bErr := b.Repo.ListBotSkillBindings(ctx, userID, botID); bErr == nil {
-			for _, bind := range bindings {
-				bindingBySkill[bind.SkillID] = bind
-			}
+	var out []EffectiveSkill
+	for _, v := range b.snapshot(ctx, userID, botID).skills {
+		if skillAllowsEnv(v.Skill.Environments, env) {
+			out = append(out, v)
 		}
+	}
+	return out
+}
+
+func (b *Brain) snapshotSkills(ctx context.Context, s *bundleSnapshot) []EffectiveSkill {
+	skills, err := b.Repo.ListSkills(ctx, s.userID)
+	if err != nil {
+		return nil
 	}
 	var out []EffectiveSkill
 	for _, sk := range skills {
-		if !sk.Enabled {
+		if !sk.Enabled || (sk.Status != "" && sk.Status != "ACTIVE") || (sk.OwnerUserID != "" && sk.OwnerUserID != s.userID) {
 			continue
 		}
-		if sk.Status != "" && sk.Status != "ACTIVE" {
-			continue
+		v := s.Binding("skill:"+sk.SkillID, sk.PackageID, sk.Slug)
+		if s.botID == "" && sk.DefaultGlobal {
+			v = BundleBinding{Enabled: true, Mode: "ATTACHED"}
 		}
-		if sk.OwnerUserID != "" && sk.OwnerUserID != userID {
-			continue
-		}
-		if !skillAllowsEnv(sk.Environments, env) {
-			continue
-		}
-		bind, hasBind := bindingBySkill[sk.SkillID]
-		if hasBind {
-			mode := strings.ToUpper(strings.TrimSpace(bind.Mode))
-			if mode == "DISABLED" {
-				continue
-			}
-			if mode == "ATTACHED" || mode == "PINNED_ALWAYS" {
-				out = append(out, EffectiveSkill{Skill: sk, Mode: mode})
-				continue
-			}
-		}
-		if sk.DefaultGlobal {
-			out = append(out, EffectiveSkill{Skill: sk, Mode: "ATTACHED"})
+		if v.Enabled {
+			out = append(out, EffectiveSkill{Skill: sk, Mode: v.Mode})
 		}
 	}
 	return out
@@ -260,22 +241,30 @@ func (b *Brain) execSkillLoad(ctx context.Context, req *middleware.ToolReq) (*mi
 	if lookup == "" {
 		return invalidBrainArgs("slug_or_name (or skill_id / name) is required")
 	}
-	sk, err := b.Repo.GetSkill(ctx, req.UserID, lookup)
-	if err != nil {
-		return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_NOT_FOUND", Output: fmt.Sprintf("skill %q not found", lookup)}, nil
+	var sk *seams.Skill
+	if bid := getToolExecCtx(ctx).botID(); bid != "" {
+		for _, eff := range b.snapshot(ctx, req.UserID, bid).skills {
+			candidate := eff.Skill
+			if candidate.SkillID == lookup {
+				sk = &candidate
+				break
+			}
+			if (candidate.Slug == lookup || strings.EqualFold(candidate.Name, lookup)) && (sk == nil || candidate.OwnerUserID == req.UserID) {
+				sk = &candidate
+			}
+		}
+		if sk == nil {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_DISABLED", Output: "Skill is not mounted on this bot"}, nil
+		}
+	} else {
+		var err error
+		sk, err = b.Repo.GetSkill(ctx, req.UserID, lookup)
+		if err != nil {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_NOT_FOUND", Output: fmt.Sprintf("skill %q not found", lookup)}, nil
+		}
 	}
 	if !sk.Enabled || (sk.Status != "" && sk.Status != "ACTIVE") {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_INACTIVE", Output: fmt.Sprintf("skill %q is not active (status=%s)", lookup, sk.Status)}, nil
-	}
-	// Check bot-level DISABLED override
-	if botID := getToolExecCtx(ctx).botID(); botID != "" {
-		if bindings, bErr := b.Repo.ListBotSkillBindings(ctx, req.UserID, botID); bErr == nil {
-			for _, bind := range bindings {
-				if bind.SkillID == sk.SkillID && strings.EqualFold(bind.Mode, "DISABLED") {
-					return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_DISABLED", Output: fmt.Sprintf("skill %q is disabled for this bot", sk.Slug)}, nil
-				}
-			}
-		}
 	}
 	content := sk.BodyMD
 	if strings.TrimSpace(content) == "" {
@@ -381,20 +370,15 @@ func resolveCoreMCPPlacement(transport, placement, endpointURL string) string {
 }
 
 func (b *Brain) EffectiveMCPServers(ctx context.Context, userID, botID string) []EffectiveMCPServer {
-	if b.Repo == nil {
-		return nil
-	}
+	return b.snapshot(ctx, userID, botID).servers
+}
+
+func (b *Brain) snapshotServers(ctx context.Context, s *bundleSnapshot) []EffectiveMCPServer {
+	userID := s.userID
 	servers, err := b.Repo.ListMCPServers(ctx, userID)
-	if err != nil || len(servers) == 0 {
+	if err != nil {
+		s.failed = true
 		return nil
-	}
-	bindingsByServer := map[string]seams.BotMCPBinding{}
-	if botID != "" {
-		if binds, bErr := b.Repo.ListBotMCPBindings(ctx, userID, botID); bErr == nil {
-			for _, bind := range binds {
-				bindingsByServer[bind.ServerID] = bind
-			}
-		}
 	}
 	cachedAll, _ := b.Repo.ListMCPToolCache(ctx, userID, "")
 	cacheByServer := map[string][]seams.MCPToolCacheEntry{}
@@ -404,24 +388,24 @@ func (b *Brain) EffectiveMCPServers(ctx context.Context, userID, botID string) [
 
 	var out []EffectiveMCPServer
 	for _, srv := range servers {
-		if !srv.Enabled {
+		s.registered[strings.ToLower(srv.Name)] = true
+		s.registered[strings.ToLower(srv.ServerID)] = true
+		v := s.Binding("mcp:"+srv.ServerID, srv.PackageID, srv.Name)
+		if !srv.Enabled || (s.botID != "" && !v.Enabled) || (s.botID == "" && strings.EqualFold(srv.ScopeDefault, "OPT_IN")) {
 			continue
 		}
-		bind, hasBind := bindingsByServer[srv.ServerID]
-		if hasBind && !bind.Enabled {
-			continue
-		}
-		if !hasBind && strings.EqualFold(srv.ScopeDefault, "OPT_IN") {
-			continue
-		}
+		bind, hasBind := s.Servers[srv.ServerID]
 		placement := srv.Placement
 		if hasBind && strings.TrimSpace(bind.PlacementOverride) != "" {
 			placement = bind.PlacementOverride
 		}
 		effPlacement := resolveCoreMCPPlacement(srv.Transport, placement, srv.EndpointURL)
 		disabled := map[string]bool{}
-		for _, dt := range bind.DisabledTools {
-			disabled[dt] = true
+		for _, dt := range v.DisabledTools {
+			disabled[strings.TrimPrefix(dt, "mcp."+srv.Name+".")] = true
+		}
+		for name := range s.disabled {
+			disabled[strings.TrimPrefix(name, "mcp."+srv.Name+".")] = true
 		}
 		perms := map[string]string{}
 		if len(bind.ToolPermissionsJSON) > 0 {

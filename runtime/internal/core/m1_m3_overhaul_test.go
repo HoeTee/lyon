@@ -255,6 +255,10 @@ func TestM1_RuntimeContextNoTrailingSystemAndBotPlusUserMemories(t *testing.T) {
 		Summary:     "Multi-source verification checklist",
 		Enabled:     true,
 	})
+	if _, err := env.repo.UpsertBotSkillBinding(ctx, seams.BotSkillBinding{UserID: env.userID, BotID: env.botID, SkillID: "sk_deep", Mode: "ATTACHED"}); err != nil {
+		t.Fatal(err)
+	}
+	bot.ProfileJSON = json.RawMessage(`{"bundles":{"mcp:github":{"enabled":true}}}`)
 	_ = env.repo.CreateMCPBinding(ctx, seams.MCPBinding{
 		BindingID:   "mcp_gh",
 		ScopeKind:   "SESSION",

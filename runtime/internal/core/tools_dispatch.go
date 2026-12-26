@@ -292,6 +292,11 @@ func (b *Brain) dispatchToolCall(
 	}
 
 	ctx = withToolExecCtx(ctx, tc)
+	snapshot := b.snapshot(ctx, tc.thread.UserID, tc.botID())
+	if snapshot.disabled[toolName] || snapshot.failed {
+		return &middleware.ToolResp{IsError: true, ErrorCode: "TOOL_DISABLED", Output: "Tool unavailable for this bot"}, nil
+	}
+	ctx = context.WithValue(ctx, bundleSnapshotKey{}, snapshot)
 	ws, err := b.resolveWorkspaceForArgs(ctx, tc.thread.UserID, tc.thread.SessionID, argsJSON)
 	var pref struct {
 		Workspace string `json:"workspace"`

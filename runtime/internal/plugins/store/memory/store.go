@@ -989,6 +989,17 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 	}
 	if len(patches) == 1 {
 		patch := patches[0]
+		if patch.PreserveBundles && len(profileJSON) > 0 {
+			var current, next map[string]json.RawMessage
+			if json.Unmarshal(b.ProfileJSON, &current) != nil || json.Unmarshal(profileJSON, &next) != nil || next == nil {
+				return nil, seams.ErrConflict
+			}
+			delete(next, "bundles")
+			if raw := current["bundles"]; raw != nil {
+				next["bundles"] = raw
+			}
+			profileJSON, _ = json.Marshal(next)
+		}
 		next := *b
 		if patch.Hidden != nil {
 			next.Hidden = *patch.Hidden
