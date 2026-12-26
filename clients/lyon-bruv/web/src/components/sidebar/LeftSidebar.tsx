@@ -105,11 +105,11 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
               <AssistantAvatar bot={bot} working={working} />
               {!collapsed && (
                 <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-1 text-[14.5px] font-medium leading-5">
+                  <span className="flex items-center gap-1 text-[0.90625rem] font-medium leading-5">
                     <span className="flex-1 truncate">{name}</span>
-                    <time className="text-[11px] font-normal text-[var(--text-muted)]">{stamp}</time>
+                    <time className="text-[0.6875rem] font-normal text-[var(--text-muted)]">{stamp}</time>
                   </span>
-                  <span className="block truncate text-[13px] leading-5 text-[var(--text-secondary)]">{summary}</span>
+                  <span className="block truncate text-[0.8125rem] leading-5 text-[var(--text-secondary)]">{summary}</span>
                 </span>
               )}
               {unread[bot.bot_id] === true && <span className={`sidebar-unread ${collapsed ? 'absolute top-2 right-2' : 'mr-1'}`} aria-label={t.sidebar.unread} />}

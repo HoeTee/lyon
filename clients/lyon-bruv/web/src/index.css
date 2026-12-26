@@ -182,15 +182,15 @@
 }
 
 .bruv-md h1 {
-  font-size: 20px;
+  font-size: 1.25rem;
 }
 
 .bruv-md h2 {
-  font-size: 18px;
+  font-size: 1.125rem;
 }
 
 .bruv-md h3 {
-  font-size: 17px;
+  font-size: 1.0625rem;
 }
 
 .bruv-md ul,
@@ -226,7 +226,7 @@
 
 .bruv-md code:not(pre code) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   padding: 0.12em 0.38em;
   border-radius: 5px;
   background: var(--bg-subtle);
@@ -466,7 +466,7 @@
 .grok-computer-preview[data-state='awake'] svg { filter: drop-shadow(0 0 7px var(--bot-accent)); }
 .dark .bruv-md code:not(pre code) { background: #292929; color: #eee; border: none; }
 @media (width >= 768px) and (pointer: fine) {
-  .message-bubble { max-width: min(80%, 560px, 100% - 84px); }
+  .message-bubble { max-width: min(80%, 35rem, 100% - 84px); }
 }
 @keyframes grok-dot-bounce {
   0%, 50%, 100% { transform: translateY(0) scale(.92); opacity: .55; }
@@ -587,7 +587,7 @@
   @apply min-w-0 divide-y divide-black/[0.06] rounded-[14px] border border-black/[0.06] bg-black/[0.04] dark:divide-white/[0.06] dark:border-white/[0.06] dark:bg-[#222222];
 }
 .settings-line {
-  @apply flex min-h-[54px] items-center justify-between gap-4 px-4 py-3 text-[14.5px];
+  @apply flex min-h-[54px] items-center justify-between gap-4 px-4 py-3 text-[0.90625rem];
 }
 .settings-pane :is(input, select) {
   @apply min-w-0 max-w-full rounded-lg border border-black/10 bg-white px-3 py-1.5 text-[13.5px] dark:border-white/10 dark:bg-[#1A1A1A];
@@ -602,4 +602,24 @@
 .create-picker [role="group"] { max-width: 280px; }
 .create-picker input {
   @apply rounded-xl border border-white/15 bg-[#161616] px-3.5 py-2.5 text-[15px];
+}
+
+.speech-settings { container-type: inline-size; }
+.speech-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.5rem 4rem 7.25rem;
+  align-items: center;
+  gap: .5rem;
+  padding: .85rem 1rem;
+  font-size: .8125rem;
+}
+.speech-row.cloud { grid-template-columns: minmax(0, 1fr) 6rem 7.25rem; }
+.speech-row .compact-metric { display: none; }
+.settings-pane .speech-settings button:not([role="switch"]) { padding: .4rem .55rem; }
+.speech-settings button:enabled:hover { background: var(--bg-hover); }
+.speech-settings fieldset:disabled { opacity: .7; }
+@container (max-width: 32rem) {
+  .speech-row, .speech-row.cloud { grid-template-columns: minmax(0, 1fr) auto; padding: .75rem; }
+  .speech-row .metric { display: none; }
+  .speech-row .compact-metric { display: block; margin-top: .3rem; }
 }

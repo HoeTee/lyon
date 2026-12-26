@@ -3,6 +3,7 @@ import { useDialogExit } from './useDialogExit';
 import { useEffect, useState } from 'react';
 import { X, Loader2, Trash2, Check } from 'lucide-react';
 import { toast } from 'sonner';
+import type { BotBundles, BotBundleUpdate } from '../api/types';
 import { api } from '../api/client';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
@@ -17,7 +18,6 @@ export function BotManageModal() {
   const setBots = useAppStore((s) => s.setBots);
   const upsertBot = useAppStore((s) => s.upsertBot);
   const models = useAppStore((s) => s.models);
-  const packages = useAppStore((s) => s.packages);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
@@ -226,25 +226,7 @@ export function BotManageModal() {
               </section>
             </>
           )}
-          {tab === 'skills' && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium text-[var(--text-secondary)]">{locale === 'zh-CN' ? '工作区已安装的扩展（此助手的授权未知）' : 'Installed in workspace · Access for this Bot is unknown'}</div>
-              {packages.length === 0 ? (
-                <p className="text-xs text-[var(--text-muted)]">{t.drawer.overview.noCapabilities}</p>
-              ) : (
-                <div className="flex flex-wrap gap-1.5">
-                  {packages.map((pkg) => (
-                    <span
-                      key={pkg.package_id}
-                      className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
-                    >
-                      {pkg.display_name || pkg.package_id}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+          {tab === 'skills' && <BundlePanel key={bot.bot_id} botId={bot.bot_id} />}
         </div>
 
         <div className="sheet-footer flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-5 py-3.5">
@@ -254,11 +236,12 @@ export function BotManageModal() {
               onClick={() => setManageBotId(null)}
               className="rounded-xl border border-[var(--border-hairline)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
-              {t.common.cancel}
+              {tab === 'skills' ? t.common.close : t.common.cancel}
             </button>
             <button
               type="button"
-              disabled={saving || !name.trim() || tab === 'skills'}
+              hidden={tab === 'skills'}
+              disabled={saving || !name.trim()}
               onClick={handleSave}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-40"
             >
@@ -270,4 +253,83 @@ export function BotManageModal() {
       </div>
     </div>
   );
+}
+
+function BundlePanel({ botId }: { botId: string }) {
+  const locale = useAppStore(s => s.locale);
+  const zh = locale === 'zh-CN';
+  const t = getMessages(locale);
+  const [data, setData] = useState<BotBundles>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    api.getBotBundles(botId).then(result => {
+      if (!live) return;
+      if (result.bot_id === botId) setData(result);
+      else setFailed(true);
+    }).catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, [botId]);
+
+  async function update(id: string, patch: BotBundleUpdate) {
+    setBusy(true);
+    try {
+      const result = await api.setBotBundle(botId, id, patch);
+      if (result.bot_id !== botId) throw new Error();
+      setData(result);
+    } catch {
+      toast.error(t.common.unknownError);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!data) return <p role="status">{failed ? t.common.unknownError : t.common.loading}</p>;
+  return <div className="space-y-5 text-sm [overflow-wrap:anywhere]">
+    <p className="text-[var(--text-secondary)]">{zh ? '每个 DSH Bundle 都是独立隔离的模块。这里的挂载和开关只影响当前助手。' : 'Each DSH Bundle runs in isolation. Changes here affect only this Bot.'}</p>
+    {(['mounted', 'available'] as const).map(group => {
+      const mounted = group === 'mounted';
+      return <section key={group}>
+        <h3 className="mb-2 font-medium">{mounted ? (zh ? '本助手已挂载' : 'Mounted on this Bot') : (zh ? '可从账号池添加' : 'Available in your account')}</h3>
+        <div className="settings-card">
+          {!data[group].length && <p className="p-4 text-xs text-[var(--text-muted)]">{mounted ? (zh ? '此助手尚未挂载任何 Bundle' : 'No bundles mounted on this Bot yet') : (zh ? '暂无可添加的扩展' : 'No more bundles available')}</p>}
+          {data[group].map(bundle => {
+            const disabled = bundle.disabled_tools ?? [];
+            const remove = () => update(bundle.id, { enabled: false });
+            return <div className="space-y-2 p-4" key={bundle.id}>
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className="min-w-0 flex-1 font-medium">{bundle.display_name || bundle.id}</strong>
+                {mounted && <button role="switch" aria-checked={bundle.enabled} aria-label={bundle.display_name} disabled={busy} onClick={remove}
+                  className="flex h-6 w-10 items-center justify-end rounded-full bg-blue-500 p-1 disabled:opacity-50"><span className="size-4 rounded-full bg-white" /></button>}
+                <button disabled={busy} className="rounded-lg border border-current/10 px-3 py-1 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  onClick={mounted ? remove : () => update(bundle.id, { enabled: true, mode: 'ATTACHED' })}>
+                  {mounted ? (zh ? '卸载' : 'Unmount') : (zh ? '添加' : 'Add')}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+                {bundle.isolated && <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-emerald-600 dark:text-emerald-300">{zh ? '独立隔离' : 'Isolated'}</span>}
+                <span className="rounded-full bg-[var(--bg-hover)] px-2 py-0.5">{{ package: 'Package', skill: 'Skill', mcp: 'MCP' }[bundle.kind]}</span>
+                {bundle.tools_count} {zh ? '个工具' : 'tools'}
+              </div>
+              <p className="text-xs text-[var(--text-secondary)]">{bundle.description}</p>
+              {mounted && !!bundle.tool_names?.length && <details className="text-xs">
+                <summary className="cursor-pointer">{zh ? '管理工具' : 'Manage tools'}</summary>
+                {bundle.tool_names.map(name => <label key={name} className="mt-2 flex items-center justify-between gap-2">{name}
+                  <input type="checkbox" className="accent-blue-500" checked={!disabled.includes(name)} disabled={busy}
+                    onChange={e => update(bundle.id, { enabled: true, mode: bundle.mode,
+                      disabled_tools: e.target.checked ? disabled.filter(item => item !== name) : [...disabled, name] })} />
+                </label>)}
+              </details>}
+            </div>;
+          })}
+        </div>
+      </section>;
+    })}
+    <button className="text-blue-500" onClick={() => {
+      const store = useAppStore.getState();
+      store.setManageBotId(null);
+      store.setMarketplaceOpen(true);
+    }}>{zh ? '前往应用市场安装扩展 →' : 'Install bundles in Marketplace →'}</button>
+  </div>;
 }

@@ -143,7 +143,7 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--code-bg)] text-[var(--code-text)]">
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--code-header)] p-[7px] text-[11px] text-[var(--text-muted)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--code-header)] p-[7px] text-[0.6875rem] text-[var(--text-muted)]">
         <span className="font-mono lowercase">{lang || 'text'}</span>
         <button
           type="button"
@@ -154,7 +154,7 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
           <span>{copied ? t.chat.codeCopied : t.chat.copyCode}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-[7px] font-mono text-[14px] leading-[21px]">
+      <pre className="overflow-x-auto p-[7px] font-mono text-[0.875rem] leading-[1.3125rem]">
         <code dangerouslySetInnerHTML={{ __html: highlighted }} />
       </pre>
     </div>

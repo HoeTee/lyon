@@ -255,7 +255,7 @@ export const enUS: DeepStringify<Messages> = {
     title: 'Voice chat', idle: 'Ready to talk', listening: 'Listening…', transcribing: 'Transcribing…',
     thinking: 'Waiting for a reply…', speaking: 'Speaking…', start: 'Start talking', send: 'Finish & send',
     denied: 'Allow microphone access in your browser, then try again.',
-    unavailable: 'Configure a voice provider in Settings → Models.',
+    unavailable: 'Check Settings → Speech, or Models for a shared provider.',
     failed: 'Voice chat was interrupted. Please try again.',
   },
   inspector: {

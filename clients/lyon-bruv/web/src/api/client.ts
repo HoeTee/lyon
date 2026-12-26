@@ -1,6 +1,7 @@
 import { uuidv7 } from './uuidv7';
 import type {
   APIErrorBody,
+  AudioRoute, BotBundles, BotBundleUpdate, CreateSpeechProvider, SpeechCatalog, SpeechModel, SpeechProvider,
   AuthLoginResp,
   AuthMethodsResp,
   Bot,
@@ -609,38 +610,83 @@ export class LyonClient {
     });
   }
 
-  // ---- ChatGPT / OpenAI Audio (STT & TTS via server-managed keys) ----
+  getBotBundles(botId: string) {
+    return this.request<BotBundles>('GET', `/v1/bots/${encodeURIComponent(botId)}/bundles`);
+  }
+
+  setBotBundle(botId: string, bundleId: string, body: BotBundleUpdate) {
+    return this.request<BotBundles>('PUT', `/v1/bots/${encodeURIComponent(botId)}/bundles/${encodeURIComponent(bundleId)}`, { body });
+  }
+
+  listSpeechModels() {
+    return this.request<SpeechCatalog>('GET', '/v1/speech/models');
+  }
+
+  downloadSpeechModel(id: string) {
+    return this.request<SpeechModel>('POST', `/v1/speech/models/${encodeURIComponent(id)}/download`);
+  }
+
+  activateSpeechModel(id: string, language?: string) {
+    return this.request<SpeechModel>('PUT', `/v1/speech/models/${encodeURIComponent(id)}/activate`, { body: { language } });
+  }
+
+  deleteSpeechModel(id: string) {
+    return this.request<void>('DELETE', `/v1/speech/models/${encodeURIComponent(id)}`);
+  }
+
+  listSpeechProviders() {
+    return this.request<{ providers: SpeechProvider[] }>('GET', '/v1/speech/providers');
+  }
+
+  createSpeechProvider(input: CreateSpeechProvider) {
+    return this.request<SpeechProvider>('POST', '/v1/speech/providers', { body: input });
+  }
+
+  deleteSpeechProvider(id: string) {
+    return this.request<void>('DELETE', `/v1/speech/providers/${encodeURIComponent(id)}`);
+  }
+
+  private async checkAudioRoute(route?: AudioRoute) {
+    if (!route?.mode && !route?.speechProviderId) return;
+    const caps = this.capabilities ?? await this.getCapabilities();
+    if (!caps.features.dedicated_speech) throw new APIError(503, { code: 'UNAVAILABLE' });
+  }
 
   async transcribeAudio(
     audioBlob: Blob,
-    opts?: { model?: string; language?: string; providerId?: string; filename?: string },
+    opts?: AudioRoute & { model?: string; language?: string; filename?: string },
   ): Promise<{ text: string; model: string; provider?: string }> {
+    await this.checkAudioRoute(opts);
     const formData = new FormData();
     const ext = audioBlob.type.includes('mp4') ? 'm4a' : audioBlob.type.includes('ogg') ? 'ogg' : 'webm';
     formData.append('file', audioBlob, opts?.filename || `voice.${ext}`);
     if (opts?.model) formData.append('model', opts.model);
     if (opts?.language) formData.append('language', opts.language);
+    if (opts?.speechProviderId) formData.append('speech_provider_id', opts.speechProviderId);
+    if (opts?.mode) formData.append('mode', opts.mode);
     if (opts?.providerId) formData.append('provider_id', opts.providerId);
     return this.request<{ text: string; model: string; provider?: string }>('POST', '/v1/audio/transcriptions', {
       formData,
     });
   }
 
-  async synthesizeSpeech(input: {
+  async synthesizeSpeech(input: AudioRoute & {
     text: string;
     model?: string;
     voice?: string;
     responseFormat?: 'mp3' | 'opus' | 'wav';
-    providerId?: string;
   }): Promise<Blob> {
+    await this.checkAudioRoute(input);
     const res = await fetch(this.buildUrl('/v1/audio/speech'), {
       method: 'POST',
       credentials: 'include',
       headers: this.buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         input: input.text,
-        model: input.model || 'gpt-4o-mini-tts',
-        voice: input.voice || 'alloy',
+        model: input.model,
+        voice: input.voice,
+        speech_provider_id: input.speechProviderId,
+        mode: input.mode,
         response_format: input.responseFormat || 'mp3',
         provider_id: input.providerId || undefined,
       }),

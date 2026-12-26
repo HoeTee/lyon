@@ -67,15 +67,16 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
-export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void }) {
-  const [previewId, setPreviewId] = useState<string>();
+type WatchHandler = (workspaceId?: string) => void;
+
+export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: () => void; onWatch: WatchHandler }) {
   const tab = useAppStore((s) => s.drawerTab);
   const { setDrawerTab, setDrawerOpen, setManageBotId, setNeedsYouOpen, setFullscreenFile } =
     useAppStore.getState();
   const t = getMessages(useAppStore((s) => s.locale));
-  const engine = useAppStore((s) => s.voiceEngine);
-  const stt = useAppStore((s) => s.voiceSttModel);
-  const tts = useAppStore((s) => s.voiceTtsModel);
+  const voice = useAppStore(s => s.voiceEngine === 'browser' ? s.browserVoice : s.voiceTtsVoice);
+  const speed = useAppStore(s => s.voiceSpeed);
+  const zh = useAppStore(s => s.locale === 'zh-CN');
   const tid = bot.main_thread_id || bot.thread_id;
   const messages = useAppStore((s) => s.threads[tid]?.messages);
   const older = useAppStore(s => s.threads[tid]?.nextBeforeSeq);
@@ -173,21 +174,20 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
             {expanded === 'memory' && <Memories />}
           </Section>
           <Section title={t.drawer.tabs.computer}>
-            <ComputerTab bot={bot} onPreview={(id) => {
-              setPreviewId(id);
-              setDrawerTab('library');
-            }} />
+            <ComputerTab bot={bot} onPreview={onWatch} />
           </Section>
           <Section title={t.voiceSession.title}>
-            <button className={row} onClick={onVoice}>
-              <AudioLines size={17} className="shrink-0" />
-              <span>
-                {t.settings.tabVoice} · {engine}
-                <span className="block text-[13px] text-[var(--text-secondary)]">
-                  {engine === 'browser' ? t.voiceSession.start : `${stt} / ${tts}`}
-                </span>
-              </span>
-            </button>
+            <div className="flex items-center gap-1 pr-2">
+              <button className={`${row} min-w-0 flex-1`} onClick={onVoice} title={t.voiceSession.start}>
+                <AudioLines size={17} className="shrink-0" />
+                <span className="truncate">{zh ? '声音' : 'Voice'} · {voice || (zh ? '默认' : 'Default')}</span>
+              </button>
+              <select className="rounded-lg bg-[var(--bg-subtle)] p-1 text-xs" aria-label={zh ? '语速' : 'Speed'} value={speed}
+                onChange={e => useAppStore.getState().setVoiceConfig({ voiceSpeed: Number(e.target.value) })}>
+                {[0.85, 1, 1.15, 1.25].map(rate => <option key={rate} value={rate}>{rate === 1 ? '1.0' : rate}x</option>)}
+              </select>
+              <button className="p-1.5" aria-label={t.settings.tabVoice} onClick={() => useAppStore.getState().setSettingsOpen(true, 'voice')}><Settings size={15} /></button>
+            </div>
           </Section>
           {approvals.length > 0 && (
             <Section title={t.cards.approvalTitle}>
@@ -211,7 +211,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
         <div className="space-y-5">
           <Section title={t.drawer.tabs.files}>
             <div className="p-3">
-              <FilesTab previewId={previewId} />
+              <FilesTab />
             </div>
           </Section>
           <Section title={t.inspector.artifacts}>
@@ -370,7 +370,7 @@ function useSessionWorkspaces() {
   );
 }
 
-function FilesTab({ previewId }: { previewId?: string }) {
+export function FilesTab({ previewId }: { previewId?: string }) {
   const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const setFullscreenFile = useAppStore((s) => s.setFullscreenFile);
@@ -443,7 +443,9 @@ function FilesTab({ previewId }: { previewId?: string }) {
     }
     setLoadingFile(true);
     try {
+      const version = request.current;
       const fileRes = await api.readWorkspaceFile(activeWs.workspace_id, entry.path || entry.name);
+      if (version !== request.current) return;
       setFullscreenFile({ path: fileRes.path, content: fileRes.content });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
@@ -459,7 +461,7 @@ function FilesTab({ previewId }: { previewId?: string }) {
         <p className="text-[13px] leading-relaxed text-[var(--text-secondary)]">
           {activeWs && ['CREATING', 'WAKING'].includes(activeWs.status) ? t.common.starting : activeWs?.status === 'SLEEPING' ? t.inspector.sleeping : t.common.offline}
         </p>
-        {activeWs?.execution_kind === 'CLOUD' && ['SLEEPING', 'OFFLINE'].includes(activeWs.status) && <button
+        {!previewId && activeWs?.execution_kind === 'CLOUD' && ['SLEEPING', 'OFFLINE'].includes(activeWs.status) && <button
           type="button"
           disabled={waking}
           onClick={handleWake}
@@ -789,7 +791,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
   );
 }
 
-function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: (id: string) => void }) {
+function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) {
   const autoWaking = useAppStore((s) => s.threads[bot.main_thread_id || bot.thread_id]?.cloudWaking);
   const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
@@ -867,9 +869,11 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: (id: string) => 
     <div className="p-3 text-[14px]">
       <div className="flex items-center gap-2">
         <div className="min-w-0 flex-1">
-          {t.drawer.computer.cloudTitle}
+          <button className="block w-full text-left" disabled={!cloudOnline && !starting} onClick={() => onPreview(cloudWs?.workspace_id)}>
+            {t.drawer.computer.cloudTitle}
+            <span className="block text-[13px] text-[var(--text-secondary)]">{cloudStatus}</span>
+          </button>
           <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
-            {cloudStatus}
             {!cloudOnline && !starting && (!cloudWs || ['SLEEPING', 'OFFLINE'].includes(cloudWs.status)) && (
               <button onClick={handleWakeCloud} className="rounded-full bg-[var(--bg-active)] px-2 py-0.5">
                 {t.inspector.wake}
@@ -881,10 +885,10 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: (id: string) => 
             {local ? t.inspector.local : t.inspector.pair}
           </button>
         </div>
-        <button type="button" className="grok-computer-preview" disabled={!cloudOnline}
-          aria-label={cloudOnline ? t.drawer.tabs.files : cloudStatus}
+        <button type="button" className="grok-computer-preview" disabled={!cloudOnline && !starting}
+          aria-label={t.drawer.tabs.computer}
           data-state={cloudOnline ? 'awake' : starting ? 'waking' : 'asleep'}
-          onClick={() => cloudOnline && onPreview(cloudWs.workspace_id)}>
+          onClick={() => onPreview(cloudWs?.workspace_id)}>
           <AssistantAvatar bot={bot} size="sm" working={!cloudOnline && starting} />
           {!cloudOnline && !starting && <span aria-hidden="true">z</span>}
         </button>

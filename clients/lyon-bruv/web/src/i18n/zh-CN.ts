@@ -245,7 +245,7 @@ export const zhCN = {
     title: '语音聊天', idle: '准备就绪', listening: '正在聆听…', transcribing: '正在转写…',
     thinking: '正在等待回复…', speaking: '正在朗读…', start: '开始说话', send: '结束并发送',
     denied: '请在浏览器中允许访问麦克风，然后重试。',
-    unavailable: '请前往「设置 → 模型与服务商」配置语音服务。',
+    unavailable: '请检查「设置 → 语音」，或在「模型与服务商」中检查共享服务。',
     failed: '语音聊天已中断，请重试。',
   },
   inspector: {

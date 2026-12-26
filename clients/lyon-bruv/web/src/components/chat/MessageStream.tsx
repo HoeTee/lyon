@@ -185,7 +185,7 @@ function MessageBubble({
         onContextMenu={(event) => {
           if (window.matchMedia('(pointer: coarse)').matches) event.preventDefault();
         }}
-        className={`message-bubble ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[16px] leading-[1.6] md:text-[15.5px] 2xl:text-[16.5px] [overflow-wrap:anywhere] ${
+        className={`message-bubble ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[1.0rem] leading-[1.6] md:text-[0.96875rem] 2xl:text-[1.03125rem] [overflow-wrap:anywhere] ${
           user
             ? 'bg-[var(--bot-bubble-bg)] text-white'
             : 'bg-[var(--bg-surface)] dark:bg-[#1B1B1B] text-[var(--text-primary)]'
@@ -365,7 +365,7 @@ function ThreadStream({
             <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[26px]">
               {formatMsg(t.chat.emptyGreeting, { name: botDisplayName(bot) })}
             </h2>
-            <p className="max-w-md text-[13px] leading-relaxed text-[var(--text-muted)]">
+            <p className="max-w-md text-[0.8125rem] leading-relaxed text-[var(--text-muted)]">
               {t.chat.emptySubtext}
             </p>
           </div>

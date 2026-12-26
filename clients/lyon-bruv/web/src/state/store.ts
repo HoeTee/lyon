@@ -274,7 +274,13 @@ export interface AppState {
   voiceSttModel: string;
   voiceTtsModel: string;
   voiceTtsVoice: string;
+  browserVoice: string;
   voiceProviderId: string;
+  voiceSpeed: number;
+  speechProviderId: string;
+  speechLanguage: string;
+  localStt: boolean;
+  localTts: boolean;
 
   // Actions
   setAuthState: (user: UserProfile | null, checked?: boolean) => void;
@@ -311,7 +317,13 @@ export interface AppState {
     voiceSttModel?: string;
     voiceTtsModel?: string;
     voiceTtsVoice?: string;
+    browserVoice?: string;
     voiceProviderId?: string;
+    voiceSpeed?: number;
+    speechProviderId?: string;
+    speechLanguage?: string;
+    localStt?: boolean;
+    localTts?: boolean;
   }) => void;
 
   // Thread projection actions
@@ -429,7 +441,13 @@ export const useAppStore = create<AppState>((set) => ({
   voiceSttModel: readStorage<string>('lyon-bruv:voiceSttModel', 'gpt-4o-mini-transcribe'),
   voiceTtsModel: readStorage<string>('lyon-bruv:voiceTtsModel', 'gpt-4o-mini-tts'),
   voiceTtsVoice: readStorage<string>('lyon-bruv:voiceTtsVoice', 'alloy'),
+  browserVoice: readStorage<string>('lyon-bruv:browserVoice', ''),
   voiceProviderId: readStorage<string>('lyon-bruv:voiceProviderId', ''),
+  voiceSpeed: readStorage<number>('lyon-bruv:voiceSpeed', 1),
+  speechProviderId: readStorage<string>('lyon-bruv:speechProviderId', ''),
+  speechLanguage: readStorage<string>('lyon-bruv:speechLanguage', ''),
+  localStt: readStorage<boolean>('lyon-bruv:localStt', false),
+  localTts: readStorage<boolean>('lyon-bruv:localTts', false),
 
   setAuthState: (user, checked = true) => set({ user, authChecked: checked }),
   setCapabilities: (capabilities) => set({ capabilities }),
@@ -531,13 +549,25 @@ export const useAppStore = create<AppState>((set) => ({
         voiceSttModel: patch.voiceSttModel ?? state.voiceSttModel,
         voiceTtsModel: patch.voiceTtsModel ?? state.voiceTtsModel,
         voiceTtsVoice: patch.voiceTtsVoice ?? state.voiceTtsVoice,
+        browserVoice: patch.browserVoice ?? state.browserVoice,
         voiceProviderId: patch.voiceProviderId ?? state.voiceProviderId,
+        voiceSpeed: patch.voiceSpeed ?? state.voiceSpeed,
+        speechProviderId: patch.speechProviderId ?? state.speechProviderId,
+        speechLanguage: patch.speechLanguage ?? state.speechLanguage,
+        localStt: patch.localStt ?? state.localStt,
+        localTts: patch.localTts ?? state.localTts,
       };
       writeStorage('lyon-bruv:voiceEngine', next.voiceEngine);
       writeStorage('lyon-bruv:voiceSttModel', next.voiceSttModel);
       writeStorage('lyon-bruv:voiceTtsModel', next.voiceTtsModel);
       writeStorage('lyon-bruv:voiceTtsVoice', next.voiceTtsVoice);
+      writeStorage('lyon-bruv:browserVoice', next.browserVoice);
       writeStorage('lyon-bruv:voiceProviderId', next.voiceProviderId);
+      writeStorage('lyon-bruv:voiceSpeed', next.voiceSpeed);
+      writeStorage('lyon-bruv:speechProviderId', next.speechProviderId);
+      writeStorage('lyon-bruv:speechLanguage', next.speechLanguage);
+      writeStorage('lyon-bruv:localStt', next.localStt);
+      writeStorage('lyon-bruv:localTts', next.localTts);
       return next;
     }),
 

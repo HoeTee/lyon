@@ -12,6 +12,7 @@ import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
 import { createEmptyThreadProjection, submitChatTurn, useAppStore } from '../state/store';
 import { RafDeltaBatcher } from '../state/rafBatcher';
+import { applyUiScale, stepUiScale, getUiScale, resetUiScale, formatUiScalePercent } from '../utils/uiScale';
 import { botAppearance } from '../utils/botAppearance';
 import { getMessages } from '../i18n';
 import { ErrorBoundary } from '../components/common/ErrorBoundary';
@@ -24,6 +25,7 @@ import { OnboardingModal } from './OnboardingModal';
 import { NeedsYouModal } from './NeedsYouModal';
 import { CreateAssistantModal } from './CreateAssistantModal';
 
+const ComputerWatchModal = React.lazy(() => import('../components/drawer/ComputerWatchModal'));
 const DetailsDrawer = React.lazy(() =>
   import('../components/drawer/DetailsDrawer').then((m) => ({ default: m.DetailsDrawer })),
 );
@@ -185,6 +187,25 @@ export function WorkbenchView() {
     if (!bootstrapping && selectedBotId) markBotRead(selectedBotId);
   }, [bootstrapping, selectedBotId, markBotRead]);
   const activeThreadId = activeBot ? activeBot.main_thread_id || activeBot.thread_id : '';
+  const [watch, setWatch] = useState<{ threadId: string; workspaceId?: string }>();
+  useEffect(() => setWatch(undefined), [activeThreadId]);
+  useEffect(() => {
+    function scaleShortcut(e: KeyboardEvent) {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing) return;
+      const delta = ['=', '+'].includes(e.key) || e.code === 'NumpadAdd' ? 1
+        : e.key === '-' || e.code === 'NumpadSubtract' ? -1
+        : e.key === '0' || e.code === 'Numpad0' ? 0 : undefined;
+      if (delta === undefined) return;
+      e.preventDefault();
+      const scale = delta ? applyUiScale(stepUiScale(getUiScale(), delta)) : resetUiScale();
+      const shortcut = e.metaKey ? '⌘0' : 'Ctrl+0';
+      const percent = formatUiScalePercent(scale);
+      toast(locale === 'zh-CN' ? `界面缩放 ${percent} · ${shortcut} 重置` : `Interface scale ${percent} · ${shortcut} to reset`,
+        { id: 'ui-scale', duration: 1200 });
+    }
+    window.addEventListener('keydown', scaleShortcut, true);
+    return () => window.removeEventListener('keydown', scaleShortcut, true);
+  }, [locale]);
   const [drawerWidth, setDrawerWidth] = useState(320);
   const [voiceThread, setVoiceThread] = useState<string | null>(null);
   useEffect(() => setVoiceThread(null), [activeBot?.bot_id, activeThreadId]);
@@ -342,7 +363,7 @@ export function WorkbenchView() {
     s.marketplaceOpen ? 'marketplace' : null,
   );
   const overlay = actionText ? 'actions' : modal ?? (
-    showOnboarding ? 'onboarding' : voiceThread ? 'voice' :
+    showOnboarding ? 'onboarding' : watch ? 'watch' : voiceThread ? 'voice' :
     drawerOpen ? 'inspector' : mobileSidebarOpen ? 'sidebar' : null
   );
   useEffect(() => {
@@ -370,6 +391,7 @@ export function WorkbenchView() {
         }
         case 'marketplace': store.setMarketplaceOpen(false); break;
         case 'onboarding': store.dismissOnboarding(); break;
+        case 'watch': setWatch(undefined); break;
         case 'voice': setVoiceThread(null); break;
         case 'inspector': store.setDrawerOpen(false); break;
         case 'sidebar': store.setMobileSidebarOpen(false); break;
@@ -463,7 +485,7 @@ export function WorkbenchView() {
       } as React.CSSProperties}
     >
       {/* Desktop Left Sidebar sitting seamlessly on chrome */}
-      <div className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
+      <div inert={!!watch} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
         <ErrorBoundary regionName="sidebar">
           <LeftSidebar rail={rail} onSelectAssistant={handleSelectAssistant} />
         </ErrorBoundary>
@@ -499,7 +521,7 @@ export function WorkbenchView() {
         </div>
       )}
 
-      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
+      <main inert={!!watch} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
         {/* Grok Bot Floating Header Island (NO full-width border-b bar!) */}
         <div className="pointer-events-none absolute inset-x-0 top-[calc(10px+env(safe-area-inset-top))] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
           {/* Left mobile menu / back button */}
@@ -535,7 +557,11 @@ export function WorkbenchView() {
               <AssistantAvatar bot={activeBot} size="sm" />
               <button type="button" aria-expanded={drawerOpen} aria-hidden={voiceActive} tabIndex={voiceActive ? -1 : 0}
                 onClick={() => setDrawerOpen(!drawerOpen)} title={t.chat.openDetails}
-                className="island-name truncate text-[15px] font-medium">{botDisplayName(activeBot)}</button>
+                className="island-name truncate text-[0.9375rem] font-medium">
+                {(activeThread?.cloudWaking || activeThread?.activeTools.some(tool => tool.executionKind === 'CLOUD' && tool.status === 'running')) &&
+                  <span title={activeThread.cloudWaking ? t.inspector.waking : t.inspector.awake} className="mr-2 inline-block size-2 animate-pulse rounded-full bg-cyan-400" />}
+                {botDisplayName(activeBot)}
+              </button>
               {voiceActive && <VoiceSession key={activeThreadId} threadId={activeThreadId} onClose={() => setVoiceThread(null)} />}
             </div>
           )}
@@ -587,7 +613,7 @@ export function WorkbenchView() {
       </main>
 
       {drawerOpen && activeBot && (
-        <div className="fixed inset-0 z-40 flex justify-end bg-black/45 lg:relative lg:z-auto lg:min-w-0 lg:bg-transparent"
+        <div inert={!!watch} className="fixed inset-0 z-40 flex justify-end bg-black/45 lg:relative lg:z-auto lg:min-w-0 lg:bg-transparent"
           onClick={() => setDrawerOpen(false)}>
           <div className="relative h-full w-full md:w-[320px] lg:w-full" onClick={(e) => e.stopPropagation()}>
             <div role="separator" aria-orientation="vertical" aria-label={t.drawer.title}
@@ -607,7 +633,8 @@ export function WorkbenchView() {
               }} />
             <ErrorBoundary regionName="drawer">
               <Suspense fallback={null}>
-                <DetailsDrawer key={activeBot.bot_id} bot={activeBot} onVoice={openVoice} />
+                <DetailsDrawer key={activeBot.bot_id} bot={activeBot} onVoice={openVoice}
+                  onWatch={workspaceId => setWatch({ threadId: activeThreadId, workspaceId })} />
               </Suspense>
             </ErrorBoundary>
           </div>
@@ -620,6 +647,8 @@ export function WorkbenchView() {
       {/* Modals & Viewers */}
       {showOnboarding && <OnboardingModal onCompleted={() => {}} />}
       <Suspense fallback={null}>
+        {activeBot && watch?.threadId === activeThreadId && <ComputerWatchModal bot={activeBot}
+          workspaceId={watch.workspaceId} onClose={() => setWatch(undefined)} />}
         <MarketplaceModal />
         <SettingsModal />
         <BotManageModal />
