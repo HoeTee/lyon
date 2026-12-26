@@ -44,3 +44,11 @@ describe('messageGrouping', () => {
     expect(group[1]?.isFirstInGroup).toBe(true);
   });
 });
+
+it('breaks both sides of a long time gap and local midnight', () => {
+  const groups = messageGrouping(['22:00', '23:59', '00:01'].map((time, i) => ({
+    ...agent, createdAt: `2026-01-0${i === 2 ? 2 : 1}T${time}:00`,
+  })));
+  expect(groups.map(group => group.dateBreak)).toEqual([false, true, true]);
+  expect(groups.every(group => group.isFirstInGroup && group.isLastInGroup)).toBe(true);
+});

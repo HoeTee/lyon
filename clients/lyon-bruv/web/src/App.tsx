@@ -15,7 +15,16 @@ export function App() {
   const setAuthState = useAppStore((s) => s.setAuthState);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
+    const system = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = () => {
+      const dark = theme === 'system' ? system.matches : theme === 'dark';
+      document.documentElement.classList.toggle('dark', dark);
+      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#0e0e0e' : '#f5f5f5');
+    };
+    apply();
+    if (theme !== 'system') return;
+    system.addEventListener('change', apply);
+    return () => system.removeEventListener('change', apply);
   }, [theme]);
 
   useEffect(() => {

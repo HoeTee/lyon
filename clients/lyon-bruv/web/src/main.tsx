@@ -6,7 +6,7 @@ import { App } from './App';
 // Apply saved theme before first paint (external module -> 100% CSP script-src 'self' compliant)
 try {
   const saved = localStorage.getItem('lyon-bruv:theme');
-  const dark = saved !== 'light';
+  const dark = saved === 'system' ? matchMedia('(prefers-color-scheme: dark)').matches : saved !== 'light';
   document.documentElement.classList.toggle('dark', dark);
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', dark ? '#0e0e0e' : '#f5f5f5');

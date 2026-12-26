@@ -216,7 +216,7 @@ export function Composer({
   const handleSubmit = async () => {
     const content = text.trim();
     if (!content && attachments.length === 0) return;
-    if (sending || stopping || uploading || (isRunning && (!activeTurnId || !content))) return;
+    if (dictation.current || recording || transcribing || sending || stopping || uploading || (isRunning && (!activeTurnId || !content))) return;
 
     setSending(true);
     setMentionOpen(false);
@@ -227,7 +227,7 @@ export function Composer({
           text: content,
           expectedRevision: activeTurnRevision || undefined,
         });
-        setText('');
+        setText(draft => draft === text ? '' : draft);
         onSent?.();
       } else {
         const attachmentIds = attachments.map((a) => a.artifactId);
@@ -235,13 +235,15 @@ export function Composer({
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
         const sentText = content || attachments.map((a) => `[${a.file.name}]`).join(' ');
-        setText('');
-        setAttachments([]);
         await submitChatTurn(threadId, {
           text: sentText,
           attachmentArtifactIds: attachmentIds,
           options,
-        });
+        }, attachments.map(({ artifactId, file }) => ({
+          artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size,
+        })));
+        setText(draft => draft === text ? '' : draft);
+        setAttachments(files => files.filter(file => !attachmentIds.includes(file.artifactId)));
         onSent?.();
       }
     } catch (err) {
@@ -252,6 +254,7 @@ export function Composer({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && (dictation.current || recording || transcribing)) return;
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (mentionOpen) {
       const opts = mentionOptionsRef.current;

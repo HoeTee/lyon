@@ -156,7 +156,8 @@ function MessageBubble({
   // Latch only at mount: a later delta must neither cancel nor restart the entrance.
   const [animate] = useState(entering);
   const user = message.role === 'user';
-  const t = getMessages(useAppStore((s) => s.locale));
+  const locale = useAppStore((s) => s.locale);
+  const t = getMessages(locale);
   const press = useRef<AbortController | null>(null);
   const cancelPress = () => press.current?.abort();
   useEffect(() => () => press.current?.abort(), []);
@@ -197,11 +198,10 @@ function MessageBubble({
             {message.thinking && <ThinkingAccordion thinking={message.thinking} />}
             {message.tools?.length ? <ToolProgressPill tools={message.tools} /> : null}
             {message.content && <ChunkedMarkdown content={message.content} streaming={streaming} />}
-            {message.artifacts?.map((art) => (
-              <ArtifactCard key={art.artifactId} artifact={art} />
-            ))}
           </>
         )}
+        {message.artifacts?.map(art => <ArtifactCard key={art.artifactId} artifact={art} />)}
+        {message.failed && <p role="status" className="mt-2 text-xs text-rose-500">{locale === 'zh-CN' ? '回复已中断' : 'Reply interrupted'}</p>}
         {message.content && (
           <div
             className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)] ${
@@ -420,6 +420,13 @@ function ThreadStream({
               >
                 {message ? (
                   <>
+                    {groups[index].dateBreak && message.createdAt && (
+                      <time dateTime={message.createdAt} className="mt-5 block text-center text-xs text-[var(--text-muted)]">
+                        {new Date(message.createdAt).toDateString() === new Date().toDateString()
+                          ? (locale === 'zh-CN' ? '今天' : 'Today') : new Date(message.createdAt).toLocaleDateString(locale)}{' '}
+                        {new Date(message.createdAt).toLocaleTimeString(locale, { timeStyle: 'short' })}
+                      </time>
+                    )}
                     {index === divider && (
                       <div className="mt-4 flex items-center gap-2 text-[10px] font-medium text-[var(--bot-accent)]">
                         <span className="h-px flex-1 bg-current opacity-25" />

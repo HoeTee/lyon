@@ -6,11 +6,11 @@ export const BOT_HUES = {
   amber: ['#906017', '#EBAF44'],
   green: ['#347047', '#59B972'],
   teal: ['#286E62', '#63BEAA'],
-  cyan: ['#22697F', '#51BBD8'],
+  yellow: ['#835A09', '#EAB308'],
   blue: ['#385BA4', '#5B8FF9'],
   indigo: ['#494AAB', '#818CF8'],
   purple: ['#7042B1', '#986CF5'],
-  magenta: ['#943C98', '#D964DC'],
+  white: ['#575757', '#F5F5F5'],
   brown: ['#825B3C', '#C08B63'],
   slate: ['#535862', '#939AA6'],
 } as const;
@@ -21,7 +21,11 @@ export const BOT_SHAPES = [
 ] as const;
 
 export type BotStyle = { shape: typeof BOT_SHAPES[number]; hue_id: keyof typeof BOT_HUES };
-export const hueIds = Object.keys(BOT_HUES) as BotStyle['hue_id'][];
+export const hueIds: BotStyle['hue_id'][] = [
+  'white', 'brown', 'indigo', 'orange', 'amber', 'yellow',
+  'green', 'teal', 'blue', 'purple', 'rose', 'slate',
+];
+const fallbackHues = Object.keys(BOT_HUES) as BotStyle['hue_id'][];
 
 type Identity = Pick<Bot, 'is_primary' | 'slug' | 'profile_json'> & Partial<Pick<Bot, 'bot_id'>>;
 
@@ -33,8 +37,9 @@ export function botAppearance(bot?: Identity) {
   }
   const profile = bot?.profile_json;
   const hue = profile?.hue_id ?? profile?.hue;
-  const hueId = hueIds.find((h) => h === (hue === 'pink' ? 'rose' : hue))
-    ?? (peer ? hueIds[hash % hueIds.length] : 'orange');
+  const legacyHue = hue === 'cyan' ? 'teal' : hue === 'magenta' ? 'purple' : hue === 'pink' ? 'rose' : hue;
+  const hueId = hueIds.find((h) => h === legacyHue)
+    ?? (peer ? fallbackHues[hash % fallbackHues.length] : 'orange');
   const shape = BOT_SHAPES.find((s) => s === (profile?.shape === 'clover' ? 'quad-clover' : profile?.shape))
     ?? (peer ? BOT_SHAPES[hash % BOT_SHAPES.length] : 'capsule');
   const [userBubbleBg, avatarFill] = BOT_HUES[hueId];

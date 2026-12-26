@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   X,
   BookOpen,
@@ -78,27 +78,43 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
   const tts = useAppStore((s) => s.voiceTtsModel);
   const tid = bot.main_thread_id || bot.thread_id;
   const messages = useAppStore((s) => s.threads[tid]?.messages);
-  const artifacts = new Map(messages?.flatMap((m) => m.artifacts ?? []).map((a) => [a.artifactId, a]));
+  const older = useAppStore(s => s.threads[tid]?.nextBeforeSeq);
+  const [retryHistory, setRetryHistory] = useState(false);
+  const [moreHistory, setMoreHistory] = useState(true);
+  useEffect(() => {
+    if (tab !== 'library' || !older || retryHistory || !moreHistory) return;
+    let active = true;
+    void api.getThreadHistory(tid, { beforeSeq: older, limit: 60 }).then(page => {
+      if (!active) return;
+      if (page.next_before_seq >= older) { setRetryHistory(true); return; }
+      setMoreHistory(false);
+      useAppStore.getState().hydrateThreadHistory(tid, page.items, page.next_before_seq || 0, true);
+    }).catch(() => { if (active) setRetryHistory(true); });
+    return () => { active = false; };
+  }, [tab, older, retryHistory, moreHistory, tid]);
+  const artifacts = new Map(messages?.filter(m => m.role === 'assistant').flatMap((m) => m.artifacts ?? []).map((a) => [a.artifactId, a]));
   const approvals = useAppStore((s) => s.inboxItems).filter(
     (i) =>
       i.status === 'OPEN' &&
       (i.kind === 'APPROVAL' || i.kind === 'MCP_TRUST') &&
-      (i.thread_id === tid || i.bot_id === bot.bot_id),
+      (i.bot_id ? i.bot_id === bot.bot_id : i.thread_id === tid),
   );
   const [expanded, setExpanded] = useState<'routine' | 'memory' | null>(null);
   const schedules = useAppStore((s) => s.schedulesByBot[bot.bot_id]);
+  const [scheduleError, setScheduleError] = useState(false);
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     let active = true;
+    setScheduleError(false);
+    const initial = useAppStore.getState().schedulesByBot[bot.bot_id];
     void api
       .listSchedules(bot.bot_id)
       .then((items) => {
-        if (active) useAppStore.getState().setBotSchedules(bot.bot_id, items);
+        if (active && useAppStore.getState().schedulesByBot[bot.bot_id] === initial) useAppStore.getState().setBotSchedules(bot.bot_id, items);
       })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [bot.bot_id]);
+      .catch(() => { if (active) setScheduleError(true); });
+    return () => { active = false; };
+  }, [bot.bot_id, reload]);
 
   return (
     <aside className="pt-safe h-full overflow-x-hidden overflow-y-auto [overflow-wrap:anywhere] border-l border-black/5 bg-white px-4 pb-6 text-[var(--text-primary)] dark:border-white/5 dark:bg-[#121212]">
@@ -126,7 +142,7 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
             <button
               key={id}
               aria-pressed={tab === id}
-              onClick={() => { setPreviewId(undefined); setDrawerTab(id); }}
+              onClick={() => setDrawerTab(id)}
               className="rounded-full px-3 py-1 text-[13px] text-[var(--text-secondary)] aria-pressed:bg-[var(--bg-active)] aria-pressed:text-[var(--text-primary)]"
             >
               {t.inspector[id]}
@@ -176,17 +192,20 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
           {approvals.length > 0 && (
             <Section title={t.cards.approvalTitle}>
               {approvals.map((item) => (
-                <button key={item.item_id} className={row} onClick={() => setNeedsYouOpen(true)}>
+                <button key={item.item_id} className={row} onClick={() => setNeedsYouOpen(true, item.item_id)}>
                   {item.title}
                 </button>
               ))}
             </Section>
           )}
-          {!!schedules?.length && (
-            <Section title={t.drawer.tabs.schedules}>
-              <SchedulesTab bot={bot} />
-            </Section>
-          )}
+          <Section title={t.drawer.tabs.schedules}>
+            {scheduleError && <button className={row} onClick={() => setReload(n => n + 1)}>{t.common.unknownError} · {t.common.retry}</button>}
+            {schedules?.length ? <SchedulesTab bot={bot} /> : !scheduleError && (
+              <button className={row} disabled={!schedules} onClick={() => setExpanded('routine')}>
+                {schedules ? t.inspector.routine : t.common.loading}
+              </button>
+            )}
+          </Section>
         </div>
       ) : (
         <div className="space-y-5">
@@ -196,7 +215,12 @@ export function DetailsDrawer({ bot, onVoice }: { bot: Bot; onVoice: () => void 
             </div>
           </Section>
           <Section title={t.inspector.artifacts}>
-            {!artifacts.size && <p className="p-3 text-[13px] text-[var(--text-muted)]">{t.common.empty}</p>}
+            {retryHistory && <button className={row} onClick={() => setRetryHistory(false)}>{t.common.unknownError} · {t.common.retry}</button>}
+            {!!older && !retryHistory && !moreHistory && <button className={row} onClick={() => setMoreHistory(true)}>
+              {t.chat.loadOlder}
+            </button>}
+            {!!older && !retryHistory && moreHistory && <p className="p-3 text-xs">{t.common.loading}</p>}
+            {!older && !retryHistory && !artifacts.size && <p className="p-3 text-[13px] text-[var(--text-muted)]">{t.common.empty}</p>}
             {Array.from(artifacts.values(), (a) => (
               <button
                 key={a.artifactId}
@@ -355,7 +379,7 @@ function FilesTab({ previewId }: { previewId?: string }) {
   const t = getMessages(locale);
 
   const activeWs =
-    workspaces.find((w) => w.workspace_id === previewId) ||
+    previewId ? workspaces.find((w) => w.workspace_id === previewId) :
     workspaces.find((w) => w.workspace_id === session?.default_workspace_id) ||
     workspaces.find((w) => w.status === 'RUNNING') ||
     workspaces.find((w) => w.execution_kind === 'CLOUD') ||
@@ -363,36 +387,46 @@ function FilesTab({ previewId }: { previewId?: string }) {
 
   const [currentPath, setCurrentPath] = useState('');
   const [entries, setEntries] = useState<FSTreeEntry[]>([]);
+  const request = useRef(0);
+  const [treeError, setTreeError] = useState(false);
   const [loadingTree, setLoadingTree] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [waking, setWaking] = useState(false);
 
   const loadDir = async (wid: string, relPath: string) => {
+    const version = ++request.current;
+    setTreeError(false);
     setLoadingTree(true);
     try {
       const list = await api.listWorkspaceTree(wid, relPath);
+      if (request.current !== version) return;
       setEntries(list);
       setCurrentPath(relPath);
     } catch {
-      setEntries([]);
+      if (request.current === version) setTreeError(true);
     } finally {
-      setLoadingTree(false);
+      if (request.current === version) setLoadingTree(false);
     }
   };
 
   useEffect(() => {
+    setEntries([]);
+    setCurrentPath('');
     if (activeWs && ['RUNNING', 'AWAKE'].includes(activeWs.status)) {
       void loadDir(activeWs.workspace_id, '');
     }
+    return () => { request.current++; };
   }, [activeWs?.workspace_id, activeWs?.status]);
 
   const handleWake = async () => {
     setWaking(true);
     try {
-      await api.wakeCloudComputer(session?.session_id);
+      const target = await api.wakeCloudComputer(session?.session_id);
       const list = await api.listWorkspaces();
       setWorkspaces(list);
-      toast.success(t.drawer.computer.cloudReady);
+      if (list.some(ws => ws.workspace_id === target.workspace_id && ['RUNNING', 'AWAKE'].includes(ws.status))) {
+        toast.success(t.drawer.computer.cloudReady);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
     } finally {
@@ -423,17 +457,17 @@ function FilesTab({ previewId }: { previewId?: string }) {
       <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border-hairline)] p-6 text-center">
         <FolderOpen className="h-8 w-8 text-[var(--text-muted)]" />
         <p className="text-[13px] leading-relaxed text-[var(--text-secondary)]">
-          {activeWs?.status === 'CREATING' ? t.common.starting : t.inspector.sleeping}
+          {activeWs && ['CREATING', 'WAKING'].includes(activeWs.status) ? t.common.starting : activeWs?.status === 'SLEEPING' ? t.inspector.sleeping : t.common.offline}
         </p>
-        <button
+        {activeWs?.execution_kind === 'CLOUD' && ['SLEEPING', 'OFFLINE'].includes(activeWs.status) && <button
           type="button"
-          disabled={waking || activeWs?.status === 'CREATING'}
+          disabled={waking}
           onClick={handleWake}
           className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
         >
           {waking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
           {waking ? t.drawer.computer.wakingCloud : t.drawer.files.wakeNow}
-        </button>
+        </button>}
       </div>
     );
   }
@@ -458,7 +492,7 @@ function FilesTab({ previewId }: { previewId?: string }) {
               <ArrowLeft className="h-3.5 w-3.5" />
             </button>
           )}
-          <span className="truncate font-medium">{currentPath || t.drawer.files.rootFolder}</span>
+          <span className="truncate font-medium">{activeWs.execution_kind === 'CLOUD' ? t.drawer.computer.cloudTitle : t.inspector.local} · {currentPath || t.drawer.files.rootFolder}</span>
         </div>
         <button
           type="button"
@@ -469,7 +503,7 @@ function FilesTab({ previewId }: { previewId?: string }) {
         </button>
       </div>
 
-      {entries.length === 0 && !loadingTree ? (
+      {treeError ? <p role="alert" className="text-xs">{t.common.unknownError}</p> : entries.length === 0 && !loadingTree ? (
         <p className="py-6 text-center text-[13px] text-[var(--text-muted)]">{t.drawer.files.emptyDir}</p>
       ) : (
         <div className="max-h-56 space-y-1 overflow-y-auto rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1.5">
@@ -518,6 +552,9 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
   const [prompt, setPrompt] = useState('');
   const [previewText, setPreviewText] = useState('');
   const [saving, setSaving] = useState(false);
+  const latest = () => useAppStore.getState().schedulesByBot[bot.bot_id] ?? [];
+  const [confirmId, setConfirmId] = useState<string>();
+  const [pending, setPending] = useState<Record<string, boolean>>({});
   const [humanLabels, setHumanLabels] = useState<Record<string, string>>({});
 
   const cronExpr = buildCron(freq, hour, minute, weekday, dayOfMonth);
@@ -550,7 +587,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
         prompt: prompt.trim(),
         execution_hint: 'CLOUD',
       });
-      setBotSchedules(bot.bot_id, [created, ...schedules]);
+      setBotSchedules(bot.bot_id, [created, ...latest()]);
       setPrompt('');
       toast.success(t.drawer.schedules.created);
     } catch (err) {
@@ -561,6 +598,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
   };
 
   const handleToggle = async (routineId: string, enabled: boolean, revision: number) => {
+    setPending(prev => ({ ...prev, [routineId]: true }));
     try {
       const updated = await api.updateSchedule(routineId, {
         enabled: !enabled,
@@ -568,23 +606,28 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
       });
       setBotSchedules(
         bot.bot_id,
-        schedules.map((s) => (s.routine_id === routineId ? updated : s)),
+        latest().map((s) => (s.routine_id === routineId ? updated : s)),
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
+    } finally {
+      setPending(prev => ({ ...prev, [routineId]: false }));
     }
   };
 
   const handleDelete = async (routineId: string) => {
+    setPending(prev => ({ ...prev, [routineId]: true }));
     try {
       await api.deleteSchedule(routineId);
       setBotSchedules(
         bot.bot_id,
-        schedules.filter((s) => s.routine_id !== routineId),
+        latest().filter((s) => s.routine_id !== routineId),
       );
       toast.success(t.drawer.schedules.deleted);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
+    } finally {
+      setPending(prev => ({ ...prev, [routineId]: false }));
     }
   };
 
@@ -706,10 +749,14 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
                 {humanLabels[item.routine_id] || item.cron_expr}
               </div>
               <p className="mt-1 text-[13px] text-[var(--text-secondary)]">{item.prompt}</p>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">{item.timezone}</p>
+              {item.last_fire_at && <p className="text-xs">{locale === 'zh-CN' ? '上次触发' : 'Last triggered'} · {new Date(item.last_fire_at).toLocaleString(locale)}</p>}
             </div>
             <div className="flex items-center gap-1">
               <button
                 type="button"
+                role="switch" aria-checked={item.enabled} aria-label={item.prompt}
+                disabled={pending[item.routine_id]}
                 onClick={() => handleToggle(item.routine_id, item.enabled, item.revision)}
                 className={`rounded-full px-2 py-0.5 text-[13px] font-medium ${
                   item.enabled
@@ -721,13 +768,21 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
               </button>
               <button
                 type="button"
-                onClick={() => handleDelete(item.routine_id)}
+                aria-label={`${t.common.delete} · ${item.prompt}`} disabled={pending[item.routine_id]}
+                onClick={() => setConfirmId(item.routine_id)}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-50 hover:text-rose-500 dark:hover:bg-rose-500/15"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
+          {confirmId === item.routine_id && (
+            <div className="mt-3 flex items-center justify-end gap-3 border-t border-current/10 pt-2 text-sm">
+              <button type="button" onClick={() => setConfirmId(undefined)}>{t.common.cancel}</button>
+              <button type="button" className="rounded-lg bg-red-500/15 px-3 py-1 text-red-500"
+                disabled={pending[item.routine_id]} onClick={() => handleDelete(item.routine_id)}>{t.common.delete}</button>
+            </div>
+          )}
         </div>
       ))}
     </div>
@@ -735,7 +790,7 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
 }
 
 function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: (id: string) => void }) {
-  const autoWaking = useAppStore((s) => Object.values(s.threads).some((thread) => thread.cloudWaking));
+  const autoWaking = useAppStore((s) => s.threads[bot.main_thread_id || bot.thread_id]?.cloudWaking);
   const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const session = useAppStore((s) => s.session);
@@ -754,7 +809,9 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: (id: string) => 
       .catch(() => {});
   }, [setWorkspaces]);
 
-  const cloudWs = workspaces.find((w) => w.execution_kind === 'CLOUD');
+  const clouds = workspaces.filter(w => w.execution_kind === 'CLOUD');
+  const cloudWs = clouds.find(w => w.workspace_id === session?.default_workspace_id)
+    ?? clouds.find(w => w.session_id === bot.session_id) ?? clouds[0];
   const cloudOnline = cloudWs?.status === 'RUNNING' || cloudWs?.status === 'AWAKE';
   const starting = waking || autoWaking || cloudWs?.status === 'CREATING' || cloudWs?.status === 'WAKING';
   const cloudStatus = cloudOnline
@@ -768,10 +825,12 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: (id: string) => 
   const handleWakeCloud = async () => {
     setWaking(true);
     try {
-      await api.wakeCloudComputer(session?.session_id);
+      const target = await api.wakeCloudComputer(session?.session_id);
       const list = await api.listWorkspaces();
       setWorkspaces(list);
-      toast.success(t.drawer.computer.cloudReady);
+      if (list.some(ws => ws.workspace_id === target.workspace_id && ['RUNNING', 'AWAKE'].includes(ws.status))) {
+        toast.success(t.drawer.computer.cloudReady);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
     } finally {

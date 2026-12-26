@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { useAppStore } from '../store';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { isBotWorking, submitChatTurn, useAppStore } from '../store';
+import { api } from '../../api/client';
 
 describe('Lyon Bruv state projection store', () => {
   beforeEach(() => {
@@ -189,4 +190,90 @@ describe('REQ-UI-002 user message reconciliation', () => {
     });
     expect(messages()).toMatchObject([{ seq: 7, content: '你好' }, { seq: 8, content: '欢迎' }]);
   });
+});
+
+describe('turn continuity', () => {
+  const state = useAppStore.getState;
+  const thread = () => state().threads.chat;
+  const emit = (seq: number, kind: string, payload = {}) => state().applyPlane2Durable({
+    thread_id: 'chat', turn_id: 'turn', step_id: 'step', seq, kind, payload,
+  });
+  beforeEach(() => state().resetSessionState());
+
+  it('keeps a running step live across an acknowledgement and publishes its file once without prose', () => {
+    emit(1, 'tool.started', { tool_name: 'report' });
+    emit(2, 'assistant.message', { text: 'Checking' });
+    expect(thread().messages[0].tools).toBeUndefined();
+    expect(thread().activeTools[0].status).toBe('running');
+    emit(3, 'tool.completed', { artifact_id: 'file', filename: 'report.csv' });
+    emit(4, 'turn.succeeded');
+    expect(thread().activeTools).toEqual([]);
+    expect(thread().messages[1].tools).toMatchObject([{ toolName: 'report', status: 'completed' }]);
+    expect(thread().messages.flatMap(m => m.artifacts ?? [])).toMatchObject([{ artifactId: 'file', filename: 'report.csv' }]);
+  });
+
+  it.each(['turn.failed', 'turn.cancelled', 'snapshot'])('marks partial output interrupted on %s', kind => {
+    emit(1, 'turn.started');
+    emit(2, 'tool.completed', { artifact_id: 'file' });
+    state().flushStreamingDelta('chat', 'partial', '');
+    if (kind === 'snapshot') state().applyThreadSnapshot('chat', {
+      thread_id: 'chat', session_id: 's', status: 'FAILED', applied_seq: 3, last_seq: 3, delta_cursor: '0-0',
+    });
+    else emit(3, kind);
+    expect(thread().messages).toMatchObject([{ content: 'partial', failed: true, artifacts: [{ artifactId: 'file' }] }]);
+    expect(thread().streamingText).toBe('');
+    expect(thread().activeTurnId).toBeNull();
+  });
+
+  it('separates swarm snapshots by owner and run and ignores unowned updates', () => {
+    const update = (payload: Record<string, unknown>) => state().applyPlane1Event({ feed_seq: 1, kind: 'swarm.updated', payload });
+    update({ thread_id: 'chat', run_id: 'a', workers: [{ worker_id: 'first' }] });
+    update({ thread_id: 'other', run_id: 'a', worker_id: 'second' });
+    update({ thread_id: 'chat', run_id: 'b', worker_id: 'third' });
+    update({ worker_id: 'unowned' });
+    expect(thread().swarmWorkers).toMatchObject([{ workerId: 'third' }]);
+    expect(state().threads.other.swarmWorkers).toMatchObject([{ workerId: 'second' }]);
+    emit(1, 'turn.succeeded');
+    expect(thread().swarmWorkers).toEqual([]);
+  });
+
+  it('removes only the rejected optimistic send', async () => {
+    state().hydrateThreadHistory('chat', [{ seq: 1, role: 'user', content: 'earlier' }], 0);
+    const send = vi.spyOn(api, 'submitTurn').mockRejectedValue(new Error('offline'));
+    try {
+      await expect(submitChatTurn('chat', { text: 'draft', attachmentArtifactIds: ['file'] })).rejects.toThrow('offline');
+      expect(thread().messages.map(m => m.content)).toEqual(['earlier']);
+    } finally { send.mockRestore(); }
+  });
+});
+
+it('shows only the primary pin and uses fresh progress even with an idle conversation', () => {
+  const state = useAppStore.getState;
+  state().resetSessionState();
+  const bot = {
+    bot_id: 'main', is_primary: true, slug: 'main', thread_id: 't', main_thread_id: 't',
+    user_id: 'u', session_id: 's', lifecycle_status: 'ACTIVE', hidden: false, created_at: '',
+    progress_json: { status: 'RUNNING', updated_at: '2025-01-01T00:00:00Z' },
+  };
+  state().setBots([bot, { ...bot, bot_id: 'other', is_primary: false, main_thread_id: 'other' }]);
+  expect(state().pinnedBotIds).toEqual(['main']);
+  state().hydrateThreadHistory('t', [], 0);
+  expect(isBotWorking(bot, state().threads.t)).toBe(true);
+  state().applyPlane2Durable({ thread_id: 't', seq: 2, kind: 'turn.completed', payload: {} });
+  expect(isBotWorking(bot, state().threads.t)).toBe(false);
+  state().appendOptimisticUserMessage('other', 'hello');
+  expect(isBotWorking({ ...bot, progress_json: { status: 'IDLE' } }, state().threads.other)).toBe(true);
+});
+
+it('hydrates file-only replies and preserves attachment names across a send acknowledgement', () => {
+  const state = useAppStore.getState;
+  state().resetSessionState();
+  state().hydrateThreadHistory('chat', [{ seq: 1, role: 'assistant', content: '', created_at: '2026-01-01T00:00:00Z',
+    artifacts: [{ artifact_id: 'report', filename: 'report.csv' }] }], 0);
+  state().appendOptimisticUserMessage('chat', 'caption', undefined, [{ artifactId: 'image', filename: 'photo.png' }]);
+  state().applyPlane2Durable({ thread_id: 'chat', seq: 2, kind: 'user.message', payload: { text: 'caption' } });
+  expect(state().threads.chat.messages).toMatchObject([
+    { createdAt: '2026-01-01T00:00:00Z', artifacts: [{ filename: 'report.csv' }] },
+    { content: 'caption', artifacts: [{ filename: 'photo.png' }] },
+  ]);
 });

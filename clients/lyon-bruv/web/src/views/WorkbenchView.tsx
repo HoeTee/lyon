@@ -100,22 +100,42 @@ export function WorkbenchView() {
         setSession(activeSession);
 
         const [botList, wsList, inbox, modelList, presetList, pkgList] = await Promise.all([
-          api.listBots().catch(() => []),
-          api.listWorkspaces().catch(() => []),
-          api.listInbox('OPEN').catch(() => []),
-          api.listModels().catch(() => []),
-          api.listMarketPresets().catch(() => []),
-          api.listMarketPackages().catch(() => []),
+          api.listBots().catch(() => null),
+          api.listWorkspaces().catch(() => null),
+          api.listInbox('OPEN').catch(() => null),
+          api.listModels().catch(() => null),
+          api.listMarketPresets().catch(() => null),
+          api.listMarketPackages().catch(() => null),
         ]);
         if (cancelled) return;
 
-        setBots(botList);
-        setWorkspaces(wsList);
-        setInboxItems(inbox);
-        setModels(modelList);
-        setMarketData(presetList, pkgList);
+        if (botList) {
+          setBots(botList);
+          const { pinnedBotIds, selectedBotId } = useAppStore.getState();
+          const previews = botList.filter(bot => bot.bot_id !== selectedBotId && !pinnedBotIds.includes(bot.bot_id));
+          // Fetch a single summary per conversation, without opening additional event streams.
+          async function loadPreviews() {
+            while (!cancelled && previews.length) {
+              const bot = previews.shift()!;
+              const id = bot.main_thread_id || bot.thread_id;
+              if (!id || useAppStore.getState().threads[id]?.messages.length) continue;
+              const page = await api.getThreadHistory(id, { limit: 1 }).catch(() => null);
+              if (!cancelled && page?.items.length && !useAppStore.getState().threads[id]?.messages.length) {
+                hydrateThreadHistory(id, page.items, page.next_before_seq || 0);
+              }
+            }
+          }
+          for (let i = 0; i < 3; i++) void loadPreviews();
+        }
+        if (wsList) setWorkspaces(wsList);
+        if (inbox) setInboxItems(inbox);
+        else useAppStore.setState({ inboxUnavailable: true });
+        if (modelList) setModels(modelList);
+        if (presetList && pkgList) setMarketData(presetList, pkgList);
+        if (!botList || !wsList || !modelList || !presetList || !pkgList) toast.error(t.common.unknownError);
       } catch (err) {
         if (!cancelled) {
+          useAppStore.setState({ inboxUnavailable: true });
           toast.error(err instanceof Error ? err.message : t.common.unknownError);
         }
       } finally {
@@ -221,7 +241,7 @@ export function WorkbenchView() {
         headers: () => api.buildAuthHeaders(),
         onResync: () => api.getThreadSnapshot(activeThreadId),
         onSnapshotApplied: (snap) => {
-          batcher.clear(activeThreadId);
+          batcher.flushNow();
           applyThreadSnapshot(activeThreadId, snap);
           void api
             .getThreadHistory(activeThreadId, { limit: 60 })
@@ -328,6 +348,7 @@ export function WorkbenchView() {
   useEffect(() => {
     function back(event: Event) {
       if (event instanceof KeyboardEvent && (event.key !== 'Escape' || event.isComposing)) return;
+      if (event instanceof KeyboardEvent && document.querySelector('[data-sidebar-menu]')) return;
       const bridge = window as Window & { __lyonBackConsumed?: boolean };
       bridge.__lyonBackConsumed = !!overlay;
       if (!overlay) return;
@@ -340,7 +361,13 @@ export function WorkbenchView() {
         case 'inbox': store.setNeedsYouOpen(false); break;
         case 'viewer': store.setFullscreenFile(null); break;
         case 'manage': store.setManageBotId(null); break;
-        case 'settings': store.setSettingsOpen(false); break;
+        case 'settings': {
+          if (store.settingsDetail && window.innerWidth < 640) {
+            useAppStore.setState({ settingsDetail: false });
+            if (event.type === 'popstate') history.pushState({ ...history.state, lyonOverlay: true }, '');
+          } else store.setSettingsOpen(false);
+          break;
+        }
         case 'marketplace': store.setMarketplaceOpen(false); break;
         case 'onboarding': store.dismissOnboarding(); break;
         case 'voice': setVoiceThread(null); break;
@@ -390,7 +417,7 @@ export function WorkbenchView() {
   const threadInboxItems = inboxItems.filter(
     (i) =>
       i.status === 'OPEN' &&
-      (i.thread_id === activeThreadId || (activeBot && i.bot_id === activeBot.bot_id)),
+      (i.bot_id ? i.bot_id === activeBot?.bot_id : !!activeThreadId && i.thread_id === activeThreadId),
   );
 
   void flushStreamingDelta;

@@ -1,3 +1,4 @@
+import { SheetHeader } from './SheetHeader';
 import { BotPicker } from '../components/common/BotPicker';
 import type { BotStyle } from '../utils/botAppearance';
 import { buildBotSlug } from '../utils/botSlug';
@@ -10,6 +11,10 @@ import { getMessages } from '../i18n';
 
 export function CreateAssistantModal() {
   const open = useAppStore((s) => s.createAssistantOpen);
+  return open ? <CreateForm /> : null;
+}
+
+function CreateForm() {
   const setOpen = useAppStore((s) => s.setCreateAssistantOpen);
   const upsertBot = useAppStore((s) => s.upsertBot);
   const selectBot = useAppStore((s) => s.selectBot);
@@ -20,8 +25,6 @@ export function CreateAssistantModal() {
   const [name, setName] = useState('');
   const [instructions, setInstructions] = useState('');
   const [busy, setBusy] = useState(false);
-
-  if (!open) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -36,8 +39,6 @@ export function CreateAssistantModal() {
       });
       upsertBot(bot);
       selectBot(bot.bot_id);
-      setName('');
-      setInstructions('');
       setOpen(false);
       toast.success(t.createAssistant.created);
     } catch (err) {
@@ -54,31 +55,40 @@ export function CreateAssistantModal() {
     >
       <div
         role="dialog" aria-modal="true" aria-label={t.createAssistant.title}
-        className="relative max-h-[90dvh] w-full max-w-sm overflow-y-auto rounded-[20px] bg-[#1C1C1C] p-5 text-white ring-1 ring-white/10"
+        className="secondary-sheet flex max-h-[90dvh] w-full max-w-[440px] flex-col overflow-hidden rounded-[18px] bg-[#202020] text-white ring-1 ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
-        <button type="button" aria-label={t.common.close} onClick={() => setOpen(false)}
-          className="absolute top-4 right-4 rounded-full p-2 text-white/60 hover:bg-white/10">
-          <X className="size-4" />
-        </button>
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <BotPicker autoFocus value={style} onChange={setStyle} name={name} onNameChange={setName} />
-          <details className="border-t border-white/10 pt-3 text-sm text-white/70">
-            <summary className="cursor-pointer">{t.createAssistant.instructionsLabel}</summary>
-            <textarea
-              aria-label={t.createAssistant.instructionsLabel}
-              rows={3}
-              value={instructions}
-              onChange={(e) => setInstructions(e.target.value)}
-              placeholder={t.createAssistant.instructionsPlaceholder}
-              className="mt-2 w-full rounded-xl bg-black/20 p-3 text-base text-white"
-            />
-          </details>
-          <button type="submit" disabled={busy || !name.trim()}
-            className="flex w-full items-center justify-center gap-2 rounded-full bg-white py-2.5 text-sm font-medium text-black hover:bg-white/90 disabled:opacity-40">
-            {busy && <Loader2 className="size-4 animate-spin" />}
-            {busy ? t.createAssistant.creating : t.createAssistant.submit}
+        <SheetHeader title={t.createAssistant.title} back={() => setOpen(false)} />
+        <header className="hidden h-[52px] shrink-0 items-center justify-between border-b border-white/10 px-4 sm:flex">
+          <h2 className="text-[15px] font-semibold">{t.createAssistant.title}</h2>
+          <button type="button" aria-label={t.common.close} onClick={() => setOpen(false)}
+            className="rounded-full p-2 text-white/60 hover:bg-white/10">
+            <X className="size-4" />
           </button>
+        </header>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+          <div className="create-picker sheet-body flex-1 space-y-4 overflow-y-auto p-5">
+            <BotPicker autoFocus value={style} onChange={setStyle} name={name} onNameChange={setName} />
+            <details className="border-t border-white/10 pt-3 text-sm text-white/70">
+              <summary className="cursor-pointer">{t.createAssistant.instructionsLabel}</summary>
+              <textarea
+                aria-label={t.createAssistant.instructionsLabel}
+                rows={3}
+                value={instructions}
+                onChange={(e) => setInstructions(e.target.value)}
+                placeholder={t.createAssistant.instructionsPlaceholder}
+                className="mt-2 w-full rounded-xl bg-black/20 p-3 text-base text-white"
+              />
+            </details>
+          </div>
+          <footer className="sheet-footer flex shrink-0 justify-end gap-2 border-t border-white/10 p-3 text-sm">
+            <button type="button" className="rounded-full bg-white/5 px-4 py-2 hover:bg-white/10" onClick={() => setOpen(false)}>{t.common.cancel}</button>
+            <button type="submit" disabled={busy || !name.trim()}
+              className="flex items-center justify-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-medium text-black hover:bg-white/90 disabled:opacity-40">
+              {busy && <Loader2 className="size-4 animate-spin" />}
+              {busy ? t.createAssistant.creating : t.createAssistant.submit}
+            </button>
+          </footer>
         </form>
       </div>
     </div>
