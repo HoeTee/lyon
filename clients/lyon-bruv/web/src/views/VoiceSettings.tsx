@@ -1,0 +1,266 @@
+import { useEffect, useRef, useState } from 'react';
+import { Check, Square, Trash2, Volume2, X } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../api/client';
+import type { SpeechModel, SpeechCatalog, SpeechProvider } from '../api/types';
+import { speakVoice } from '../components/chat/VoiceSession';
+import { useAppStore } from '../state/store';
+import { getMessages } from '../i18n';
+
+const services = [
+  { protocol: 'openai_compatible', name: 'OpenAI / GPT Transcribe & TTS', url: 'https://api.openai.com/v1' },
+  { protocol: 'cliproxy_relay', name: 'OpenAI-compatible / CLIProxyAPI', url: '' },
+  { protocol: 'volcengine_doubao', name: '火山豆包语音 · Volcengine Seed-ASR / TTS', url: 'https://openspeech.bytedance.com' },
+] as const;
+
+export function VoiceSettings() {
+  const locale = useAppStore(s => s.locale);
+  const zh = locale === 'zh-CN';
+  const t = getMessages(locale);
+  const voiceEngine = useAppStore(s => s.voiceEngine);
+  const voiceTtsVoice = useAppStore(s => s.voiceEngine === 'browser' ? s.browserVoice : s.voiceTtsVoice);
+  const voiceSpeed = useAppStore(s => s.voiceSpeed);
+  const speechProviderId = useAppStore(s => s.speechProviderId);
+  const localStt = useAppStore(s => s.localStt);
+  const localTts = useAppStore(s => s.localTts);
+  const languagePref = useAppStore(s => s.speechLanguage);
+  const configure = useAppStore(s => s.setVoiceConfig);
+  const [cloud, setCloud] = useState(!!speechProviderId && !localStt && !localTts);
+  const [catalog, setCatalog] = useState<SpeechCatalog>();
+  const [providers, setProviders] = useState<SpeechProvider[]>();
+  const [setup, setSetup] = useState<SpeechProvider['protocol']>();
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const language = languagePref || catalog?.language || 'auto';
+  const browser = voiceEngine === 'browser';
+  const activeId = catalog?.active_stt_id || catalog?.active_tts_id;
+
+  useEffect(() => {
+    if (busy) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let providerFailure = false;
+    async function load(poll = false) {
+      const [models, list] = await Promise.allSettled([api.listSpeechModels(), cloud && !poll ? api.listSpeechProviders() : undefined]);
+      if (!live) return;
+      if (!poll) providerFailure = list.status === 'rejected';
+      setFailure(models.status === 'rejected' || providerFailure);
+      if (list.status === 'fulfilled' && list.value) setProviders(list.value.providers);
+      if (models.status === 'fulfilled') {
+        setCatalog(models.value);
+        if (models.value.models.some(m => m.status === 'downloading')) timer = setTimeout(() => load(true), 1200);
+      } else if (poll || catalog?.models.some(m => m.status === 'downloading')) {
+        timer = setTimeout(() => load(true), 1200);
+      }
+    }
+    void load();
+    return () => { live = false; clearTimeout(timer); };
+  }, [busy, cloud, refresh]);
+
+  async function run(action: () => Promise<unknown>) {
+    setBusy(true);
+    try { await action(); }
+    catch { toast.error(t.common.unknownError); }
+    finally { setBusy(false); setRefresh(n => n + 1); }
+  }
+
+  function selectProvider(provider: SpeechProvider) {
+    configure({ voiceEngine: 'cloud', speechProviderId: provider.id, localStt: false, localTts: false,
+      voiceTtsVoice: provider.voice || (provider.protocol === 'volcengine_doubao' ? '' : 'alloy') });
+  }
+
+  function modelAction(model: SpeechModel) {
+    const { id, kind, status } = model;
+    const localKey = kind === 'stt' ? 'localStt' : 'localTts';
+    const using = status === 'in_use' && !browser && (kind === 'stt' ? localStt : localTts);
+    const selectLocal = () => configure({ voiceEngine: 'cloud', [localKey]: true, speechLanguage: language });
+    const remove = () => run(async () => {
+      await api.deleteSpeechModel(id);
+      if (model.active) configure({ [localKey]: false });
+    });
+    if (status === 'downloading') return <>
+      <div className="grid text-xs tabular-nums">{model.progress}%<progress className="h-2 w-14 accent-blue-500" value={model.progress} max={100} /></div>
+      <button aria-label={t.common.cancel} onClick={remove}><X size={14} /></button>
+    </>;
+    if (status === 'not_downloaded' || status === 'error') return <button onClick={() => run(() => api.downloadSpeechModel(id))}>{zh ? '下载' : 'Download'}</button>;
+    return <>
+      <button aria-label={t.common.delete} onClick={remove}><Trash2 size={14} /></button>
+      {using ? <span className="inline-flex items-center gap-1"><Check size={14} />{zh ? '使用中' : 'In use'}</span> :
+        <button onClick={() => run(async () => {
+          await api.activateSpeechModel(id, language);
+          selectLocal();
+        })}>{zh ? '使用' : 'Use'}</button>}
+    </>;
+  }
+
+  const preview = useRef<AbortController | null>(null);
+  const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    setPlaying(false);
+    return () => {
+      preview.current?.abort();
+      preview.current = null;
+    };
+  }, [voiceEngine, speechProviderId, localTts, voiceSpeed, voiceTtsVoice, locale, language]);
+
+  async function testVoice() {
+    if (preview.current) {
+      preview.current.abort();
+      preview.current = null;
+      setPlaying(false);
+      return;
+    }
+    const controller = new AbortController();
+    preview.current = controller;
+    setPlaying(true);
+    try {
+      await speakVoice(locale === 'zh-CN' ? '你好，这是一段语音试听。' : 'Hello, this is a voice preview.', controller.signal);
+    } catch {
+      if (!controller.signal.aborted) toast.error(locale === 'zh-CN' ? '试听失败，请检查语音设置。' : 'Playback failed. Check your voice settings.');
+    } finally {
+      if (preview.current === controller) {
+        preview.current = null;
+        setPlaying(false);
+      }
+    }
+  }
+
+  const quality = zh ? '质量' : 'Quality';
+  const action = zh ? '操作' : 'Action';
+  const useLabel = zh ? '使用' : 'Use';
+  return <div className="speech-settings space-y-4 text-sm [overflow-wrap:anywhere]">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-semibold">{zh ? '语音模型' : 'Speech model'}</h3>
+      <div className="flex rounded-xl border border-current/10 p-0.5">
+        {[zh ? '本地模型' : 'On this server', zh ? '云端服务' : 'Cloud'].map((label, i) =>
+          <button key={label} onClick={() => setCloud(i === 1)} aria-pressed={cloud === (i === 1)}
+            className="aria-pressed:bg-[var(--bg-active)]">{label}</button>)}
+      </div>
+    </div>
+    {failure && <p role="alert">{t.common.unknownError} <button onClick={() => setRefresh(n => n + 1)}>{zh ? '重试' : 'Retry'}</button></p>}
+    {!cloud && catalog?.local_endpoint_ready === false && <p className="rounded-xl bg-sky-500/10 p-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+      {zh ? '可下载和管理磁盘上的模型。实时本地推理需要启用 LYON_LOCAL_SPEECH_URL 指向的语音服务。' : 'You can download and manage weights on disk. For live local inference, enable the sidecar at LYON_LOCAL_SPEECH_URL.'}
+    </p>}
+    <fieldset disabled={busy} className="settings-card" aria-busy={busy}>
+      <div className={`speech-row text-xs text-[var(--text-secondary)] ${cloud ? 'cloud' : ''}`}>
+        <span>{zh ? '模型' : 'Model'}</span><span className="metric">{quality}</span>
+        {!cloud && <span className="metric">{zh ? '大小' : 'Size'}</span>}<span className="text-right">{action}</span>
+      </div>
+      {!cloud && !catalog && !failure && <p className="p-4">{t.common.loading}</p>}
+      {!cloud && catalog && (['stt', 'tts'] as const).map(kind => {
+        const rows = catalog.models.filter(model => model.kind === kind);
+        if (!rows.length) return null;
+        return <section key={kind} className="divide-y divide-current/5">
+          <h4 className="bg-black/5 px-4 py-2 text-xs font-medium text-[var(--text-secondary)]">{kind === 'stt' ? (zh ? '语音识别' : 'Recognition') : (zh ? '语音合成' : 'Synthesis')} · {kind.toUpperCase()}</h4>
+          {rows.map(model => {
+            const size = `${Math.round(model.size_bytes / 1e6)} MB`;
+            return <div className="speech-row" key={model.id}>
+              <div><strong className="font-medium">{model.name}</strong>
+                <p className="mt-1 text-xs text-[var(--text-secondary)]">{model.description}</p>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">{model.engine} · {model.languages.join(' / ')}</p>
+                <p className="compact-metric text-xs">{model.quality} · {size}</p>
+                {model.status === 'in_use' && (browser || !(kind === 'stt' ? localStt : localTts)) &&
+                  <small className="text-emerald-600 dark:text-emerald-300">✓ {zh ? '本地使用中' : 'In use locally'}</small>}
+                {model.error && <p className="text-xs text-rose-500">{model.error}</p>}
+              </div>
+              <span className="metric">{model.quality}</span><span className="metric">{size}</span>
+              <div className="flex items-center justify-end gap-1 text-xs">{modelAction(model)}</div>
+            </div>;
+          })}
+        </section>;
+      })}
+      {cloud && services.map(({ protocol, name, url }) => {
+        const doubao = protocol === 'volcengine_doubao';
+        const secret = doubao ? 'access_token' : 'api_key';
+        return <section key={protocol}>
+          <div className="speech-row cloud">
+            <span>{name}</span><span className="metric text-xs text-[var(--text-muted)]">{zh ? '未测量' : 'Not measured'}</span>
+            <button className="justify-self-end" aria-expanded={setup === protocol} onClick={() => setSetup(setup === protocol ? undefined : protocol)}>
+              {protocol === 'openai_compatible' ? (zh ? '添加密钥' : 'Add API key') : (zh ? '设置' : 'Set up')}
+            </button>
+          </div>
+          {setup === protocol && <form autoComplete="off" className="grid min-w-0 gap-3 bg-black/5 p-4 text-xs sm:grid-cols-2" onSubmit={event => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const data = new FormData(form);
+            const field = (key: string) => String(data.get(key) || '').trim();
+            form.querySelector<HTMLInputElement>('input[type=password]')!.value = '';
+            void run(async () => {
+              const provider = await api.createSpeechProvider({ protocol, name: field('name'), base_url: field('base_url'),
+                [secret]: field(secret), is_default: data.has('is_default'), stt_model: field('stt_model'),
+                tts_model: field('tts_model'), voice: field('voice'),
+                ...(doubao && { app_id: field('app_id'), resource_id: field('resource_id'), cluster: field('cluster') }) });
+              selectProvider(provider);
+              setSetup(undefined);
+            });
+          }}>
+            <label>{zh ? '名称' : 'Name'}<input className="block w-full" name="name" defaultValue={name} required /></label>
+            <label>Base URL<input className="block w-full" name="base_url" type="url" placeholder="https://…/v1" defaultValue={url} required /></label>
+            {doubao && <>
+              <label>App ID<input className="block w-full" name="app_id" required /></label>
+              <label>Resource ID<input className="block w-full" name="resource_id" required /></label>
+              <label>Cluster<input className="block w-full" name="cluster" /></label>
+            </>}
+            <label>{doubao ? 'Access Token' : 'API key'}<input className="block w-full" type="password" name={secret} autoComplete="new-password" required /></label>
+            <label>STT<input className="block w-full" name="stt_model" /></label>
+            <label>TTS<input className="block w-full" name="tts_model" /></label>
+            <label>{t.settings.voiceTimbreLabel}<input className="block w-full" name="voice" /></label>
+            <label className="flex items-center gap-2"><input name="is_default" type="checkbox" />{zh ? '设为默认' : 'Make default'}</label>
+            <button type="submit" className="bg-[var(--bg-active)]">{t.common.save}</button>
+          </form>}
+        </section>;
+      })}
+      {cloud && providers?.map(provider => {
+        const selected = !browser && speechProviderId === provider.id && !localStt && !localTts;
+        return <div className="settings-line flex-wrap" key={provider.id}>
+          <div className="min-w-0 flex-1 basis-36">{provider.name} {provider.is_default && <small>· {zh ? '默认' : 'Default'}</small>}
+            <p className="text-xs text-[var(--text-secondary)]"><span className="rounded bg-[var(--bg-hover)] px-1">{provider.protocol}</span> {provider.secret_hint}</p>
+            <p className="text-xs text-[var(--text-muted)]">{provider.base_url}</p>
+          </div>
+          <button disabled={selected} onClick={() => selectProvider(provider)}>{selected ? (zh ? '✓ 使用中' : '✓ In use') : useLabel}</button>
+          <button aria-label={t.common.delete} onClick={() => run(async () => {
+            await api.deleteSpeechProvider(provider.id);
+            if (speechProviderId === provider.id) configure({ speechProviderId: '', voiceEngine: browser || localStt || localTts ? voiceEngine : 'auto' });
+          })}><Trash2 size={14} /></button>
+        </div>;
+      })}
+      <label className="settings-line flex-wrap">
+        <span className="min-w-0 flex-1 basis-36">{zh ? '语言' : 'Language'}<small className="block text-[var(--text-muted)]">{zh ? '你说的语言。质量评分以此为准。' : 'The language you speak. Quality is rated for it.'}</small></span>
+        <select value={language} onChange={e => {
+          const value = e.target.value;
+          void run(async () => {
+            if (activeId) await api.activateSpeechModel(activeId, value);
+            configure({ speechLanguage: value });
+          });
+        }}>
+          <option value="auto">{zh ? '自动检测' : 'Auto-detect'}</option><option value="zh">中文 (zh)</option>
+          <option value="en">English (en)</option><option value="ja">日本語 (ja)</option><option value="ko">한국어 (ko)</option>
+        </select>
+      </label>
+    </fieldset>
+    <section className="settings-card">
+      <div className="settings-line">
+        {zh ? '浏览器内置免 API' : 'Browser speech (no API key)'}
+        <button role="switch" aria-label={zh ? '浏览器语音' : 'Browser speech'} aria-checked={browser}
+          className="flex h-6 w-10 shrink-0 items-center rounded-full bg-neutral-500 p-1 aria-checked:justify-end aria-checked:bg-blue-500"
+          onClick={() => configure({ voiceEngine: browser ? (speechProviderId || localTts || localStt ? 'cloud' : 'auto') : 'browser' })}>
+          <span className="size-4 rounded-full bg-white" />
+        </button>
+      </div>
+      <label className="settings-line">{t.settings.voiceTimbreLabel}
+        <input className="w-36" list="speech-voices" value={voiceTtsVoice} placeholder={zh ? '默认' : 'Default'} onChange={e => configure({ [browser ? 'browserVoice' : 'voiceTtsVoice']: e.target.value })} />
+        <datalist id="speech-voices">{(browser ? window.speechSynthesis?.getVoices().map(v => v.name) ?? [] : ['alloy', 'ash', 'coral', 'nova', 'sage', 'shimmer']).map(v => <option key={v} value={v} />)}</datalist>
+      </label>
+      <div className="settings-line flex-wrap">
+        <label>{zh ? '语速' : 'Speed'} <select value={voiceSpeed} onChange={e => configure({ voiceSpeed: Number(e.target.value) })}>
+          {[0.85, 1, 1.15, 1.25].map(speed => <option key={speed} value={speed}>{speed === 1 ? '1.0' : speed}x</option>)}
+        </select></label>
+        <button onClick={testVoice} className="inline-flex items-center gap-2">{playing ? <Square size={14} /> : <Volume2 size={14} />}
+          {playing ? (zh ? '停止试听' : 'Stop preview') : (zh ? '试听测试' : 'Test voice')}
+        </button>
+      </div>
+    </section>
+  </div>;
+}

@@ -68,3 +68,76 @@ describe('LyonClient protocol guarantees', () => {
     }
   });
 });
+
+describe('speech and per-Bot bundle contracts', () => {
+  function mockGateway() {
+    const requests: { method: string; path: string; body?: unknown }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url.endsWith('/v1/capabilities')) return Response.json({ features: { dedicated_speech: true } });
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body;
+      requests.push({ method: init.method!, path: new URL(url, 'https://localhost').pathname, body });
+      if (init.method === 'DELETE') return new Response(null, { status: 204 });
+      return Response.json({ bot_id: 'b/1', mounted: [], available: [] }, { status: url.endsWith('/download') ? 202 : 200 });
+    });
+    return requests;
+  }
+
+  it('uses the dedicated catalog and provider routes including 202 and 204', async () => {
+    const requests = mockGateway();
+    const client = new LyonClient();
+    try {
+      await client.listSpeechModels();
+      await client.downloadSpeechModel('a/b');
+      await client.activateSpeechModel('a/b', 'ja');
+      await client.deleteSpeechModel('a/b');
+      await client.listSpeechProviders();
+      const config = { name: 'Speech', protocol: 'openai_compatible' as const, base_url: 'https://example.org' };
+      await client.createSpeechProvider(config);
+      await client.deleteSpeechProvider('p?');
+      expect(requests).toEqual([
+        { method: 'GET', path: '/v1/speech/models' },
+        { method: 'POST', path: '/v1/speech/models/a%2Fb/download' },
+        { method: 'PUT', path: '/v1/speech/models/a%2Fb/activate', body: { language: 'ja' } },
+        { method: 'DELETE', path: '/v1/speech/models/a%2Fb' },
+        { method: 'GET', path: '/v1/speech/providers' },
+        { method: 'POST', path: '/v1/speech/providers', body: config },
+        { method: 'DELETE', path: '/v1/speech/providers/p%3F' },
+      ]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('routes multipart recognition and JSON playback without overriding configured models', async () => {
+    const requests = mockGateway();
+    const client = new LyonClient();
+    try {
+      await client.transcribeAudio(new Blob(['audio']), { speechProviderId: 'speech', mode: 'cloud' });
+      await client.synthesizeSpeech({ text: 'hello', mode: 'local' });
+      const form = requests[0].body as FormData;
+      expect(form.get('speech_provider_id')).toBe('speech');
+      expect(form.get('mode')).toBe('cloud');
+      expect(form.has('provider_id')).toBe(false);
+      expect(requests[1].body).toEqual({ input: 'hello', mode: 'local', response_format: 'mp3' });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('scopes reads, mounts, tool changes and removals to the encoded Bot and bundle', async () => {
+    const requests = mockGateway();
+    const client = new LyonClient();
+    try {
+      await client.getBotBundles('b/1');
+      const mount = { enabled: true, mode: 'ATTACHED' as const };
+      const patch = { ...mount, disabled_tools: ['read'] };
+      const result = await client.setBotBundle('b/1', 'pkg:x/y', mount);
+      expect(result).toEqual({ bot_id: 'b/1', mounted: [], available: [] });
+      await client.setBotBundle('b/1', 'pkg:x/y', patch);
+      await client.setBotBundle('b/1', 'pkg:x/y', { enabled: false });
+      const path = '/v1/bots/b%2F1/bundles/pkg%3Ax%2Fy';
+      expect(requests).toEqual([
+        { method: 'GET', path: '/v1/bots/b%2F1/bundles' },
+        { method: 'PUT', path, body: mount },
+        { method: 'PUT', path, body: patch },
+        { method: 'PUT', path, body: { enabled: false } },
+      ]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+});

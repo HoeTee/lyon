@@ -2,6 +2,9 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import { App } from './App';
+import { applyUiScale, getUiScale } from './utils/uiScale';
+
+applyUiScale(getUiScale());
 
 // Apply saved theme before first paint (external module -> 100% CSP script-src 'self' compliant)
 try {

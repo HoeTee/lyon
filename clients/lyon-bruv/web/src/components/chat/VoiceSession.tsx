@@ -198,8 +198,12 @@ async function record(signal: AbortSignal, capture: Capture) {
   }
 }
 
+function speechLocale(locale: string, language: string) {
+  return ({ zh: 'zh-CN', en: 'en-US', ja: 'ja-JP', ko: 'ko-KR' } as Record<string, string>)[language] || locale;
+}
+
 export function captureVoice(signal: AbortSignal, capture: Capture) {
-  const { locale, voiceProviderId, voiceSttModel } = useAppStore.getState();
+  const { locale, voiceProviderId, voiceSttModel, speechLanguage, localStt, speechProviderId } = useAppStore.getState();
   let retry = false;
   return withEngine(
     signal,
@@ -209,16 +213,16 @@ export function captureVoice(signal: AbortSignal, capture: Capture) {
       capture.recorded();
       retry = true;
       const result = await api.transcribeAudio(blob, {
-        model: voiceSttModel,
-        language: locale.slice(0, 2),
-        providerId: voiceProviderId || undefined,
+        language: speechLanguage === 'auto' ? undefined : speechLanguage || locale.slice(0, 2),
+        ...(localStt ? { mode: 'local' } : speechProviderId ? { speechProviderId, mode: 'cloud' }
+          : { model: voiceSttModel, providerId: voiceProviderId || undefined }),
       });
       signal.throwIfAborted();
       return result.text.trim();
     },
     async () => {
       if (retry) toast.info(getMessages(locale).voiceSession.repeat);
-      const mic = startBrowserDictation(locale, signal, capture.text, !capture.meter);
+      const mic = startBrowserDictation(speechLocale(locale, speechLanguage), signal, capture.text, !capture.meter);
       capture.listening(mic.stop);
       // Recognition owns its input; tap a separate stream only for the live meter.
       let done = false;
@@ -256,15 +260,15 @@ export function captureVoice(signal: AbortSignal, capture: Capture) {
 }
 
 export function speakVoice(text: string, signal: AbortSignal, ready?: () => void, meter?: Meter) {
-  const { locale, voiceProviderId, voiceTtsModel, voiceTtsVoice } = useAppStore.getState();
+  const { locale, voiceProviderId, voiceTtsModel, voiceTtsVoice, browserVoice, voiceSpeed, localTts, speechProviderId, speechLanguage } = useAppStore.getState();
   return withEngine(
     signal,
     async () => {
       const speech = await api.synthesizeSpeech({
         text,
-        model: voiceTtsModel,
-        voice: voiceTtsVoice,
-        providerId: voiceProviderId || undefined,
+        voice: voiceTtsVoice || undefined,
+        ...(localTts ? { mode: 'local' } : speechProviderId ? { speechProviderId, mode: 'cloud' }
+          : { model: voiceTtsModel, providerId: voiceProviderId || undefined }),
       });
       signal.throwIfAborted();
       const audio = new Audio();
@@ -277,6 +281,7 @@ export function speakVoice(text: string, signal: AbortSignal, ready?: () => void
           audio.onended = () => resolve();
           audio.onerror = reject;
           audio.src = url;
+          audio.playbackRate = voiceSpeed;
           void audio.play().then(() => {
             if (!signal.aborted) ready?.();
           }, reject);
@@ -291,7 +296,7 @@ export function speakVoice(text: string, signal: AbortSignal, ready?: () => void
     },
     () => {
       ready?.();
-      return speakWithBrowserTts(text, locale, signal);
+      return speakWithBrowserTts(text, speechLocale(locale, speechLanguage), signal, voiceSpeed, browserVoice);
     },
   );
 }

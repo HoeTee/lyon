@@ -406,3 +406,85 @@ export interface ResyncFrame {
   reason: string;
   snapshot_url: string;
 }
+
+export interface SpeechModel {
+  id: string;
+  name: string;
+  kind: 'stt' | 'tts';
+  engine: string;
+  quality: string;
+  size_bytes: number;
+  languages: string[];
+  description: string;
+  status: 'not_downloaded' | 'downloading' | 'ready' | 'in_use' | 'error';
+  progress: number;
+  downloaded_bytes: number;
+  error?: string;
+  local_endpoint_ready: boolean;
+  active: boolean;
+}
+
+export interface SpeechCatalog {
+  models: SpeechModel[];
+  active_stt_id: string;
+  active_tts_id: string;
+  language: string;
+  local_endpoint_ready: boolean;
+}
+
+interface SpeechConfig {
+  name: string;
+  protocol: 'openai_compatible' | 'volcengine_doubao' | 'cliproxy_relay';
+  app_id?: string;
+  resource_id?: string;
+  cluster?: string;
+  stt_model?: string;
+  tts_model?: string;
+  voice?: string;
+}
+
+export interface SpeechProvider extends SpeechConfig {
+  id: string;
+  base_url: string;
+  is_default: boolean;
+  has_secret: boolean;
+  secret_hint: string;
+  created_at: string;
+}
+
+export interface CreateSpeechProvider extends SpeechConfig {
+  base_url?: string;
+  is_default?: boolean;
+  api_key?: string;
+  access_token?: string;
+}
+
+export interface AudioRoute {
+  providerId?: string;
+  speechProviderId?: string;
+  mode?: 'local' | 'cloud';
+}
+
+export interface BotBundleView {
+  id: string;
+  kind: 'package' | 'skill' | 'mcp';
+  display_name: string;
+  description: string;
+  version: string;
+  isolated: boolean;
+  tools_count: number;
+  tool_names?: string[];
+  enabled: boolean;
+  mode: 'ATTACHED' | 'PINNED_ALWAYS' | 'DISABLED';
+  disabled_tools?: string[];
+  updated_at?: string;
+}
+
+export type BotBundleUpdate = Pick<BotBundleView, 'enabled'> & Partial<Pick<BotBundleView, 'mode' | 'disabled_tools'>>;
+
+export interface BotBundles {
+  bot_id: string;
+  mounted: BotBundleView[];
+  available: BotBundleView[];
+  bundle?: BotBundleView;
+}

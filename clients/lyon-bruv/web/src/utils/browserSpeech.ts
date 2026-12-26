@@ -1,5 +1,3 @@
-import type { Locale } from '../i18n';
-
 interface Recognition {
   lang: string;
   interimResults: boolean;
@@ -35,7 +33,7 @@ export function isBrowserTtsSupported() {
 }
 
 export function startBrowserDictation(
-  locale: Locale,
+  locale: string,
   signal: AbortSignal,
   onText?: (text: string) => void,
   continuous = false,
@@ -96,7 +94,7 @@ export function startBrowserDictation(
 }
 
 let cancelSpeech: (() => void) | undefined;
-export async function speakWithBrowserTts(text: string, locale: Locale, signal: AbortSignal) {
+export async function speakWithBrowserTts(text: string, locale: string, signal: AbortSignal, speed = 1, voice?: string) {
   signal.throwIfAborted();
   if (!isBrowserTtsSupported())
     throw new DOMException('Speech synthesis unavailable', 'NotSupportedError');
@@ -104,8 +102,10 @@ export async function speakWithBrowserTts(text: string, locale: Locale, signal: 
   const synth = window.speechSynthesis;
   const utterance = new window.SpeechSynthesisUtterance(text);
   utterance.lang = locale;
+  utterance.rate = speed;
   const voices = synth.getVoices();
   utterance.voice =
+    voices.find((v) => voice && v.name === voice) ??
     voices.find((v) => v.lang.toLowerCase().replace('_', '-') === locale.toLowerCase()) ??
     voices.find((v) => v.lang.toLowerCase().startsWith(locale.slice(0, 2))) ??
     null;

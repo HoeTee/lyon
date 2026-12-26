@@ -108,6 +108,17 @@ describe('REQ-UI-009/010 voice routing and cleanup', () => {
     },
   );
 
+  it('selects a dedicated provider or explicit local playback without a legacy model override', async () => {
+    useAppStore.setState({ voiceEngine: 'cloud', speechProviderId: 'dedicated', voiceProviderId: 'legacy', voiceTtsVoice: 'nova' });
+    const cloud = vi.spyOn(api, 'synthesizeSpeech').mockRejectedValue(new APIError(503, {}));
+    const { signal } = new AbortController();
+    await expect(speakVoice('hello', signal)).rejects.toMatchObject({ status: 503 });
+    expect(cloud).toHaveBeenLastCalledWith({ text: 'hello', voice: 'nova', mode: 'cloud', speechProviderId: 'dedicated' });
+    useAppStore.setState({ localTts: true });
+    await expect(speakVoice('hello', signal)).rejects.toMatchObject({ status: 503 });
+    expect(cloud).toHaveBeenLastCalledWith({ text: 'hello', voice: 'nova', mode: 'local' });
+  });
+
   it('preserves custom relay options and falls back only for auto 503', async () => {
     useAppStore.setState({
       voiceProviderId: 'relay',

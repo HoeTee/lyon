@@ -1,13 +1,11 @@
 import { SheetHeader } from './SheetHeader';
 import { useDialogExit } from './useDialogExit';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   X,
   Palette,
   Cpu,
   Mic,
-  Volume2,
-  Square,
   BellRing,
   User,
   ChevronRight,
@@ -19,7 +17,8 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { speakVoice } from '../components/chat/VoiceSession';
+import { VoiceSettings } from './VoiceSettings';
+import { applyUiScale, resetUiScale, getUiScale, subscribeUiScale, stepUiScale, formatUiScalePercent } from '../utils/uiScale';
 import { api } from '../api/client';
 import type { LLMProvider, ProviderPreset, UserWebhook } from '../api/types';
 import { useAppStore } from '../state/store';
@@ -94,7 +93,7 @@ export function SettingsModal() {
   useEffect(() => {
     if (!open) return;
     setLoadFailed(false);
-    if (tab === 'models' || tab === 'voice') {
+    if (tab === 'models') {
       void refreshModelsAndProviders();
     } else if (tab === 'webhooks') {
       void api
@@ -285,6 +284,7 @@ export function SettingsModal() {
                         <option value="light">{t.sidebar.themeLight}</option>
                       </select>
                     </label>
+                    <ScaleRow zh={locale === 'zh-CN'} />
                     <label className="settings-line">{t.settings.languageLabel}
                       <select value={locale} onChange={e => setLocale(e.target.value as typeof locale)}>
                         <option value="zh-CN">简体中文</option><option value="en-US">English</option>
@@ -356,8 +356,8 @@ export function SettingsModal() {
                 <SettingsRow label={t.settings.providersTitle}>
                   <p className="text-sm leading-relaxed text-[var(--text-secondary)]">
                     {locale === 'zh-CN'
-                      ? '在服务端保存 OpenAI、火山引擎方舟（豆包）或自定义 OpenAI 兼容中转服务后，即可用于聊天。支持音频接口的服务也可在语音设置中选择。'
-                      : 'Save OpenAI, Volcengine Ark (Doubao), or a custom OpenAI-compatible relay on the server for chat. If it supports audio endpoints, select it in Speech for cloud playback.'}
+                      ? '在服务端保存 OpenAI、火山引擎方舟（豆包）或自定义 OpenAI 兼容中转服务后，即可用于聊天。请在语音设置中单独配置语音服务。'
+                      : 'Save OpenAI, Volcengine Ark (Doubao), or a custom OpenAI-compatible relay on the server for chat. Configure speech services separately in Speech.'}
                   </p>
                   <div className="flex items-center justify-between">
                     <div>
@@ -494,7 +494,7 @@ export function SettingsModal() {
               </div>
             )}
 
-            {tab === 'voice' && <VoiceSettings key={String(open)} providers={providers} />}
+            {tab === 'voice' && <VoiceSettings key={String(open)} />}
 
             {tab === 'webhooks' && (
               <div className="space-y-4">
@@ -596,118 +596,14 @@ export function SettingsModal() {
   );
 }
 
-const voiceInput = 'min-w-0 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--border-strong)]';
-
-function VoiceSettings({ providers }: { providers: LLMProvider[] }) {
-  const locale = useAppStore((s) => s.locale);
-  const t = getMessages(locale);
-  const voiceEngine = useAppStore((s) => s.voiceEngine);
-  const voiceSttModel = useAppStore((s) => s.voiceSttModel);
-  const voiceTtsModel = useAppStore((s) => s.voiceTtsModel);
-  const voiceTtsVoice = useAppStore((s) => s.voiceTtsVoice);
-  const voiceProviderId = useAppStore((s) => s.voiceProviderId);
-  const setVoiceConfig = useAppStore((s) => s.setVoiceConfig);
-  const preview = useRef<AbortController | null>(null);
-  const [playing, setPlaying] = useState(false);
-
-  useEffect(() => {
-    setPlaying(false);
-    return () => {
-      preview.current?.abort();
-      preview.current = null;
-    };
-  }, [voiceEngine, voiceProviderId, voiceSttModel, voiceTtsModel, voiceTtsVoice, locale]);
-
-  async function testVoice() {
-    if (preview.current) {
-      preview.current.abort();
-      preview.current = null;
-      setPlaying(false);
-      return;
-    }
-    const controller = new AbortController();
-    preview.current = controller;
-    setPlaying(true);
-    try {
-      await speakVoice(locale === 'zh-CN' ? '你好，这是一段语音试听。' : 'Hello, this is a voice preview.', controller.signal);
-    } catch {
-      if (!controller.signal.aborted) toast.error(locale === 'zh-CN' ? '试听失败，请检查语音设置。' : 'Playback failed. Check your voice settings.');
-    } finally {
-      if (preview.current === controller) {
-        preview.current = null;
-        setPlaying(false);
-      }
-    }
-  }
-
-  const engines = [
-    ['auto', locale === 'zh-CN' ? '自动优先云端' : 'Auto (cloud first)'],
-    ['browser', locale === 'zh-CN' ? '浏览器内置免 API' : 'Browser (no API key)'],
-    ['cloud', locale === 'zh-CN' ? '指定云端服务' : 'Cloud provider'],
-  ] as const;
-  const fields = [
-    ['voiceSttModel', t.settings.voiceSttLabel, voiceSttModel, ['gpt-4o-mini-transcribe', 'gpt-4o-transcribe', 'whisper-1']],
-    ['voiceTtsModel', t.settings.voiceTtsLabel, voiceTtsModel, ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd']],
-    ['voiceTtsVoice', t.settings.voiceTimbreLabel, voiceTtsVoice, ['alloy', 'ash', 'coral', 'nova', 'sage', 'shimmer']],
-  ] as const;
-  const customProvider = voiceProviderId && !providers.some((p) => p.provider_id === voiceProviderId);
-  const providerLabel = locale === 'zh-CN' ? '自定义服务商 ID' : 'Custom provider ID';
-  return (
-    <div className="space-y-4">
-      <SettingsRow label={locale === 'zh-CN' ? '语音引擎' : 'Voice engine'}>
-        <div className="flex flex-wrap gap-1.5">
-          {engines.map(([id, label]) => (
-            <button key={id} type="button" aria-pressed={voiceEngine === id} onClick={() => setVoiceConfig({ voiceEngine: id })}
-              className="bg-white/[0.06] hover:bg-white/[0.11] aria-pressed:bg-[#2563EB] aria-pressed:text-white">
-              {label}
-            </button>
-          ))}
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="flex-1 basis-48 text-xs leading-relaxed text-[var(--text-secondary)]">
-            {voiceEngine === 'browser'
-              ? (locale === 'zh-CN' ? '使用浏览器内置的语音识别和朗读功能，无需 API 密钥。' : 'Use built-in browser speech recognition and playback without an API key.')
-              : voiceEngine === 'auto'
-                ? (locale === 'zh-CN' ? '优先使用已配置的云端语音服务，不可用时切换到浏览器。' : 'Use configured cloud speech first, then fall back to the browser.')
-                : (locale === 'zh-CN' ? '在「模型与服务商」中添加支持音频的服务商，或填写服务端的服务商 ID。' : 'Add an audio provider under Models or enter its server-side ID.')}
-          </p>
-          <button type="button" onClick={testVoice} className="inline-flex items-center gap-2 bg-white/[0.06] hover:bg-white/[0.11]">
-            {playing ? <Square size={14} /> : <Volume2 size={16} />}
-            {playing ? (locale === 'zh-CN' ? '停止试听' : 'Stop preview') : (locale === 'zh-CN' ? '试听测试' : 'Test Voice')}
-          </button>
-        </div>
-      </SettingsRow>
-      {voiceEngine !== 'browser' && (
-        <>
-          <SettingsRow label={t.settings.voiceProviderLabel}>
-            <div className="grid gap-2 md:grid-cols-2">
-              <select aria-label={t.settings.voiceProviderLabel} value={voiceProviderId} className={voiceInput}
-                onChange={(e) => setVoiceConfig({ voiceProviderId: e.target.value })}>
-                <option value="">{locale === 'zh-CN' ? '自动匹配' : 'Auto-select'}</option>
-                {customProvider && <option value={voiceProviderId}>{providerLabel}</option>}
-                {providers.map((p) => <option key={p.provider_id} value={p.provider_id}>{p.name} ({p.base_url})</option>)}
-              </select>
-              <input aria-label={providerLabel} placeholder={providerLabel} className={voiceInput} value={voiceProviderId}
-                autoComplete="off" spellCheck={false} onChange={(e) => setVoiceConfig({ voiceProviderId: e.target.value })} />
-            </div>
-          </SettingsRow>
-          {fields.map(([key, label, value, presets]) => (
-            <SettingsRow key={key} label={label}>
-              <input aria-label={label} value={value} className={voiceInput} autoComplete="off" spellCheck={false}
-                placeholder={locale === 'zh-CN' ? '输入自定义名称或选择下方预设' : 'Enter a custom name or choose a preset'}
-                onChange={(e) => setVoiceConfig({ [key]: e.target.value })} />
-              <div className="flex flex-wrap gap-1.5">
-                {presets.map((preset) => (
-                  <button type="button" key={preset} aria-pressed={value === preset} onClick={() => setVoiceConfig({ [key]: preset })}
-                    className="rounded-full border border-[var(--border-hairline)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] aria-pressed:border-[var(--border-strong)] aria-pressed:bg-[var(--bg-hover)] aria-pressed:text-[var(--text-primary)]">
-                    {preset}
-                  </button>
-                ))}
-              </div>
-            </SettingsRow>
-          ))}
-        </>
-      )}
+function ScaleRow({ zh }: { zh: boolean }) {
+  const scale = useSyncExternalStore(subscribeUiScale, getUiScale);
+  return <div className="settings-line flex-wrap">
+    <span>{zh ? '界面缩放' : 'Interface scale'} <kbd>Ctrl</kbd> <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></span>
+    <div className="flex gap-1 tabular-nums">
+      <button disabled={scale <= 0.85} onClick={() => applyUiScale(stepUiScale(scale, -1))}>−</button>
+      <button title={zh ? '重置' : 'Reset'} onClick={resetUiScale}>{formatUiScalePercent(scale)}</button>
+      <button disabled={scale >= 1.3} onClick={() => applyUiScale(stepUiScale(scale, 1))}>+</button>
     </div>
-  );
+  </div>;
 }
