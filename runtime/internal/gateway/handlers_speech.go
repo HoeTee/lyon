@@ -61,12 +61,16 @@ type speechDownload struct {
 }
 
 type SpeechModelManager struct {
-	mu        sync.Mutex
-	dir       string
-	client    *http.Client
-	urls      map[string]string
-	jobs      map[string]*speechDownload
-	selection speechSelection
+	probeMu     sync.Mutex
+	probeURL    string
+	probeExpiry time.Time
+	probeReady  bool
+	mu          sync.Mutex
+	dir         string
+	client      *http.Client
+	urls        map[string]string
+	jobs        map[string]*speechDownload
+	selection   speechSelection
 }
 
 func checkSpeechRedirect(r *http.Request, via []*http.Request) error {
@@ -123,13 +127,54 @@ func (m *SpeechModelManager) save(state speechSelection) error {
 
 func localSpeechURL() string { return strings.TrimSpace(os.Getenv("LYON_LOCAL_SPEECH_URL")) }
 
+// Keep network waits outside the model selection and download lock.
+func (m *SpeechModelManager) endpointReady(ctx context.Context) (bool, string) {
+	base := strings.TrimRight(localSpeechURL(), "/")
+	if base == "" {
+		return false, "not_configured"
+	}
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+	if base != m.probeURL || time.Now().After(m.probeExpiry) {
+		ready := probeSpeech(ctx, strings.TrimSuffix(base, "/v1"))
+		if ctx.Err() != nil {
+			return false, "unreachable"
+		}
+		m.probeReady, m.probeURL, m.probeExpiry = ready, base, time.Now().Add(10*time.Second)
+	}
+	if !m.probeReady {
+		return false, "unreachable"
+	}
+	return true, ""
+}
+
+func probeSpeech(parent context.Context, base string) bool {
+	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
+	defer cancel()
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, suffix := range []string{"/health", "/v1/models"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+suffix, nil)
+		if err != nil || req.URL.User != nil || req.URL.RawQuery != "" || req.URL.Fragment != "" {
+			return false
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			return resp.StatusCode == 200
+		}
+	}
+	return false
+}
+
 func (m *SpeechModelManager) path(model speechModel) string {
 	return filepath.Join(m.dir, filepath.Base(model.DownloadURL))
 }
 
 // Call under mu. Only published, nonempty files count as available to the runner.
 func (m *SpeechModelManager) snapshot(model speechModel) speechModel {
-	model.LocalReady = localSpeechURL() != ""
 	model.Status = "not_downloaded"
 	if job := m.jobs[model.ID]; job != nil {
 		if job.failure != "" {
@@ -154,11 +199,13 @@ func (m *SpeechModelManager) snapshot(model speechModel) speechModel {
 
 func (s *PublicServer) handleSpeechModels(w http.ResponseWriter, r *http.Request) {
 	m := s.speech
+	ready, reason := m.endpointReady(r.Context())
 	m.mu.Lock()
 	var models []speechModel
 	var stt, tts string
 	for _, item := range speechCatalog {
 		model := m.snapshot(item)
+		model.LocalReady = ready
 		models = append(models, model)
 		if model.Active {
 			if model.Kind == "stt" {
@@ -170,7 +217,11 @@ func (s *PublicServer) handleSpeechModels(w http.ResponseWriter, r *http.Request
 	}
 	language := m.selection.Language
 	m.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"models": models, "active_stt_id": stt, "active_tts_id": tts, "language": language, "local_endpoint_ready": localSpeechURL() != ""})
+	out := map[string]any{"models": models, "active_stt_id": stt, "active_tts_id": tts, "language": language, "local_endpoint_ready": ready}
+	if reason != "" {
+		out["local_endpoint_error"] = reason
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *PublicServer) speechModelForWrite(w http.ResponseWriter, r *http.Request) (speechModel, bool) {
@@ -194,6 +245,7 @@ func (s *PublicServer) handleDownloadSpeechModel(w http.ResponseWriter, r *http.
 		return
 	}
 	current, status := s.speech.start(model)
+	current.LocalReady, _ = s.speech.endpointReady(r.Context())
 	writeJSON(w, status, current)
 }
 
@@ -337,6 +389,7 @@ func (s *PublicServer) handleActivateSpeechModel(w http.ResponseWriter, r *http.
 		writeError(w, r, 500, "INTERNAL", "cannot persist speech selection")
 		return
 	}
+	current.LocalReady, _ = m.endpointReady(r.Context())
 	writeJSON(w, 200, current)
 }
 

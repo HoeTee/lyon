@@ -133,6 +133,26 @@ type audioOptions struct {
 	PreferLocal      bool   `json:"prefer_local"`
 }
 
+type localAudioError struct{ code, message string }
+
+func (e localAudioError) Error() string { return e.message }
+
+func audioUnavailable(w http.ResponseWriter, r *http.Request, err error) {
+	code := "UNAVAILABLE"
+	if local, ok := err.(localAudioError); ok {
+		code = local.code
+	}
+	writeError(w, r, 503, code, err.Error())
+}
+
+func (prov resolvedAudioProvider) upstreamError(w http.ResponseWriter, r *http.Request, message string) {
+	code := "UPSTREAM_ERROR"
+	if prov.Local {
+		code = "LOCAL_SIDECAR_UNREACHABLE"
+	}
+	writeError(w, r, 502, code, message)
+}
+
 func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Principal, kind string, opt audioOptions) (resolvedAudioProvider, error) {
 	id := cmp.Or(strings.TrimSpace(opt.SpeechProviderID), strings.TrimSpace(opt.ProviderID))
 	explicitLocal := id == "local" || opt.Mode == "local"
@@ -155,9 +175,9 @@ func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Princip
 		}
 		if explicitLocal {
 			if base == "" {
-				return resolvedAudioProvider{}, fmt.Errorf("downloaded weights require a running local inference sidecar; configure LYON_LOCAL_SPEECH_URL")
+				return resolvedAudioProvider{}, localAudioError{"LOCAL_SIDECAR_UNCONFIGURED", "configure LYON_LOCAL_SPEECH_URL"}
 			}
-			return resolvedAudioProvider{}, fmt.Errorf("download and activate a local %s model first", kind)
+			return resolvedAudioProvider{}, localAudioError{"LOCAL_MODEL_NOT_ACTIVE", fmt.Sprintf("download and activate a local %s model first", kind)}
 		}
 	}
 	if id != "" || !opt.PreferLocal {
@@ -261,10 +281,14 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 	opt := audioOptions{ProviderID: r.FormValue("provider_id"), SpeechProviderID: r.FormValue("speech_provider_id"), Mode: r.FormValue("mode"), PreferLocal: r.FormValue("prefer_local") == "true"}
 	prov, err := s.resolveAudioProvider(r.Context(), p, "stt", opt)
 	if err != nil {
-		writeError(w, r, http.StatusServiceUnavailable, "UNAVAILABLE", err.Error())
+		audioUnavailable(w, r, err)
 		return
 	}
 	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, prov.Local || isAdminPrincipal(p)); err != nil {
+		if prov.Local {
+			prov.upstreamError(w, r, "invalid local endpoint")
+			return
+		}
 		mapError(w, r, err)
 		return
 	}
@@ -308,14 +332,14 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 		resp, err = prov.post(r.Context(), isAdminPrincipal(p), "/audio/transcriptions", mw.FormDataContentType(), body.Bytes())
 	}
 	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "audio transcription upstream unreachable")
+		prov.upstreamError(w, r, "audio transcription upstream unreachable")
 		return
 	}
 	defer resp.Body.Close()
 
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode != 200 || err != nil {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
+		prov.upstreamError(w, r, fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
 		return
 	}
 
@@ -324,6 +348,15 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 		Result, Resp struct{ Text *string }
 	}
 	err = json.Unmarshal(rawResp, &parsed)
+	if prov.Local {
+		var local struct {
+			Text *string `json:"text"`
+		}
+		if json.Unmarshal(rawResp, &local) != nil || local.Text == nil {
+			prov.upstreamError(w, r, "invalid transcription response")
+			return
+		}
+	}
 	if prov.Config.Protocol == doubao {
 		text := cmp.Or(parsed.Result.Text, parsed.Resp.Text)
 		if err != nil || text == nil {
@@ -383,10 +416,14 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 
 	prov, err := s.resolveAudioProvider(r.Context(), p, "tts", req.audioOptions)
 	if err != nil {
-		writeError(w, r, http.StatusServiceUnavailable, "UNAVAILABLE", err.Error())
+		audioUnavailable(w, r, err)
 		return
 	}
 	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, prov.Local || isAdminPrincipal(p)); err != nil {
+		if prov.Local {
+			prov.upstreamError(w, r, "invalid local endpoint")
+			return
+		}
 		mapError(w, r, err)
 		return
 	}
@@ -417,20 +454,20 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 		resp, err = prov.post(r.Context(), isAdminPrincipal(p), "/tts", "application/json", payload)
 	}
 	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "speech synthesis upstream unreachable")
+		prov.upstreamError(w, r, "speech synthesis upstream unreachable")
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
+		prov.upstreamError(w, r, fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
 		return
 	}
 	var audio io.Reader = resp.Body
 	if strings.Contains(resp.Header.Get("Content-Type"), "json") {
 		var decoded bytes.Buffer
 		if prov.Config.Protocol != doubao || decodeDoubaoSpeech(resp.Body, &decoded) != nil {
-			writeError(w, r, 502, "UPSTREAM_ERROR", "invalid speech response")
+			prov.upstreamError(w, r, "invalid speech response")
 			return
 		}
 		audio = &decoded

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -645,14 +646,15 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			b.markTurnUnknown(runCtx, guard, lt, turn)
 			return
 		}
-		content := ""
+		content, artifactID := "", ""
 		if resp != nil {
 			content = resp.Output
+			artifactID = resp.ArtifactID
 		} else if callErr != nil {
 			content = callErr.Error()
 		}
 		isErr := callErr != nil || (resp != nil && resp.IsError)
-		_ = b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, st.StepID, meta.ToolCallID, meta.ToolName, content, isErr)
+		_ = b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, st.StepID, meta.ToolCallID, meta.ToolName, content, isErr, artifactID)
 	}
 
 	// Seamlessly replay any crashed unfinished codemode_exec parent steps from PG journal.
@@ -928,7 +930,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 
 		// Commit tool_result events in exact tool_calls order.
 		for _, oc := range outcomes {
-			if err := b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, oc.stepID, oc.toolCallID, oc.toolName, oc.output, oc.isError); err != nil {
+			if err := b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, oc.stepID, oc.toolCallID, oc.toolName, oc.output, oc.isError, oc.artifactID); err != nil {
 				if errors.Is(err, seams.ErrFenced) {
 					fenced.Store(true)
 					return
@@ -1303,7 +1305,7 @@ func (b *Brain) claimOrResumeTurn(
 			if it.Kind == "BOT_MESSAGE" {
 				evKind = "bot_message"
 			}
-			_ = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, evKind, content, it.HopCount)
+			_ = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, evKind, content, it.HopCount, it.Payload)
 			return &resumePlan{turn: turn, hopCount: it.HopCount}, nil
 		case "CANCEL", "PAUSE", "RESUME", "RESPOND":
 			if it.Kind == "CANCEL" && it.TurnID != "" {
@@ -1588,6 +1590,7 @@ func classifyToolError(toolName, errorCode, output string) ToolErrorClass {
 }
 
 type toolCallOutcome struct {
+	artifactID string
 	stepID     string
 	toolCallID string
 	toolName   string
@@ -1635,13 +1638,14 @@ func (b *Brain) executeToolBatch(
 				errDigest:  hashDigest(call.Name + ":" + argsDigest + ":" + strings.TrimSpace(errMsg)),
 			}, false, false, nil
 		}
-		out := ""
+		out, artifactID := "", ""
 		isErr := false
 		errCode := ""
 		errClass := ToolErrorNone
 		errDig := ""
 		if resp != nil {
 			out = resp.Output
+			artifactID = resp.ArtifactID
 			isErr = resp.IsError
 			errCode = resp.ErrorCode
 			if isErr {
@@ -1654,6 +1658,7 @@ func (b *Brain) executeToolBatch(
 			toolCallID: call.ID,
 			toolName:   call.Name,
 			output:     out,
+			artifactID: artifactID,
 			isError:    isErr,
 			errorCode:  errCode,
 			errorClass: errClass,
@@ -2241,11 +2246,20 @@ func (b *Brain) publishWake(ctx context.Context, channel string) {
 	_ = wp.PublishWake(ctx, channel)
 }
 
-func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, kind, content string, hopCount int) error {
+func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, kind, content string, hopCount int, submit ...json.RawMessage) error {
+	var metadata struct {
+		RoutineID   string   `json:"routine_id,omitempty"`
+		Attachments []string `json:"attachment_artifact_ids,omitempty"`
+	}
+	if len(submit) > 0 {
+		_ = json.Unmarshal(submit[0], &metadata)
+	}
 	payload, _ := json.Marshal(ThreadEventPayload{
-		Role:     "user",
-		Content:  content,
-		HopCount: hopCount,
+		RoutineID:             metadata.RoutineID,
+		AttachmentArtifactIDs: metadata.Attachments,
+		Role:                  "user",
+		Content:               content,
+		HopCount:              hopCount,
 	})
 	_, err := b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
 		ThreadID: lt.ThreadID,
@@ -2289,8 +2303,9 @@ func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.Le
 	return seq, err
 }
 
-func (b *Brain) appendToolResultEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID, stepID, toolCallID, toolName, content string, isError bool) error {
+func (b *Brain) appendToolResultEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID, stepID, toolCallID, toolName, content string, isError bool, artifactID ...string) error {
 	payload, _ := json.Marshal(ThreadEventPayload{
+		ArtifactID: cmp.Or(artifactID...),
 		Role:       "tool",
 		ToolCallID: toolCallID,
 		Name:       toolName,
