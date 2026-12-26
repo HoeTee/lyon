@@ -93,6 +93,28 @@ func TestV11AccountAndProposals(t *testing.T) {
 	if len(hooks) != 1 || hooks[0].(map[string]any)["secret_ref"] != "***" {
 		t.Fatal(hooks)
 	}
+	stored, err := e.repo.ListUserWebhooks(ctx, "u_alice")
+	if err != nil || len(stored) != 1 || !strings.HasPrefix(stored[0].SecretRef, "v1:") {
+		t.Fatal("webhook secret not encrypted")
+	}
+	id := stored[0].WebhookID
+	call("PUT", "/me/webhooks", map[string]any{"webhook_id": id, "url": "https://example.org/new"}, 200)
+	call("PUT", "/me/webhooks", map[string]any{"webhook_id": id, "enabled": false}, 200)
+	edited, err := e.repo.ListUserWebhooks(ctx, "u_alice")
+	if err != nil || len(edited) != 1 || edited[0].Enabled || edited[0].SecretRef != stored[0].SecretRef || edited[0].URL != "https://example.org/new" {
+		t.Fatal("partial webhook edit failed")
+	}
+	for _, method := range []string{"DELETE", "PUT"} {
+		if resp, _ := doJSON(t, method, e.pubURL+"/v1/me/webhooks"+map[string]string{"DELETE": "/" + id}[method], e.adminToken, map[string]any{"webhook_id": id, "enabled": true}); resp.StatusCode != 404 {
+			t.Fatalf("foreign webhook %s: %d", method, resp.StatusCode)
+		}
+	}
+	if resp, _ := doJSON(t, "DELETE", e.pubURL+"/v1/me/webhooks/"+id, e.humanToken, nil); resp.StatusCode != 204 {
+		t.Fatal(resp.StatusCode)
+	}
+	if rows := call("GET", "/me/webhooks", nil, 200)["webhooks"].([]any); len(rows) != 0 {
+		t.Fatal("webhook not deleted")
+	}
 	for _, kind := range []string{"user_message", "tool_result"} {
 		if _, err := e.repo.AppendThreadEvent(ctx, nil, seams.ThreadEvent{UserID: "u_alice", ThreadID: tid, Kind: kind, Status: "COMMITTED", Payload: json.RawMessage(`{"content":"hello"}`)}); err != nil {
 			t.Fatal(err)
@@ -103,7 +125,9 @@ func TestV11AccountAndProposals(t *testing.T) {
 		t.Fatal(history)
 	}
 	call("PUT", "/me/primary-bot", map[string]any{"bot_id": peer.BotID}, 200)
-	call("DELETE", "/bots/"+bid, nil, 202)
+	if got := call("DELETE", "/bots/"+bid, nil, 202); got["lifecycle_status"] != "REMOVED" || got["unresolved_count"] != float64(0) {
+		t.Fatal(got)
+	}
 }
 
 func TestV11AccountSSECursor(t *testing.T) {

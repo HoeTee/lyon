@@ -184,6 +184,30 @@ type durableSSEFrame struct {
 	OccurredAt time.Time       `json:"occurred_at"`
 }
 
+func withoutDispatchArgs(raw json.RawMessage) json.RawMessage {
+	var p map[string]json.RawMessage
+	var calls []seams.ModelToolCall
+	if json.Unmarshal(raw, &p) != nil || json.Unmarshal(p["tool_calls"], &calls) != nil {
+		return raw
+	}
+	kept := calls[:0]
+	for _, call := range calls {
+		if call.Name != "bot_dispatch" {
+			kept = append(kept, call)
+		}
+	}
+	if len(kept) == len(calls) {
+		return raw
+	}
+	if len(kept) == 0 {
+		delete(p, "tool_calls")
+	} else {
+		p["tool_calls"], _ = json.Marshal(kept)
+	}
+	out, _ := json.Marshal(p)
+	return out
+}
+
 // Plane 2 SSE: GET /v1/threads/{tid}/events?cursor=
 func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
@@ -234,6 +258,16 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 				}
 			}
 			payload := evt.Payload
+			if marker, relay := publicRelay(evt); relay {
+				if marker == nil {
+					cursor = evt.Seq
+					continue
+				}
+				evt.Kind = marker.Kind
+				payload, _ = json.Marshal(marker)
+			} else if evt.Kind == "assistant_message" || evt.Kind == "assistant.message" {
+				payload = withoutDispatchArgs(payload)
+			}
 			if len(payload) == 0 {
 				payload = json.RawMessage(`{}`)
 			}

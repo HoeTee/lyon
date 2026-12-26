@@ -457,9 +457,10 @@ func TestDeleteBotQuarantineAndAdminReconcileInvariantI8(t *testing.T) {
 	var delResp struct {
 		LifecycleStatus string `json:"lifecycle_status"`
 		UnknownSteps    int    `json:"unknown_steps"`
+		Unresolved      int    `json:"unresolved_count"`
 	}
 	_ = json.Unmarshal(raw, &delResp)
-	if delResp.LifecycleStatus != "QUARANTINED_UNKNOWN" || delResp.UnknownSteps != 1 {
+	if delResp.LifecycleStatus != "QUARANTINED_UNKNOWN" || delResp.UnknownSteps != 1 || delResp.Unresolved != 1 {
 		t.Fatalf("expected QUARANTINED_UNKNOWN with 1 unknown step, got %+v (%s)", delResp, raw)
 	}
 
@@ -1011,6 +1012,9 @@ func TestCancelInboxResolveCloudWakeAndSkills(t *testing.T) {
 	}
 	_ = json.Unmarshal(raw, &turnResp)
 
+	if err := env.repo.CreateToolStep(t.Context(), nil, seams.ToolStep{TurnID: turnResp.TurnID, ThreadID: created.ThreadID, WorkspaceID: pairResp.WorkspaceID, StepID: "target-step", Status: "PENDING"}); err != nil {
+		t.Fatal(err)
+	}
 	resp, raw = doJSON(t, http.MethodPost, fmt.Sprintf("%s/v1/threads/%s/turns/%s/control", env.pubURL, created.ThreadID, turnResp.TurnID), env.humanToken, map[string]any{
 		"request_id": "req_cancel_ctrl_1",
 		"kind":       "CANCEL",
@@ -1020,7 +1024,7 @@ func TestCancelInboxResolveCloudWakeAndSkills(t *testing.T) {
 	}
 	select {
 	case c := <-cancelReceived:
-		if c.TargetThreadID != created.ThreadID {
+		if c.TargetThreadID != created.ThreadID || c.TargetStepID != "target-step" {
 			t.Fatalf("unexpected cancel target thread: %+v", c)
 		}
 	case <-time.After(2 * time.Second):
@@ -1052,6 +1056,19 @@ func TestCancelInboxResolveCloudWakeAndSkills(t *testing.T) {
 	}
 	if mcpItemID == "" {
 		t.Fatalf("expected MCP_TRUST inbox item")
+	}
+	itemURL := env.pubURL + "/v1/inbox/" + mcpItemID
+	resp, raw = doJSON(t, "GET", itemURL, env.humanToken, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"item_kind":"MCP_TRUST"`) || !strings.Contains(string(raw), `"config_sha256":"sha_trust_999"`) {
+		t.Fatalf("hydrate: %s", raw)
+	}
+	if r, _ := doJSON(t, "GET", itemURL, env.adminToken, nil); r.StatusCode != 404 {
+		t.Fatal("cross-account inbox access")
+	}
+	for _, body := range []map[string]string{{"decision": "ALLOW_ONCE", "config_sha256": "sha_trust_999"}, {"decision": "TRUST"}, {"decision": "DENY", "config_sha256": "wrong"}} {
+		if r, _ := doJSON(t, "POST", itemURL+"/resolve", env.humanToken, body); r.StatusCode != 400 {
+			t.Fatalf("invalid trust resolution: %d", r.StatusCode)
+		}
 	}
 
 	resp, raw = doJSON(t, http.MethodPost, fmt.Sprintf("%s/v1/inbox/%s/resolve", env.pubURL, mcpItemID), env.humanToken, map[string]any{

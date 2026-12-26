@@ -212,7 +212,7 @@ func (s *Store) GetBotDispatch(ctx context.Context, id string) (*seams.BotDispat
 	return &d, nil
 }
 
-func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch) error {
+func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch, marker ...seams.PeerWrite) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -221,6 +221,21 @@ func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch) erro
 	prev, ok := s.dispatches[d.DispatchID]
 	if !ok || prev.UserID != d.UserID {
 		return seams.ErrNotFound
+	}
+	if prev.Status != "QUEUED" && prev.Status != "RUNNING" {
+		return seams.ErrConflict
+	}
+	if len(marker) > 0 {
+		m := marker[0]
+		if m.Guard.ThreadID != m.Event.ThreadID || m.Event.UserID != d.UserID || m.Event.TurnID != d.TargetTurnID {
+			return seams.ErrForbidden
+		}
+		if err := s.verifyGuardLocked(&m.Guard); err != nil {
+			return err
+		}
+		if _, err := s.appendThreadEventLocked(m.Event); err != nil {
+			return err
+		}
 	}
 	prev.Status, prev.ResultSummary, prev.TargetTurnID, prev.UpdatedAt = d.Status, d.ResultSummary, d.TargetTurnID, s.currentTime()
 	if d.ReportArtifactID != "" {
@@ -491,6 +506,19 @@ func (s *Store) ListUserWebhooks(ctx context.Context, u string) ([]seams.UserWeb
 	}
 	slices.SortFunc(out, func(a, b seams.UserWebhook) int { return strings.Compare(a.WebhookID, b.WebhookID) })
 	return out, nil
+}
+
+func (s *Store) DeleteUserWebhook(ctx context.Context, u, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h, ok := s.webhooks[id]; !ok || h.UserID != u {
+		return seams.ErrNotFound
+	}
+	delete(s.webhooks, id)
+	return nil
 }
 
 func (s *Store) UpsertUserWebhook(ctx context.Context, w seams.UserWebhook) (*seams.UserWebhook, error) {

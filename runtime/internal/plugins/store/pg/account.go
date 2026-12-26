@@ -81,7 +81,7 @@ SELECT b.bot_id, b.user_id, b.session_id, b.thread_id, b.slug, b.is_primary, b.l
         FROM threads t
         JOIN events e ON e.thread_id = t.thread_id
        WHERE (t.owner_bot_id = b.bot_id OR t.thread_id = COALESCE(b.main_thread_id, b.thread_id))
-         AND e.kind IN ('user_message', 'user.message', 'bot_message', 'bot.message')
+         AND e.kind IN ('user_message', 'user.message')
          AND COALESCE(e.status, 'COMMITTED') = 'COMMITTED'
        ORDER BY t.created_at DESC, t.thread_id DESC, e.seq ASC
        LIMIT 1
@@ -194,9 +194,30 @@ func (s *Store) GetBotDispatch(ctx context.Context, id string) (*seams.BotDispat
 	return one[seams.BotDispatch](ctx, s.withWorkerPGX, `SELECT `+dispatchColumns+` FROM bot_dispatches WHERE dispatch_id=$1`, id)
 }
 
-func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch) error {
-	return execOne(ctx, s.account(d.UserID), `UPDATE bot_dispatches SET target_turn_id=$3,status=$4,result_summary=$5,report_artifact_id=COALESCE($6,report_artifact_id),shared_path=CASE WHEN $7<>'' THEN $7 ELSE shared_path END,deadline_at=COALESCE($8,deadline_at),outcome_code=CASE WHEN $9<>'' THEN $9 ELSE outcome_code END,updated_at=now() WHERE user_id=$1 AND dispatch_id=$2`,
-		d.UserID, d.DispatchID, nullStr(d.TargetTurnID), d.Status, nullStr(d.ResultSummary), nullStr(d.ReportArtifactID), d.SharedPath, d.DeadlineAt, d.OutcomeCode)
+func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch, marker ...seams.PeerWrite) error {
+	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
+		if len(marker) > 0 {
+			m := marker[0]
+			if m.Guard.ThreadID != m.Event.ThreadID || m.Event.UserID != d.UserID || m.Event.TurnID != d.TargetTurnID {
+				return seams.ErrForbidden
+			}
+			if err := verifyGuardPGX(ctx, tx, &m.Guard); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx, `UPDATE bot_dispatches SET target_turn_id=$3,status=$4,result_summary=$5,report_artifact_id=COALESCE($6,report_artifact_id),shared_path=CASE WHEN $7<>'' THEN $7 ELSE shared_path END,deadline_at=COALESCE($8,deadline_at),outcome_code=CASE WHEN $9<>'' THEN $9 ELSE outcome_code END,updated_at=now() WHERE user_id=$1 AND dispatch_id=$2 AND status IN ('QUEUED','RUNNING')`,
+			d.UserID, d.DispatchID, nullStr(d.TargetTurnID), d.Status, nullStr(d.ResultSummary), nullStr(d.ReportArtifactID), d.SharedPath, d.DeadlineAt, d.OutcomeCode)
+		if err != nil {
+			return mapPGErr(err)
+		}
+		if tag.RowsAffected() != 1 {
+			return seams.ErrConflict
+		}
+		if len(marker) > 0 {
+			_, err = appendThreadEventTx(ctx, tx, marker[0].Event)
+		}
+		return err
+	})
 }
 
 func (s *Store) ListBotDispatchesByTarget(ctx context.Context, userID, targetBotID string) ([]seams.BotDispatch, error) {
@@ -275,6 +296,10 @@ const webhookColumns = `webhook_id,user_id,channel,url,COALESCE(secret_ref,'') A
 
 func (s *Store) ListUserWebhooks(ctx context.Context, u string) ([]seams.UserWebhook, error) {
 	return list[seams.UserWebhook](ctx, s.account(u), `SELECT `+webhookColumns+` FROM user_webhooks WHERE user_id=$1 ORDER BY webhook_id`, u)
+}
+
+func (s *Store) DeleteUserWebhook(ctx context.Context, u, id string) error {
+	return execOne(ctx, s.account(u), `DELETE FROM user_webhooks WHERE user_id=$1 AND webhook_id=$2`, u, id)
 }
 
 func (s *Store) UpsertUserWebhook(ctx context.Context, w seams.UserWebhook) (*seams.UserWebhook, error) {

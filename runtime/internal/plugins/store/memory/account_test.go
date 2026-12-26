@@ -48,6 +48,26 @@ func testAccount(t *testing.T, s seams.Repository) {
 	}
 	check(s.CreateSessionWithPrimaryBot(ctx, u, seams.Session{SessionID: sid}, seams.Bot{BotID: bid, Slug: "main", IsPrimary: true}, seams.Thread{ThreadID: u + "main"}, &seams.Workspace{WorkspaceID: u, ExecutionKind: "CLOUD", Provisioner: "k8s-pod", Status: "RUNNING"}))
 	check(s.CreateBot(ctx, seams.Bot{BotID: peer, UserID: u, SessionID: sid, Slug: "peer", Hidden: true}, seams.Thread{ThreadID: u + "peer"}))
+	t.Run("atomic cancel and replay", func(t *testing.T) {
+		tid, id := u+"main", u+"cancel"
+		if err := s.CreateTurn(ctx, nil, seams.Turn{UserID: u, ThreadID: tid, TurnID: id, Status: "WAITING", Revision: 2}); err != nil {
+			t.Fatal(err)
+		}
+		rev := int64(1)
+		item := seams.ControlInboxItem{UserID: u, ThreadID: tid, TurnID: id, Kind: "CANCEL", RequestID: id, ExpectedRevision: &rev, Payload: []byte(`{}`)}
+		if _, _, err := s.EnqueueControl(ctx, item); !errors.Is(err, seams.ErrConflict) {
+			t.Fatal("stale cancel", err)
+		}
+		rev = 2
+		for _, want := range []bool{true, false} {
+			if _, inserted, err := s.EnqueueControl(ctx, item); err != nil || inserted != want {
+				t.Fatalf("inserted=%t: %v", inserted, err)
+			}
+		}
+		if turn, err := s.GetTurn(ctx, id); err != nil || turn.Status != "CANCELLED" || turn.Revision != 3 || turn.Serial != 1 {
+			t.Fatal(turn, err)
+		}
+	})
 	t.Run("primary and visibility", func(t *testing.T) {
 		visible, err := s.ListBotsByUser(ctx, u, false)
 		if err != nil || len(visible) != 1 || visible[0].MainThreadID != u+"main" {

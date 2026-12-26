@@ -201,6 +201,14 @@ func (s *PublicServer) handleWebhooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.lockAccount(p.UserID)()
+	if r.Method == http.MethodDelete {
+		if err := s.repo.DeleteUserWebhook(ctx, p.UserID, r.PathValue("id")); err != nil {
+			mapError(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	hooks, err := s.repo.ListUserWebhooks(ctx, p.UserID)
 	if err != nil {
 		mapError(w, r, err)
@@ -231,21 +239,40 @@ func (s *PublicServer) handleWebhooks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, 400, "INVALID", err.Error())
 		return
 	}
-	u, err := url.Parse(req.URL)
-	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimSpace(req.Channel) == "" {
-		writeError(w, r, 400, "INVALID", "channel and HTTP(S) URL required")
-		return
-	}
-	hook := seams.UserWebhook{UserID: p.UserID, WebhookID: req.ID, Enabled: true}
+	hook := seams.UserWebhook{UserID: p.UserID, Enabled: true}
 	for _, h := range hooks {
 		if req.ID == h.WebhookID || req.ID == "" && req.Channel == h.Channel && req.URL == h.URL {
 			hook = h
 			break
 		}
 	}
-	hook.Channel, hook.URL = req.Channel, req.URL
-	if secret := cmp.Or(req.SecretRef, req.Secret); secret != nil && *secret != "***" {
-		hook.SecretRef = *secret
+	if req.ID != "" && hook.WebhookID == "" {
+		mapError(w, r, seams.ErrNotFound)
+		return
+	}
+	hook.Channel, hook.URL = cmp.Or(req.Channel, hook.Channel), cmp.Or(req.URL, hook.URL)
+	u, err := url.Parse(hook.URL)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimSpace(hook.Channel) == "" {
+		writeError(w, r, 400, "INVALID", "channel and HTTP(S) URL required")
+		return
+	}
+	secret := cmp.Or(req.Secret, req.SecretRef)
+	if secret == nil || *secret == "***" {
+		secret = nil
+		if hook.SecretRef != "" && !strings.HasPrefix(hook.SecretRef, "v1:") {
+			secret = &hook.SecretRef
+		}
+	}
+	if secret != nil {
+		if s.secretBox == nil {
+			writeError(w, r, 503, "INTERNAL", "credential encryption unavailable")
+			return
+		}
+		hook.SecretRef, err = s.secretBox.Encrypt(*secret)
+		if err != nil {
+			writeError(w, r, 500, "INTERNAL", "webhook encryption failed")
+			return
+		}
 	}
 	if req.Enabled != nil {
 		hook.Enabled = *req.Enabled

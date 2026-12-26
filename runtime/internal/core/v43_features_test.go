@@ -2,14 +2,19 @@ package core
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -136,7 +141,7 @@ func TestV43DynamicToolsAndMemoryTail(t *testing.T) {
 		}
 	}
 	call("brain.remember", `{"key":"language","content":"Portuguese"}`)
-	if !strings.Contains(call("brain.recall_memory", `{"query":"language"}`), "Portuguese") || !strings.Contains(call("brain.bot_read_history", `{"target_slug":"main"}`), "previous question") || !strings.Contains(call("brain.load_skill", `{"name":"lint"}`), "run vet") {
+	if !strings.Contains(call("brain.recall_memory", `{"query":"language"}`), "Portuguese") || !strings.Contains(call("brain.bot_read_history", `{}`), "previous question") || !strings.Contains(call("brain.load_skill", `{"name":"lint"}`), "run vet") {
 		t.Fatal("missing dynamic result")
 	}
 	req, _, err := e.brain.buildContextAndCompact(ctx, nil, seams.LeasedThread{UserID: e.userID, ThreadID: e.threadID}, th, bot, false)
@@ -227,20 +232,37 @@ func TestV43RoutineAndOutbox(t *testing.T) {
 	if !updated.NextFireAt.After(now) || updated.NextFireAt.Minute()%5 != 0 {
 		t.Fatal(updated)
 	}
+	box, err := secretbox.New(t.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := box.Encrypt("fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mac := hmac.New(sha256.New, []byte("fixture"))
+		_, _ = io.Copy(mac, r.Body)
+		if r.Header.Get("X-Lyon-Signature-256") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+			t.Error("invalid webhook signature")
+		}
 		if r.Method != "POST" || r.Header.Get("Idempotency-Key") != "notice" {
 			t.Error("invalid notification")
 		}
 		w.WriteHeader(204)
 	}))
 	defer server.Close()
-	if _, err = e.repo.UpsertUserWebhook(ctx, seams.UserWebhook{UserID: e.userID, Enabled: true, URL: server.URL, Channel: "test"}); err != nil {
+	if _, err = e.repo.UpsertUserWebhook(ctx, seams.UserWebhook{UserID: e.userID, Enabled: true, URL: server.URL, Channel: "test", SecretRef: enc}); err != nil {
 		t.Fatal(err)
 	}
 	if err = e.repo.EnqueueNotification(ctx, seams.NotificationItem{UserID: e.userID, NotifID: "notice", Payload: json.RawMessage(`{"ok":true}`), NextTryAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	e.brain.deliverNotifications(ctx, server.Client(), now)
+	WebhookDelivery{Repo: e.repo}.deliverNotifications(ctx, server.Client(), now)
+	if items, err := e.repo.ListPendingNotifications(ctx, now, 10); err != nil || len(items) != 1 {
+		t.Fatal("signed notification must remain pending without a key", err)
+	}
+	WebhookDelivery{Repo: e.repo, Decrypt: box.Decrypt}.deliverNotifications(ctx, server.Client(), now)
 	if items, err := e.repo.ListPendingNotifications(ctx, now, 10); err != nil || len(items) != 0 {
 		t.Fatal(items, err)
 	}

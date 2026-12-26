@@ -173,12 +173,7 @@ func (b *Brain) openUnknownReconcileInbox(ctx context.Context, th *seams.Thread,
 	if err != nil {
 		return err
 	}
-	feedPayload, _ := json.Marshal(map[string]any{
-		"item_id":   item.ItemID,
-		"kind":      item.Kind,
-		"thread_id": item.ThreadID,
-		"step_id":   st.StepID,
-	})
+	feedPayload, _ := json.Marshal(item.DisplayFields())
 	b.appendFeed(ctx, th.UserID, th.SessionID, "inbox.opened", feedPayload)
 	return nil
 }

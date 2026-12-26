@@ -21,7 +21,7 @@ const (
    AND lease_expires_at > now() AND lifecycle_status = 'ACTIVE'`
 
 	// Guard #2: Lock both threads in ascending thread_id order to prevent PG 40P01 AB-BA deadlocks.
-	sqlLockThreadsAsc = `SELECT thread_id, lifecycle_status FROM threads
+	sqlLockThreadsAsc = `SELECT thread_id, lifecycle_status, user_id FROM threads
  WHERE thread_id IN ($1, $2) ORDER BY thread_id ASC FOR NO KEY UPDATE`
 
 	// Guard #3: Deterministic swarm_done:<workerID> idempotent insert + atomic parent wake.

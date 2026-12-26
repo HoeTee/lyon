@@ -83,6 +83,8 @@ var (
 
 // BotProfile is parsed from bots.profile_json.
 type BotProfile struct {
+	DisplayName     string `json:"display_name,omitempty"`
+	Name            string `json:"name,omitempty"`
 	Instructions    string `json:"instructions,omitempty"`
 	SystemPrompt    string `json:"system_prompt,omitempty"`
 	RolePrompt      string `json:"role_prompt,omitempty"`
@@ -102,6 +104,9 @@ type CheckpointState struct {
 // ThreadEventPayload is the canonical JSON payload written into events.payload
 // for message/tool history reconstruction.
 type ThreadEventPayload struct {
+	PeerOrigin
+	Private               bool                  `json:"private,omitempty"`
+	ModelContent          string                `json:"model_content,omitempty"`
 	ArtifactID            string                `json:"artifact_id,omitempty"`
 	RoutineID             string                `json:"routine_id,omitempty"`
 	AttachmentArtifactIDs []string              `json:"attachment_artifact_ids,omitempty"`
@@ -226,6 +231,9 @@ func eventToChatMessage(ev seams.ThreadEvent) (seams.ChatMessage, bool) {
 	}
 	switch ev.Kind {
 	case "user_message", "bot_message", "swarm_report", "system_event":
+		if ev.Kind == "bot_message" && p.ModelContent != "" {
+			p.Content = p.ModelContent
+		}
 		role := p.Role
 		if role == "" {
 			role = "user"

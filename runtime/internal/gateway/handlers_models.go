@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/model"
 	"github.com/king-ly01/lyon-core/internal/netguard"
@@ -18,13 +20,13 @@ import (
 )
 
 type providerPreset struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	BaseURL       string `json:"base_url"`
-	APIType       string `json:"api_type"`
-	RequiresKey   bool   `json:"requires_key"`
-	AdminOnly     bool   `json:"admin_only,omitempty"`
-	Description   string `json:"description"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	BaseURL       string   `json:"base_url"`
+	APIType       string   `json:"api_type"`
+	RequiresKey   bool     `json:"requires_key"`
+	AdminOnly     bool     `json:"admin_only,omitempty"`
+	Description   string   `json:"description"`
 	DefaultModels []string `json:"default_models,omitempty"`
 }
 
@@ -218,6 +220,7 @@ func (s *PublicServer) handleUpsertProvider(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		Name            string      `json:"name"`
 		Slug            string      `json:"slug"`
+		ProviderID      string      `json:"provider_id"`
 		Preset          string      `json:"preset"`
 		Scope           string      `json:"scope"` // USER | GLOBAL (admin only)
 		BaseURL         string      `json:"base_url"`
@@ -272,17 +275,42 @@ func (s *PublicServer) handleUpsertProvider(w http.ResponseWriter, r *http.Reque
 		hint = secretbox.MaskSecret(req.APIKey)
 	}
 	slug := normalizeProviderSlug(cmp.Or(req.Slug, req.Name))
+	providers, err := ps.ListLLMProviders(r.Context(), p.UserID, false)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	used := map[string]bool{}
+	found := false
+	for _, old := range providers {
+		used[old.Slug] = true
+		if old.ProviderID == req.ProviderID && old.UserID == p.UserID && old.Scope == scope {
+			found = true
+			slug = old.Slug
+		}
+	}
+	if req.ProviderID != "" && !found {
+		mapError(w, r, seams.ErrNotFound)
+		return
+	}
+	if !found {
+		if used[slug] {
+			slug = slug[:min(len(slug), 19)] + "-" + uuid.NewString()[24:]
+		}
+		req.ProviderID = "prv_" + uuid.NewString()
+	}
 	savedProv, err := ps.UpsertLLMProvider(r.Context(), seams.LLMProvider{
-		UserID:    p.UserID,
-		Scope:     scope,
-		Slug:      slug,
-		Name:      req.Name,
-		Preset:    cmp.Or(strings.ToLower(strings.TrimSpace(req.Preset)), "custom"),
-		BaseURL:   req.BaseURL,
-		APIType:   cmp.Or(strings.ToLower(strings.TrimSpace(req.APIType)), "chat"),
-		APIKeyEnc: encKey,
-		KeyHint:   hint,
-		Enabled:   true,
+		ProviderID: req.ProviderID,
+		UserID:     p.UserID,
+		Scope:      scope,
+		Slug:       slug,
+		Name:       req.Name,
+		Preset:     cmp.Or(strings.ToLower(strings.TrimSpace(req.Preset)), "custom"),
+		BaseURL:    req.BaseURL,
+		APIType:    cmp.Or(strings.ToLower(strings.TrimSpace(req.APIType)), "chat"),
+		APIKeyEnc:  encKey,
+		KeyHint:    hint,
+		Enabled:    true,
 	})
 	if err != nil {
 		mapError(w, r, err)

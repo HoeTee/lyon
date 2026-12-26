@@ -11,6 +11,36 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestDistinctProviderCreatesAndEndpointRotation(t *testing.T) {
+	e := newTestEnv(t)
+	save := func(name, base, id, key string) seams.LLMProvider {
+		t.Helper()
+		resp, raw := doJSON(t, "POST", e.pubURL+"/v1/providers", e.adminToken, map[string]any{"scope": "GLOBAL", "name": name, "base_url": base, "provider_id": id, "api_key": key, "model_ids": []string{"model"}})
+		var out struct {
+			Provider seams.LLMProvider `json:"provider"`
+		}
+		if resp.StatusCode != 201 || json.Unmarshal(raw, &out) != nil || out.Provider.ProviderID == "" {
+			t.Fatalf("provider save: %d", resp.StatusCode)
+		}
+		return out.Provider
+	}
+	a := save("上海", "http://127.0.0.1:3001", "", "fixture")
+	b := save("北京", "http://127.0.0.1:3002", "", "")
+	if a.ProviderID == b.ProviderID || a.Slug == b.Slug || b.KeyHint != "" || a.KeyHint == "" {
+		t.Fatal("provider collision")
+	}
+	save("上海", "http://127.0.0.1:3003", a.ProviderID, "")
+	rows, err := e.repo.ListLLMProviders(t.Context(), "u_admin", false)
+	if err != nil || len(rows) != 2 {
+		t.Fatal("unexpected provider count")
+	}
+	for _, row := range rows {
+		if row.APIKeyEnc != "" || row.KeyHint != "" {
+			t.Fatal("credential followed changed URL")
+		}
+	}
+}
+
 func TestPhase1_DynamicModelsProbeSSRFAndHotReload(t *testing.T) {
 	// Fake OpenAI-compatible upstream server
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

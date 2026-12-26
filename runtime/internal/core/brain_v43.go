@@ -46,6 +46,8 @@ func (b *Brain) walkEvents(ctx context.Context, tid string, visit func(seams.Thr
 }
 
 type turnMeter struct {
+	delegated bool
+	hopCount  int
 	Usage     seams.ModelUsage `json:"usage"`
 	Cost      int64            `json:"cost_micros"`
 	Calls     int              `json:"calls"`
@@ -58,6 +60,7 @@ type turnMeter struct {
 // sample, not a sum of cumulative samples or the volatile delta stream.
 func (b *Brain) loadMeter(ctx context.Context, t *seams.Turn) (turnMeter, error) {
 	var m turnMeter
+	var public bool
 	err := b.walkEvents(ctx, t.ThreadID, func(ev seams.ThreadEvent) {
 		if ev.TurnID != t.TurnID {
 			return
@@ -67,7 +70,15 @@ func (b *Brain) loadMeter(ctx context.Context, t *seams.Turn) (turnMeter, error)
 			_ = json.Unmarshal(ev.Payload, &m)
 		case "turn.cancelled":
 			m.cancelled = true
+		case "bot_message":
+			var p ThreadEventPayload
+			_ = json.Unmarshal(ev.Payload, &p)
+			m.hopCount = max(m.hopCount, p.HopCount)
+			public = public || p.Subtype == "batch"
+			m.delegated = !public
 		case "user_message":
+			public = true
+			m.delegated = false
 			msg, _ := eventToChatMessage(ev)
 			m.request = msg.Content
 		}
@@ -116,7 +127,7 @@ func (b *Brain) cancelTurn(ctx context.Context, guard *seams.LeaseGuard, tid, id
 	if turn.ThreadID != tid {
 		return seams.ErrForbidden
 	}
-	if turn.Status == "FAILED" || turn.Status == "SUCCEEDED" {
+	if turn.Terminal() && turn.Status != "CANCELLED" {
 		return nil
 	}
 	if turn.Status != "CANCELLED" {
@@ -124,6 +135,9 @@ func (b *Brain) cancelTurn(ctx context.Context, guard *seams.LeaseGuard, tid, id
 		if err != nil {
 			return err
 		}
+	}
+	if turn.Status != "CANCELLED" {
+		return nil
 	}
 	meter, err := b.loadMeter(ctx, turn)
 	if err != nil || meter.cancelled {

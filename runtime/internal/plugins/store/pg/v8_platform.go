@@ -144,6 +144,7 @@ func (s *Store) RevokeUserToken(ctx context.Context, tokenHash string) error {
 const llmProviderCols = `provider_id, user_id, scope, slug, name, preset, base_url, api_type, api_key_enc, key_hint, enabled, created_at, updated_at`
 
 func (s *Store) UpsertLLMProvider(ctx context.Context, p seams.LLMProvider) (*seams.LLMProvider, error) {
+	allowSlugUpdate := p.ProviderID == ""
 	if p.ProviderID == "" {
 		p.ProviderID = "prv_" + uuid.NewString()[:12]
 	}
@@ -159,12 +160,13 @@ ON CONFLICT (user_id, scope, slug) DO UPDATE SET
   preset = EXCLUDED.preset,
   base_url = EXCLUDED.base_url,
   api_type = EXCLUDED.api_type,
-  api_key_enc = CASE WHEN EXCLUDED.api_key_enc <> '' THEN EXCLUDED.api_key_enc ELSE llm_providers.api_key_enc END,
-  key_hint = CASE WHEN EXCLUDED.key_hint <> '' THEN EXCLUDED.key_hint ELSE llm_providers.key_hint END,
+  api_key_enc = CASE WHEN EXCLUDED.api_key_enc <> '' OR EXCLUDED.base_url IS DISTINCT FROM llm_providers.base_url THEN EXCLUDED.api_key_enc ELSE llm_providers.api_key_enc END,
+  key_hint = CASE WHEN EXCLUDED.api_key_enc <> '' OR EXCLUDED.base_url IS DISTINCT FROM llm_providers.base_url THEN EXCLUDED.key_hint ELSE llm_providers.key_hint END,
   enabled = EXCLUDED.enabled,
   updated_at = now()
+WHERE $12 OR llm_providers.provider_id=EXCLUDED.provider_id
 RETURNING `+llmProviderCols,
-		p.ProviderID, p.UserID, p.Scope, p.Slug, p.Name, p.Preset, p.BaseURL, p.APIType, p.APIKeyEnc, p.KeyHint, p.Enabled)
+		p.ProviderID, p.UserID, p.Scope, p.Slug, p.Name, p.Preset, p.BaseURL, p.APIType, p.APIKeyEnc, p.KeyHint, p.Enabled, allowSlugUpdate)
 }
 
 func (s *Store) ListLLMProviders(ctx context.Context, userID string, includeAll bool) ([]seams.LLMProvider, error) {

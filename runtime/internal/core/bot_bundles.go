@@ -12,6 +12,7 @@ import (
 )
 
 type BundleBinding struct {
+	Inherited     bool     `json:"inherited,omitempty"`
 	Enabled       bool     `json:"enabled"`
 	Mode          string   `json:"mode"`
 	DisabledTools []string `json:"disabled_tools,omitempty"`
@@ -90,7 +91,9 @@ func (b BotBundles) Binding(id, pkg string, aliases ...string) BundleBinding {
 		return BundleBinding{Enabled: v.Enabled, DisabledTools: v.DisabledTools, UpdatedAt: v.UpdatedAt.UTC().Format(time.RFC3339Nano)}.Normalized()
 	}
 	if pkg != "" {
-		return b.Binding("pkg:"+pkg, "")
+		parent := b.Binding("pkg:"+pkg, "")
+		parent.Inherited = parent.Enabled
+		return parent
 	}
 	return BundleBinding{Mode: "DISABLED"}
 }

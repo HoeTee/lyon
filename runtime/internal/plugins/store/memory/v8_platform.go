@@ -256,9 +256,12 @@ func (s *Store) UpsertLLMProvider(ctx context.Context, p seams.LLMProvider) (*se
 	p.Slug = normalizeSkillSlug(p.Slug, p.Name)
 	for id, ex := range s.llmProviders {
 		if ex.UserID == p.UserID && ex.Scope == p.Scope && ex.Slug == p.Slug {
+			if p.ProviderID != "" && p.ProviderID != id {
+				return nil, seams.ErrConflict
+			}
 			p.ProviderID = id
 			p.CreatedAt = ex.CreatedAt
-			if p.APIKeyEnc == "" {
+			if p.APIKeyEnc == "" && ex.BaseURL == p.BaseURL {
 				p.APIKeyEnc = ex.APIKeyEnc
 				p.KeyHint = ex.KeyHint
 			}
@@ -267,6 +270,11 @@ func (s *Store) UpsertLLMProvider(ctx context.Context, p seams.LLMProvider) (*se
 	}
 	if p.ProviderID == "" {
 		p.ProviderID = "prv_" + uuid.NewString()[:12]
+	}
+	if p.CreatedAt.IsZero() {
+		if _, exists := s.llmProviders[p.ProviderID]; exists {
+			return nil, seams.ErrConflict
+		}
 		p.CreatedAt = now
 	}
 	p.UpdatedAt = now

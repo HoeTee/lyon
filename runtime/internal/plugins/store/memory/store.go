@@ -363,6 +363,9 @@ func (s *Store) CreateSessionWithPrimaryBot(ctx context.Context, userID string, 
 			w.CreatedAt = now
 		}
 		s.workspaces[w.WorkspaceID] = &w
+		if w.ExecutionKind == "CLOUD" && sess.CloudWorkspaceID == w.WorkspaceID {
+			s.computers[userID] = seams.UserComputer{UserID: userID, CloudWorkspaceID: w.WorkspaceID, State: w.Status, UpdatedAt: now}
+		}
 	}
 
 	th := cloneThread(mainThread)
@@ -818,7 +821,7 @@ func (s *Store) botThreadPreviewLocked(botID, mainThreadID string) string {
 	})
 	for _, c := range cands {
 		for _, ev := range s.events[c.threadID] {
-			if ev.Kind != "user_message" && ev.Kind != "user.message" && ev.Kind != "bot_message" && ev.Kind != "bot.message" {
+			if ev.Kind != "user_message" && ev.Kind != "user.message" {
 				continue
 			}
 			if ev.Status != "" && ev.Status != "COMMITTED" {
@@ -966,7 +969,7 @@ func (s *Store) GetBotByThread(ctx context.Context, threadID string) (*seams.Bot
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, b := range s.bots {
-		if b.ThreadID == threadID || b.MainThreadID == threadID || (s.threads[threadID] != nil && s.threads[threadID].Kind == "BOT_PROJECT" && s.threads[threadID].OwnerBotID == b.BotID) {
+		if b.ThreadID == threadID || b.MainThreadID == threadID || (s.threads[threadID] != nil && (s.threads[threadID].Kind == "BOT_PROJECT" || s.threads[threadID].Kind == "BOT_MAIN") && s.threads[threadID].OwnerBotID == b.BotID) {
 			cp := cloneBot(*b)
 			return &cp, nil
 		}
@@ -989,6 +992,9 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 	}
 	if len(patches) == 1 {
 		patch := patches[0]
+		if patch.ExpectedProfile != nil && string(patch.ExpectedProfile) != string(b.ProfileJSON) {
+			return nil, seams.ErrConflict
+		}
 		if patch.PreserveBundles && len(profileJSON) > 0 {
 			var current, next map[string]json.RawMessage
 			if json.Unmarshal(b.ProfileJSON, &current) != nil || json.Unmarshal(profileJSON, &next) != nil || next == nil {
@@ -1200,6 +1206,16 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 		return &cp, false, nil
 	}
 
+	if item.Kind == "CANCEL" {
+		turn := s.turns[item.TurnID]
+		if turn == nil || turn.ThreadID != item.ThreadID || turn.UserID != item.UserID {
+			return nil, false, seams.ErrNotFound
+		}
+		if turn.Terminal() || (item.ExpectedRevision != nil && turn.Revision != *item.ExpectedRevision) {
+			return nil, false, seams.ErrConflict
+		}
+		s.cancelTurnLocked(turn)
+	}
 	s.nextInboxID++
 	cp := cloneInboxItem(item)
 	cp.ID = s.nextInboxID
@@ -1230,7 +1246,7 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 }
 
 // Guard #2: Cross-bot message delivery (atomic write + wake IDLE target thread).
-func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThreadID string, item seams.ControlInboxItem) error {
+func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThreadID string, item seams.ControlInboxItem, marker ...seams.PeerWrite) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1238,13 +1254,18 @@ func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThre
 	defer s.mu.Unlock()
 
 	if fromThreadID != "" {
-		if _, ok := s.threads[fromThreadID]; !ok {
+		if from, ok := s.threads[fromThreadID]; !ok {
 			return seams.ErrNotFound
+		} else if from.UserID != item.UserID {
+			return seams.ErrForbidden
 		}
 	}
 	toThread, ok := s.threads[toThreadID]
 	if !ok {
 		return seams.ErrNotFound
+	}
+	if toThread.UserID != item.UserID {
+		return seams.ErrForbidden
 	}
 	if toThread.LifecycleStatus != "ACTIVE" {
 		return seams.ErrConflict
@@ -1257,8 +1278,20 @@ func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThre
 	if item.SenderKind == "" {
 		item.SenderKind = "BOT"
 	}
-	if _, _, err := s.enqueueControlLocked(item, true); err != nil {
+	if len(marker) > 0 {
+		if marker[0].Guard.ThreadID != fromThreadID || marker[0].Event.ThreadID != fromThreadID || marker[0].Event.UserID != item.UserID {
+			return seams.ErrForbidden
+		}
+		if err := s.verifyGuardLocked(&marker[0].Guard); err != nil {
+			return err
+		}
+	}
+	if _, inserted, err := s.enqueueControlLocked(item, true); err != nil {
 		return err
+	} else if inserted && len(marker) > 0 {
+		if _, err = s.appendThreadEventLocked(marker[0].Event); err != nil {
+			return err
+		}
 	}
 	now := s.currentTime()
 	if toThread.NextReadyAt == nil || now.Before(*toThread.NextReadyAt) {
@@ -1447,6 +1480,9 @@ func (s *Store) UpdateTurn(ctx context.Context, guard *seams.LeaseGuard, turn se
 	if !ok {
 		return seams.ErrNotFound
 	}
+	if ex.Terminal() && ex.Status != turn.Status {
+		return seams.ErrConflict
+	}
 	if isActiveTurnStatus(turn.Status) {
 		for _, other := range s.turns {
 			if other.TurnID != turn.TurnID && other.ThreadID == ex.ThreadID && isActiveTurnStatus(other.Status) {
@@ -1474,6 +1510,15 @@ func (s *Store) IncrementTurnSerialAndCancel(ctx context.Context, guard *seams.L
 	if !ok || t.ThreadID != threadID {
 		return nil, seams.ErrNotFound
 	}
+	if !t.Terminal() {
+		s.cancelTurnLocked(t)
+	}
+	cp := cloneTurn(*t)
+	return &cp, nil
+}
+
+func (s *Store) cancelTurnLocked(t *seams.Turn) {
+	threadID := t.ThreadID
 	now := s.currentTime()
 	t.Serial++
 	t.Revision++
@@ -1481,21 +1526,27 @@ func (s *Store) IncrementTurnSerialAndCancel(ctx context.Context, guard *seams.L
 	t.UpdatedAt = now
 
 	for _, inter := range s.interactions {
-		if inter.ThreadID == threadID && inter.Status == "PENDING" {
+		if inter.ThreadID == threadID && inter.TurnID == t.TurnID && inter.Status == "PENDING" {
 			inter.Status = "CANCELLED"
 			n := now
 			inter.ResolvedAt = &n
 		}
 	}
 	for _, item := range s.userInbox {
-		if item.ThreadID == threadID && item.Status == "OPEN" {
+		var meta struct {
+			TurnID string `json:"turn_id"`
+		}
+		if item.ThreadID == threadID && item.Status == "OPEN" && json.Unmarshal(item.PayloadJSON, &meta) == nil && meta.TurnID == t.TurnID {
 			item.Status = "CANCELLED"
 			n := now
 			item.ResolvedAt = &n
 		}
 	}
-	cp := cloneTurn(*t)
-	return &cp, nil
+	for _, it := range s.inbox {
+		if it.ThreadID == threadID && it.TurnID == t.TurnID && it.Kind == "SUBMIT" && it.Status == "PENDING" {
+			it.Status = "CONSUMED"
+		}
+	}
 }
 
 func (s *Store) CreateRun(ctx context.Context, run seams.Run) error {
@@ -1598,6 +1649,10 @@ func (s *Store) AppendThreadEvent(ctx context.Context, guard *seams.LeaseGuard, 
 	if err := s.verifyGuardLocked(guard); err != nil {
 		return 0, err
 	}
+	return s.appendThreadEventLocked(evt)
+}
+
+func (s *Store) appendThreadEventLocked(evt seams.ThreadEvent) (int64, error) {
 	t, ok := s.threads[evt.ThreadID]
 	if !ok {
 		return 0, seams.ErrNotFound

@@ -135,6 +135,19 @@ components:
               routines_tokens: { type: integer, format: int64 }
               bot_tokens: { type: integer, format: int64 }
               total_tokens: { type: integer, format: int64 }
+    PeerMarker:
+      type: object
+      required: [kind, peer_bot_id, peer_slug, peer_display_name, delivery_id]
+      properties:
+        kind: { type: string, enum: [message_to_bot, message_from_bot] }
+        peer_bot_id: { type: string }
+        peer_slug: { type: string }
+        peer_display_name: { type: string }
+        delivery_id: { type: string }
+        turn_id: { type: string }
+        seq: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        content: { type: string, default: '' }
     BotBundleView:
       type: object
       required: [id, kind, display_name, description, version, isolated, enabled, mode, tools_count]
@@ -150,6 +163,9 @@ components:
         tools_count: { type: integer, minimum: 0 }
         tool_names: { type: array, items: { type: string } }
         disabled_tools: { type: array, items: { type: string } }
+        tool_permissions: { type: object, additionalProperties: { type: string, enum: [ALLOW, ASK, DENY] } }
+        placement_override: { type: string }
+        inherited: { type: boolean }
         updated_at: { type: string, format: date-time }
     BotBundles:
       type: object
@@ -480,6 +496,7 @@ paths:
                     items: { $ref: "#/components/schemas/Session" }
     post:
       summary: Create or open a session view bound to the user's resident Primary Bot & cloud/local workspace
+      description: 'wake_cloud: false defers provisioning. The committed session and primary bot are returned even if wake fails (cloud_wake_failed: true). cloud_workspace_id identifies the shared account workspace.'
       responses:
         "201": { description: Created session }
 
@@ -543,16 +560,19 @@ paths:
         "200": { description: Bot detail }
     patch:
       summary: Update Bot profile (model, reasoning_effort, instructions/system_prompt, hidden, budget_micros)
+      description: Profile fields merge into current values. Pass the ETag from GET as If-Match to reject stale profile edits.
       parameters:
+        - { name: If-Match, in: header, schema: { type: string } }
         - { name: bid, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Updated bot }
+        "412": { description: Stale profile ETag }
     delete:
       summary: Trigger 2-phase 5-state safe removal (HUMAN_ORIGIN only; rejected if Bot is currently Primary)
       parameters:
         - { name: bid, in: path, required: true, schema: { type: string } }
       responses:
-        "202": { description: Removing }
+        "202": { description: 'Returns lifecycle_status (REMOVED or QUARANTINED_UNKNOWN) and unresolved_count' }
         "409": { description: Cannot delete active Primary Bot before transferring primary status }
 
   /v1/bots/{bid}/progress:
@@ -566,6 +586,7 @@ paths:
   /v1/bots/{bid}/history:
     get:
       summary: Cold-read paginated, redacted transcript history for a Bot's main thread
+      description: Includes contentless PeerMarker rows. Private relay bodies are excluded.
       parameters:
         - { name: bid, in: path, required: true, schema: { type: string } }
         - { name: before_seq, in: query, schema: { type: integer } }
@@ -648,6 +669,7 @@ paths:
   /v1/threads/{tid}/history:
     get:
       summary: Fetch bounded committed message history for visual replay on terminal reopen
+      description: Includes contentless PeerMarker rows. Private relay bodies are excluded.
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
         - { name: before_seq, in: query, schema: { type: integer } }
@@ -714,7 +736,7 @@ paths:
   /v1/threads/{tid}/events:
     get:
       summary: Plane-2 high-frequency Thread SSE stream (durable + delta w/ delta_id + resync)
-      description: Committed user_message payloads may include routine_id (string) and attachment_artifact_ids (string array). Tool results may include artifact_id (string).
+      description: Committed user_message payloads may include routine_id (string) and attachment_artifact_ids (string array). Tool results may include artifact_id (string). message_to_bot and message_from_bot carry PeerMarker metadata only.
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
         - { name: cursor, in: query, schema: { type: integer } }
@@ -748,11 +770,21 @@ paths:
   /v1/inbox/events:
     get:
       summary: Real-time inbox SSE stream
+      description: inbox.opened includes kind and item_kind plus available title, prompt, tool, command, options and config_sha256.
       responses:
         "200": { description: text/event-stream }
 
+  /v1/inbox/{item_id}:
+    get:
+      summary: Read an owned inbox item and its authoritative payload
+      parameters:
+        - { name: item_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Inbox item }
+        "404": { description: Item unavailable }
   /v1/inbox/{item_id}/resolve:
     post:
+      description: MCP_TRUST requires TRUST or DENY and the matching config_sha256.
       summary: Resolve an inbox item atomically (HUMAN_ORIGIN only; rejects UNKNOWN_RECONCILE which requires /admin reconcile)
       parameters:
         - { name: item_id, in: path, required: true, schema: { type: string } }
@@ -819,12 +851,22 @@ paths:
         "200": { description: Webhook list }
     put:
       summary: Upsert user offline notification Webhook (Feishu/DingTalk/Telegram/Bark/HTTP)
+      description: Supply webhook_id to edit an owned endpoint, enabled to toggle delivery and secret to rotate the signing key. X-Lyon-Signature-256 is sha256= followed by the lowercase hex HMAC-SHA256 of the exact request body.
       responses:
         "200": { description: Saved webhook }
 
+  /v1/me/webhooks/{id}:
+    delete:
+      summary: Delete an owned notification endpoint
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+        "404": { description: Webhook unavailable }
   /v1/workspaces:
     get:
       summary: List all workspaces belonging to the authenticated user with live online status projection
+      description: Account cloud workspace omits session_id and is identified by cloud_workspace_id. Local workspaces retain session_id.
       responses:
         "200": { description: Workspace list }
 
@@ -859,6 +901,7 @@ paths:
 
   /v1/workspaces/{wid}/fs/tree:
     get:
+      description: Entries include name, path, is_dir and size. truncated indicates incomplete results.
       summary: List workspace directory tree
       parameters:
         - { name: wid, in: path, required: true, schema: { type: string } }
@@ -867,6 +910,7 @@ paths:
 
   /v1/workspaces/{wid}/fs/read:
     get:
+      description: Both path and rel_path identify the requested relative file.
       summary: Read workspace file
       parameters:
         - { name: wid, in: path, required: true, schema: { type: string } }
@@ -936,6 +980,7 @@ paths:
       responses:
         "200": { description: Skills list }
     post:
+      description: Accepts an optional request_id string.
       summary: Create or update a skill directly with markdown body_md, default_global, and environments
       responses:
         "201": { description: Created skill }
@@ -1050,6 +1095,7 @@ paths:
   /v1/mcp/servers:
     get:
       summary: List user MCP servers with placement, status, and cached tools
+      description: Includes has_credentials and optional secret_hint. Connection configuration and secret references are private.
       responses:
         "200": { description: MCP servers list }
     post:
@@ -1071,6 +1117,14 @@ paths:
       responses:
         "204": { description: Deleted }
 
+  /v1/bots/{bid}/mcps/{mid}:
+    put:
+      summary: Update supplied binding fields only; an empty tool_permissions object clears all rules
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+        - { name: mid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Saved bot MCP binding }
   /v1/bots/{bid}/mcp/{sid}:
     put:
       summary: Configure Bot-level MCP server binding, placement override, disabled_tools, and per-tool permissions
@@ -1245,6 +1299,7 @@ paths:
         "200": { description: Model providers list }
     post:
       summary: Register or update a model provider and enabled models (encrypted at rest, hot-reloaded)
+      description: Omit provider_id to create a new provider. Supply an owned provider_id to update. Changing base_url clears the key unless resupplied.
       responses:
         "201": { description: Saved provider and models }
 

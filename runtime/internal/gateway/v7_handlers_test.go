@@ -6,7 +6,23 @@ import (
 	"io"
 	"net/http"
 	"testing"
+
+	"github.com/king-ly01/lyon-core/internal/seams"
 )
+
+func TestGlobalMCPPublicInventory(t *testing.T) {
+	env := newTestEnv(t)
+	_, err := env.repo.UpsertMCPServer(t.Context(), seams.MCPServer{UserID: "u_admin", TenantScope: "GLOBAL", Name: "shared", Transport: "STREAMABLE_HTTP", HeadersJSON: json.RawMessage(`{"X-Private":"header-marker"}`), CommandJSON: json.RawMessage(`{"args":["arg-marker"]}`), EndpointURL: "https://example.org/url-marker", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{env.adminToken, env.humanToken} {
+		resp, raw := doJSON(t, "GET", env.pubURL+"/v1/mcp/servers", token, nil)
+		if resp.StatusCode != 200 || !bytes.Contains(raw, []byte(`"has_credentials":true`)) || bytes.Contains(raw, []byte("marker")) || bytes.Contains(raw, []byte("headers_json")) {
+			t.Fatal("unsafe or missing GLOBAL inventory metadata")
+		}
+	}
+}
 
 func TestV7SkillsAndMCPRESTRoutes(t *testing.T) {
 	env := newTestEnv(t)
@@ -50,6 +66,7 @@ func TestV7SkillsAndMCPRESTRoutes(t *testing.T) {
 	// 1. POST /v1/skills (direct markdown body_md, rev 1)
 	code, raw = doReq(http.MethodPost, "/v1/skills", map[string]any{
 		"name":           "Code Audit",
+		"request_id":     "01960000-0000-7000-8000-000000000001",
 		"description":    "First version",
 		"body_md":        "# V1\nCheck inputs.",
 		"default_global": true,
@@ -112,15 +129,28 @@ func TestV7SkillsAndMCPRESTRoutes(t *testing.T) {
 
 	// 5. PUT /v1/bots/{bid}/mcp/{sid} -> per-tool permissions
 	code, raw = doReq(http.MethodPut, "/v1/bots/"+sessResp.BotID+"/mcp/"+mcpResp.Server.ServerID, map[string]any{
-		"enabled":          true,
-		"disabled_tools":   []string{"drop_table"},
-		"tool_permissions": map[string]string{"query": "ALLOW", "migrate": "ASK"},
+		"enabled":            true,
+		"disabled_tools":     []string{"drop_table"},
+		"placement_override": "LOCAL_DAEMON",
+		"tool_permissions":   map[string]string{"query": "ALLOW", "migrate": "ASK"},
 	})
 	if code != http.StatusOK || !bytes.Contains(raw, []byte("drop_table")) {
 		t.Fatalf("PUT bot mcp binding: %d %s", code, string(raw))
 	}
 
 	// 6. GET /v1/mcp/servers & DELETE /v1/mcp/servers/{sid}
+	for _, want := range []string{`"query":"ALLOW"`, `"tool_permissions":{}`} {
+		if want == `"tool_permissions":{}` {
+			code, raw = doReq("PUT", "/v1/bots/"+sessResp.BotID+"/mcps/"+mcpResp.Server.ServerID, map[string]any{"tool_permissions": map[string]string{}})
+			if code != 200 {
+				t.Fatalf("clear: %d %s", code, raw)
+			}
+		}
+		code, raw = doReq("GET", "/v1/bots/"+sessResp.BotID+"/bundles", nil)
+		if code != 200 || !bytes.Contains(raw, []byte(want)) || !bytes.Contains(raw, []byte("drop_table")) || !bytes.Contains(raw, []byte(`"placement_override":"LOCAL_DAEMON"`)) {
+			t.Fatalf("binding: %d %s", code, raw)
+		}
+	}
 	code, raw = doReq(http.MethodGet, "/v1/mcp/servers", nil)
 	if code != http.StatusOK || !bytes.Contains(raw, []byte("local-db")) {
 		t.Fatalf("GET /v1/mcp/servers: %d %s", code, string(raw))

@@ -148,7 +148,31 @@ func (s *PublicServer) handleListMarketPackages(w http.ResponseWriter, r *http.R
 	if pkgs == nil {
 		pkgs = []market.PackageView{}
 	}
+	for i := range pkgs {
+		redactPackage(&pkgs[i].UserPackage)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"packages": pkgs})
+}
+
+func redactPackage(pkg *seams.UserPackage) {
+	if pkg.Version == "remote" || pkg.MCPSpecJSON != "" {
+		pkg.SourceRef = ""
+	}
+	pkg.MCPSpecJSON = ""
+}
+
+func writeMarketInstall(w http.ResponseWriter, res *market.InstallResult) {
+	pkg := *res.Package
+	redactPackage(&pkg)
+	out := map[string]any{"package": pkg, "skills_count": res.SkillsCount, "workspace_syncs": res.WorkspaceSyncs}
+	if len(res.MCPServers) > 0 {
+		servers := make([]publicMCPServer, 0, len(res.MCPServers))
+		for _, srv := range res.MCPServers {
+			servers = append(servers, publicServerMetadata(srv))
+		}
+		out["mcp_servers"] = servers
+	}
+	writeJSON(w, http.StatusCreated, out)
 }
 
 func (s *PublicServer) handleInstallMarketPackage(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +201,7 @@ func (s *PublicServer) handleInstallMarketPackage(w http.ResponseWriter, r *http
 		mapMarketError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, res)
+	writeMarketInstall(w, res)
 }
 
 func (s *PublicServer) handleUploadMarketPackage(w http.ResponseWriter, r *http.Request) {
@@ -268,7 +292,7 @@ func (s *PublicServer) handleUploadMarketPackage(w http.ResponseWriter, r *http.
 		mapMarketError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, res)
+	writeMarketInstall(w, res)
 }
 
 func (s *PublicServer) handleDeleteMarketPackage(w http.ResponseWriter, r *http.Request) {

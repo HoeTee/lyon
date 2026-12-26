@@ -3,6 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -90,12 +93,27 @@ func (b *Brain) fireRoutine(ctx context.Context, r seams.Routine, now time.Time)
 	return b.Repo.UpdateRoutine(ctx, r)
 }
 
-func (b *Brain) startWebhookLoop(ctx context.Context) {
+// WebhookDelivery runs on the control plane, where credential decryption is available.
+type WebhookDelivery struct {
+	Repo    seams.Repository
+	Decrypt func(string) (string, error)
+}
+
+func (b WebhookDelivery) Run(ctx context.Context) {
 	client := netguard.NewSSRFProtectedClient(4*time.Second, nil)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	b.startLoop(ctx, func(ctx context.Context, now time.Time) { b.deliverNotifications(ctx, client, now) })
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-tick.C:
+			b.deliverNotifications(ctx, client, now)
+		}
+	}
 }
-func (b *Brain) deliverNotifications(ctx context.Context, client *http.Client, now time.Time) {
+func (b WebhookDelivery) deliverNotifications(ctx context.Context, client *http.Client, now time.Time) {
 	items, err := b.Repo.ListPendingNotifications(ctx, now, 32)
 	if err != nil {
 		return
@@ -121,6 +139,20 @@ func (b *Brain) deliverNotifications(ctx context.Context, client *http.Client, n
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", item.NotifID)
 			req.Header.Set("X-Lyon-Event", item.EventKind)
+			if hook.SecretRef != "" {
+				if b.Decrypt == nil {
+					delivered = false
+					break
+				}
+				secret, err := b.Decrypt(hook.SecretRef)
+				if err != nil || secret == "" {
+					delivered = false
+					break
+				}
+				mac := hmac.New(sha256.New, []byte(secret))
+				mac.Write(item.Payload)
+				req.Header.Set("X-Lyon-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+			}
 			res, err := client.Do(req)
 			if err != nil {
 				delivered = false

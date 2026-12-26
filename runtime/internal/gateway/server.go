@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/core"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/pluginbus"
 	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
@@ -291,9 +292,17 @@ func (cp *ControlPlane) Start(ctx context.Context) error {
 		}(cp.relayGRPC, ln)
 	}
 
+	syncCtx, syncCancel := context.WithCancel(context.Background())
+	cp.syncCancel = syncCancel
+	if cp.Public != nil && cp.Public.repo != nil {
+		delivery := core.WebhookDelivery{Repo: cp.Public.repo}
+		if cp.Public.secretBox != nil {
+			delivery.Decrypt = cp.Public.secretBox.Decrypt
+		}
+		cp.wg.Add(1)
+		go func() { defer cp.wg.Done(); delivery.Run(syncCtx) }()
+	}
 	if cp.PluginRegistry != nil {
-		syncCtx, syncCancel := context.WithCancel(context.Background())
-		cp.syncCancel = syncCancel
 		cp.PluginRegistry.StartSyncLoop(syncCtx, 3*time.Second)
 	}
 

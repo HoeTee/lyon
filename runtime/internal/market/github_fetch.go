@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"gopkg.in/yaml.v3"
 	"io"
 	"net/http"
 	"os"
@@ -17,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-sdk/pluginv1"
@@ -389,6 +392,9 @@ func ParseUploadedBundle(filename string, raw []byte, packageID, displayName str
 	}
 	if strings.TrimSpace(packageID) == "" {
 		packageID = SanitizePackageID(baseName)
+		if strings.HasSuffix(lower, ".md") || baseName == "custom-skill" {
+			packageID = packageID[:min(len(packageID), 27)] + "-" + uuid.NewString()
+		}
 	} else {
 		packageID = SanitizePackageID(packageID)
 	}
@@ -432,10 +438,12 @@ func buildBundleFromFiles(
 	}
 
 	var manifest *pluginv1.PluginManifest
+	var manifestPath string
 	for _, candidate := range []string{"plugin.yaml", "plugin.json", ".claude-plugin/plugin.json"} {
 		if raw, ok := files[candidate]; ok {
 			if m, err := LoadPluginManifest(raw); err == nil {
 				manifest = m
+				manifestPath = candidate
 				break
 			}
 		}
@@ -542,7 +550,46 @@ func buildBundleFromFiles(
 		})
 	}
 	if len(mcpServers) > 0 {
-		if b, err := json.Marshal(mcpServers); err == nil {
+		// Headers belong only in the encrypted gateway record, never in workspace sync.
+		specs := append([]pluginv1.MCPServerSpec(nil), mcpServers...)
+		hasHeaders := false
+		for i := range specs {
+			hasHeaders = hasHeaders || len(specs[i].Headers) > 0
+			specs[i].Headers = nil
+		}
+		if hasHeaders {
+			for _, name := range []string{".mcp.json", manifestPath} {
+				if name == "" || len(files[name]) == 0 {
+					continue
+				}
+				var doc map[string]any
+				if err := yaml.Unmarshal(files[name], &doc); err != nil {
+					return nil, fmt.Errorf("invalid MCP configuration")
+				}
+				for _, key := range []string{"mcpServers", "servers", "mcp_servers"} {
+					switch servers := doc[key].(type) {
+					case map[string]any:
+						for _, entry := range servers {
+							if m, ok := entry.(map[string]any); ok {
+								delete(m, "headers")
+							}
+						}
+					case []any:
+						for _, entry := range servers {
+							if m, ok := entry.(map[string]any); ok {
+								delete(m, "headers")
+							}
+						}
+					}
+				}
+				data, err := json.Marshal(doc)
+				if err != nil {
+					return nil, err
+				}
+				files[name] = data
+			}
+		}
+		if b, err := json.Marshal(specs); err == nil {
 			mcpSpecJSON = string(b)
 		}
 	}

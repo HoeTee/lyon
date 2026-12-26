@@ -247,7 +247,6 @@ func (b *Brain) Start(parentCtx context.Context) error {
 	b.wg.Add(1)
 	go b.runUnknownReconciler(b.ctx)
 	b.startRoutineLoop(b.ctx)
-	b.startWebhookLoop(b.ctx)
 	if b.PluginRegistry != nil {
 		b.PluginRegistry.StartSyncLoop(b.ctx, 3*time.Second)
 	}
@@ -357,25 +356,30 @@ func (b *Brain) handleCtrlEnvelope(env seams.CtrlEnvelope) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 
-		run, found := b.ActiveRuns.CancelThread(bgCtx, env.ThreadID)
 		turnID := env.TurnID
+		if turnID == "" {
+			return
+		}
+		if active, ok := b.ActiveRuns.Get(env.ThreadID); ok && active.TurnID != turnID {
+			return
+		}
+		run, found := b.ActiveRuns.cancelRun(bgCtx, env.ThreadID, turnID)
+		if !found && b.Repo != nil {
+			current, err := b.Repo.GetActiveTurn(bgCtx, env.ThreadID)
+			if err != nil || current == nil || current.TurnID != turnID {
+				b.triggerPoll()
+				return
+			}
+		}
 		var guard *seams.LeaseGuard
 		if found && run != nil {
-			if turnID == "" {
-				turnID = run.TurnID
-			}
 			guard = &seams.LeaseGuard{
 				ThreadID:   env.ThreadID,
 				OwnerNode:  b.cfg.NodeID,
 				LeaseEpoch: run.LeaseEpoch,
 			}
 		}
-		if turnID == "" && b.Repo != nil {
-			if active, err := b.Repo.GetActiveTurn(bgCtx, env.ThreadID); err == nil && active != nil {
-				turnID = active.TurnID
-			}
-		}
-		if turnID != "" && b.Repo != nil {
+		if b.Repo != nil {
 			if err := b.cancelTurn(bgCtx, guard, env.ThreadID, turnID); errors.Is(err, seams.ErrFenced) {
 				// Retry without guard if lease was already released by the cancelled runner.
 				_ = b.cancelTurn(bgCtx, nil, env.ThreadID, turnID)
@@ -617,15 +621,24 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		}
 	}
 
+	// Recover relay visibility and hop count before replaying parked tools.
+	meter, err := b.loadMeter(runCtx, turn)
+	if err != nil {
+		runFinalStatus = "FAILED"
+		b.handleTransientFailure(runCtx, guard, lt, turn, err)
+		return
+	}
 	tc := &toolExecCtx{
+		delegated:     meter.delegated,
 		thread:        th,
 		bot:           bot,
 		turn:          turn,
 		activeRun:     activeRun,
-		hopCount:      plan.hopCount,
+		hopCount:      max(plan.hopCount, meter.hopCount),
 		approvedSteps: make(map[string]string),
 	}
 
+	runCtx = withToolExecCtx(runCtx, tc)
 	// Execute any newly human-approved steps before invoking the model again.
 	for _, st := range plan.approvedStepsToRun {
 		var meta parkedStepMeta
@@ -690,13 +703,6 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		_ = b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, st.StepID, st.StepID, "codemode_exec", st.ResultSummary, st.Status == "FAILED")
 	}
 
-	// Main Agent Loop.
-	meter, err := b.loadMeter(runCtx, turn)
-	if err != nil {
-		runFinalStatus = "FAILED"
-		b.handleTransientFailure(runCtx, guard, lt, turn, err)
-		return
-	}
 	forceCompact := plan.forceCompact
 	maxSteps := b.cfg.MaxStepsPerTurn
 	if bot != nil {
@@ -716,6 +722,10 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		stopAction, err := b.drainInboxAtSafePoint(runCtx, guard, lt, th, turn, tc)
 		if fenced.Load() || errors.Is(err, seams.ErrFenced) {
 			fenced.Store(true)
+			return
+		}
+		if err != nil {
+			b.handleTransientFailure(runCtx, guard, lt, turn, err)
 			return
 		}
 		if stopAction != "" {
@@ -776,7 +786,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 				b.usageDelta(runCtx, turn, addUsage(meter.Usage, streamed))
 				return nil
 			}
-			if b.Cache != nil {
+			if b.Cache != nil && !tc.delegated {
 				var deltaBytes []byte
 				switch chunk.Kind {
 				case "text":
@@ -1020,6 +1030,10 @@ func (b *Brain) claimOrResumeTurn(
 		// Handle CANCEL immediately.
 		for _, it := range remaining {
 			if it.Kind == "CANCEL" {
+				if it.TurnID != activeTurn.TurnID {
+					_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
+					continue
+				}
 				if err := b.cancelTurn(ctx, guard, lt.ThreadID, activeTurn.TurnID); err != nil {
 					return nil, err
 				}
@@ -1299,13 +1313,17 @@ func (b *Brain) claimOrResumeTurn(
 			if err != nil {
 				return nil, err
 			}
-			_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
-			content := formatInboxMessageContent(it)
-			evKind := "user_message"
 			if it.Kind == "BOT_MESSAGE" {
-				evKind = "bot_message"
+				err = b.consumePeer(ctx, guard, lt, turn.TurnID, it)
+			} else {
+				err = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, "user_message", formatInboxMessageContent(it), it.HopCount, it.Payload)
 			}
-			_ = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, evKind, content, it.HopCount, it.Payload)
+			if err != nil {
+				return nil, err
+			}
+			if err = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil); err != nil {
+				return nil, err
+			}
 			return &resumePlan{turn: turn, hopCount: it.HopCount}, nil
 		case "CANCEL", "PAUSE", "RESUME", "RESPOND":
 			if it.Kind == "CANCEL" && it.TurnID != "" {
@@ -1412,20 +1430,25 @@ func (b *Brain) drainInboxAtSafePoint(
 		switch it.Kind {
 		case "CANCEL":
 			_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
+			if it.TurnID != turn.TurnID {
+				continue
+			}
 			return "CANCEL", nil
 		case "PAUSE":
 			_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
 			return "PAUSE", nil
 		case "STEER", "BOT_MESSAGE":
-			content := formatInboxMessageContent(it)
-			evKind := "user_message"
 			if it.Kind == "BOT_MESSAGE" {
-				evKind = "bot_message"
-				if it.HopCount > tc.hopCount {
-					tc.hopCount = it.HopCount
+				err = b.consumePeer(ctx, guard, lt, turn.TurnID, it)
+				tc.hopCount = max(tc.hopCount, it.HopCount)
+				if it.SenderID == "dispatch" {
+					tc.delegated = false
 				}
+			} else {
+				err = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, "user_message", formatInboxMessageContent(it), it.HopCount, it.Payload)
+				tc.delegated = false
 			}
-			if err := b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, evKind, content, it.HopCount); err != nil {
+			if err != nil {
 				return "", err
 			}
 			if err := b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil); err != nil {
@@ -1828,23 +1851,28 @@ func (b *Brain) finishTurnSucceeded(
 		return err
 	}
 
-	// Upsert thread projection snapshot.
-	snapBytes, _ := json.Marshal(map[string]any{
-		"last_turn_id": turn.TurnID,
-		"status":       string(nextSt),
-		"last_message": resp.Text,
-		"updated_at":   time.Now().UTC(),
-	})
-	if err := b.Repo.UpsertProjection(ctx, guard, seams.Projection{
-		ThreadID:     lt.ThreadID,
-		UserID:       lt.UserID,
-		LastSeq:      seq,
-		SnapshotJSON: snapBytes,
-		UpdatedAt:    time.Now().UTC(),
-	}); err != nil {
-		return err
-	}
+	publicText := resp.Text
+	if delegatedTurn(ctx) {
+		publicText = ""
+	} else {
+		// Upsert thread projection snapshot.
+		snapBytes, _ := json.Marshal(map[string]any{
+			"last_turn_id": turn.TurnID,
+			"status":       string(nextSt),
+			"last_message": resp.Text,
+			"updated_at":   time.Now().UTC(),
+		})
+		if err := b.Repo.UpsertProjection(ctx, guard, seams.Projection{
+			ThreadID:     lt.ThreadID,
+			UserID:       lt.UserID,
+			LastSeq:      seq,
+			SnapshotJSON: snapBytes,
+			UpdatedAt:    time.Now().UTC(),
+		}); err != nil {
+			return err
+		}
 
+	}
 	// Write redacted audit record.
 	if b.Audit != nil {
 		botID := ""
@@ -1877,11 +1905,11 @@ func (b *Brain) finishTurnSucceeded(
 		return err
 	}
 
-	b.progress(ctx, turn, "IDLE", resp.Text)
+	b.progress(ctx, turn, "IDLE", publicText)
 	donePayload, _ := json.Marshal(map[string]any{
 		"usage":           usage,
 		"revision":        turn.Revision,
-		"content":         resp.Text,
+		"content":         publicText,
 		"settlement_code": string(SettlementTerminateSuccess),
 	})
 	_, _ = b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
@@ -2282,6 +2310,7 @@ func (b *Brain) appendAssistantEvent(ctx context.Context, guard *seams.LeaseGuar
 
 func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) (int64, error) {
 	payload, _ := json.Marshal(ThreadEventPayload{
+		Private:         delegatedTurn(ctx),
 		Role:            "assistant",
 		Content:         resp.Text,
 		Thinking:        resp.Thinking,
@@ -2305,6 +2334,7 @@ func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.Le
 
 func (b *Brain) appendToolResultEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID, stepID, toolCallID, toolName, content string, isError bool, artifactID ...string) error {
 	payload, _ := json.Marshal(ThreadEventPayload{
+		Private:    delegatedTurn(ctx),
 		ArtifactID: cmp.Or(artifactID...),
 		Role:       "tool",
 		ToolCallID: toolCallID,

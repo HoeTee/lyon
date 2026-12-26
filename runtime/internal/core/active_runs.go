@@ -89,11 +89,15 @@ func (r *ActiveRunRegistry) Snapshot() []*ActiveRun {
 // CancelThread cancels run.Cancel() in milliseconds and sends Priority-0
 // ExecHost.Cancel(workspaceID, threadID, stepID) for every in-flight step.
 func (r *ActiveRunRegistry) CancelThread(ctx context.Context, threadID string) (*ActiveRun, bool) {
+	return r.cancelRun(ctx, threadID, "")
+}
+
+func (r *ActiveRunRegistry) cancelRun(ctx context.Context, threadID, turnID string) (*ActiveRun, bool) {
 	r.mu.RLock()
 	run, ok := r.runs[threadID]
 	execHost := r.execHost
 	r.mu.RUnlock()
-	if !ok || run == nil {
+	if !ok || run == nil || (turnID != "" && run.TurnID != turnID) {
 		return nil, false
 	}
 

@@ -107,12 +107,20 @@ func (s *PublicServer) handleListWorkspaces(w http.ResponseWriter, r *http.Reque
 	if workspaces == nil {
 		workspaces = []seams.Workspace{}
 	}
+	cloudID, err := s.accountCloudID(r.Context(), p.UserID, "")
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
 	for i := range workspaces {
+		if workspaces[i].WorkspaceID == cloudID && workspaces[i].ExecutionKind == "CLOUD" {
+			workspaces[i].SessionID = ""
+		}
 		if s.workspaceOnline(workspaces[i].WorkspaceID) {
 			workspaces[i].Status = "RUNNING"
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"workspaces": workspaces})
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": workspaces, "cloud_workspace_id": cloudID})
 }
 
 func (s *PublicServer) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -130,6 +138,11 @@ func (s *PublicServer) handleGetWorkspace(w http.ResponseWriter, r *http.Request
 			}
 		}
 		ws.Status = "RUNNING"
+	}
+	if ws.ExecutionKind == "CLOUD" {
+		if id, _ := s.accountCloudID(r.Context(), p.UserID, ""); id == ws.WorkspaceID {
+			ws.SessionID = ""
+		}
 	}
 	writeJSON(w, http.StatusOK, ws)
 }
@@ -161,6 +174,7 @@ func (s *PublicServer) handleWakeCloudWorkspace(w http.ResponseWriter, r *http.R
 		mapError(w, r, err)
 		return
 	}
+	ws.SessionID = ""
 	writeJSON(w, http.StatusOK, ws)
 }
 
@@ -312,15 +326,33 @@ func (s *PublicServer) handleWorkspaceFSTree(w http.ResponseWriter, r *http.Requ
 	if mapDaemonResultError(w, r, res) {
 		return
 	}
-	if len(res.PayloadJSON) > 0 && json.Valid(res.PayloadJSON) {
-		writeRawJSON(w, http.StatusOK, res.PayloadJSON)
+	type treeEntry struct {
+		Path  string `json:"path"`
+		Name  string `json:"name"`
+		IsDir bool   `json:"is_dir"`
+		Size  int64  `json:"size"`
+	}
+	var tree struct {
+		Root      string      `json:"root"`
+		Total     int         `json:"total"`
+		Truncated bool        `json:"truncated"`
+		Entries   []treeEntry `json:"entries"`
+	}
+	if len(res.PayloadJSON) > 0 && json.Unmarshal(res.PayloadJSON, &tree) != nil {
+		writeError(w, r, 502, "INVALID", "invalid file tree")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"workspace_id": wid,
-		"path":         relPath,
-		"entries":      []any{},
-	})
+	for i := range tree.Entries {
+		e := &tree.Entries[i]
+		if e.Path == "" {
+			e.Path = path.Join(relPath, e.Name)
+		}
+		e.Name = path.Base(e.Path)
+	}
+	if tree.Entries == nil {
+		tree.Entries = []treeEntry{}
+	}
+	writeJSON(w, 200, map[string]any{"workspace_id": wid, "path": relPath, "root": tree.Root, "total": max(tree.Total, len(tree.Entries)), "truncated": tree.Truncated, "entries": tree.Entries})
 }
 
 func (s *PublicServer) handleWorkspaceFSRead(w http.ResponseWriter, r *http.Request) {
@@ -373,20 +405,26 @@ func (s *PublicServer) handleWorkspaceFSRead(w http.ResponseWriter, r *http.Requ
 	}
 	if len(res.PayloadJSON) > 0 && json.Valid(res.PayloadJSON) {
 		var m map[string]any
-		if err := json.Unmarshal(res.PayloadJSON, &m); err == nil {
+		if err := json.Unmarshal(res.PayloadJSON, &m); err == nil && m != nil {
+			file, _ := m["rel_path"].(string)
+			if file == "" {
+				file = relPath
+			}
+			m["path"], m["rel_path"] = file, file
 			if _, hasETag := m["etag"]; !hasETag && res.ETag != "" {
 				m["etag"] = res.ETag
 			}
 			writeJSON(w, http.StatusOK, m)
 			return
 		}
-		writeRawJSON(w, http.StatusOK, res.PayloadJSON)
+		writeError(w, r, 502, "INVALID", "invalid file response")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":    relPath,
-		"etag":    res.ETag,
-		"content": "",
+		"path":     relPath,
+		"rel_path": relPath,
+		"etag":     res.ETag,
+		"content":  "",
 	})
 }
 

@@ -16,11 +16,56 @@ import (
 )
 
 type historyMessage struct {
+	*PeerMarker
+	TurnID    string         `json:"turn_id,omitempty"`
 	CreatedAt *time.Time     `json:"created_at,omitempty"`
 	Artifacts []artifactCard `json:"artifacts,omitempty"`
 	Seq       int64          `json:"seq"`
 	Role      string         `json:"role"`
 	Content   string         `json:"content"`
+}
+
+type PeerMarker struct {
+	Kind            string `json:"kind"`
+	PeerBotID       string `json:"peer_bot_id"`
+	PeerSlug        string `json:"peer_slug"`
+	PeerDisplayName string `json:"peer_display_name"`
+	DeliveryID      string `json:"delivery_id"`
+}
+
+// History and live replay use the same allowlist. A legacy envelope is never
+// an identity source, even when it appears to name a real account bot.
+func publicRelay(e seams.ThreadEvent) (*historyMessage, bool) {
+	kind := strings.ReplaceAll(e.Kind, ".", "_")
+	var meta struct {
+		Private bool   `json:"private"`
+		Subtype string `json:"subtype"`
+		Name    string `json:"name"`
+	}
+	_ = json.Unmarshal(e.Payload, &meta)
+	if meta.Private {
+		return nil, true
+	}
+	var p PeerMarker
+	switch kind {
+	case "bot_message":
+		if meta.Subtype != "" {
+			return nil, true
+		}
+		p.Kind = "message_from_bot"
+	case "message_from_bot", "message_to_bot":
+		if json.Unmarshal(e.Payload, &p) != nil || p.PeerBotID == "" || p.DeliveryID == "" {
+			return nil, true
+		}
+		p.Kind = kind
+		p.PeerSlug = redact.Text(p.PeerSlug)
+		p.PeerDisplayName = redact.Text(p.PeerDisplayName)
+	case "tool_result", "tool_completed", "tool_finished":
+		return nil, meta.Name == "bot_dispatch"
+	default:
+		return nil, false
+	}
+	return &historyMessage{PeerMarker: &p, TurnID: e.TurnID, Seq: e.Seq, Role: "bot", CreatedAt: &e.CreatedAt}, true
 }
 
 type artifactCard struct {
@@ -58,10 +103,16 @@ type artifactPayload struct {
 }
 
 func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seams.ThreadEvent) (historyMessage, bool) {
+	if marker, relay := publicRelay(e); relay {
+		if marker == nil {
+			return historyMessage{}, false
+		}
+		return *marker, true
+	}
 	kind := strings.ReplaceAll(e.Kind, ".", "_")
 	role := strings.TrimSuffix(kind, "_message")
 	switch kind {
-	case "user_message", "assistant_message", "bot_message":
+	case "user_message", "assistant_message":
 	case "tool_result", "tool_completed", "tool_finished":
 		role = "tool"
 	default:
