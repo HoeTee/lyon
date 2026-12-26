@@ -12,8 +12,10 @@ CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8091", "--no-acces
 
 FROM cpu AS cuda
 USER root
-RUN pip install --no-cache-dir 'nvidia-cublas-cu12<13' 'nvidia-cudnn-cu12>=9,<10'
-ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.11/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+RUN pip uninstall -y sherpa-onnx sherpa-onnx-core && pip install --no-cache-dir \
+    'https://huggingface.co/csukuangfj2/sherpa-onnx-wheels/resolve/main/cuda/1.12.40/sherpa_onnx-1.12.40+cuda12.cudnn9-cp311-cp311-linux_x86_64.whl' \
+    'nvidia-cuda-runtime-cu12<13' 'nvidia-cufft-cu12<12' 'nvidia-curand-cu12<11' 'nvidia-cublas-cu12<13' 'nvidia-cudnn-cu12>=9,<10'
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cuda_runtime/lib:/usr/local/lib/python3.11/site-packages/nvidia/cufft/lib:/usr/local/lib/python3.11/site-packages/nvidia/curand/lib:/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.11/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 USER 65532:65532
 
 FROM cpu AS default

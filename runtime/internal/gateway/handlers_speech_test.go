@@ -20,7 +20,12 @@ import (
 type speechTestAuth struct{ marketTestAuth }
 
 func (speechTestAuth) Authenticate(_ context.Context, auth string) (seams.Principal, error) {
-	return seams.Principal{UserID: strings.TrimPrefix(auth, "Bearer "), Origin: seams.OriginHuman}, nil
+	user := strings.TrimPrefix(auth, "Bearer ")
+	role := "user"
+	if user == "speech-admin" {
+		role = "admin"
+	}
+	return seams.Principal{UserID: user, Role: role, Origin: seams.OriginHuman}, nil
 }
 
 type speechFixture struct {
@@ -118,21 +123,26 @@ func TestSpeechModelLifecycle(t *testing.T) {
 	f.request("POST", path+"/download", "", 200)
 	f.request("PUT", path+"/activate", `{"language":"zh"}`, 200)
 	f.server.speech = newSpeechModelManager()
-	if !f.waitFor("in_use", 100).Active || f.server.speech.selection.Language != "zh" {
+	if !f.waitFor("in_use", 100).Active || f.server.speech.stateFor(f.user).Language != "zh" {
 		t.Fatal("selection not restored")
 	}
+	f.request("DELETE", path, "", 403)
+	owner := f.user
+	f.user = "speech-admin"
 	f.request("DELETE", path, "", 204)
+	f.user = owner
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Fatal("weights remain on disk")
 	}
 	f.waitFor("not_downloaded", 0)
-	if newSpeechModelManager().selection.STT != "" {
+	if newSpeechModelManager().stateFor(f.user).STT != "" {
 		t.Fatal("selection not cleared")
 	}
 }
 
 func TestSpeechDownloadCancelAndRetry(t *testing.T) {
 	f := newSpeechFixture(t)
+	f.user = "speech-admin"
 	m := f.server.speech
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

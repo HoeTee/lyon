@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -27,19 +29,20 @@ const (
 )
 
 type resolvedAudioProvider struct {
-	Config   speechConfig
-	Local    bool
-	Language string
-	BaseURL  string
-	APIKey   string
-	Label    string
+	ID, Engine string
+	Config     speechConfig
+	Local      bool
+	Language   string
+	BaseURL    string
+	APIKey     string
+	Label      string
 }
 
-func (s *PublicServer) resolveLLMAudioProvider(ctx context.Context, p seams.Principal, requestedProviderID string) (resolvedAudioProvider, error) {
+func (s *PublicServer) resolveLLMAudioProvider(ctx context.Context, p seams.Principal, requestedProviderID, requestedModel string) (resolvedAudioProvider, error) {
 	reqID := strings.TrimSpace(requestedProviderID)
 	var providers []seams.LLMProvider
 	if ps, ok := s.platformStore(); ok && ps != nil {
-		if listed, err := ps.ListLLMProviders(ctx, p.UserID, true); err == nil {
+		if listed, err := ps.ListLLMProviders(ctx, p.UserID, false); err == nil {
 			providers = listed
 		}
 	}
@@ -58,15 +61,15 @@ func (s *PublicServer) resolveLLMAudioProvider(ctx context.Context, p seams.Prin
 				continue
 			}
 			return resolvedAudioProvider{
-				BaseURL: strings.TrimRight(strings.TrimSpace(cand.BaseURL), "/"),
-				APIKey:  apiKey,
-				Label:   cmp.Or(cand.Name, cand.Slug, cand.ProviderID),
+				ID: cand.ProviderID, Engine: "llm", BaseURL: strings.TrimRight(strings.TrimSpace(cand.BaseURL), "/"),
+				APIKey: apiKey,
+				Label:  cmp.Or(cand.Name, cand.Slug, cand.ProviderID),
 			}, true
 		}
 		return resolvedAudioProvider{}, false
 	}
 
-	if reqID != "" {
+	if reqID != "" && reqID != "openai-env" {
 		var matches []seams.LLMProvider
 		for _, cand := range providers {
 			if cand.ProviderID == reqID {
@@ -83,35 +86,36 @@ func (s *PublicServer) resolveLLMAudioProvider(ctx context.Context, p seams.Prin
 		return resolvedAudioProvider{}, fmt.Errorf("requested audio provider unavailable")
 	}
 
-	// Prefer explicit OpenAI / ChatGPT provider
+	// Only implicitly route recordings to recognized OpenAI destinations.
 	var openaiFirst []seams.LLMProvider
-	var others []seams.LLMProvider
+	model := strings.ToLower(strings.TrimSpace(requestedModel))
+	audioModel := strings.HasSuffix(model, "-asr") || strings.HasSuffix(model, "-tts") || strings.HasSuffix(model, "-transcribe") || model == "whisper-1"
 	for _, cand := range providers {
-		lowerURL := strings.ToLower(cand.BaseURL)
-		if strings.EqualFold(cand.Preset, "openai") ||
-			strings.Contains(lowerURL, "api.openai.com") ||
-			strings.Contains(strings.ToLower(cand.Name), "openai") ||
-			strings.Contains(strings.ToLower(cand.Name), "chatgpt") {
+		u, err := url.Parse(cand.BaseURL)
+		// Legacy OpenAI-labelled custom relays require an explicit audio model.
+		name := strings.ToLower(strings.TrimSpace(cand.Name))
+		legacyRelay := audioModel && cand.Preset == "custom" && (name == "openai" || name == "chatgpt" || name == "openai chatgpt")
+		if legacyRelay || strings.EqualFold(cand.Preset, "openai") || err == nil && strings.EqualFold(u.Hostname(), "api.openai.com") {
 			openaiFirst = append(openaiFirst, cand)
-		} else {
-			others = append(others, cand)
 		}
 	}
-	if got, ok := pick(openaiFirst); ok {
+	if got, ok := pick(openaiFirst); ok && reqID == "" {
 		return got, nil
 	}
-	if envKey := cmp.Or(strings.TrimSpace(os.Getenv("OPENAI_AUDIO_API_KEY")), strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))); envKey != "" {
+	audioKey := strings.TrimSpace(os.Getenv("OPENAI_AUDIO_API_KEY"))
+	if envKey := cmp.Or(audioKey, strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))); envKey != "" {
 		base := strings.TrimRight(cmp.Or(
 			strings.TrimSpace(os.Getenv("OPENAI_AUDIO_BASE_URL")),
 			strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
 			"https://api.openai.com/v1",
 		), "/")
-		return resolvedAudioProvider{BaseURL: base, APIKey: envKey, Label: "openai-env"}, nil
+		u, err := url.Parse(base)
+		if err != nil || u.Hostname() == "" || audioKey == "" && os.Getenv("OPENAI_AUDIO_BASE_URL") == "" && !strings.EqualFold(u.Hostname(), "api.openai.com") {
+			return resolvedAudioProvider{}, errors.New("no audio-capable endpoint configured")
+		}
+		return resolvedAudioProvider{ID: "openai-env", Engine: "llm", BaseURL: base, APIKey: envKey, Label: "openai-env"}, nil
 	}
 
-	if got, ok := pick(others); ok {
-		return got, nil
-	}
 	return resolvedAudioProvider{}, fmt.Errorf("no OpenAI / ChatGPT audio provider configured; add an OpenAI provider in Settings -> Models & Providers")
 }
 
@@ -131,6 +135,7 @@ type audioOptions struct {
 	SpeechProviderID string `json:"speech_provider_id"`
 	Mode             string `json:"mode"`
 	PreferLocal      bool   `json:"prefer_local"`
+	requestedModel   string
 }
 
 type localAudioError struct{ code, message string }
@@ -138,11 +143,55 @@ type localAudioError struct{ code, message string }
 func (e localAudioError) Error() string { return e.message }
 
 func audioUnavailable(w http.ResponseWriter, r *http.Request, err error) {
-	code := "UNAVAILABLE"
-	if local, ok := err.(localAudioError); ok {
-		code = local.code
+	if e, ok := err.(localAudioError); ok {
+		status := 503
+		switch e.code {
+		case "INVALID_AUDIO", "INVALID_VOICE":
+			status = 400
+		case "PAYLOAD_TOO_LARGE":
+			status = 413
+		case "EMPTY_AUDIO":
+			status = 422
+		case "UPSTREAM_ERROR", "LOCAL_SIDECAR_UNREACHABLE":
+			status = 502
+		}
+		writeError(w, r, status, e.code, e.message)
+		return
 	}
-	writeError(w, r, 503, code, err.Error())
+	writeError(w, r, 503, "UNAVAILABLE", err.Error())
+}
+
+func sidecarFailure(resp *http.Response) error {
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&body)
+	switch body.Error.Code {
+	case "INVALID_AUDIO", "INVALID_VOICE", "PAYLOAD_TOO_LARGE", "EMPTY_AUDIO", "SIDECAR_BUSY", "MODEL_NOT_FOUND", "INFERENCE_FAILED":
+		return localAudioError{body.Error.Code, "local speech request failed: " + body.Error.Code}
+	}
+	switch resp.StatusCode {
+	case 400:
+		return localAudioError{"INVALID_AUDIO", "invalid audio request"}
+	case 413:
+		return localAudioError{"PAYLOAD_TOO_LARGE", "audio exceeds limit"}
+	case 422:
+		return localAudioError{"EMPTY_AUDIO", "no usable audio"}
+	}
+	if resp.StatusCode >= 500 {
+		return localAudioError{"LOCAL_SIDECAR_UNREACHABLE", "speech sidecar unavailable"}
+	}
+	return localAudioError{"UPSTREAM_ERROR", "invalid sidecar response"}
+}
+
+func (prov resolvedAudioProvider) responseError(w http.ResponseWriter, r *http.Request, resp *http.Response) {
+	if prov.Local {
+		audioUnavailable(w, r, sidecarFailure(resp))
+		return
+	}
+	writeError(w, r, 502, "UPSTREAM_ERROR", fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
 }
 
 func (prov resolvedAudioProvider) upstreamError(w http.ResponseWriter, r *http.Request, message string) {
@@ -154,24 +203,40 @@ func (prov resolvedAudioProvider) upstreamError(w http.ResponseWriter, r *http.R
 }
 
 func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Principal, kind string, opt audioOptions) (resolvedAudioProvider, error) {
+	s.speech.mu.Lock()
+	state := s.speech.stateFor(p.UserID)
+	s.speech.mu.Unlock()
+	return s.resolveSpeechRoute(ctx, p, kind, opt, state, nil)
+}
+
+func (s *PublicServer) resolveSpeechRoute(ctx context.Context, p seams.Principal, kind string, opt audioOptions, state speechSelection, h *sidecarHealth) (resolvedAudioProvider, error) {
 	id := cmp.Or(strings.TrimSpace(opt.SpeechProviderID), strings.TrimSpace(opt.ProviderID))
 	explicitLocal := id == "local" || opt.Mode == "local"
-	if explicitLocal || id == "" {
+	if explicitLocal || id == "" && opt.Mode != "cloud" && opt.Mode != "dedicated" && opt.Mode != "llm" {
 		base := localSpeechURL()
+		model := state.STT
+		preferred := "sensevoice-small"
+		if kind == "tts" {
+			model = state.TTS
+			preferred = "kokoro-zh"
+		}
 		if base != "" {
-			m := s.speech
-			m.mu.Lock()
-			for _, item := range speechCatalog {
-				if item.Kind == kind && m.snapshot(item).Active {
-					language := m.selection.Language
-					m.mu.Unlock()
-					if language == "auto" {
-						language = ""
-					}
-					return resolvedAudioProvider{Local: true, Language: language, Label: "local", BaseURL: base, Config: speechConfig{STTModel: item.ID, TTSModel: item.ID}}, nil
-				}
+			if model == "" && h == nil {
+				probe := s.speech.probeSpeech(ctx)
+				h = &probe
 			}
-			m.mu.Unlock()
+			if model == "" && h != nil && h.ready(preferred) {
+				model = preferred
+			}
+			if model != "" {
+				if h != nil && !h.ready(model) {
+					if !h.Reachable {
+						return resolvedAudioProvider{}, localAudioError{"LOCAL_SIDECAR_UNREACHABLE", "speech sidecar unavailable"}
+					}
+					return resolvedAudioProvider{}, localAudioError{"MODEL_NOT_FOUND", "selected model not loadable"}
+				}
+				return resolvedAudioProvider{ID: "local", Engine: "local", Local: true, Language: state.Language, Label: "local", BaseURL: base, Config: speechConfig{STTModel: model, TTSModel: model}}, nil
+			}
 		}
 		if explicitLocal {
 			if base == "" {
@@ -180,7 +245,7 @@ func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Princip
 			return resolvedAudioProvider{}, localAudioError{"LOCAL_MODEL_NOT_ACTIVE", fmt.Sprintf("download and activate a local %s model first", kind)}
 		}
 	}
-	if id != "" || !opt.PreferLocal {
+	if opt.Mode != "llm" {
 		providers, err := s.speechProviders(p.UserID)
 		if err != nil {
 			return resolvedAudioProvider{}, fmt.Errorf("speech provider store unavailable")
@@ -196,13 +261,13 @@ func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Princip
 			if err != nil || key == "" {
 				return resolvedAudioProvider{}, fmt.Errorf("speech provider credential unavailable")
 			}
-			return resolvedAudioProvider{Config: provider.speechConfig, Label: provider.Name, BaseURL: provider.BaseURL, APIKey: key}, nil
+			return resolvedAudioProvider{ID: provider.ID, Engine: "dedicated", Config: provider.speechConfig, Label: provider.Name, BaseURL: provider.BaseURL, APIKey: key}, nil
 		}
-		if opt.SpeechProviderID != "" {
+		if opt.SpeechProviderID != "" || opt.Mode == "dedicated" {
 			return resolvedAudioProvider{}, fmt.Errorf("requested speech provider unavailable")
 		}
 	}
-	return s.resolveLLMAudioProvider(ctx, p, id)
+	return s.resolveLLMAudioProvider(ctx, p, id, opt.requestedModel)
 }
 
 func (prov resolvedAudioProvider) post(ctx context.Context, admin bool, suffix, contentType string, body []byte) (*http.Response, error) {
@@ -216,12 +281,8 @@ func (prov resolvedAudioProvider) post(ctx context.Context, admin bool, suffix, 
 	}
 	req.Header.Set("Content-Type", contentType)
 	if prov.Config.Protocol == doubao {
-		resource := "volc.bigasr.auc_turbo"
-		if suffix == "/tts/unidirectional" {
-			resource = "volc.service_type.10029"
-		}
 		req.Header.Set("X-Api-Key", prov.APIKey)
-		req.Header.Set("X-Api-Resource-Id", cmp.Or(prov.Config.ResourceID, resource))
+		req.Header.Set("X-Api-Resource-Id", prov.Config.resource(suffix == "/tts/unidirectional"))
 		req.Header.Set("X-Api-Request-Id", uuid.NewString())
 		if prov.Config.AppID != "" {
 			req.Header.Set("X-Api-App-Key", prov.Config.AppID)
@@ -248,7 +309,12 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAudioUploadBytes+64<<10)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID", "multipart form with audio file is required")
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, r, 413, "PAYLOAD_TOO_LARGE", "audio exceeds limit")
+			return
+		}
+		writeError(w, r, http.StatusBadRequest, "INVALID_AUDIO", "multipart form with audio file is required")
 		return
 	}
 	defer func() {
@@ -259,7 +325,7 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID", "audio file field 'file' is required")
+		writeError(w, r, http.StatusBadRequest, "INVALID_AUDIO", "audio file field 'file' is required")
 		return
 	}
 	defer file.Close()
@@ -270,7 +336,7 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 		return
 	}
 	if len(audioBytes) == 0 {
-		writeError(w, r, http.StatusBadRequest, "INVALID", "audio file is empty")
+		writeError(w, r, 422, "EMPTY_AUDIO", "audio file is empty")
 		return
 	}
 	if len(audioBytes) > maxAudioUploadBytes {
@@ -279,6 +345,7 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 	}
 
 	opt := audioOptions{ProviderID: r.FormValue("provider_id"), SpeechProviderID: r.FormValue("speech_provider_id"), Mode: r.FormValue("mode"), PreferLocal: r.FormValue("prefer_local") == "true"}
+	opt.requestedModel = r.FormValue("model")
 	prov, err := s.resolveAudioProvider(r.Context(), p, "stt", opt)
 	if err != nil {
 		audioUnavailable(w, r, err)
@@ -286,23 +353,38 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 	}
 	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, prov.Local || isAdminPrincipal(p)); err != nil {
 		if prov.Local {
-			prov.upstreamError(w, r, "invalid local endpoint")
+			writeError(w, r, 503, "LOCAL_SIDECAR_UNCONFIGURED", "invalid local endpoint")
 			return
 		}
 		mapError(w, r, err)
 		return
 	}
 
-	modelName := cmp.Or(strings.TrimSpace(r.FormValue("model")), prov.Config.STTModel, "gpt-4o-mini-transcribe")
+	modelName := cmp.Or(strings.TrimSpace(r.FormValue("model")), prov.Config.STTModel)
+	if prov.Engine == "dedicated" && opt.ProviderID == "" && opt.SpeechProviderID == "" && modelName == "gpt-4o-mini-transcribe" {
+		modelName = prov.Config.STTModel
+	}
 	language := strings.TrimSpace(r.FormValue("language"))
 	if prov.Local {
 		modelName = prov.Config.STTModel
-		language = cmp.Or(prov.Language, language)
+		if !r.Form.Has("language") {
+			language = prov.Language
+		}
+	}
+	if strings.EqualFold(language, "auto") {
+		language = ""
+	}
+	if prov.Engine == "llm" || prov.Config.Protocol == "openai_compatible" {
+		modelName = cmp.Or(modelName, "gpt-4o-mini-transcribe")
 	}
 	var resp *http.Response
 	if prov.Config.Protocol == doubao {
 		modelName = "bigmodel"
-		payload, _ := json.Marshal(map[string]any{"user": map[string]string{"uid": "lyon"}, "audio": map[string][]byte{"data": audioBytes}, "request": map[string]string{"model_name": modelName}})
+		clip := map[string]any{"data": audioBytes}
+		if language != "" {
+			clip["language"] = language
+		}
+		payload, _ := json.Marshal(map[string]any{"user": map[string]string{"uid": "lyon"}, "audio": clip, "request": map[string]string{"model_name": modelName}})
 		resp, err = prov.post(r.Context(), isAdminPrincipal(p), "/auc/bigmodel/recognize/flash", "application/json", payload)
 	} else {
 		var body bytes.Buffer
@@ -320,7 +402,9 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 			writeError(w, r, http.StatusInternalServerError, "INTERNAL", "failed to write audio bytes")
 			return
 		}
-		_ = mw.WriteField("model", modelName)
+		if modelName != "" {
+			_ = mw.WriteField("model", modelName)
+		}
 		if language != "" {
 			_ = mw.WriteField("language", language)
 		}
@@ -337,42 +421,29 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 	}
 	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode != 200 || err != nil {
-		prov.upstreamError(w, r, fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
+	if resp.StatusCode != 200 {
+		prov.responseError(w, r, resp)
 		return
 	}
-
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
 	var parsed struct {
-		Text         string `json:"text"`
+		Text         *string
 		Result, Resp struct{ Text *string }
 	}
-	err = json.Unmarshal(rawResp, &parsed)
-	if prov.Local {
-		var local struct {
-			Text *string `json:"text"`
-		}
-		if json.Unmarshal(rawResp, &local) != nil || local.Text == nil {
-			prov.upstreamError(w, r, "invalid transcription response")
-			return
-		}
+	ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || len(raw) > 2<<20 || ct == "text/html" || json.Unmarshal(raw, &parsed) != nil {
+		writeError(w, r, 502, "UPSTREAM_ERROR", "invalid transcription response")
+		return
 	}
 	if prov.Config.Protocol == doubao {
-		text := cmp.Or(parsed.Result.Text, parsed.Resp.Text)
-		if err != nil || text == nil {
-			writeError(w, r, 502, "UPSTREAM_ERROR", "invalid Doubao transcription response")
-			return
-		}
-		parsed.Text = *text
-	} else if err != nil {
-		parsed.Text = strings.TrimSpace(string(rawResp))
+		parsed.Text = cmp.Or(parsed.Result.Text, parsed.Resp.Text)
 	}
-	if prov.APIKey != "" && strings.Contains(parsed.Text, prov.APIKey) {
+	if parsed.Text == nil || prov.APIKey != "" && strings.Contains(*parsed.Text, prov.APIKey) {
 		writeError(w, r, 502, "UPSTREAM_ERROR", "invalid transcription response")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"text":     strings.TrimSpace(parsed.Text),
+		"text":     strings.TrimSpace(*parsed.Text),
 		"model":    modelName,
 		"provider": prov.Label,
 	})
@@ -387,10 +458,11 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req struct {
-		Input          string `json:"input"`
-		Model          string `json:"model"`
-		Voice          string `json:"voice"`
-		ResponseFormat string `json:"response_format"`
+		Input          string  `json:"input"`
+		Language       *string `json:"language"`
+		Model          string  `json:"model"`
+		Voice          string  `json:"voice"`
+		ResponseFormat string  `json:"response_format"`
 		audioOptions
 	}
 	if err := decodeStrictJSON(r, &req, false); err != nil {
@@ -414,6 +486,7 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 		format = "mp3"
 	}
 
+	req.requestedModel = req.Model
 	prov, err := s.resolveAudioProvider(r.Context(), p, "tts", req.audioOptions)
 	if err != nil {
 		audioUnavailable(w, r, err)
@@ -421,30 +494,54 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 	}
 	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, prov.Local || isAdminPrincipal(p)); err != nil {
 		if prov.Local {
-			prov.upstreamError(w, r, "invalid local endpoint")
+			writeError(w, r, 503, "LOCAL_SIDECAR_UNCONFIGURED", "invalid local endpoint")
 			return
 		}
 		mapError(w, r, err)
 		return
 	}
 
-	modelName := cmp.Or(strings.TrimSpace(req.Model), prov.Config.TTSModel, "gpt-4o-mini-tts")
-	voice := cmp.Or(strings.TrimSpace(req.Voice), prov.Config.Voice, "alloy")
-	params := map[string]any{
-		"model":           modelName,
-		"voice":           voice,
-		"input":           req.Input,
-		"response_format": format,
+	modelName := cmp.Or(strings.TrimSpace(req.Model), prov.Config.TTSModel)
+	voice := cmp.Or(strings.TrimSpace(req.Voice), prov.Config.Voice)
+	// Older clients always supply OpenAI defaults even for automatic routing.
+	if prov.Engine == "dedicated" && req.ProviderID == "" && req.SpeechProviderID == "" {
+		if modelName == "gpt-4o-mini-tts" {
+			modelName = prov.Config.TTSModel
+		}
+		if voice == "alloy" {
+			voice = prov.Config.Voice
+		}
 	}
+	params := map[string]any{"input": req.Input, "response_format": format}
 	suffix := "/audio/speech"
 	if prov.Local {
-		params["model"] = prov.Config.TTSModel
-		if prov.Language != "" {
-			params["language"] = prov.Language
+		modelName = prov.Config.TTSModel
+		language := prov.Language
+		if req.Language != nil {
+			language = strings.TrimSpace(*req.Language)
 		}
+		if language != "" && !strings.EqualFold(language, "auto") {
+			params["language"] = language
+		}
+		if voice == "alloy" {
+			voice = ""
+		}
+	} else if prov.Engine == "llm" || prov.Config.Protocol == "openai_compatible" {
+		modelName = cmp.Or(modelName, "gpt-4o-mini-tts")
+		voice = cmp.Or(voice, "alloy")
+	}
+	if modelName != "" {
+		params["model"] = modelName
+	}
+	if voice != "" {
+		params["voice"] = voice
 	}
 	if prov.Config.Protocol == doubao {
 		suffix = "/tts/unidirectional"
+		if voice == "alloy" {
+			voice = prov.Config.Voice
+		}
+		voice = cmp.Or(voice, doubaoVoice)
 		params = map[string]any{"user": map[string]string{"uid": "lyon"}, "req_params": map[string]any{"text": req.Input, "speaker": voice, "audio_params": map[string]any{"format": format, "sample_rate": 24000}}}
 	}
 	payload, _ := json.Marshal(params)
@@ -460,32 +557,28 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		prov.upstreamError(w, r, fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
+		prov.responseError(w, r, resp)
 		return
 	}
-	var audio io.Reader = resp.Body
-	if strings.Contains(resp.Header.Get("Content-Type"), "json") {
+	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	var data []byte
+	if prov.Config.Protocol == doubao && strings.Contains(contentType, "json") {
 		var decoded bytes.Buffer
-		if prov.Config.Protocol != doubao || decodeDoubaoSpeech(resp.Body, &decoded) != nil {
-			prov.upstreamError(w, r, "invalid speech response")
-			return
-		}
-		audio = &decoded
+		err = decodeDoubaoSpeech(resp.Body, &decoded)
+		data = decoded.Bytes()
+		contentType = map[string]string{"mp3": "audio/mpeg", "opus": "audio/ogg", "wav": "audio/wav"}[format]
+	} else if strings.HasPrefix(contentType, "audio/") && contentType != "audio/*" {
+		data, err = io.ReadAll(io.LimitReader(resp.Body, (20<<20)+1))
 	}
-
-	contentType := "audio/mpeg"
-	if format == "opus" {
-		contentType = "audio/ogg"
-	} else if format == "wav" {
-		contentType = "audio/wav"
-	}
-	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" && strings.HasPrefix(ct, "audio/") {
-		contentType = ct
+	trimmed := bytes.TrimSpace(data)
+	if err != nil || len(trimmed) == 0 || len(data) > 20<<20 || trimmed[0] == '<' || trimmed[0] == '{' {
+		writeError(w, r, 502, "UPSTREAM_ERROR", "invalid speech response")
+		return
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, io.LimitReader(audio, 20<<20))
+	_, _ = w.Write(data)
 }
 
 func decodeDoubaoSpeech(body io.Reader, out *bytes.Buffer) error {
@@ -496,7 +589,7 @@ func decodeDoubaoSpeech(body io.Reader, out *bytes.Buffer) error {
 			Data string
 		}
 		err := decoder.Decode(&frame)
-		if err == io.EOF || frame.Code == 20000000 {
+		if err == nil && frame.Code == 20000000 {
 			break
 		}
 		if err != nil || frame.Code != 0 {

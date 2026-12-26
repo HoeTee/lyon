@@ -23,16 +23,32 @@ const (
 )
 
 type speechConfig struct {
-	Name       string `json:"name"`
-	Protocol   string `json:"protocol"`
-	BaseURL    string `json:"base_url"`
-	AppID      string `json:"app_id"`
-	ResourceID string `json:"resource_id"`
-	Cluster    string `json:"cluster"`
-	STTModel   string `json:"stt_model"`
-	TTSModel   string `json:"tts_model"`
-	Voice      string `json:"voice"`
-	Default    bool   `json:"is_default"`
+	Name          string `json:"name"`
+	Protocol      string `json:"protocol"`
+	BaseURL       string `json:"base_url"`
+	AppID         string `json:"app_id"`
+	ASRResourceID string `json:"asr_resource_id,omitempty"`
+	TTSResourceID string `json:"tts_resource_id,omitempty"`
+	ResourceID    string `json:"resource_id"`
+	Cluster       string `json:"cluster"`
+	STTModel      string `json:"stt_model"`
+	TTSModel      string `json:"tts_model"`
+	Voice         string `json:"voice"`
+	Default       bool   `json:"is_default"`
+}
+
+func (c speechConfig) resource(tts bool) string {
+	legacy := strings.TrimSpace(c.ResourceID)
+	if tts {
+		if strings.HasPrefix(legacy, "volc.bigasr.") || strings.HasPrefix(legacy, "volc.asr.") {
+			legacy = ""
+		}
+		return cmp.Or(strings.TrimSpace(c.TTSResourceID), legacy, "volc.service_type.10029")
+	}
+	if strings.HasPrefix(legacy, "volc.service_type.") || strings.HasPrefix(legacy, "seed-tts") {
+		legacy = ""
+	}
+	return cmp.Or(strings.TrimSpace(c.ASRResourceID), legacy, "volc.bigasr.auc_turbo")
 }
 
 type speechProvider struct {

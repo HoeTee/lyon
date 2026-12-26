@@ -14,7 +14,7 @@ docker run -d --name lyon-speech --restart unless-stopped --gpus all \
 curl -fsS http://100.99.32.117:8091/health
 ```
 
-For CPU use `--target cpu`, omit `--gpus all` and set `WHISPER_DEVICE=cpu`. Restart the container after replacing weights. The health check verifies HTTP availability; models load on first use. **Pre-extract the archives on the host for production**: cold SenseVoice extraction can exceed the gateway's 60-second timeout. Preserve the top-level directories and warm both paths directly before enabling traffic:
+For CPU use `--target cpu`, omit `--gpus all` and set `WHISPER_DEVICE=cpu`. Set `SHERPA_PROVIDER=cpu` to force CPU. The CUDA image uses the Linux x86-64 CUDA 12 Sherpa wheel. `auto` (default) and `cuda` attempt CUDA with CPU fallback. `/health` loads installed models, reports execution providers and generations, and can take time on cold start. Replace weights atomically; restart after changing auxiliary espeak data. **Pre-extract the archives on the host for production**: cold SenseVoice extraction can exceed the gateway's 60-second timeout. Preserve the top-level directories and warm both paths directly before enabling traffic:
 
 ```sh
 curl -fsS http://100.99.32.117:8091/v1/audio/speech -H 'Content-Type: application/json' \
@@ -23,4 +23,4 @@ curl -fsS http://100.99.32.117:8091/v1/audio/transcriptions \
   -F model=sensevoice-small -F language=zh -F file=@sample.wav
 ```
 
-Use the selected Whisper ID instead of `sensevoice-small` when applicable. Numeric voices select Kokoro speaker IDs; `alloy` selects speaker 0. Set **gateway** `LYON_LOCAL_SPEECH_URL=http://100.99.32.117:8091/v1`, restart the gateway and verify `local_endpoint_ready` in `/v1/speech/models`.
+Use the selected Whisper ID instead of `sensevoice-small` when applicable. Check `/v1/audio/voices` for the installed count and suggested speakers. Use decimal speaker IDs or upstream names (standard v1.1-zh bank ordering). An empty voice or `alloy` selects speaker 3, or 0 for English or smaller banks. Set **gateway** `LYON_LOCAL_SPEECH_URL=http://100.99.32.117:8091/v1`, restart the gateway and verify `local_endpoint_ready` in `/v1/speech/models`.
