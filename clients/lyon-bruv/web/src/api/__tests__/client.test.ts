@@ -4,6 +4,28 @@ import { LyonClient } from '../client';
 const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe('LyonClient protocol guarantees', () => {
+  it('reads account preferences and usage, and saves partial preferences with a UUIDv7', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const prefs = { timezone: 'auto', accent: 'bot_color', language: 'auto', spell_check: true };
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return Response.json(String(url).includes('/usage?') ? { total_tokens: 31 } : prefs);
+    });
+    try {
+      const client = new LyonClient({ baseUrl: 'http://localhost:8080' });
+      expect(await client.getPreferences()).toEqual(prefs);
+      await client.updatePreferences({ spell_check: false });
+      expect((await client.getAccountUsage()).total_tokens).toBe(31);
+      await client.getAccountUsage(14);
+      await client.upsertBotMcpBinding('a/b', 'x y', {enabled: true, tool_permissions:{read:'ASK'}});
+      expect(calls.map(c => `${c.init?.method} ${new URL(c.url).pathname}${new URL(c.url).search}`)).toEqual([
+        'GET /v1/me/preferences', 'PUT /v1/me/preferences', 'GET /v1/me/usage?days=7', 'GET /v1/me/usage?days=14',
+        'PUT /v1/bots/a%2Fb/mcp/x%20y',
+      ]);
+      expect(JSON.parse(String(calls[1].init?.body))).toEqual({spell_check:false, request_id:expect.stringMatching(UUIDV7_RE)});
+      expect(JSON.parse(String(calls[4].init?.body))).toEqual({enabled:true,tool_permissions:{read:'ASK'}});
+    } finally { vi.unstubAllGlobals(); }
+  });
   it('negotiates cookie_auth and sends cookie_only: true on login with credentials include', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

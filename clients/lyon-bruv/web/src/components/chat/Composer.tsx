@@ -74,6 +74,7 @@ export function Composer({
   const session = useAppStore((s) => s.session);
   const selectedModelOverride = useAppStore((s) => s.selectedModelOverride);
   const reasoningEffort = useAppStore((s) => s.reasoningEffort);
+  const spellCheck = useAppStore(s => s.spellCheck);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
   const zh = locale === 'zh-CN';
@@ -411,7 +412,7 @@ export function Composer({
             setTranscribing(true);
           }}><Check size={17} /></button>
         </div>}
-        <textarea hidden={recording}
+        <textarea spellCheck={spellCheck} hidden={recording}
           ref={textareaRef}
           rows={1}
           value={text}

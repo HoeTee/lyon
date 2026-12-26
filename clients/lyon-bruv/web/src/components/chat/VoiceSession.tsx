@@ -179,7 +179,7 @@ type Capture = {
 };
 
 async function record(signal: AbortSignal, capture: Capture) {
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const stream = await openMicrophone();
   let close: (() => void) | undefined;
   try {
     signal.throwIfAborted();
@@ -244,10 +244,9 @@ export function captureVoice(signal: AbortSignal, capture: Capture) {
       // Recognition owns its input; tap a separate stream only for the live meter.
       let done = false;
       let cleanup: (() => void) | undefined;
-      if (capture.meter && typeof AudioContext !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      if (capture.meter && typeof AudioContext !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
         const meter = capture.meter;
-        void navigator.mediaDevices
-          .getUserMedia({ audio: true })
+        void openMicrophone()
           .then((stream) => {
             const release = () => stream.getTracks().forEach((track) => track.stop());
             if (done || signal.aborted) return release();
@@ -494,4 +493,10 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
       )}
     </>
   );
+}
+
+async function openMicrophone() {
+  const id = useAppStore.getState().preferredMicrophoneId;
+  // An ideal constraint lets the browser fall back if a device is unplugged.
+  return navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { ideal: id } } : true });
 }
