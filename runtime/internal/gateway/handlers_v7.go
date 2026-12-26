@@ -12,6 +12,7 @@ import (
 	"github.com/king-ly01/lyon-core/internal/core"
 	"github.com/king-ly01/lyon-core/internal/market"
 	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
+	"github.com/king-ly01/lyon-core/internal/plugins/store/mcpconfig"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -167,6 +168,10 @@ type botSkillBindingReq struct {
 
 func (s *PublicServer) handleUpsertBotSkillBinding(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
+	if err := s.requireHumanOrigin(p); err != nil {
+		mapError(w, r, err)
+		return
+	}
 	bid := r.PathValue("bid")
 	sid := r.PathValue("sid")
 	var req botSkillBindingReq
@@ -317,11 +322,14 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 	}
 
 	secretRef := strings.TrimSpace(req.SecretRef)
+	if secretRef == "***" {
+		secretRef = ""
+	}
 	if err := validateMCPSecretRef(p, secretRef); err != nil {
 		mapError(w, r, err)
 		return
 	}
-	if secretRef != "" && secretRef != "***" && !strings.HasPrefix(secretRef, "v1:") && !strings.HasPrefix(secretRef, "env:") {
+	if secretRef != "" && !strings.HasPrefix(secretRef, "v1:") && !strings.HasPrefix(secretRef, "env:") {
 		if s.secretBox == nil {
 			writeError(w, r, http.StatusServiceUnavailable, "INTERNAL", "credential encryption not configured")
 			return
@@ -338,7 +346,6 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	saved, err := s.repo.UpsertMCPServer(r.Context(), seams.MCPServer{
-		ServerID:           strings.TrimSpace(req.ServerID),
 		UserID:             p.UserID,
 		Name:               name,
 		ScopeDefault:       scopeDefault,
@@ -361,7 +368,7 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 	var probeErrStr string
 	var probedTools []seams.MCPToolCacheEntry
 	if enabled && !req.SkipProbe && effPlacement == "CLOUD_GATEWAY" && saved.EndpointURL != "" {
-		probedTools, probeErrStr = s.probeRemoteMCPTools(r.Context(), p.UserID, *saved)
+		probedTools, probeErrStr = s.probeRemoteMCPTools(r.Context(), *saved)
 	}
 	if probedTools == nil {
 		probedTools = []seams.MCPToolCacheEntry{}
@@ -399,9 +406,9 @@ func publicServerMetadata(s seams.MCPServer) publicMCPServer {
 	return v
 }
 
-func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
+func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
 	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
-	bearer, err := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
+	bearer, err := resolveMCPSecret(s.secretBox, cmp.Or(srv.SecretRef, srv.AuthEnc))
 	if err != nil {
 		return nil, "MCP credential unavailable"
 	}
@@ -439,11 +446,14 @@ func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, s
 			FetchedAt:       now,
 		})
 	}
-	_ = s.repo.ReplaceMCPToolCache(ctx, userID, srv.ServerID, entries)
+	if err := mcpconfig.CacheProbe(ctx, s.repo, srv, entries); err != nil {
+		return nil, "MCP tool cache update failed"
+	}
 	return entries, ""
 }
 
 type patchMCPServerReq struct {
+	Transport          *string         `json:"transport,omitempty"`
 	ScopeDefault       *string         `json:"scope_default,omitempty"`
 	Placement          *string         `json:"placement,omitempty"`
 	EndpointURL        *string         `json:"endpoint_url,omitempty"`
@@ -477,6 +487,7 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	original := *srv
 	if req.ScopeDefault != nil {
 		srv.ScopeDefault = strings.ToUpper(strings.TrimSpace(*req.ScopeDefault))
 	}
@@ -486,8 +497,26 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 	if req.EndpointURL != nil {
 		srv.EndpointURL = strings.TrimSpace(*req.EndpointURL)
 	}
+	if req.Transport != nil {
+		srv.Transport = strings.ToUpper(strings.TrimSpace(*req.Transport))
+		switch srv.Transport {
+		case "STDIO":
+		case "STREAMABLE_HTTP", "HTTP_SSE":
+			if srv.EndpointURL == "" {
+				writeError(w, r, http.StatusBadRequest, "INVALID", "endpoint_url is required for HTTP transports")
+				return
+			}
+		default:
+			writeError(w, r, http.StatusBadRequest, "INVALID", "unsupported MCP transport")
+			return
+		}
+	}
 	if len(req.CommandJSON) > 0 {
 		srv.CommandJSON = req.CommandJSON
+	}
+	if mcpconfig.DestinationChanged(original, *srv) {
+		srv.HeadersJSON = nil
+		srv.SecretRef, srv.AuthEnc, srv.AuthHint, srv.OAuthEnc = "", "", "", ""
 	}
 	if len(req.HeadersJSON) > 0 {
 		headers, ok := s.protectHeaders(w, r, req.HeadersJSON)
@@ -516,6 +545,7 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 				sr = enc
 			}
 			srv.SecretRef = sr
+			srv.AuthEnc, srv.AuthHint, srv.OAuthEnc = "", "", ""
 		}
 	}
 	if req.CustomInstructions != nil {
@@ -532,7 +562,7 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 	effPlacement := ResolveMCPPlacement(saved.Transport, saved.Placement, saved.EndpointURL)
 	var probeErrStr string
 	if req.RefreshTools && saved.Enabled && effPlacement == "CLOUD_GATEWAY" {
-		_, probeErrStr = s.probeRemoteMCPTools(r.Context(), p.UserID, *saved)
+		_, probeErrStr = s.probeRemoteMCPTools(r.Context(), *saved)
 	}
 	masked := publicServerMetadata(*saved)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -583,6 +613,10 @@ type botMCPBindingReq struct {
 
 func (s *PublicServer) handleUpsertBotMCPBinding(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
+	if err := s.requireHumanOrigin(p); err != nil {
+		mapError(w, r, err)
+		return
+	}
 	bid := r.PathValue("bid")
 	srv, err := s.repo.GetMCPServer(r.Context(), p.UserID, cmp.Or(r.PathValue("sid"), r.PathValue("mid")))
 	if err != nil {

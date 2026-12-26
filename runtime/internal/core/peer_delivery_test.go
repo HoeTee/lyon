@@ -22,6 +22,27 @@ func addTestPeer(t *testing.T, e *testEnv, id, slug, label string) seams.Bot {
 	return b
 }
 
+func TestDuplicatePeerSlugRequiresIdentity(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	ctx := t.Context()
+	addTestPeer(t, e, "local", "ops", "Ops")
+	remote := seams.Bot{BotID: "remote", UserID: e.userID, SessionID: "other", Slug: "ops", ThreadID: "th_remote", LifecycleStatus: "ACTIVE"}
+	if err := e.repo.CreateBot(ctx, remote, seams.Thread{ThreadID: remote.ThreadID, OwnerBotID: remote.BotID, SessionID: remote.SessionID, UserID: e.userID}); err != nil {
+		t.Fatal(err)
+	}
+	req := &middleware.ToolReq{UserID: e.userID, SessionID: e.sessionID, ThreadID: e.threadID}
+	for _, opts := range []string{`{}`, `{"mentions":[{"bot_id":"missing","slug":"ops"}]}`, `{"mentions":[{"bot_id":"local","slug":"ops"},{"bot_id":"remote","slug":"ops"}]}`} {
+		c := withToolExecCtx(ctx, &toolExecCtx{turn: &seams.Turn{OptionsJSON: json.RawMessage(opts)}})
+		if got, err := e.brain.resolveBot(c, req, "@ops", false); err == nil {
+			t.Fatalf("ambiguous or stale target resolved to %v", got)
+		}
+	}
+	c := withToolExecCtx(ctx, &toolExecCtx{turn: &seams.Turn{OptionsJSON: json.RawMessage(`{"mentions":[{"bot_id":"remote","slug":"ops","start":0,"end":4}]}`)}})
+	if got, err := e.brain.resolveBot(c, req, "ops", false); err != nil || got.BotID != "remote" {
+		t.Fatal(got, err)
+	}
+}
+
 func TestPeerTargetResolution(t *testing.T) {
 	e := setupTestEnv(t, "CLOUD", nil)
 	ctx := t.Context()

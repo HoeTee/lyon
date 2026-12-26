@@ -83,6 +83,31 @@ func (f *speechFixture) waitFor(status string, progress int) speechModel {
 	}
 }
 
+func TestSpeechSidecarActivationWithoutArchive(t *testing.T) {
+	f := newSpeechFixture(t)
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"models":{"sensevoice-small":{"installed":true,"loadable":true},"kokoro-zh":{"installed":true,"loadable":false}}}`)
+	}))
+	defer host.Close()
+	t.Setenv("LYON_LOCAL_SPEECH_URL", host.URL)
+	f.request("PUT", speechModelsPath+"/kokoro-zh/activate", "", 409)
+	if m := f.waitFor("ready", 100); !m.LocalReady || m.Downloaded != 0 {
+		t.Fatal(m)
+	}
+	m := waveDecode[speechModel](t, f.request("PUT", speechModelsPath+"/sensevoice-small/activate", `{"mode":"local"}`, 200))
+	if !m.Active || !m.LocalReady || m.Status != "in_use" {
+		t.Fatal(m)
+	}
+	f.server.speech = newSpeechModelManager()
+	if !f.waitFor("in_use", 100).Active {
+		t.Fatal("sidecar selection lost on restart")
+	}
+}
+
 func TestSpeechModelLifecycle(t *testing.T) {
 	f := newSpeechFixture(t)
 	release := make(chan struct{})

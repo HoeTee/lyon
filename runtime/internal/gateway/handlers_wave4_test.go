@@ -87,6 +87,11 @@ func TestWave4Artifacts(t *testing.T) {
 		if len(history) != 4 || history[2].CreatedAt == nil || !history[2].CreatedAt.Equal(at) || len(history[2].Artifacts) != 2 || history[3].Content != "" || len(history[3].Artifacts) != 1 {
 			t.Fatal(history)
 		}
+		for i, turn := range []string{"one", "one", "two", "two"} {
+			if history[i].TurnID != turn {
+				t.Fatalf("%s item %d: got turn %q, want %q", url, i, history[i].TurnID, turn)
+			}
+		}
 	}
 	f.request("GET", path+"?kind=invalid", "", 400)
 	f.user = rand.Text()

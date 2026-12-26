@@ -225,6 +225,10 @@ func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch, mark
 	if prev.Status != "QUEUED" && prev.Status != "RUNNING" {
 		return seams.ErrConflict
 	}
+	if d.Status == "RUNNING" && ((prev.DeadlineAt != nil && !s.currentTime().Before(*prev.DeadlineAt)) ||
+		(prev.TargetTurnID != "" && prev.TargetTurnID != d.TargetTurnID)) {
+		return seams.ErrConflict
+	}
 	if len(marker) > 0 {
 		m := marker[0]
 		if m.Guard.ThreadID != m.Event.ThreadID || m.Event.UserID != d.UserID || m.Event.TurnID != d.TargetTurnID {
@@ -562,8 +566,56 @@ func (s *Store) EnqueueNotification(ctx context.Context, n seams.NotificationIte
 		return seams.ErrConflict
 	}
 	n.Payload = cloneBytes(n.Payload)
-	s.notifications[n.NotifID] = n
+	s.enqueueNotificationLocked(n, true)
 	return nil
+}
+
+func (s *Store) notifyLocked(n seams.NotificationItem) {
+	if n.NotifID == "" {
+		return
+	}
+	n.CreatedAt = s.currentTime()
+	n.NextTryAt = n.CreatedAt
+	s.enqueueNotificationLocked(n, false)
+}
+
+func (s *Store) enqueueNotificationLocked(n seams.NotificationItem, manual bool) {
+	var ids []string
+	for _, h := range s.webhooks {
+		if h.UserID == n.UserID && h.Enabled {
+			ids = append(ids, h.WebhookID)
+		}
+	}
+	slices.Sort(ids)
+	if manual && len(ids) == 0 {
+		ids = append(ids, "")
+	}
+	for idx, id := range ids {
+		row := n
+		row.WebhookID = id
+		if !manual || idx != 0 {
+			row.NotifID += ":" + id
+		}
+		if _, exists := s.notifications[row.NotifID]; !exists {
+			s.notifications[row.NotifID] = row
+		}
+	}
+}
+
+func (s *Store) ClaimNotification(ctx context.Context, id string, attempts int, now, retryAt time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.notifications[id]
+	if !ok || n.DeliveredAt != nil || n.Attempts != attempts || n.NextTryAt.After(now) {
+		return false, nil
+	}
+	n.Attempts++
+	n.NextTryAt = retryAt
+	s.notifications[id] = n
+	return true, nil
 }
 
 func (s *Store) ListPendingNotifications(ctx context.Context, now time.Time, limit int) ([]seams.NotificationItem, error) {

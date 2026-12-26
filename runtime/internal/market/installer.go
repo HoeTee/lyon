@@ -18,6 +18,7 @@ import (
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
+	"github.com/king-ly01/lyon-core/internal/plugins/store/mcpconfig"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-sdk/pluginv1"
 )
@@ -321,6 +322,20 @@ func (s *Service) installPreset(ctx context.Context, userID string, isAdmin bool
 	return nil, fmt.Errorf("unsupported preset source_ref %q", preset.SourceRef)
 }
 
+func (s *Service) checkMCPName(ctx context.Context, userID, scope, name, packageID string) error {
+	old, err := s.Repo.GetMCPServer(ctx, userID, name)
+	if errors.Is(err, seams.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if old.PackageID != packageID || old.TenantScope != scope || old.UserID != userID || old.Name != name {
+		return seams.ErrConflict
+	}
+	return nil
+}
+
 func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, req InstallRequest) (*InstallResult, error) {
 	ps, err := s.pkgStore()
 	if err != nil {
@@ -330,13 +345,13 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 	if !strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_MCP_ENDPOINTS")), "true") {
 		if _, _, err := netguard.ValidatePublicURL(ctx, nil, rawURL); err != nil {
 			if errors.Is(err, netguard.ErrSSRFBlocked) {
-				return nil, errSSRFBlocked(err, fmt.Sprintf("blocked unsafe MCP endpoint %q: %v", rawURL, err))
+				return nil, errSSRFBlocked(err, "MCP endpoint blocked by network policy")
 			}
-			return nil, errMCPUnreachable(fmt.Sprintf("remote MCP endpoint %q could not be resolved: %v", rawURL, err), err)
+			return nil, errMCPUnreachable("remote MCP endpoint could not be resolved", err)
 		}
 	} else {
 		if _, err := netguard.ValidateURL(rawURL); err != nil {
-			return nil, errUnsupportedSource(fmt.Sprintf("invalid MCP URL %q: %v", rawURL, err))
+			return nil, errUnsupportedSource("invalid MCP URL")
 		}
 	}
 
@@ -349,13 +364,16 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 	if name == "" {
 		name = pkgID
 	}
+	if err := s.checkMCPName(ctx, userID, scope, name, pkgID); err != nil {
+		return nil, err
+	}
 
 	transport := strings.ToUpper(strings.TrimSpace(req.MCPTransport))
 	if transport == "" {
 		transport = "STREAMABLE_HTTP"
 	}
 	if transport != "STREAMABLE_HTTP" && transport != "HTTP_SSE" {
-		return nil, fmt.Errorf("invalid mcp_transport %q: expected STREAMABLE_HTTP or HTTP_SSE", transport)
+		return nil, errUnsupportedSource("expected STREAMABLE_HTTP or HTTP_SSE")
 	}
 
 	var authEnc, authHint string
@@ -401,12 +419,12 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 	})
 	if err != nil {
 		if errors.Is(err, netguard.ErrSSRFBlocked) {
-			return nil, errSSRFBlocked(err, fmt.Sprintf("remote MCP probe blocked by SSRF policy for %q: %v", rawURL, err))
+			return nil, errSSRFBlocked(err, "remote MCP probe blocked by network policy")
 		}
-		return nil, errMCPUnreachable(fmt.Sprintf("remote MCP pre-commit probe failed for %q: %v%s", rawURL, err, formatMCPProbeHint(err)), err)
+		return nil, errMCPUnreachable("remote MCP pre-commit probe failed"+formatMCPProbeHint(err), err)
 	}
 	if len(discoveredTools) == 0 {
-		return nil, errInvalidPackage(fmt.Sprintf("remote MCP pre-commit probe rejected %q: server advertised 0 tools", rawURL), nil)
+		return nil, errInvalidPackage("remote MCP server advertised 0 tools", nil)
 	}
 
 	srv, err := s.Repo.UpsertMCPServer(ctx, seams.MCPServer{
@@ -450,7 +468,7 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 			FetchedAt:        now,
 		})
 	}
-	if err := s.Repo.ReplaceMCPToolCache(ctx, userID, srv.ServerID, cacheRows); err != nil {
+	if err := mcpconfig.CacheProbe(ctx, s.Repo, *srv, cacheRows); err != nil {
 		return nil, fmt.Errorf("persist probed mcp tools: %w", err)
 	}
 
@@ -504,7 +522,17 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 	}
 
 	protected := make([]json.RawMessage, len(bundle.MCPServers))
+	seen := make(map[string]bool, len(bundle.MCPServers))
 	for i, m := range bundle.MCPServers {
+		// Check before writing the archive or any skills. Stores recheck under lock.
+		name := cmp.Or(m.Name, bundle.PackageID)
+		if seen[name] {
+			return nil, seams.ErrConflict
+		}
+		seen[name] = true
+		if err := s.checkMCPName(ctx, userID, scope, name, bundle.PackageID); err != nil {
+			return nil, err
+		}
 		protected[i], err = ProtectMCPHeaders(s.SecretBox, m.Headers)
 		if err != nil {
 			return nil, err

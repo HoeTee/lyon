@@ -183,6 +183,7 @@ type UserWebhook struct {
 }
 
 type NotificationItem struct {
+	WebhookID   string          `json:"webhook_id" db:"webhook_id"`
 	NotifID     string          `json:"notif_id" db:"notif_id"`
 	UserID      string          `json:"user_id" db:"user_id"`
 	EventKind   string          `json:"event_kind" db:"event_kind"`
@@ -590,6 +591,7 @@ type Repository interface {
 	UpsertUserWebhook(ctx context.Context, wh UserWebhook) (*UserWebhook, error)
 	EnqueueNotification(ctx context.Context, n NotificationItem) error
 	ListPendingNotifications(ctx context.Context, now time.Time, limit int) ([]NotificationItem, error)
+	ClaimNotification(ctx context.Context, notifID string, attempts int, now, retryAt time.Time) (bool, error)
 	MarkNotificationDelivered(ctx context.Context, notifID string, deliveredAt time.Time) error
 
 	StateStore
@@ -641,6 +643,8 @@ type Repository interface {
 
 	CreateTurn(ctx context.Context, guard *LeaseGuard, turn Turn) error
 	GetTurn(ctx context.Context, turnID string) (*Turn, error)
+	// GetTurnOrPending also resolves an accepted SUBMIT before Brain creates its turn.
+	GetTurnOrPending(ctx context.Context, userID, threadID, turnID string) (*Turn, error)
 	GetActiveTurn(ctx context.Context, threadID string) (*Turn, error)
 	ListTurnsByThread(ctx context.Context, threadID string) ([]Turn, error)
 	UpdateTurn(ctx context.Context, guard *LeaseGuard, turn Turn) error

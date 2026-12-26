@@ -68,6 +68,67 @@ func testAccount(t *testing.T, s seams.Repository) {
 			t.Fatal(turn, err)
 		}
 	})
+	t.Run("queued cancellation while busy", func(t *testing.T) {
+		tid, id := u+"main", u+"queued"
+		active := seams.Turn{UserID: u, ThreadID: tid, TurnID: u + "busy", Status: "RUNNING", Revision: 1}
+		if err := s.CreateTurn(ctx, nil, active); err != nil {
+			t.Fatal(err)
+		}
+		for _, kind := range []string{"SUBMIT", "STEER", "PAUSE", "RESUME", "CANCEL"} {
+			item := seams.ControlInboxItem{UserID: u, ThreadID: tid, TurnID: id, Kind: kind, RequestID: id + kind, Payload: []byte(`{}`)}
+			if _, inserted, err := s.EnqueueControl(ctx, item); err != nil || !inserted {
+				t.Fatal(kind, err)
+			}
+			if kind == "SUBMIT" {
+				if got, err := s.GetTurnOrPending(ctx, u, tid, id); err != nil || got.Status != "QUEUED" {
+					t.Fatal(got, err)
+				}
+			}
+		}
+		if got, err := s.GetTurn(ctx, id); err != nil || got.Status != "CANCELLED" {
+			t.Fatal(got, err)
+		}
+		items, err := s.ListPendingInbox(ctx, tid, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range items {
+			if item.TurnID == id && item.Kind != "CANCEL" {
+				t.Fatal("stale control", item.Kind)
+			}
+		}
+		if got, err := s.GetActiveTurn(ctx, tid); err != nil || got.TurnID != active.TurnID {
+			t.Fatal(got, err)
+		}
+		active.Status = "SUCCEEDED"
+		if err := s.UpdateTurn(ctx, nil, active); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("MCP destination replacement", func(t *testing.T) {
+		row, err := s.UpsertMCPServer(ctx, seams.MCPServer{UserID: u, Name: "docs", PackageID: "docs", Transport: "STREAMABLE_HTTP", EndpointURL: "https://example.org/a", SecretRef: "old", HeadersJSON: []byte(`{"X-Test":"old"}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReplaceMCPToolCache(ctx, u, row.ServerID, []seams.MCPToolCacheEntry{{ToolName: "read"}}); err != nil {
+			t.Fatal(err)
+		}
+		row.EndpointURL = "https://example.org/b"
+		saved, err := s.UpsertMCPServer(ctx, *row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.SecretRef != "" || len(saved.HeadersJSON) > 2 || saved.ServerID != row.ServerID {
+			t.Fatal("unsafe replacement")
+		}
+		if tools, err := s.ListMCPToolCache(ctx, u, row.ServerID); err != nil || len(tools) > 0 {
+			t.Fatal(tools, err)
+		}
+		saved.PackageID = "other"
+		if _, err := s.UpsertMCPServer(ctx, *saved); !errors.Is(err, seams.ErrConflict) {
+			t.Fatal("package collision", err)
+		}
+	})
 	t.Run("primary and visibility", func(t *testing.T) {
 		visible, err := s.ListBotsByUser(ctx, u, false)
 		if err != nil || len(visible) != 1 || visible[0].MainThreadID != u+"main" {

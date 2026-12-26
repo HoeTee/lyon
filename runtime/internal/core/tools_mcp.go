@@ -182,16 +182,16 @@ func (b *Brain) dispatchPluginBusTool(ctx context.Context, tool *pluginbus.Compi
 }
 
 func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
-	serverName, toolName := parseMCPToolName(req.ToolName)
 	botID := getToolExecCtx(ctx).botID()
 
 	// M6: Resolve via three-dimensional EffectiveMCPServers (Scope x Placement x Per-Tool Permissions).
 	snapshot := b.snapshot(ctx, req.UserID, botID)
-	for _, eff := range snapshot.servers {
-		if !strings.EqualFold(eff.Server.Name, serverName) {
-			continue
-		}
-		if eff.DisabledTools[toolName] {
+	eff, toolName, ok := snapshot.resolveMCP(req.ToolName)
+	if !ok {
+		return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_TOOL_DISABLED", Output: "MCP tool unavailable for this bot"}, nil
+	}
+	if eff != nil {
+		if eff.DisabledTools[toolName] || strings.EqualFold(strings.TrimSpace(eff.ToolPermissions[toolName]), "DENY") {
 			return &middleware.ToolResp{
 				IsError:   true,
 				ErrorCode: "MCP_TOOL_DISABLED",
@@ -255,7 +255,8 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 		return &middleware.ToolResp{Output: out, Data: res.PayloadJSON, ArtifactID: res.ArtifactID}, nil
 	}
 
-	if !snapshot.allowsLegacy(serverName) || snapshot.disabled[req.ToolName] || snapshot.disabled[toolName] {
+	serverName, _ := parseMCPToolName(req.ToolName)
+	if snapshot.disabled[req.ToolName] || snapshot.disabled[toolName] {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_TOOL_DISABLED", Output: "MCP tool unavailable for this bot"}, nil
 	}
 	// Legacy fallback: workspace .mcp.json stdio server or session binding

@@ -126,7 +126,7 @@ func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seam
 	if json.Unmarshal(e.Payload, &m) != nil || (role != "tool" && m.Role != "" && m.Role != "user" && m.Role != "assistant" && m.Role != "bot") {
 		return historyMessage{}, false
 	}
-	msg := historyMessage{Seq: e.Seq, Role: role}
+	msg := historyMessage{Seq: e.Seq, Role: role, TurnID: e.TurnID}
 	if !e.CreatedAt.IsZero() {
 		msg.CreatedAt = &e.CreatedAt
 	}

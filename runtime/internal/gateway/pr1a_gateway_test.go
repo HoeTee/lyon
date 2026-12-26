@@ -278,6 +278,22 @@ func TestPR1A_InternalMCPProxyDecryptsSecretBoxCredential(t *testing.T) {
 	if gotAuth != "Bearer mcp_live_secret_token_9999" {
 		t.Fatalf("expected decrypted Bearer token at remote MCP, got %q", gotAuth)
 	}
+	resp, _ = doJSON(t, http.MethodPatch, env.pubURL+"/v1/mcp/servers/"+stored.ServerID, env.humanToken, map[string]any{"endpoint_url": remoteMCP.URL + "/replacement"})
+	if resp.StatusCode != 200 {
+		t.Fatal(resp.StatusCode)
+	}
+	httpReq.Body, err = httpReq.GetBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Body.Close()
+	if second.StatusCode != 200 || gotAuth != "" {
+		t.Fatal("replacement endpoint received old credentials or call failed", second.StatusCode)
+	}
 }
 
 func TestPR1A_InstallScriptRequestOriginHardeningAndReadyz(t *testing.T) {

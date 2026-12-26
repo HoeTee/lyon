@@ -882,7 +882,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 
 		// Stage 4: No tool calls -> check pending STEER before SUCCEEDED.
 		if len(resp.ToolCalls) == 0 {
-			hasSteer := b.hasPendingSteer(runCtx, lt.ThreadID)
+			hasSteer := b.hasPendingSteer(runCtx, lt.ThreadID, turn.TurnID)
 			if hasSteer {
 				// Enforce FSM rule: RUNNING -> SUCCEEDED rejected while STEER pending.
 				if _, _, tErr := Transition(turnToFSMState(turn, th, true), TurnCmd{Kind: CmdComplete}); !errors.Is(tErr, ErrUnconsumedSteer) {
@@ -1025,15 +1025,20 @@ func (b *Brain) claimOrResumeTurn(
 		return nil, err
 	}
 
+	activeID := ""
+	if activeTurn != nil {
+		activeID = activeTurn.TurnID
+	}
+	remaining, err = b.controlsForTurn(ctx, guard, lt, activeID, remaining)
+	if err != nil {
+		return nil, err
+	}
+
 	// Step 0b: Check active turn transitions (CANCEL, PAUSE, RESUME, WAITING, crash recovery).
 	if activeTurn != nil {
 		// Handle CANCEL immediately.
 		for _, it := range remaining {
 			if it.Kind == "CANCEL" {
-				if it.TurnID != activeTurn.TurnID {
-					_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
-					continue
-				}
 				if err := b.cancelTurn(ctx, guard, lt.ThreadID, activeTurn.TurnID); err != nil {
 					return nil, err
 				}
@@ -1309,15 +1314,27 @@ func (b *Brain) claimOrResumeTurn(
 	for _, it := range remaining {
 		switch it.Kind {
 		case "SUBMIT", "BOT_MESSAGE":
+			if it.Kind == "BOT_MESSAGE" {
+				plan, err := b.claimIdlePeer(ctx, guard, lt, th, it)
+				if err != nil || plan != nil {
+					return plan, err
+				}
+				continue
+			}
 			turn, err := b.createOrClaimTurn(ctx, guard, lt, th, it.TurnID, it.Payload)
 			if err != nil {
+				// A cancellation can win after ListPendingInbox, before claim.
+				if it.TurnID != "" {
+					if target, lookupErr := b.Repo.GetTurnOrPending(ctx, lt.UserID, lt.ThreadID, it.TurnID); lookupErr == nil && target.Terminal() {
+						if err := b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil); err != nil {
+							return nil, err
+						}
+						continue
+					}
+				}
 				return nil, err
 			}
-			if it.Kind == "BOT_MESSAGE" {
-				err = b.consumePeer(ctx, guard, lt, turn.TurnID, it)
-			} else {
-				err = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, "user_message", formatInboxMessageContent(it), it.HopCount, it.Payload)
-			}
+			err = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, "user_message", formatInboxMessageContent(it), it.HopCount, it.Payload)
 			if err != nil {
 				return nil, err
 			}
@@ -1325,10 +1342,7 @@ func (b *Brain) claimOrResumeTurn(
 				return nil, err
 			}
 			return &resumePlan{turn: turn, hopCount: it.HopCount}, nil
-		case "CANCEL", "PAUSE", "RESUME", "RESPOND":
-			if it.Kind == "CANCEL" && it.TurnID != "" {
-				_ = b.cancelTurn(ctx, guard, lt.ThreadID, it.TurnID)
-			}
+		case "RESPOND":
 			// No active turn to target; mark stale control command consumed.
 			_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
 		}
@@ -1408,6 +1422,48 @@ func (b *Brain) createOrClaimTurn(ctx context.Context, guard *seams.LeaseGuard, 
 	return &turn, nil
 }
 
+// A thread inbox can span several turns. Leave future controls pending and
+// discard orphaned controls from before terminal cleanup was introduced.
+func (b *Brain) controlsForTurn(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID string, items []seams.ControlInboxItem) ([]seams.ControlInboxItem, error) {
+	out := items[:0]
+	for _, it := range items {
+		switch it.Kind {
+		case "STEER", "PAUSE", "RESUME", "CANCEL", "RESPOND":
+			if it.TurnID != "" && it.TurnID == turnID {
+				break
+			}
+			if it.TurnID == "" && it.Kind == "RESPOND" {
+				break
+			}
+			target, err := b.Repo.GetTurnOrPending(ctx, lt.UserID, lt.ThreadID, it.TurnID)
+			if err != nil && !errors.Is(err, seams.ErrNotFound) {
+				return nil, err
+			}
+			if target != nil {
+				if !target.Terminal() {
+					continue
+				}
+				if it.Kind == "CANCEL" && target.Status == "CANCELLED" {
+					// Publishing cancellation sets bot progress to IDLE. Defer it
+					// while a different turn is running.
+					if turnID != "" {
+						continue
+					}
+					if err := b.cancelTurn(ctx, guard, lt.ThreadID, it.TurnID); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if err := b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}
+
 func (b *Brain) drainInboxAtSafePoint(
 	ctx context.Context,
 	guard *seams.LeaseGuard,
@@ -1417,6 +1473,10 @@ func (b *Brain) drainInboxAtSafePoint(
 	tc *toolExecCtx,
 ) (stopAction string, err error) {
 	items, err := b.Repo.ListPendingInbox(ctx, lt.ThreadID, 50)
+	if err != nil {
+		return "", err
+	}
+	items, err = b.controlsForTurn(ctx, guard, lt, turn.TurnID, items)
 	if err != nil {
 		return "", err
 	}
@@ -1430,9 +1490,6 @@ func (b *Brain) drainInboxAtSafePoint(
 		switch it.Kind {
 		case "CANCEL":
 			_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
-			if it.TurnID != turn.TurnID {
-				continue
-			}
 			return "CANCEL", nil
 		case "PAUSE":
 			_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
@@ -1440,6 +1497,12 @@ func (b *Brain) drainInboxAtSafePoint(
 		case "STEER", "BOT_MESSAGE":
 			if it.Kind == "BOT_MESSAGE" {
 				err = b.consumePeer(ctx, guard, lt, turn.TurnID, it)
+				if errors.Is(err, errStalePeerTask) {
+					if err := b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil); err != nil {
+						return "", err
+					}
+					continue
+				}
 				tc.hopCount = max(tc.hopCount, it.HopCount)
 				if it.SenderID == "dispatch" {
 					tc.delegated = false
@@ -1493,7 +1556,7 @@ func (b *Brain) handleSafePointStop(
 	}
 }
 
-func (b *Brain) hasPendingSteer(ctx context.Context, threadID string) bool {
+func (b *Brain) hasPendingSteer(ctx context.Context, threadID, turnID string) bool {
 	items, err := b.Repo.ListPendingInbox(ctx, threadID, 20)
 	if err != nil {
 		return false
@@ -1502,7 +1565,7 @@ func (b *Brain) hasPendingSteer(ctx context.Context, threadID string) bool {
 		if _, isProto := IsProtocolFrame(it); isProto {
 			continue
 		}
-		if it.Kind == "STEER" || it.Kind == "BOT_MESSAGE" {
+		if (it.Kind == "STEER" && it.TurnID == turnID) || it.Kind == "BOT_MESSAGE" {
 			return true
 		}
 	}

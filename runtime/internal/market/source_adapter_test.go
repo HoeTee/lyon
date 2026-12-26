@@ -15,6 +15,7 @@ import (
 	"github.com/king-ly01/lyon-core/internal/plugins/artifact/s3"
 	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/plugins/store/memory"
+	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
 func buildTestTarGz(t *testing.T, files map[string]string) []byte {
@@ -186,7 +187,7 @@ func TestInstallOnlineSourcesAndStrictErrors(t *testing.T) {
 		HTTPClient: srv.Client(),
 		MCPProber: func(ctx context.Context, cfg mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
 			if strings.Contains(cfg.EndpointURL, "auth-fail") {
-				return nil, errors.New("HTTP 401 Unauthorized")
+				return nil, errors.New("HTTP 401 Unauthorized upstream-marker")
 			}
 			return []mcpclient.ToolSpec{{Name: "search_docs", Description: "Search docs"}}, nil
 		},
@@ -277,9 +278,12 @@ func TestInstallOnlineSourcesAndStrictErrors(t *testing.T) {
 	// 12. Remote MCP via source_url + MCP_UNREACHABLE with 401 auth hint
 	t.Setenv("ALLOW_PRIVATE_MCP_ENDPOINTS", "true")
 	_, err = svc.Install(ctx, "u1", false, InstallRequest{
-		SourceURL: "https://mcp.auth-fail.example/mcp",
+		SourceURL: "https://mcp.auth-fail.example/path-marker/mcp?query-marker",
 	})
 	meAuth := assertMarketErrCode(t, err, ErrCodeMCPUnreachable, http.StatusBadGateway)
+	if strings.Contains(meAuth.Message, "marker") || strings.Contains(meAuth.Message, "auth-fail") {
+		t.Fatal("remote probe disclosed request or upstream error")
+	}
 	if !strings.Contains(meAuth.Message, "401") || !strings.Contains(meAuth.Message, "Auth Token") {
 		t.Fatalf("expected 401 Auth Token hint in MCP_UNREACHABLE, got %q", meAuth.Message)
 	}
@@ -291,20 +295,27 @@ func TestInstallOnlineSourcesAndStrictErrors(t *testing.T) {
 		t.Fatalf("install remote MCP via source_url failed: %+v err=%v", resMCP, err)
 	}
 
-	// 13. mcp_servers_json with both remote URL and stdio command
-	resJSON, err := svc.Install(ctx, "u1", false, InstallRequest{
+	// Reject the entire mixed import before even the first remote entry is saved.
+	_, err = svc.Install(ctx, "u1", false, InstallRequest{
 		MCPServersJSON: `{
 			"mcpServers": {
 				"remote-docs": {"url": "https://mcp.docs.example/sse", "transport": "sse"},
-				"local-fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]}
+				"z-local-fs": {"command": "npx", "args": ["arg-marker"], "env":{"X":"env-marker"}}
 			}
 		}`,
 	})
-	if err != nil {
-		t.Fatalf("install mcp_servers_json: %v", err)
+	assertMarketErrCode(t, err, ErrCodeUnsupportedTransport, http.StatusBadRequest)
+	for _, name := range []string{"remote-docs", "z-local-fs"} {
+		if _, err := repo.GetMCPServer(ctx, "u1", name); !errors.Is(err, seams.ErrNotFound) {
+			t.Fatal("mixed import saved a server")
+		}
+		if _, err := repo.GetUserPackage(ctx, "u1", "mcp-"+name); !errors.Is(err, seams.ErrNotFound) {
+			t.Fatal("mixed import saved a package")
+		}
 	}
-	if len(resJSON.MCPServers) != 2 {
-		t.Fatalf("expected 2 registered MCP servers, got %d", len(resJSON.MCPServers))
+	resJSON, err := svc.Install(ctx, "u1", false, InstallRequest{MCPServersJSON: `{"servers":{"remote-docs":{"url":"https://mcp.docs.example/sse","transport":"sse"}}}`})
+	if err != nil || len(resJSON.MCPServers) != 1 || resJSON.MCPServers[0].Transport != "HTTP_SSE" {
+		t.Fatalf("remote JSON import failed: %v", err)
 	}
 
 	// 14. Malformed / invalid mcp_servers_json

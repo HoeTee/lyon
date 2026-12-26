@@ -279,13 +279,23 @@ func (p *PolicyEngine) evalMCPToolPolicy(ctx context.Context, req seams.PolicyEv
 	if p == nil || p.Repo == nil || req.UserID == "" {
 		return seams.PolicyAllow, false
 	}
-	serverName, toolName := parseMCPToolName(req.ToolName)
-	srv, err := p.Repo.GetMCPServer(ctx, req.UserID, serverName)
-	if err != nil || srv == nil {
+	botID := getToolExecCtx(ctx).botID()
+	snapshot := (&Brain{Repo: p.Repo}).snapshot(ctx, req.UserID, botID)
+	eff, toolName, ok := snapshot.resolveMCP(req.ToolName)
+	if !ok && (eff != nil || strings.HasPrefix(req.ToolName, "mcp.")) {
+		return seams.PolicyDeny, true
+	}
+	if eff == nil {
 		return seams.PolicyAllow, false
 	}
-	if botID := getToolExecCtx(ctx).botID(); botID != "" {
-		if binds, bErr := p.Repo.ListBotMCPBindings(ctx, req.UserID, botID); bErr == nil {
+	if eff.DisabledTools[toolName] {
+		return seams.PolicyDeny, true
+	}
+	srv := eff.Server
+	if botID != "" {
+		if binds, bErr := p.Repo.ListBotMCPBindings(ctx, req.UserID, botID); bErr != nil {
+			return seams.PolicyDeny, true
+		} else {
 			for _, bind := range binds {
 				if bind.ServerID != srv.ServerID {
 					continue

@@ -430,7 +430,7 @@ func (s *PublicServer) handleWorkspaceMCPStatus(w http.ResponseWriter, r *http.R
 	cat, found := s.getMcpCatalog(wid)
 	servers := json.RawMessage(`[]`)
 	if found && len(cat.Servers) > 0 {
-		servers = cat.Servers
+		servers = publicCatalogServers(cat.Servers)
 	}
 	bindings := []map[string]any{}
 	if ws.SessionID != "" {

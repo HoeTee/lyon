@@ -770,6 +770,11 @@ func (s *Store) EnqueueControl(ctx context.Context, item seams.ControlInboxItem)
 		if status == "" {
 			status = "PENDING"
 		}
+		if item.Kind == "STEER" && item.TurnID == "" {
+			if err := tx.QueryRow(ctx, `SELECT turn_id FROM turns WHERE thread_id=$1 AND user_id=$2 AND status IN ('RUNNING','WAITING','PAUSED')`, item.ThreadID, item.UserID).Scan(&item.TurnID); err != nil {
+				return mapPGErr(err)
+			}
+		}
 		err := tx.QueryRow(ctx, `
 INSERT INTO control_inbox (user_id, thread_id, request_id, payload_sha, turn_id, kind, sender_kind, sender_id, hop_count, payload, status)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
@@ -783,13 +788,32 @@ RETURNING id, user_id, thread_id, request_id, payload_sha, COALESCE(turn_id,''),
 		)
 		if err == nil {
 			inserted = true
-			if item.Kind == "CANCEL" {
-				if err := cancelTurnTx(ctx, tx, item.ThreadID, item.TurnID, item.UserID, item.ExpectedRevision); err != nil {
-					return err
-				}
+			// Match the guarded claim's thread -> turn lock order. The unique turn ID
+			// arbitrates a concurrent first claim of a previously rowless SUBMIT.
+			if _, err := tx.Exec(ctx, sqlNotifySwarmDoneWake, item.ThreadID); err != nil {
+				return mapPGErr(err)
 			}
-			_, wakeErr := tx.Exec(ctx, sqlNotifySwarmDoneWake, item.ThreadID)
-			return mapPGErr(wakeErr)
+			switch item.Kind {
+			case "CANCEL", "STEER", "PAUSE", "RESUME":
+				if _, err := tx.Exec(ctx, `INSERT INTO turns (turn_id,user_id,thread_id,status,created_at)
+ SELECT turn_id,user_id,thread_id,'QUEUED',created_at FROM control_inbox
+ WHERE thread_id=$1 AND turn_id=$2 AND user_id=$3 AND kind='SUBMIT' AND status='PENDING'
+ ON CONFLICT (turn_id) DO NOTHING`, item.ThreadID, item.TurnID, item.UserID); err != nil {
+					return mapPGErr(err)
+				}
+			default:
+				return nil
+			}
+			if item.Kind == "CANCEL" {
+				return cancelTurnTx(ctx, tx, item.ThreadID, item.TurnID, item.UserID, item.ExpectedRevision)
+			}
+			var id string
+			err := tx.QueryRow(ctx, `SELECT turn_id FROM turns WHERE thread_id=$1 AND turn_id=$2 AND user_id=$3
+ AND status IN ('QUEUED','RUNNING','WAITING','PAUSED') AND ($4::bigint IS NULL OR revision=$4) FOR UPDATE`, item.ThreadID, item.TurnID, item.UserID, item.ExpectedRevision).Scan(&id)
+			if err == pgx.ErrNoRows {
+				return seams.ErrConflict
+			}
+			return mapPGErr(err)
 		}
 		if err != pgx.ErrNoRows {
 			return mapPGErr(err)
@@ -1009,6 +1033,38 @@ SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retr
 	return &t, nil
 }
 
+func (s *Store) GetTurnOrPending(ctx context.Context, userID, threadID, turnID string) (*seams.Turn, error) {
+	t, err := s.GetTurn(ctx, turnID)
+	if err == nil {
+		if t.ThreadID != threadID || t.UserID != userID {
+			return nil, seams.ErrNotFound
+		}
+		return t, nil
+	}
+	if !errors.Is(err, seams.ErrNotFound) || turnID == "" {
+		return nil, err
+	}
+	queued := &seams.Turn{TurnID: turnID, ThreadID: threadID, UserID: userID, Status: "QUEUED", Revision: 1, MaxRetries: 3}
+	err = s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
+		return mapPGErr(tx.QueryRow(ctx, `SELECT created_at FROM control_inbox
+ WHERE thread_id=$1 AND turn_id=$2 AND user_id=$3 AND kind='SUBMIT' AND status='PENDING'
+ AND NOT EXISTS (SELECT 1 FROM turns WHERE turn_id=$2) LIMIT 1`, threadID, turnID, userID).Scan(&queued.CreatedAt))
+	})
+	if errors.Is(err, seams.ErrNotFound) {
+		// Claim or cancellation may have committed between the two reads.
+		t, err = s.GetTurn(ctx, turnID)
+		if err == nil && (t.ThreadID != threadID || t.UserID != userID) {
+			return nil, seams.ErrNotFound
+		}
+		return t, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	queued.UpdatedAt = queued.CreatedAt
+	return queued, nil
+}
+
 func (s *Store) GetActiveTurn(ctx context.Context, threadID string) (*seams.Turn, error) {
 	var t seams.Turn
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
@@ -1074,6 +1130,13 @@ UPDATE turns
 		if tag.RowsAffected() == 0 {
 			return seams.ErrNotFound
 		}
+		if turn.Terminal() {
+			if err := notifyTx(ctx, tx, seams.TurnNotification(turn)); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, retireTurnControlsSQL, turn.ThreadID, turn.TurnID)
+			return mapPGErr(err)
+		}
 		return nil
 	})
 }
@@ -1095,6 +1158,10 @@ func (s *Store) IncrementTurnSerialAndCancel(ctx context.Context, guard *seams.L
 	return t, err
 }
 
+// CANCEL remains a durable signal for the runner to publish turn.cancelled.
+const retireTurnControlsSQL = `UPDATE control_inbox SET status='CONSUMED' WHERE thread_id=$1 AND turn_id=$2
+ AND kind IN ('SUBMIT','STEER','PAUSE','RESUME','RESPOND') AND status='PENDING'`
+
 func cancelTurnTx(ctx context.Context, tx pgx.Tx, threadID, turnID, userID string, revision *int64) error {
 	tag, err := tx.Exec(ctx, `UPDATE turns SET serial=serial+1,revision=revision+1,status='CANCELLED',updated_at=now()
  WHERE thread_id=$1 AND turn_id=$2 AND ($3='' OR user_id=$3) AND ($4::bigint IS NULL OR revision=$4)
@@ -1108,7 +1175,7 @@ func cancelTurnTx(ctx context.Context, tx pgx.Tx, threadID, turnID, userID strin
 	for _, query := range []string{
 		`UPDATE interactions SET status='CANCELLED',resolved_at=now() WHERE thread_id=$1 AND turn_id=$2 AND status='PENDING'`,
 		`UPDATE user_inbox_items SET status='CANCELLED',resolved_at=now() WHERE thread_id=$1 AND payload_json->>'turn_id'=$2 AND status='OPEN'`,
-		`UPDATE control_inbox SET status='CONSUMED' WHERE thread_id=$1 AND turn_id=$2 AND kind='SUBMIT' AND status='PENDING'`,
+		retireTurnControlsSQL,
 	} {
 		if _, err := tx.Exec(ctx, query, threadID, turnID); err != nil {
 			return mapPGErr(err)
@@ -1546,6 +1613,9 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 			inter.InteractionID, inter.UserID, inter.ThreadID, inter.TurnID, nullStr(inter.StepID),
 			inter.Kind, jsonOrEmptyObj(inter.PromptJSON), status,
 		)
+		if err == nil {
+			return notifyTx(ctx, tx, seams.InteractionNotification(inter))
+		}
 		return mapPGErr(err)
 	})
 }

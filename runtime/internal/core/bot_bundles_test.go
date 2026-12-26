@@ -13,6 +13,44 @@ import (
 	"github.com/king-ly01/lyon-sdk/pluginv1"
 )
 
+func TestDottedMCPPolicyAndDispatch(t *testing.T) {
+	e := setupTestEnv(t, "LOCAL", nil)
+	bot, err := e.repo.GetBot(t.Context(), e.userID, e.botID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := withToolExecCtx(t.Context(), &toolExecCtx{bot: bot})
+	host := newFakeExecHost()
+	e.brain.ExecHost = host
+	for _, name := range []string{"docs", "docs.example.org"} {
+		srv, err := e.repo.UpsertMCPServer(ctx, seams.MCPServer{UserID: e.userID, Name: name, Enabled: true, Placement: "LOCAL_DAEMON", Transport: "STDIO"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.repo.ReplaceMCPToolCache(ctx, e.userID, srv.ServerID, []seams.MCPToolCacheEntry{{ToolName: "search.all"}, {ToolName: "remove"}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.repo.UpsertBotMCPBinding(ctx, seams.BotMCPBinding{UserID: e.userID, BotID: e.botID, ServerID: srv.ServerID, Enabled: true, ToolPermissionsJSON: json.RawMessage(`{"remove":"DENY","search.all":"ASK"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := NewPolicyEngine(e.repo, nil)
+	for name, want := range map[string]seams.PolicyDecision{"mcp.docs.example.org.remove": seams.PolicyDeny, "mcp.docs.example.org.search.all": seams.PolicyAsk} {
+		if got, err := policy.Evaluate(ctx, seams.PolicyEvalReq{UserID: e.userID, ToolName: name, ExecutionKind: "CLOUD"}); err != nil || got != want {
+			t.Errorf("%s: got %s, %v; want %s", name, got, err, want)
+		}
+	}
+	resp, err := e.brain.execDynamicMCPTool(ctx, &middleware.ToolReq{UserID: e.userID, SessionID: e.sessionID, WorkspaceID: e.wsID, ToolName: "mcp.docs.example.org.search.all", ArgsJSON: json.RawMessage(`{}`)})
+	if err != nil || resp.IsError || host.CallCount() != 1 {
+		t.Fatal(resp, err)
+	}
+	proxy := host.callFrames[0].McpProxy
+	var args struct{ Name string }
+	if proxy.ServerName != "docs.example.org" || json.Unmarshal(proxy.ParamsJSON, &args) != nil || args.Name != "search.all" {
+		t.Fatalf("wrong routing: %+v", proxy)
+	}
+}
+
 func TestBotBundlePluginHooks(t *testing.T) {
 	e := setupTestEnv(t, "CLOUD", nil)
 	ctx := t.Context()

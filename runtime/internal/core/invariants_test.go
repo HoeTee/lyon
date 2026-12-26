@@ -634,6 +634,9 @@ func TestInvariant_I5_RejectedOrCancelledApprovalNeverExecutes(t *testing.T) {
 	t.Run("RejectedApproval", func(t *testing.T) {
 		env := setupTestEnv(t, "LOCAL", nil)
 		ctx := t.Context()
+		if _, err := env.repo.UpsertUserWebhook(ctx, seams.UserWebhook{UserID: env.userID, Enabled: true, URL: "https://example.invalid/notify"}); err != nil {
+			t.Fatal(err)
+		}
 
 		env.model.OnThreadCall(env.threadID, func(_ context.Context, _ seams.ModelReq, _ func(seams.ModelChunk) error) (*seams.ModelResp, error) {
 			return &seams.ModelResp{
@@ -688,6 +691,10 @@ func TestInvariant_I5_RejectedOrCancelledApprovalNeverExecutes(t *testing.T) {
 
 		if env.execHost.CallCount() != 0 {
 			t.Fatalf("I5 violated: rejected approval executed tool %d times!", env.execHost.CallCount())
+		}
+		notes, err := env.repo.ListPendingNotifications(ctx, time.Now().Add(time.Minute), 10)
+		if err != nil || len(notes) != 2 || notes[0].EventKind != "interaction.pending" || notes[1].EventKind != "turn.succeeded" {
+			t.Fatalf("expected one approval and one completion notification: %+v err=%v", notes, err)
 		}
 	})
 

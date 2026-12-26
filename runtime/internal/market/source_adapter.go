@@ -21,7 +21,6 @@ import (
 
 	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/seams"
-	"github.com/king-ly01/lyon-sdk/pluginv1"
 )
 
 const maxRawSkillBytes = 2 * 1024 * 1024 // 2 MiB max for a direct SKILL.md download
@@ -330,9 +329,6 @@ type mcpServerSnippetEntry struct {
 	Transport string            `json:"transport"`
 	Headers   map[string]string `json:"headers"`
 	Command   string            `json:"command"`
-	Args      []string          `json:"args"`
-	Env       map[string]string `json:"env"`
-	Cwd       string            `json:"cwd"`
 }
 
 func parseMCPServersSnippet(rawJSON string) (map[string]mcpServerSnippetEntry, error) {
@@ -361,29 +357,14 @@ func parseMCPServersSnippet(rawJSON string) (map[string]mcpServerSnippetEntry, e
 		if name == "" {
 			return nil, errInvalidPackage("mcpServers contains an entry with an empty server name", nil)
 		}
-		if strings.TrimSpace(cfg.URL) == "" && strings.TrimSpace(cfg.Command) == "" {
-			return nil, errInvalidPackage(fmt.Sprintf("mcpServers entry %q must specify either \"url\" (remote MCP) or \"command\" (stdio MCP)", name), nil)
+		if strings.TrimSpace(cfg.Command) != "" || strings.EqualFold(strings.TrimSpace(cfg.Type), "stdio") || strings.EqualFold(strings.TrimSpace(cfg.Transport), "stdio") {
+			return nil, &MarketError{Code: ErrCodeUnsupportedTransport, HTTPStatus: http.StatusBadRequest, Message: "STDIO MCP JSON imports are not supported; provide a remote MCP URL"}
 		}
-		if strings.TrimSpace(cfg.Command) != "" {
-			if err := validateStdioCommand(name, cfg.Command, cfg.Args); err != nil {
-				return nil, err
-			}
+		if strings.TrimSpace(cfg.URL) == "" {
+			return nil, errInvalidPackage("each mcpServers entry must specify a remote URL", nil)
 		}
 	}
 	return combined, nil
-}
-
-func validateStdioCommand(name, command string, args []string) error {
-	cmd := strings.TrimSpace(command)
-	if cmd == "" || strings.ContainsAny(cmd, "\x00\r\n") {
-		return errInvalidPackage(fmt.Sprintf("mcpServers entry %q has an invalid stdio command", name), nil)
-	}
-	for _, a := range args {
-		if strings.ContainsRune(a, '\x00') {
-			return errInvalidPackage(fmt.Sprintf("mcpServers entry %q has invalid NUL byte in args", name), nil)
-		}
-	}
-	return nil
 }
 
 func normalizeSnippetTransport(transport, typ string) string {
@@ -403,11 +384,6 @@ func (s *Service) installMCPServersJSON(ctx context.Context, userID string, isAd
 	if err != nil {
 		return nil, err
 	}
-	ps, err := s.pkgStore()
-	if err != nil {
-		return nil, err
-	}
-
 	names := make([]string, 0, len(entries))
 	for k := range entries {
 		names = append(names, k)
@@ -415,98 +391,40 @@ func (s *Service) installMCPServersJSON(ctx context.Context, userID string, isAd
 	sort.Strings(names)
 
 	var (
-		lastPkg     *seams.UserPackage
-		savedMCP    []seams.MCPServer
-		allSyncs    []seams.WorkspacePackageSync
+		lastPkg  *seams.UserPackage
+		savedMCP []seams.MCPServer
 	)
 
 	for _, name := range names {
 		cfg := entries[name]
-		if rawURL := strings.TrimSpace(cfg.URL); rawURL != "" {
-			mergedHeaders := make(map[string]string, len(cfg.Headers)+len(req.Headers))
-			for k, v := range cfg.Headers {
-				mergedHeaders[k] = v
-			}
-			for k, v := range req.Headers {
-				mergedHeaders[k] = v
-			}
-			subReq := InstallRequest{
-				RequestID:    req.RequestID,
-				MCPURL:       rawURL,
-				MCPName:      name,
-				MCPTransport: normalizeSnippetTransport(cfg.Transport, cfg.Type),
-				AuthToken:    req.AuthToken,
-				Headers:      mergedHeaders,
-				Scope:        scope,
-			}
-			res, err := s.installRemoteMCP(ctx, userID, scope, subReq)
-			if err != nil {
-				return nil, err
-			}
-			lastPkg = res.Package
-			savedMCP = append(savedMCP, res.MCPServers...)
-			continue
+		rawURL := strings.TrimSpace(cfg.URL)
+		mergedHeaders := make(map[string]string, len(cfg.Headers)+len(req.Headers))
+		for k, v := range cfg.Headers {
+			mergedHeaders[k] = v
 		}
-
-		// Stdio workspace MCP entry
-		pkgID := SanitizePackageID("mcp-" + name)
-		spec := pluginv1.MCPServerSpec{
-			Name:      name,
-			Transport: "stdio",
-			Command:   strings.TrimSpace(cfg.Command),
-			Args:      cfg.Args,
-			Env:       cfg.Env,
-			WorkDir:   strings.TrimSpace(cfg.Cwd),
-			PackageID: pkgID,
-			Enabled:   true,
+		for k, v := range req.Headers {
+			mergedHeaders[k] = v
 		}
-		specBytes, _ := json.Marshal([]pluginv1.MCPServerSpec{spec})
-		cmdJSON, _ := json.Marshal(map[string]any{
-			"command":  spec.Command,
-			"args":     spec.Args,
-			"env":      spec.Env,
-			"work_dir": spec.WorkDir,
-		})
-		srv, err := s.Repo.UpsertMCPServer(ctx, seams.MCPServer{
-			UserID:       userID,
-			Name:         name,
-			ScopeDefault: "GLOBAL",
-			TenantScope:  scope,
-			PackageID:    pkgID,
-			Transport:    "STDIO",
-			Placement:    "CLOUD_WORKSPACE",
-			CommandJSON:  cmdJSON,
-			Enabled:      true,
-		})
+		subReq := InstallRequest{
+			RequestID:    req.RequestID,
+			MCPURL:       rawURL,
+			MCPName:      name,
+			MCPTransport: normalizeSnippetTransport(cfg.Transport, cfg.Type),
+			AuthToken:    req.AuthToken,
+			Headers:      mergedHeaders,
+			Scope:        scope,
+		}
+		res, err := s.installRemoteMCP(ctx, userID, scope, subReq)
 		if err != nil {
-			return nil, fmt.Errorf("register stdio mcp server %q: %w", name, err)
+			return nil, err
 		}
-		pkg, err := ps.UpsertUserPackage(ctx, seams.UserPackage{
-			UserID:      userID,
-			PackageID:   pkgID,
-			Kind:        pluginv1.PackageKindToolPack,
-			Scope:       scope,
-			DisplayName: name,
-			SourceRef:   "mcp-json:" + name,
-			Version:     "stdio",
-			MCPSpecJSON: string(specBytes),
-			SkillCount:  0,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("save stdio mcp package %q: %w", name, err)
-		}
-		lastPkg = pkg
-		savedMCP = append(savedMCP, *srv)
-	}
-
-	if s.Registry != nil {
-		_, _ = s.Registry.BumpVersion(ctx)
+		lastPkg = res.Package
+		savedMCP = append(savedMCP, res.MCPServers...)
 	}
 
 	return &InstallResult{
-		Package:        lastPkg,
-		MCPServers:     savedMCP,
-		WorkspaceSyncs: allSyncs,
+		Package:    lastPkg,
+		MCPServers: savedMCP,
 	}, nil
 }
 
