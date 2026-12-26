@@ -1,7 +1,7 @@
 # Lyon 系统架构设计与项目修改计划（DESIGN.md）
 
 > **状态**：定稿权威真源（取代原 `docs/` 下全部 v1–v6 历史规划文档）  
-> **架构决策记录**：见 [adr/README.md](./adr/README.md)（ADR-0001 ~ ADR-0006）  
+> **架构决策记录**：见 [adr/README.md](./adr/README.md)（ADR-0001 ~ ADR-0009）  
 > **对外唯一协议契约**：[contracts/v1/openapi.yaml](./contracts/v1/openapi.yaml)  
 > **基准代码**：`feat/grok-bot-runtime` · CLI/基础工具基线 `king-ly01/lyon-business@53ce674`（v0.23.0）
 
@@ -150,3 +150,19 @@ Lyon 是**完整产品（非 MVP）**，严格划分为互不越界的三端：
   2. 网页端补齐模型/仓库/PR/文件预览/推送、轻量化桌面端（~10 MB 安装包 / ≤ 60 MB 内存）；
   3. OpenTelemetry、Prometheus、合规审计归档、PgBouncer + 分区 + Redis 集群单 Helm Chart 私有部署。
 - **验收**：各项体验与运维量化指标附实机压测与截图证据全部达标。
+
+---
+
+## 7. Wave 3–5 图形端与多模态/跨 Bot 演进契约（现行基线）
+
+在保持手脑分离与 `LeaseEpoch` 围栏不变的前提下，图形端（Web / Windows `.exe` / Android `.apk`，`clients/lyon-bruv/web/`）与 Go 控制面（`runtime/`）已按以下新增 ADR 演进并纳入长期真源：
+
+1. **语音与多模态架构（[ADR-0007](./adr/0007-dedicated-speech-api-and-rtx-local-sidecar.md)）**：
+   - `/v1/speech/models`、`/v1/speech/providers`、`/v1/speech/capabilities`、`/v1/audio/voices` 与自托管 RTX GPU Sidecar（`runtime/deploy/speech-sidecar/`，支持 `SenseVoice`、`Whisper` 与 `Kokoro-82M-v1.1-zh` 真实 103 音色发现）；
+   - STT/TTS 按腿独立选路、火山豆包双 `resource_id`、用户级活跃选择隔离、16 kHz mono WAV 增量听写快路径与客户端手势预解锁零静默播放。
+2. **能力隔离与安全边界（[ADR-0008](./adr/0008-dsh-bundle-per-bot-isolation-and-mcp-dto.md)）**：
+   - 公共技能/插件库 + 单 Bot DSH Bundle 挂载（`/v1/bots/{bid}/bundles`，含对称 `tool_permissions` 与 `placement` 读写）；
+   - `/v1/mcp/servers` 强制白名单公开 DTO（零原始 Header / 密文透出）、Webhook 按 ID 管理与 HMAC-SHA256 签名投递、中文资源唯一标识分配。
+3. **跨 Bot 协作与通话持久化（[ADR-0009](./adr/0009-cross-bot-collaboration-and-voice-call-projection.md)）**：
+   - 后端支持 `bot_id` / `slug` / `display_name` 解析与受信任 peer 元数据透传；公开时间线以居中 `message_to_bot`（`Messaged`）/`message_from_bot`（`Message from`）隔离私密委派正文；
+   - 语音通话通过 `/v1/threads/{tid}/voice-calls` 持久化 `call_id` 与成员 `turn_ids`，支持折叠 `Voice chat · mm:ss ⌄` 回溯与打断续聊。
