@@ -1499,6 +1499,10 @@ func TestBrain_ActiveRunCancelAndSerialGuard(t *testing.T) {
 		t.Fatal("VerifySerial must return false for stale serial")
 	}
 
+	env.brain.handleCtrlEnvelope(seams.CtrlEnvelope{Type: "CANCEL", ThreadID: env.threadID, TurnID: "previous"})
+	if env.execHost.CancelCount() != 0 {
+		t.Fatal("stale signal cancelled the current workspace step")
+	}
 	// Publish Redis CANCEL control signal -> cancels run in ms, sends Priority-0 ExecHost.Cancel,
 	// and increments turns.serial!
 	if err := env.cache.PublishBrainCtrl(ctx, env.brain.NodeID(), seams.CtrlEnvelope{

@@ -120,7 +120,7 @@ func TestM4_DualChannelReportArtifactAndTimeoutSweep(t *testing.T) {
 	future := now.Add(10 * time.Minute)
 	if _, err := env.repo.CreateBotDispatch(ctx, seams.BotDispatch{
 		DispatchID: "dsp_fast", UserID: env.userID, SenderBotID: env.botID, SourceTurnID: "trn_src",
-		TargetBotID: "bot_peer-fast", RequestID: "r_fast", Status: "QUEUED", DeadlineAt: &future,
+		TargetBotID: "bot_peer-fast", TargetTurnID: "trn_fast", RequestID: "r_fast", Status: "RUNNING", DeadlineAt: &future,
 	}); err != nil {
 		t.Fatalf("CreateBotDispatch fast: %v", err)
 	}

@@ -211,12 +211,16 @@ func (s *PublicServer) handleControlTurn(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "turn does not belong to thread")
 		return
 	}
-	if kind == "STEER" || kind == "PAUSE" || kind == "RESUME" {
-		switch strings.ToUpper(turn.Status) {
-		case "SUCCEEDED", "FAILED", "CANCELLED", "CANCELED", "COMPLETED":
-			writeError(w, r, http.StatusConflict, "TURN_ALREADY_TERMINAL", "turn has already finished")
-			return
+	receipt := func(t *seams.Turn) {
+		writeJSON(w, 200, map[string]any{"turn_id": t.TurnID, "thread_id": tid, "kind": kind, "status": t.Status, "revision": t.Revision, "serial": t.Serial})
+	}
+	if turn.Terminal() {
+		if kind == "CANCEL" {
+			receipt(turn)
+		} else {
+			writeError(w, r, 409, "TURN_ALREADY_TERMINAL", "turn has already finished")
 		}
+		return
 	}
 
 	// Optimistic concurrency guard on expected_revision -> 409 CONFLICT on mismatch.
@@ -234,22 +238,29 @@ func (s *PublicServer) handleControlTurn(w http.ResponseWriter, r *http.Request)
 		Text:             req.Text,
 		ExpectedRevision: req.ExpectedRevision,
 	})
-	payloadSHA := sha256Hex(payloadBytes)
+	payloadSHA := sha256Hex(append([]byte(turnID+":"), payloadBytes...))
 
 	existing, inserted, err := s.repo.EnqueueControl(r.Context(), seams.ControlInboxItem{
-		UserID:     th.UserID,
-		ThreadID:   tid,
-		RequestID:  req.RequestID,
-		PayloadSHA: payloadSHA,
-		TurnID:     turnID,
-		Kind:       kind,
-		SenderKind: senderKindFromPrincipal(p),
-		SenderID:   senderIDFromPrincipal(p),
-		Payload:    payloadBytes,
-		Status:     "PENDING",
-		CreatedAt:  time.Now().UTC(),
+		ExpectedRevision: req.ExpectedRevision,
+		UserID:           th.UserID,
+		ThreadID:         tid,
+		RequestID:        req.RequestID,
+		PayloadSHA:       payloadSHA,
+		TurnID:           turnID,
+		Kind:             kind,
+		SenderKind:       senderKindFromPrincipal(p),
+		SenderID:         senderIDFromPrincipal(p),
+		Payload:          payloadBytes,
+		Status:           "PENDING",
+		CreatedAt:        time.Now().UTC(),
 	})
 	if err != nil {
+		if kind == "CANCEL" && errors.Is(err, seams.ErrConflict) {
+			if latest, e := s.repo.GetTurn(r.Context(), turnID); e == nil && latest.Terminal() {
+				receipt(latest)
+				return
+			}
+		}
 		mapError(w, r, err)
 		return
 	}
@@ -258,14 +269,7 @@ func (s *PublicServer) handleControlTurn(w http.ResponseWriter, r *http.Request)
 			writeRawJSON(w, http.StatusOK, existing.ResponseJSON)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"turn_id":   turn.TurnID,
-			"thread_id": tid,
-			"kind":      kind,
-			"status":    turn.Status,
-			"revision":  turn.Revision,
-			"serial":    turn.Serial,
-		})
+		receipt(turn)
 		return
 	}
 
@@ -275,22 +279,27 @@ func (s *PublicServer) handleControlTurn(w http.ResponseWriter, r *http.Request)
 
 	switch kind {
 	case "CANCEL":
-		// Atomically increment turn serial, mark CANCELLED, cancel pending interactions/inbox items.
-		if updated, cErr := s.repo.IncrementTurnSerialAndCancel(ctx, nil, tid, turnID); cErr == nil && updated != nil {
-			curTurn = *updated
+		// EnqueueControl commits the cancellation and scoped cleanup in the same transaction.
+		updated, err := s.repo.GetTurn(ctx, turnID)
+		if err != nil {
+			mapError(w, r, err)
+			return
+		}
+		curTurn = *updated
+		if curTurn.Status != "CANCELLED" {
+			receipt(updated)
+			return
 		}
 		// Publish directed CANCEL to owner Brain node.
 		s.publishBrainCtrl(ctx, th.UserID, th.SessionID, tid, turnID, "CANCEL", curTurn.Serial, traceID)
 		// Cancel any in-flight workspace PGIDs immediately.
-		var extraWS []string
-		if pendingSteps, pErr := s.repo.ListPendingStepsForTurn(ctx, turnID); pErr == nil {
+		if pendingSteps, pErr := s.repo.ListPendingStepsForTurn(ctx, turnID); pErr == nil && s.execHost != nil {
 			for _, st := range pendingSteps {
-				if st.WorkspaceID != "" {
-					extraWS = append(extraWS, st.WorkspaceID)
+				if st.WorkspaceID != "" && st.StepID != "" {
+					_ = s.execHost.Cancel(ctx, st.WorkspaceID, tid, st.StepID)
 				}
 			}
 		}
-		s.cancelThreadWorkspaces(ctx, th.UserID, th.SessionID, tid, extraWS...)
 
 	case "PAUSE":
 		if curTurn.Status == "QUEUED" || curTurn.Status == "WAITING" {
@@ -312,14 +321,7 @@ func (s *PublicServer) handleControlTurn(w http.ResponseWriter, r *http.Request)
 		s.wakeThread(ctx, th.UserID, th.SessionID, tid, turnID, "WAKE_UP", curTurn.Serial, traceID)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"turn_id":   curTurn.TurnID,
-		"thread_id": tid,
-		"kind":      kind,
-		"status":    curTurn.Status,
-		"revision":  curTurn.Revision,
-		"serial":    curTurn.Serial,
-	})
+	receipt(&curTurn)
 }
 
 type compactThreadReq struct {

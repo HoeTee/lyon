@@ -195,27 +195,43 @@ type NotificationItem struct {
 
 // BotPatch extends the legacy profile/budget update without clearing omitted flags.
 type BotPatch struct {
+	ExpectedProfile json.RawMessage
 	PreserveBundles bool
 	Hidden          *bool
 	IsPrimary       *bool
 	LifecycleStatus string
 }
 
+// PeerWrite commits the sender's timeline marker with an accepted delivery or reply.
+type PeerWrite struct {
+	Guard LeaseGuard
+	Event ThreadEvent
+}
+
 type ControlInboxItem struct {
-	ID           int64           `json:"id"`
-	UserID       string          `json:"user_id"`
-	ThreadID     string          `json:"thread_id"`
-	RequestID    string          `json:"request_id"`
-	PayloadSHA   string          `json:"payload_sha"`
-	TurnID       string          `json:"turn_id,omitempty"`
-	Kind         string          `json:"kind"`        // SUBMIT | STEER | CANCEL | PAUSE | RESUME | RESPOND | SYSTEM_EVENT | BOT_MESSAGE
-	SenderKind   string          `json:"sender_kind"` // HUMAN | BOT | SWARM | SYSTEM
-	SenderID     string          `json:"sender_id,omitempty"`
-	HopCount     int             `json:"hop_count"`
-	Payload      json.RawMessage `json:"payload"`
-	ResponseJSON json.RawMessage `json:"response_json,omitempty"`
-	Status       string          `json:"status"` // PENDING | CONSUMED | REJECTED
-	CreatedAt    time.Time       `json:"created_at"`
+	ExpectedRevision *int64          `json:"-" db:"-"`
+	ID               int64           `json:"id"`
+	UserID           string          `json:"user_id"`
+	ThreadID         string          `json:"thread_id"`
+	RequestID        string          `json:"request_id"`
+	PayloadSHA       string          `json:"payload_sha"`
+	TurnID           string          `json:"turn_id,omitempty"`
+	Kind             string          `json:"kind"`        // SUBMIT | STEER | CANCEL | PAUSE | RESUME | RESPOND | SYSTEM_EVENT | BOT_MESSAGE
+	SenderKind       string          `json:"sender_kind"` // HUMAN | BOT | SWARM | SYSTEM
+	SenderID         string          `json:"sender_id,omitempty"`
+	HopCount         int             `json:"hop_count"`
+	Payload          json.RawMessage `json:"payload"`
+	ResponseJSON     json.RawMessage `json:"response_json,omitempty"`
+	Status           string          `json:"status"` // PENDING | CONSUMED | REJECTED
+	CreatedAt        time.Time       `json:"created_at"`
+}
+
+func (t Turn) Terminal() bool {
+	switch t.Status {
+	case "SUCCEEDED", "FAILED", "CANCELLED", "CANCELED", "COMPLETED":
+		return true
+	}
+	return false
 }
 
 type Turn struct {
@@ -381,6 +397,29 @@ type UserInboxItem struct {
 	ResolvedAt  *time.Time      `json:"resolved_at,omitempty"`
 }
 
+// DisplayFields keeps identity authoritative and exposes only display data from the payload.
+func (it UserInboxItem) DisplayFields() map[string]any {
+	out := map[string]any{"item_id": it.ItemID, "kind": it.Kind, "item_kind": it.Kind, "thread_id": it.ThreadID, "session_id": it.SessionID, "bot_id": it.BotID, "title": it.Title, "status": it.Status, "priority": it.Priority}
+	var payload map[string]json.RawMessage
+	_ = json.Unmarshal(it.PayloadJSON, &payload)
+	for _, k := range []string{"interaction_id", "turn_id", "step_id", "workspace_id", "config_sha256", "question", "prompt", "options", "tool_name", "tool", "command"} {
+		if v, ok := payload[k]; ok {
+			out[k] = v
+		}
+	}
+	if out["prompt"] == nil && out["question"] != nil {
+		out["prompt"] = out["question"]
+	}
+	if out["tool"] == nil && out["tool_name"] != nil {
+		out["tool"] = out["tool_name"]
+	}
+	var args map[string]json.RawMessage
+	if out["command"] == nil && json.Unmarshal(payload["args"], &args) == nil && args["command"] != nil {
+		out["command"] = args["command"]
+	}
+	return out
+}
+
 type Artifact struct {
 	ArtifactID  string     `json:"artifact_id"`
 	UserID      string     `json:"user_id"`
@@ -532,7 +571,7 @@ type Repository interface {
 	UpsertUserComputer(ctx context.Context, uc UserComputer) error
 	CreateBotDispatch(ctx context.Context, d BotDispatch) (*BotDispatch, error)
 	GetBotDispatch(ctx context.Context, dispatchID string) (*BotDispatch, error)
-	UpdateBotDispatch(ctx context.Context, d BotDispatch) error
+	UpdateBotDispatch(ctx context.Context, d BotDispatch, marker ...PeerWrite) error
 	ListBotDispatchesByTarget(ctx context.Context, userID, targetBotID string) ([]BotDispatch, error)
 	ListBotDispatchesBySourceTurn(ctx context.Context, userID, sourceTurnID string) ([]BotDispatch, error)
 	ListExpiredBotDispatches(ctx context.Context, now time.Time, limit int) ([]BotDispatch, error)
@@ -547,6 +586,7 @@ type Repository interface {
 	ListDueRoutines(ctx context.Context, now time.Time, limit int) ([]Routine, error)
 	RecordRoutineRun(ctx context.Context, run RoutineRun) (bool, error)
 	ListUserWebhooks(ctx context.Context, userID string) ([]UserWebhook, error)
+	DeleteUserWebhook(ctx context.Context, userID, webhookID string) error
 	UpsertUserWebhook(ctx context.Context, wh UserWebhook) (*UserWebhook, error)
 	EnqueueNotification(ctx context.Context, n NotificationItem) error
 	ListPendingNotifications(ctx context.Context, now time.Time, limit int) ([]NotificationItem, error)
@@ -592,7 +632,7 @@ type Repository interface {
 	EnqueueControl(ctx context.Context, item ControlInboxItem) (existing *ControlInboxItem, inserted bool, err error)
 	// DeliverCrossBotMessage locks threads ORDER BY thread_id ASC to prevent AB-BA deadlocks,
 	// writes control_inbox(BOT_MESSAGE) and wakes IDLE target thread atomically.
-	DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThreadID string, item ControlInboxItem) error
+	DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThreadID string, item ControlInboxItem, marker ...PeerWrite) error
 	// NotifySwarmWorkerDone writes deterministic swarm_done:<workerID> into parent control_inbox
 	// and updates parent next_ready_at in the same transaction.
 	NotifySwarmWorkerDone(ctx context.Context, userID, parentThreadID, workerID string, payload json.RawMessage) error

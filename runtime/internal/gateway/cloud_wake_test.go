@@ -16,12 +16,30 @@ import (
 type cloudRecorder struct {
 	seams.WorkspaceProvisioner
 	calls chan seams.WorkspaceSpec
+	err   error
 }
 
 func (*cloudRecorder) Kind() string { return "k8s-pod" }
 func (c *cloudRecorder) EnsureRunning(_ context.Context, spec seams.WorkspaceSpec) (seams.WorkspaceEndpoint, error) {
 	c.calls <- spec
-	return seams.WorkspaceEndpoint{WorkspaceID: spec.WorkspaceID, Status: "CREATING"}, nil
+	return seams.WorkspaceEndpoint{WorkspaceID: spec.WorkspaceID, Status: "CREATING"}, c.err
+}
+
+func TestFailedCloudWakeReturnsCommittedSession(t *testing.T) {
+	cloud := &cloudRecorder{calls: make(chan seams.WorkspaceSpec, 1), err: context.DeadlineExceeded}
+	env := newTestEnvWithCloud(t, cloud)
+	resp, body := doJSON(t, "POST", env.pubURL+"/v1/sessions", env.humanToken, map[string]any{"execution_kind": "CLOUD", "wake_cloud": true})
+	var got struct {
+		Failed  bool          `json:"cloud_wake_failed"`
+		Session seams.Session `json:"session"`
+		Bot     seams.Bot     `json:"bot"`
+	}
+	if resp.StatusCode != 201 || json.Unmarshal(body, &got) != nil || !got.Failed || got.Session.CloudWorkspaceID == "" || got.Bot.BotID == "" {
+		t.Fatalf("missing committed resources on wake failure: %d %s", resp.StatusCode, body)
+	}
+	if stored, err := env.repo.GetSession(t.Context(), "u_alice", got.Session.SessionID); err != nil || stored.CloudWorkspaceID != got.Session.CloudWorkspaceID {
+		t.Fatal("session link not persisted", err)
+	}
 }
 
 func TestCloudAutoWakeAndOnlineStatus(t *testing.T) {
@@ -61,6 +79,12 @@ func TestCloudAutoWakeAndOnlineStatus(t *testing.T) {
 	}
 	first := create("CLOUD", false)
 	wid := first.CloudWorkspaceID
+	if len(cloud.calls) != 0 {
+		t.Fatal("deferred session provisioned cloud")
+	}
+	if resp, raw := doJSON(t, "POST", env.pubURL+"/v1/me/computer/wake", env.humanToken, map[string]string{"session_id": first.SessionID}); resp.StatusCode != 200 {
+		t.Fatalf("wake: %s", raw)
+	}
 	token := checkWake(first.SessionID, wid)
 	computer, err := env.repo.GetUserComputer(ctx, "u_alice")
 	if err != nil || computer.CloudWorkspaceID != wid || first.DefaultWorkspaceID != wid {
@@ -80,7 +104,9 @@ func TestCloudAutoWakeAndOnlineStatus(t *testing.T) {
 		t.Fatalf("wake feed: %+v %v", events, err)
 	}
 	again := create("CLOUD", false)
-	checkWake(again.SessionID, wid)
+	if len(cloud.calls) != 0 {
+		t.Fatal("reusing cloud should not wake it")
+	}
 	if again.DefaultWorkspaceID != wid || again.CloudWorkspaceID != wid {
 		t.Fatal("cloud session created another workspace")
 	}
@@ -126,4 +152,18 @@ func TestCloudAutoWakeAndOnlineStatus(t *testing.T) {
 		t.Fatalf("online wake: %d %s", resp.StatusCode, raw)
 	}
 	checkWake(local.SessionID, wid)
+	resp, raw = doJSON(t, "GET", env.pubURL+"/v1/workspaces", env.humanToken, nil)
+	var listing struct {
+		Cloud      string            `json:"cloud_workspace_id"`
+		Workspaces []seams.Workspace `json:"workspaces"`
+	}
+	if resp.StatusCode != 200 || json.Unmarshal(raw, &listing) != nil || listing.Cloud != wid {
+		t.Fatalf("workspace list: %s", raw)
+	}
+	for _, w := range listing.Workspaces {
+		if w.WorkspaceID == wid && w.SessionID == "" && w.Status == "RUNNING" {
+			return
+		}
+	}
+	t.Fatal("shared cloud hidden from later sessions")
 }

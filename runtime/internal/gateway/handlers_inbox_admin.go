@@ -13,6 +13,19 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func (s *PublicServer) handleGetInbox(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	item, err := s.repo.GetUserInboxItem(r.Context(), p.UserID, r.PathValue("item_id"))
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	out := item.DisplayFields()
+	out["payload_json"], out["lineage_json"], out["created_at"] = item.PayloadJSON, item.LineageJSON, item.CreatedAt
+	out["resolved_by"], out["resolved_at"], out["dedup_key"] = item.ResolvedBy, item.ResolvedAt, item.DedupKey
+	writeJSON(w, 200, out)
+}
+
 func (s *PublicServer) handleListInbox(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
 	status := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status")))
@@ -116,8 +129,8 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 	}
 
 	decision := strings.ToUpper(strings.TrimSpace(req.Decision))
-	if item.Kind == "MCP_TRUST" && decision == "TRUST" && (itemPayload.ConfigSHA256 == "" || req.ConfigSHA256 != itemPayload.ConfigSHA256) {
-		writeError(w, r, 400, "INVALID", "config_sha256 must match the offered configuration")
+	if item.Kind == "MCP_TRUST" && ((decision != "TRUST" && decision != "DENY") || itemPayload.ConfigSHA256 == "" || req.ConfigSHA256 != itemPayload.ConfigSHA256) {
+		writeError(w, r, 400, "INVALID", "TRUST or DENY and matching config_sha256 required")
 		return
 	}
 	approved := decision == "APPROVE" || decision == "CONFIRM" || decision == "ALLOW_ONCE"

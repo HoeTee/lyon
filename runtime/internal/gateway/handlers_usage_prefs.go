@@ -216,9 +216,11 @@ func (s *PublicServer) threadSamples(ctx context.Context, th seams.Thread, start
 				pending++
 			}
 		}
-		if sample == nil || sample.source != "" {
+		// Reverse traversal: the oldest initiating message wins over later steering.
+		if sample == nil {
 			return true
 		}
+		previous := sample.source
 		switch e.Kind {
 		case "bot_message", "bot.message", "swarm_report":
 			sample.source = "bot"
@@ -236,11 +238,12 @@ func (s *PublicServer) threadSamples(ctx context.Context, th seams.Thread, start
 			if sample.source == "" && strings.HasPrefix(meta.Content, "[From bot:") {
 				sample.source = "bot"
 			}
-			if sample.source == "" && strings.HasPrefix(meta.Content, "[From human") {
+			if sample.source == "" && (strings.HasPrefix(meta.Content, "[From human") || e.Kind == "user_message" || e.Kind == "user.message") {
 				sample.source = "you"
 			}
+			sample.source = cmp.Or(sample.source, previous)
 		}
-		if sample.source != "" {
+		if previous == "" && sample.source != "" {
 			pending--
 		}
 		return true

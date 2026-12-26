@@ -36,6 +36,7 @@ type parkedStepMeta struct {
 
 // toolExecCtx carries per-dispatch context that tools and middlewares need without mutating seams.
 type toolExecCtx struct {
+	delegated     bool
 	workspaceID   string
 	thread        *seams.Thread
 	bot           *seams.Bot
@@ -247,13 +248,11 @@ func (b *Brain) onApprovalPark(ctx context.Context, req *middleware.ToolReq, _ s
 	}
 	b.publishWake(ctx, seams.WakeInboxChannel(req.UserID))
 
-	feedPayload, _ := json.Marshal(map[string]any{
-		"item_id":        itemID,
-		"interaction_id": interID,
-		"kind":           "APPROVAL",
-		"thread_id":      req.ThreadID,
-		"step_id":        req.StepID,
-	})
+	item, err := b.Repo.GetUserInboxItem(ctx, req.UserID, itemID)
+	if err != nil {
+		return err
+	}
+	feedPayload, _ := json.Marshal(item.DisplayFields())
 	b.appendFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feedPayload)
 	return nil
 }
@@ -637,12 +636,7 @@ func (b *Brain) execAskQuestion(ctx context.Context, req *middleware.ToolReq) (*
 	if err != nil {
 		return nil, err
 	}
-	feedPayload, _ := json.Marshal(map[string]any{
-		"item_id":        item.ItemID,
-		"interaction_id": interID,
-		"kind":           "QUESTION",
-		"thread_id":      req.ThreadID,
-	})
+	feedPayload, _ := json.Marshal(item.DisplayFields())
 	b.appendFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feedPayload)
 
 	metaBytes, _ := json.Marshal(parkedStepMeta{

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -61,6 +62,12 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 				nullStr(ws.LocalRootHint), nullStr(ws.OSArch), profile, ws.LastSeenAt,
 			); err != nil {
 				return mapPGErr(err)
+			}
+			if ws.ExecutionKind == "CLOUD" && sess.CloudWorkspaceID == ws.WorkspaceID {
+				if _, err := tx.Exec(ctx, `INSERT INTO user_computers(user_id,cloud_workspace_id,state) VALUES($1,$2,$3)
+    ON CONFLICT(user_id) DO UPDATE SET cloud_workspace_id=EXCLUDED.cloud_workspace_id,state=EXCLUDED.state WHERE user_computers.cloud_workspace_id IS NULL`, userID, ws.WorkspaceID, ws.Status); err != nil {
+					return mapPGErr(err)
+				}
 			}
 		}
 
@@ -547,7 +554,7 @@ func (s *Store) GetBotByThread(ctx context.Context, threadID string) (*seams.Bot
 SELECT bot_id, user_id, session_id, thread_id, slug, is_primary, lifecycle_status,
        profile_json, progress_json, budget_micros, created_at, hidden, COALESCE(main_thread_id,thread_id)
   FROM bots WHERE thread_id = $1 OR main_thread_id = $1 OR bot_id = (
- SELECT owner_bot_id FROM threads WHERE thread_id=$1 AND kind='BOT_PROJECT')`, threadID).Scan(
+ SELECT owner_bot_id FROM threads WHERE thread_id=$1 AND kind IN ('BOT_PROJECT','BOT_MAIN'))`, threadID).Scan(
 			&b.BotID, &b.UserID, &b.SessionID, &b.ThreadID, &b.Slug, &b.IsPrimary,
 			&b.LifecycleStatus, &b.ProfileJSON, &b.ProgressJSON, &b.BudgetMicros, &b.CreatedAt, &b.Hidden, &b.MainThreadID,
 		))
@@ -569,6 +576,15 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 	var b seams.Bot
 	err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
 		var prof, prog any
+		if patch.ExpectedProfile != nil {
+			var matches bool
+			if err := tx.QueryRow(ctx, `SELECT profile_json=$3::jsonb FROM bots WHERE user_id=$1 AND bot_id=$2 FOR UPDATE`, userID, botID, patch.ExpectedProfile).Scan(&matches); err != nil {
+				return mapPGErr(err)
+			}
+			if !matches {
+				return seams.ErrConflict
+			}
+		}
 		if len(profileJSON) > 0 {
 			prof = []byte(profileJSON)
 		}
@@ -767,6 +783,11 @@ RETURNING id, user_id, thread_id, request_id, payload_sha, COALESCE(turn_id,''),
 		)
 		if err == nil {
 			inserted = true
+			if item.Kind == "CANCEL" {
+				if err := cancelTurnTx(ctx, tx, item.ThreadID, item.TurnID, item.UserID, item.ExpectedRevision); err != nil {
+					return err
+				}
+			}
 			_, wakeErr := tx.Exec(ctx, sqlNotifySwarmDoneWake, item.ThreadID)
 			return mapPGErr(wakeErr)
 		}
@@ -795,7 +816,7 @@ SELECT id, user_id, thread_id, request_id, payload_sha, COALESCE(turn_id,''), ki
 }
 
 // Guard #2: Cross-bot delivery locking threads ORDER BY thread_id ASC FOR NO KEY UPDATE.
-func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThreadID string, item seams.ControlInboxItem) error {
+func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThreadID string, item seams.ControlInboxItem, marker ...seams.PeerWrite) error {
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		lockA, lockB := fromThreadID, toThreadID
 		if lockA == "" {
@@ -808,10 +829,14 @@ func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThre
 		foundTarget := false
 		targetActive := false
 		for rows.Next() {
-			var tid, life string
-			if err := rows.Scan(&tid, &life); err != nil {
+			var tid, life, owner string
+			if err := rows.Scan(&tid, &life, &owner); err != nil {
 				rows.Close()
 				return mapPGErr(err)
+			}
+			if owner != item.UserID {
+				rows.Close()
+				return seams.ErrForbidden
 			}
 			if tid == toThreadID {
 				foundTarget = true
@@ -827,6 +852,14 @@ func (s *Store) DeliverCrossBotMessage(ctx context.Context, fromThreadID, toThre
 		}
 		if !targetActive {
 			return seams.ErrConflict
+		}
+		if len(marker) > 0 {
+			if marker[0].Guard.ThreadID != fromThreadID || marker[0].Event.ThreadID != fromThreadID || marker[0].Event.UserID != item.UserID {
+				return seams.ErrForbidden
+			}
+			if err := verifyGuardPGX(ctx, tx, &marker[0].Guard); err != nil {
+				return err
+			}
 		}
 
 		kind := item.Kind
@@ -860,6 +893,10 @@ RETURNING id`,
 			}
 		} else if err != nil {
 			return mapPGErr(err)
+		} else if len(marker) > 0 {
+			if _, err = appendThreadEventTx(ctx, tx, marker[0].Event); err != nil {
+				return err
+			}
 		}
 
 		_, err = tx.Exec(ctx, sqlNotifySwarmDoneWake, toThreadID)
@@ -1027,7 +1064,7 @@ UPDATE turns
    SET status = $2, revision = $3, serial = $4, failures = $5, max_retries = $6,
        no_progress_streak = $7, last_error_digest = $8, same_error_streak = $9,
        retry_at = $10, target_workspace_id=$11, execution_hint=$12, options_json=$13, updated_at = now()
- WHERE turn_id = $1`,
+ WHERE turn_id = $1 AND (status IN ('RUNNING','WAITING','PAUSED','QUEUED') OR status=$2)`,
 			turn.TurnID, turn.Status, turn.Revision, turn.Serial, turn.Failures, turn.MaxRetries,
 			turn.NoProgressStreak, nullStr(turn.LastErrorDigest), turn.SameErrorStreak, turn.RetryAt, nullStr(turn.TargetWorkspaceID), turn.ExecutionHint, jsonOrEmptyObj(turn.OptionsJSON),
 		)
@@ -1042,35 +1079,42 @@ UPDATE turns
 }
 
 func (s *Store) IncrementTurnSerialAndCancel(ctx context.Context, guard *seams.LeaseGuard, threadID, turnID string) (*seams.Turn, error) {
-	var t seams.Turn
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		if err := verifyGuardPGX(ctx, tx, guard); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `
-UPDATE turns
-   SET serial = serial + 1, revision = revision + 1, status = 'CANCELLED', updated_at = now()
- WHERE turn_id = $1 AND thread_id = $2
-RETURNING turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-          no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json`,
-			turnID, threadID).Scan(
-			&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
-		); err != nil {
-			return mapPGErr(err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE interactions SET status = 'CANCELLED', resolved_at = now() WHERE thread_id = $1 AND status = 'PENDING'`, threadID); err != nil {
-			return mapPGErr(err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE user_inbox_items SET status = 'CANCELLED', resolved_at = now() WHERE thread_id = $1 AND status = 'OPEN'`, threadID); err != nil {
-			return mapPGErr(err)
-		}
-		return nil
+		return cancelTurnTx(ctx, tx, threadID, turnID, "", nil)
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, seams.ErrConflict) {
 		return nil, err
 	}
-	return &t, nil
+	t, err := s.GetTurn(ctx, turnID)
+	if err == nil && t.ThreadID != threadID {
+		return nil, seams.ErrNotFound
+	}
+	return t, err
+}
+
+func cancelTurnTx(ctx context.Context, tx pgx.Tx, threadID, turnID, userID string, revision *int64) error {
+	tag, err := tx.Exec(ctx, `UPDATE turns SET serial=serial+1,revision=revision+1,status='CANCELLED',updated_at=now()
+ WHERE thread_id=$1 AND turn_id=$2 AND ($3='' OR user_id=$3) AND ($4::bigint IS NULL OR revision=$4)
+ AND status IN ('QUEUED','RUNNING','WAITING','PAUSED')`, threadID, turnID, userID, revision)
+	if err != nil {
+		return mapPGErr(err)
+	}
+	if tag.RowsAffected() != 1 {
+		return seams.ErrConflict
+	}
+	for _, query := range []string{
+		`UPDATE interactions SET status='CANCELLED',resolved_at=now() WHERE thread_id=$1 AND turn_id=$2 AND status='PENDING'`,
+		`UPDATE user_inbox_items SET status='CANCELLED',resolved_at=now() WHERE thread_id=$1 AND payload_json->>'turn_id'=$2 AND status='OPEN'`,
+		`UPDATE control_inbox SET status='CONSUMED' WHERE thread_id=$1 AND turn_id=$2 AND kind='SUBMIT' AND status='PENDING'`,
+	} {
+		if _, err := tx.Exec(ctx, query, threadID, turnID); err != nil {
+			return mapPGErr(err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) CreateRun(ctx context.Context, run seams.Run) error {
@@ -1137,28 +1181,35 @@ func (s *Store) AppendThreadEvent(ctx context.Context, guard *seams.LeaseGuard, 
 		if err := verifyGuardPGX(ctx, tx, guard); err != nil {
 			return err
 		}
-		var userID string
-		if err := tx.QueryRow(ctx, `
-UPDATE threads SET last_event_seq = last_event_seq + 1
- WHERE thread_id = $1 RETURNING last_event_seq, user_id`, evt.ThreadID).Scan(&seq, &userID); err != nil {
-			return mapPGErr(err)
-		}
-		if evt.UserID != "" {
-			userID = evt.UserID
-		}
-		status := evt.Status
-		if status == "" {
-			status = "COMMITTED"
-		}
-		_, err := tx.Exec(ctx, `
-INSERT INTO events (thread_id, seq, user_id, turn_id, run_id, step_id, kind, status, payload)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-			evt.ThreadID, seq, userID, nullStr(evt.TurnID), nullStr(evt.RunID), nullStr(evt.StepID),
-			evt.Kind, status, jsonOrEmptyObj(evt.Payload),
-		)
-		return mapPGErr(err)
+		var err error
+		seq, err = appendThreadEventTx(ctx, tx, evt)
+		return err
 	})
 	return seq, err
+}
+
+func appendThreadEventTx(ctx context.Context, tx pgx.Tx, evt seams.ThreadEvent) (int64, error) {
+	var seq int64
+	var userID string
+	if err := tx.QueryRow(ctx, `
+UPDATE threads SET last_event_seq = last_event_seq + 1
+ WHERE thread_id = $1 RETURNING last_event_seq, user_id`, evt.ThreadID).Scan(&seq, &userID); err != nil {
+		return 0, mapPGErr(err)
+	}
+	if evt.UserID != "" {
+		userID = evt.UserID
+	}
+	status := evt.Status
+	if status == "" {
+		status = "COMMITTED"
+	}
+	_, err := tx.Exec(ctx, `
+INSERT INTO events (thread_id, seq, user_id, turn_id, run_id, step_id, kind, status, payload)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		evt.ThreadID, seq, userID, nullStr(evt.TurnID), nullStr(evt.RunID), nullStr(evt.StepID),
+		evt.Kind, status, jsonOrEmptyObj(evt.Payload),
+	)
+	return seq, mapPGErr(err)
 }
 
 func (s *Store) ListThreadEvents(ctx context.Context, threadID string, afterSeq int64, committedOnly bool, limit int) ([]seams.ThreadEvent, error) {

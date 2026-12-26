@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/king-ly01/lyon-core/internal/core"
+	"github.com/king-ly01/lyon-core/internal/market"
 	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
@@ -42,6 +43,7 @@ func ResolveMCPPlacement(transport, placement, endpointURL string) string {
 // --- M5: Skills v2 REST Handlers ---
 
 type createSkillV2Req struct {
+	RequestID              string   `json:"request_id,omitempty"`
 	SkillID                string   `json:"skill_id,omitempty"`
 	Name                   string   `json:"name"`
 	Slug                   string   `json:"slug,omitempty"`
@@ -224,7 +226,7 @@ func (s *PublicServer) handleListMCPServers(w http.ResponseWriter, r *http.Reque
 		toolsByServer[t.ServerID] = append(toolsByServer[t.ServerID], t)
 	}
 	type serverView struct {
-		seams.MCPServer
+		publicMCPServer
 		EffectivePlacement string                    `json:"effective_placement"`
 		Tools              []seams.MCPToolCacheEntry `json:"tools"`
 	}
@@ -234,9 +236,8 @@ func (s *PublicServer) handleListMCPServers(w http.ResponseWriter, r *http.Reque
 		if tools == nil {
 			tools = []seams.MCPToolCacheEntry{}
 		}
-		masked := maskMCPServerSecret(srv)
 		views = append(views, serverView{
-			MCPServer:          masked,
+			publicMCPServer:    publicServerMetadata(srv),
 			EffectivePlacement: ResolveMCPPlacement(srv.Transport, srv.Placement, srv.EndpointURL),
 			Tools:              tools,
 		})
@@ -332,6 +333,10 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		}
 		secretRef = enc
 	}
+	headers, ok := s.protectHeaders(w, r, req.HeadersJSON)
+	if !ok {
+		return
+	}
 	saved, err := s.repo.UpsertMCPServer(r.Context(), seams.MCPServer{
 		ServerID:           strings.TrimSpace(req.ServerID),
 		UserID:             p.UserID,
@@ -341,7 +346,7 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		Placement:          placement,
 		EndpointURL:        strings.TrimSpace(req.EndpointURL),
 		CommandJSON:        req.CommandJSON,
-		HeadersJSON:        req.HeadersJSON,
+		HeadersJSON:        headers,
 		SecretRef:          secretRef,
 		CustomInstructions: req.CustomInstructions,
 		ConfigSHA256:       strings.TrimSpace(req.ConfigSHA256),
@@ -361,7 +366,7 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 	if probedTools == nil {
 		probedTools = []seams.MCPToolCacheEntry{}
 	}
-	masked := maskMCPServerSecret(*saved)
+	masked := publicServerMetadata(*saved)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"server":              &masked,
 		"effective_placement": effPlacement,
@@ -370,18 +375,35 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func maskMCPServerSecret(srv seams.MCPServer) seams.MCPServer {
-	if srv.SecretRef != "" {
-		srv.SecretRef = "***"
+type publicMCPServer struct {
+	ServerID       string `json:"server_id"`
+	Name           string `json:"name"`
+	ScopeDefault   string `json:"scope_default"`
+	TenantScope    string `json:"tenant_scope,omitempty"`
+	PackageID      string `json:"package_id,omitempty"`
+	Transport      string `json:"transport"`
+	Placement      string `json:"placement"`
+	Enabled        bool   `json:"enabled"`
+	HasCredentials bool   `json:"has_credentials"`
+	SecretHint     string `json:"secret_hint,omitempty"`
+}
+
+func publicServerMetadata(s seams.MCPServer) publicMCPServer {
+	var headers map[string]json.RawMessage
+	_ = json.Unmarshal(s.HeadersJSON, &headers)
+	v := publicMCPServer{ServerID: s.ServerID, Name: s.Name, ScopeDefault: s.ScopeDefault, TenantScope: s.TenantScope, PackageID: s.PackageID, Transport: s.Transport, Placement: s.Placement, Enabled: s.Enabled,
+		HasCredentials: len(headers) > 0 || s.SecretRef != "" || s.AuthEnc != "" || s.OAuthEnc != "" || s.AuthHint != ""}
+	if v.HasCredentials {
+		v.SecretHint = "****"
 	}
-	return srv
+	return v
 }
 
 func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, srv seams.MCPServer) ([]seams.MCPToolCacheEntry, string) {
 	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
 	bearer, err := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
 	if err != nil {
-		return nil, err.Error()
+		return nil, "MCP credential unavailable"
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -396,7 +418,7 @@ func (s *PublicServer) probeRemoteMCPTools(ctx context.Context, userID string, s
 	defer func() { _ = cl.Close() }()
 	specs, err := cl.ListTools(probeCtx)
 	if err != nil {
-		return nil, err.Error()
+		return nil, "MCP tools probe failed"
 	}
 	entries := make([]seams.MCPToolCacheEntry, 0, len(specs))
 	now := time.Now().UTC()
@@ -468,7 +490,11 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 		srv.CommandJSON = req.CommandJSON
 	}
 	if len(req.HeadersJSON) > 0 {
-		srv.HeadersJSON = req.HeadersJSON
+		headers, ok := s.protectHeaders(w, r, req.HeadersJSON)
+		if !ok {
+			return
+		}
+		srv.HeadersJSON = headers
 	}
 	if req.SecretRef != nil {
 		sr := strings.TrimSpace(*req.SecretRef)
@@ -508,7 +534,7 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 	if req.RefreshTools && saved.Enabled && effPlacement == "CLOUD_GATEWAY" {
 		_, probeErrStr = s.probeRemoteMCPTools(r.Context(), p.UserID, *saved)
 	}
-	masked := maskMCPServerSecret(*saved)
+	masked := publicServerMetadata(*saved)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server":              &masked,
 		"effective_placement": effPlacement,
@@ -530,9 +556,26 @@ func (s *PublicServer) handleDeleteMCPServer(w http.ResponseWriter, r *http.Requ
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *PublicServer) protectHeaders(w http.ResponseWriter, r *http.Request, raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return nil, true
+	}
+	var headers map[string]string
+	if json.Unmarshal(raw, &headers) != nil {
+		writeError(w, r, 400, "INVALID", "expected a header map")
+		return nil, false
+	}
+	data, err := market.ProtectMCPHeaders(s.secretBox, headers)
+	if err != nil {
+		writeError(w, r, 503, "INTERNAL", "cannot protect MCP headers")
+		return nil, false
+	}
+	return data, true
+}
+
 type botMCPBindingReq struct {
 	Enabled             *bool             `json:"enabled,omitempty"`
-	PlacementOverride   string            `json:"placement_override,omitempty"`
+	PlacementOverride   *string           `json:"placement_override,omitempty"`
 	DisabledTools       []string          `json:"disabled_tools,omitempty"`
 	ToolPermissions     map[string]string `json:"tool_permissions,omitempty"`
 	ToolPermissionsJSON json.RawMessage   `json:"tool_permissions_json,omitempty"`
@@ -541,21 +584,49 @@ type botMCPBindingReq struct {
 func (s *PublicServer) handleUpsertBotMCPBinding(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
 	bid := r.PathValue("bid")
-	sid := r.PathValue("sid")
-	if srv, err := s.repo.GetMCPServer(r.Context(), p.UserID, sid); err == nil && srv != nil {
-		sid = srv.ServerID
+	srv, err := s.repo.GetMCPServer(r.Context(), p.UserID, cmp.Or(r.PathValue("sid"), r.PathValue("mid")))
+	if err != nil {
+		mapError(w, r, err)
+		return
 	}
+	sid := srv.ServerID
 	var req botMCPBindingReq
 	if err := decodeStrictJSON(r, &req, true); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	enabled := true
-	if req.Enabled != nil {
-		enabled = *req.Enabled
+	pool, err := s.bundlePool(r.Context(), p.UserID, bid)
+	if err != nil {
+		mapError(w, r, err)
+		return
 	}
-	permsJSON := req.ToolPermissionsJSON
-	if len(req.ToolPermissions) > 0 {
+	saved, exists := pool.Servers[sid]
+	id := "mcp:" + sid
+	binding := pool.Binding(id, srv.PackageID, srv.Name)
+	if !exists {
+		if binding.Inherited && (req.Enabled == nil || req.DisabledTools != nil || req.ToolPermissions != nil || req.ToolPermissionsJSON != nil || req.PlacementOverride != nil) {
+			writeError(w, r, 409, "CONFLICT", "explicit mount required to override an inherited server")
+			return
+		}
+		saved = seams.BotMCPBinding{UserID: p.UserID, BotID: bid, ServerID: sid, Enabled: true, DisabledTools: binding.DisabledTools}
+		if binding.UpdatedAt != "" {
+			saved.Enabled = binding.Enabled
+		}
+	}
+	if req.Enabled != nil {
+		saved.Enabled = *req.Enabled
+	}
+	if req.DisabledTools != nil {
+		saved.DisabledTools = req.DisabledTools
+	}
+	if req.PlacementOverride != nil {
+		saved.PlacementOverride = strings.ToUpper(strings.TrimSpace(*req.PlacementOverride))
+	}
+	if len(req.ToolPermissionsJSON) > 0 && (req.ToolPermissions != nil || json.Unmarshal(req.ToolPermissionsJSON, &req.ToolPermissions) != nil || req.ToolPermissions == nil) {
+		writeError(w, r, 400, "INVALID", "expected one permission map")
+		return
+	}
+	if req.ToolPermissions != nil {
 		clean := make(map[string]string, len(req.ToolPermissions))
 		for k, v := range req.ToolPermissions {
 			uv := strings.ToUpper(strings.TrimSpace(v))
@@ -567,23 +638,13 @@ func (s *PublicServer) handleUpsertBotMCPBinding(w http.ResponseWriter, r *http.
 				return
 			}
 		}
-		permsJSON, _ = json.Marshal(clean)
+		saved.ToolPermissionsJSON, _ = json.Marshal(clean)
 	}
-	bot, err := s.repo.GetBot(r.Context(), p.UserID, bid)
-	if err != nil {
-		mapError(w, r, err)
-		return
+	mode := "ATTACHED"
+	if binding.Mode == "PINNED_ALWAYS" {
+		mode = binding.Mode
 	}
-	saved := seams.BotMCPBinding{
-		UserID:              p.UserID,
-		BotID:               bid,
-		ServerID:            sid,
-		Enabled:             enabled,
-		PlacementOverride:   strings.ToUpper(strings.TrimSpace(req.PlacementOverride)),
-		DisabledTools:       req.DisabledTools,
-		ToolPermissionsJSON: permsJSON,
-	}
-	err = s.saveBundle(r.Context(), bot, "mcp:"+sid, core.BundleBinding{Enabled: enabled, DisabledTools: req.DisabledTools}, nil, &saved)
+	err = s.saveBundle(r.Context(), pool.bot, id, core.BundleBinding{Enabled: saved.Enabled, Mode: mode, DisabledTools: saved.DisabledTools}, nil, &saved, srv.Name)
 	if err != nil {
 		mapError(w, r, err)
 		return

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -23,6 +24,69 @@ import (
 	"github.com/king-ly01/lyon-core/internal/plugins/store/memory"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
+
+func TestPackageHeadersStayInGateway(t *testing.T) {
+	files := map[string][]byte{".mcp.json": []byte(`{"mcpServers":{"docs":{"url":"https://example.org","headers":{"X-Custom":"fixture-marker"}}}}`)}
+	bundle, err := buildBundleFromFiles(files, nil, "docs", "Docs", "upload", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := secretbox.New(t.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := Service{Repo: memory.New(), SecretBox: box}
+	res, err := svc.commitBundle(t.Context(), "u1", true, "GLOBAL", bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(bundle.ArchiveTar))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	archive, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(archive)+res.Package.MCPSpecJSON, "fixture-marker") {
+		t.Fatal("header in workspace sync")
+	}
+	var headers map[string]string
+	if err := json.Unmarshal(res.MCPServers[0].HeadersJSON, &headers); err != nil {
+		t.Fatal(err)
+	}
+	if value, err := box.Decrypt(headers["X-Custom"]); err != nil || value != "fixture-marker" {
+		t.Fatal("missing encrypted header")
+	}
+}
+
+func TestSkillMDUploadsAreIndependent(t *testing.T) {
+	repo := memory.New()
+	svc := Service{Repo: repo}
+	ids := map[string]bool{}
+	for _, name := range []string{"上海", "Beijing", "Beijing"} {
+		result, err := svc.Upload(t.Context(), "u1", false, UploadRequest{Filename: "SKILL.md", Data: []byte("---\nname: " + name + "\ndescription: Fixture\n---\n# " + name)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := result.Package.PackageID
+		if ids[id] || !ValidPackageID(id) {
+			t.Fatalf("invalid or reused package %q", id)
+		}
+		ids[id] = true
+	}
+	skills, err := repo.ListSkills(t.Context(), "u1")
+	if err != nil || len(skills) != 3 {
+		t.Fatalf("lost skills: %d, %v", len(skills), err)
+	}
+	for _, sk := range skills {
+		if !ids[sk.PackageID] {
+			t.Fatal("unrelated skill replaced")
+		}
+		delete(ids, sk.PackageID)
+	}
+}
 
 type fakeDispatcher struct {
 	mu       sync.Mutex
@@ -94,10 +158,10 @@ func TestMarketInstallPresetGitHubUploadAutoSyncAndUninstall(t *testing.T) {
 	gzw := gzip.NewWriter(&tarBuf)
 	tw := tar.NewWriter(gzw)
 	repoFiles := map[string]string{
-		"HoeTee-demo-abc123/plugin.yaml":            "id: demo-pack\nname: Demo Pack\nversion: 1.2.0\n",
-		"HoeTee-demo-abc123/skills/alpha/SKILL.md":  "---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha body\n",
-		"HoeTee-demo-abc123/skills/beta/SKILL.md":   "---\nname: beta\ndescription: Beta skill\n---\n# Beta body\n",
-		"HoeTee-demo-abc123/scripts/helper.sh":      "#!/bin/sh\necho hi\n",
+		"HoeTee-demo-abc123/plugin.yaml":           "id: demo-pack\nname: Demo Pack\nversion: 1.2.0\n",
+		"HoeTee-demo-abc123/skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha body\n",
+		"HoeTee-demo-abc123/skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta skill\n---\n# Beta body\n",
+		"HoeTee-demo-abc123/scripts/helper.sh":     "#!/bin/sh\necho hi\n",
 	}
 	for name, body := range repoFiles {
 		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})

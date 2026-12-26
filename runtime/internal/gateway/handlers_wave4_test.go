@@ -101,8 +101,11 @@ func TestWave4Usage(t *testing.T) {
 	appendEvent("one", "turn.usage", `{"usage":{"tokens_in":2,"tokens_out":1,"total_tokens":3}}`, now)
 	appendEvent("one", "turn.usage", `{"usage":{"tokens_in":5,"tokens_out":4,"total_tokens":9}}`, now)
 	appendEvent("two", "user_message", `{"routine_id":"rt_1"}`, now)
+	appendEvent("two", "turn.usage", `{"total_tokens":2}`, now)
+	appendEvent("two", "bot_message", `{"content":"follow up"}`, now)
 	appendEvent("two", "turn.usage", `{"input_tokens":2,"output_tokens":3}`, now)
 	appendEvent("three", "bot_message", `{"content":"report"}`, now)
+	appendEvent("three", "user_message", `{"content":"[From human] steer"}`, now)
 	appendEvent("three", "turn.usage", `{"tokens_in":3,"tokens_out":1}`, now)
 	get := func(q string) accountUsage {
 		return waveDecode[accountUsage](t, f.request("GET", "/v1/me/usage"+q, "", 200))

@@ -16,7 +16,7 @@ type createSessionReq struct {
 	RequestID       string          `json:"request_id,omitempty"`
 	ExecutionKind   string          `json:"execution_kind,omitempty"` // LOCAL | CLOUD | NONE (default LOCAL)
 	ExecutionMode   string          `json:"execution_mode,omitempty"` // alias for execution_kind
-	WakeCloud       bool            `json:"wake_cloud,omitempty"`
+	WakeCloud       *bool           `json:"wake_cloud,omitempty"`
 	LocalRootHint   string          `json:"local_root_hint,omitempty"`
 	OSArch          string          `json:"os_arch,omitempty"`
 	PolicyProfile   string          `json:"policy_profile,omitempty"`
@@ -35,6 +35,16 @@ func (s *PublicServer) handleListSessions(w http.ResponseWriter, r *http.Request
 	}
 	if sessions == nil {
 		sessions = []seams.Session{}
+	}
+	cloudID, err := s.accountCloudID(r.Context(), p.UserID, "")
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if cloudID != "" {
+		for i := range sessions {
+			sessions[i].CloudWorkspaceID = cloudID
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
@@ -76,6 +86,10 @@ func (s *PublicServer) handleCreateSession(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var ws *seams.Workspace
+	wake := execKind == "CLOUD"
+	if req.WakeCloud != nil {
+		wake = *req.WakeCloud
+	}
 	if execKind == "LOCAL" || (execKind == "CLOUD" && cloudID == "") {
 		prefix := "ws_loc"
 		provisioner := "local-daemon"
@@ -87,6 +101,9 @@ func (s *PublicServer) handleCreateSession(w http.ResponseWriter, r *http.Reques
 				provisioner = s.cloudProvisioner.Kind()
 			}
 			status = "CREATING"
+			if !wake {
+				status = "SLEEPING"
+			}
 		}
 		ws = &seams.Workspace{
 			WorkspaceID:   newID(prefix),
@@ -185,16 +202,20 @@ func (s *PublicServer) handleCreateSession(w http.ResponseWriter, r *http.Reques
 		feedPayload["execution_kind"] = execKind
 	}
 	s.appendSessionFeed(r.Context(), p.UserID, sessID, "session.created", feedPayload)
-	if execKind == "CLOUD" || req.WakeCloud {
+	wakeFailed := false
+	if wake {
 		cloud, err := s.ensureCloudWorkspaceRunning(r.Context(), p.UserID, sessID, "", policyProfile)
 		if err != nil {
-			mapError(w, r, err)
-			return
+			wakeFailed = true
+		} else {
+			sess.CloudWorkspaceID = cloud.WorkspaceID
+			if execKind == "CLOUD" {
+				ws = cloud
+			}
 		}
-		sess.CloudWorkspaceID = cloud.WorkspaceID
-		if execKind == "CLOUD" {
-			ws = cloud
-		}
+	}
+	if execKind == "CLOUD" && ws == nil {
+		ws, _ = s.repo.GetWorkspace(r.Context(), p.UserID, cloudID)
 	}
 
 	resp := map[string]any{
@@ -205,7 +226,19 @@ func (s *PublicServer) handleCreateSession(w http.ResponseWriter, r *http.Reques
 		"bot":        primaryBot,
 		"thread":     mainThread,
 	}
+	if wakeFailed {
+		resp["cloud_wake_failed"] = true
+	}
+	if sess.CloudWorkspaceID != "" {
+		resp["cloud_workspace_id"] = sess.CloudWorkspaceID
+	}
 	if ws != nil {
+		if ws.ExecutionKind == "CLOUD" {
+			ws.SessionID = ""
+			if s.workspaceOnline(ws.WorkspaceID) {
+				ws.Status = "RUNNING"
+			}
+		}
 		resp["workspace_id"] = ws.WorkspaceID
 		resp["workspace"] = ws
 	}
@@ -390,6 +423,7 @@ func (s *PublicServer) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		mapError(w, r, err)
 		return
 	}
+	w.Header().Set("ETag", strconv.Quote(sha256Hex(bot.ProfileJSON)))
 	writeJSON(w, http.StatusOK, bot)
 }
 
@@ -405,6 +439,7 @@ type patchBotReq struct {
 
 func (s *PublicServer) handlePatchBot(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
+	defer s.lockAccount(p.UserID)()
 	bid := r.PathValue("bid")
 
 	existing, err := s.repo.GetBot(r.Context(), p.UserID, bid)
@@ -414,6 +449,10 @@ func (s *PublicServer) handlePatchBot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req patchBotReq
+	if match := r.Header.Get("If-Match"); match != "" && match != "*" && match != strconv.Quote(sha256Hex(existing.ProfileJSON)) {
+		writeError(w, r, 412, "CONFLICT", "profile has changed")
+		return
+	}
 	if err := decodeStrictJSON(r, &req, false); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
 		return
@@ -426,7 +465,15 @@ func (s *PublicServer) handlePatchBot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, 400, "INVALID", "profile must be an object")
 			return
 		}
-		nextProfile = req.ProfileJSON
+		current := map[string]json.RawMessage{}
+		if json.Unmarshal(existing.ProfileJSON, &current) != nil || current == nil {
+			mapError(w, r, seams.ErrConflict)
+			return
+		}
+		for key, val := range profile {
+			current[key] = val
+		}
+		nextProfile, _ = json.Marshal(current)
 	}
 	if req.Model != nil || req.ReasoningEffort != nil || req.Instructions != nil {
 		m := map[string]any{}
@@ -450,7 +497,11 @@ func (s *PublicServer) handlePatchBot(w http.ResponseWriter, r *http.Request) {
 		nextProfile, _ = json.Marshal(m)
 	}
 
-	updated, err := s.repo.UpdateBot(r.Context(), p.UserID, bid, nextProfile, req.ProgressJSON, req.BudgetMicros, seams.BotPatch{Hidden: req.Hidden, PreserveBundles: true})
+	patch := seams.BotPatch{Hidden: req.Hidden, PreserveBundles: true}
+	if len(nextProfile) > 0 {
+		patch.ExpectedProfile = existing.ProfileJSON
+	}
+	updated, err := s.repo.UpdateBot(r.Context(), p.UserID, bid, nextProfile, req.ProgressJSON, req.BudgetMicros, patch)
 	if err != nil {
 		mapError(w, r, err)
 		return
@@ -487,6 +538,7 @@ func (s *PublicServer) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 	// Idempotent tombstone if already removed.
 	if bot.LifecycleStatus == "REMOVED" {
 		writeJSON(w, http.StatusAccepted, map[string]any{
+			"unresolved_count": 0,
 			"bot_id":           bot.BotID,
 			"thread_id":        bot.ThreadID,
 			"lifecycle_status": "REMOVED",
@@ -529,6 +581,7 @@ func (s *PublicServer) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 			"bot_id":           bot.BotID,
 			"thread_id":        bot.ThreadID,
 			"lifecycle_status": "QUARANTINED_UNKNOWN",
+			"unresolved_count": unknownCount,
 			"unknown_steps":    unknownCount,
 		})
 		return
@@ -544,6 +597,7 @@ func (s *PublicServer) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		"bot_id":           bot.BotID,
 		"thread_id":        bot.ThreadID,
 		"lifecycle_status": "REMOVED",
+		"unresolved_count": 0,
 	})
 }
 

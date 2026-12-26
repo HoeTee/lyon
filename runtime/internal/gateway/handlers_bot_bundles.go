@@ -18,14 +18,16 @@ import (
 )
 
 type BotBundleView struct {
-	ID          string   `json:"id"`
-	Kind        string   `json:"kind"`
-	DisplayName string   `json:"display_name"`
-	Description string   `json:"description"`
-	Version     string   `json:"version"`
-	Isolated    bool     `json:"isolated"`
-	ToolsCount  int      `json:"tools_count"`
-	ToolNames   []string `json:"tool_names,omitempty"`
+	ToolPermissions   *map[string]string `json:"tool_permissions,omitempty"`
+	PlacementOverride string             `json:"placement_override,omitempty"`
+	ID                string             `json:"id"`
+	Kind              string             `json:"kind"`
+	DisplayName       string             `json:"display_name"`
+	Description       string             `json:"description"`
+	Version           string             `json:"version"`
+	Isolated          bool               `json:"isolated"`
+	ToolsCount        int                `json:"tools_count"`
+	ToolNames         []string           `json:"tool_names,omitempty"`
 	core.BundleBinding
 	packageID string
 	alias     string
@@ -210,6 +212,15 @@ func (p *bundlePool) response(updated string) botBundlesResponse {
 	for _, id := range slices.Sorted(maps.Keys(p.views)) {
 		v := p.views[id]
 		v.BundleBinding = p.Binding(id, v.packageID, v.alias)
+		if v.Kind == "mcp" && v.backed {
+			srv := p.Servers[strings.TrimPrefix(id, "mcp:")]
+			rules := map[string]string{}
+			if json.Unmarshal(srv.ToolPermissionsJSON, &rules) != nil || rules == nil {
+				rules = map[string]string{}
+			}
+			v.ToolPermissions = &rules
+			v.PlacementOverride = srv.PlacementOverride
+		}
 		slices.Sort(v.ToolNames)
 		v.ToolNames = slices.Compact(v.ToolNames)
 		v.ToolsCount = len(v.ToolNames)
@@ -295,6 +306,10 @@ func (s *PublicServer) handlePutBotBundle(w http.ResponseWriter, r *http.Request
 	case "mcp":
 		if !pool.views[id].backed {
 			break
+		}
+		if pool.Binding(id, pool.views[id].packageID, pool.views[id].alias).Inherited && v.Enabled && *req.DisabledTools != nil {
+			writeError(w, r, 409, "CONFLICT", "edit inherited tools on the package or mount the server directly first")
+			return
 		}
 		bind := pool.Servers[raw]
 		bind.ServerID = raw

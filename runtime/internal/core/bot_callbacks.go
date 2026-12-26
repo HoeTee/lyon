@@ -20,16 +20,16 @@ const (
 	maxDispatchSummaryRunes = 16000 // M4: raised from 4000 -> 16000 runes
 )
 
-func (b *Brain) recordBotDispatch(ctx context.Context, userID, senderBotID, sourceTurnID, targetBotID, requestID string, timeoutSec ...int) {
+func (b *Brain) recordBotDispatch(ctx context.Context, userID, senderBotID, sourceTurnID, targetBotID, requestID string, timeoutSec ...int) (*seams.BotDispatch, error) {
 	if userID == "" || senderBotID == "" || sourceTurnID == "" || targetBotID == "" || senderBotID == targetBotID {
-		return
+		return nil, seams.ErrForbidden
 	}
 	dur := defaultDispatchTimeout
 	if len(timeoutSec) > 0 && timeoutSec[0] > 0 {
 		dur = time.Duration(timeoutSec[0]) * time.Second
 	}
 	deadline := time.Now().UTC().Add(dur)
-	_, _ = b.Repo.CreateBotDispatch(ctx, seams.BotDispatch{
+	return b.Repo.CreateBotDispatch(ctx, seams.BotDispatch{
 		DispatchID:   "dsp_" + uuid.NewString()[:12],
 		UserID:       userID,
 		SenderBotID:  senderBotID,
@@ -134,10 +134,10 @@ func getArtifactObject(ctx context.Context, store seams.ArtifactStore, userID, k
 }
 
 // finalizeBotDispatches closes the Grok Bot multi-bot loop with M4 dual-channel delivery:
-// 1. Saves full reports (>2000 runes) as durable REPORT Artifacts and keeps up to 16,000 runes inline.
-// 2. Marks affected peer dispatches terminal with OutcomeCode + ReportArtifactID.
-// 3. When ALL peer dispatches from a sourceTurnID are terminal (including TIMED_OUT) and the sender turn
-//    has finished dispatching, wakes the sender ONCE with a consolidated batch report for final synthesis.
+//  1. Saves full reports (>2000 runes) as durable REPORT Artifacts and keeps up to 16,000 runes inline.
+//  2. Marks affected peer dispatches terminal with OutcomeCode + ReportArtifactID.
+//  3. When ALL peer dispatches from a sourceTurnID are terminal (including TIMED_OUT) and the sender turn
+//     has finished dispatching, wakes the sender ONCE with a consolidated batch report for final synthesis.
 func (b *Brain) finalizeBotDispatches(ctx context.Context, lt seams.LeasedThread, th *seams.Thread, bot *seams.Bot, turnID, status, summary string) {
 	if th != nil && th.Kind == "SWARM_WORKER" {
 		return
@@ -159,23 +159,41 @@ func (b *Brain) finalizeBotDispatches(ctx context.Context, lt seams.LeasedThread
 	seenSources := map[string]bool{}
 	if botID != "" {
 		pending, err := b.Repo.ListBotDispatchesByTarget(ctx, lt.UserID, botID)
-		if err == nil && len(pending) > 0 {
-			fullRedacted := redact.Text(strings.TrimSpace(summary))
-			reportArtID := b.persistReportArtifact(ctx, lt.UserID, lt.SessionID, "bot-"+botSlug, fullRedacted)
-			cleanSummary := trimRunesHeadTail(fullRedacted, maxDispatchSummaryRunes)
-			if reportArtID != "" && len([]rune(fullRedacted)) > maxDispatchSummaryRunes {
-				cleanSummary += fmt.Sprintf("\n\n[Full lossless report (%d bytes) saved as artifact_id=%s; call artifact_read(artifact_id=%q) to inspect every section]", len(fullRedacted), reportArtID, reportArtID)
-			}
-			outcome := dispatchOutcomeCode(status)
+		if err == nil {
 			for _, d := range pending {
-				d.TargetTurnID = turnID
-				d.Status = status
-				d.ResultSummary = cleanSummary
-				d.ReportArtifactID = reportArtID
-				d.OutcomeCode = outcome
-				if err := b.Repo.UpdateBotDispatch(ctx, d); err == nil && d.SourceTurnID != "" {
-					seenSources[d.SourceTurnID] = true
+				if turnID == "" || d.TargetTurnID != turnID {
+					continue
 				}
+				d.Status = status
+				result := summary
+				if d.ResultSummary != "" && d.Status == "SUCCEEDED" {
+					result = d.ResultSummary
+				}
+				if d.DeadlineAt != nil && !time.Now().Before(*d.DeadlineAt) {
+					d.Status = "TIMED_OUT"
+					result = "(timed out before completion)"
+				}
+				full := redact.Text(strings.TrimSpace(result))
+				d.ReportArtifactID = b.persistReportArtifact(ctx, lt.UserID, lt.SessionID, "bot-"+botSlug, full)
+				d.ResultSummary = trimRunesHeadTail(full, maxDispatchSummaryRunes)
+				if d.ReportArtifactID != "" && len([]rune(full)) > maxDispatchSummaryRunes {
+					d.ResultSummary += fmt.Sprintf("\n\n[Full lossless report (%d bytes) saved as artifact_id=%s; call artifact_read(artifact_id=%q) to inspect every section]", len(full), d.ReportArtifactID, d.ReportArtifactID)
+				}
+				d.OutcomeCode = dispatchOutcomeCode(d.Status)
+				var markers []seams.PeerWrite
+				if d.OutcomeCode == "OK" && full != "" && lt.LeaseEpoch != 0 {
+					guard := seams.LeaseGuard{ThreadID: lt.ThreadID, OwnerNode: b.cfg.NodeID, LeaseEpoch: lt.LeaseEpoch}
+					if peer, err := b.Repo.GetBot(ctx, lt.UserID, d.SenderBotID); err == nil {
+						markers = append(markers, peerWrite(guard, turnID, "message_to_bot", peer, "return:"+d.DispatchID))
+					}
+				}
+				if err := b.Repo.UpdateBotDispatch(ctx, d, markers...); err != nil {
+					continue
+				}
+				if len(markers) > 0 {
+					b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
+				}
+				seenSources[d.SourceTurnID] = true
 			}
 		}
 	}
@@ -247,7 +265,7 @@ func (b *Brain) maybeDeliverBotBatchReport(ctx context.Context, userID, fromThre
 	}
 	// Wait until the dispatching turn itself is no longer actively creating more dispatches.
 	switch strings.ToUpper(strings.TrimSpace(sourceTurn.Status)) {
-	case "QUEUED", "RUNNING":
+	case "QUEUED", "RUNNING", "WAITING", "PAUSED":
 		return
 	}
 
@@ -313,7 +331,11 @@ func (b *Brain) maybeDeliverBotBatchReport(ctx context.Context, userID, fromThre
 	msgPayload, _ := json.Marshal(map[string]any{
 		"content":         wrapped,
 		"from_slug":       "dispatch",
-		"from_thread_id":  fromThreadID,
+		"from_bot_id":     "dispatch",
+		"to_bot_id":       dispatches[0].SenderBotID,
+		"request_id":      "botbatch:" + sourceTurnID,
+		"origin":          "INFORMATION_ONLY",
+		"subtype":         "batch",
 		"source_turn_id":  sourceTurnID,
 		"is_callback":     true,
 		"is_winding_down": true,

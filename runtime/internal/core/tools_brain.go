@@ -54,7 +54,7 @@ func (b *Brain) parkProposal(ctx context.Context, req *middleware.ToolReq, kind,
 	if err != nil {
 		return nil, err
 	}
-	feed, _ := json.Marshal(map[string]string{"item_id": item.ItemID, "kind": kind, "interaction_id": id, "thread_id": req.ThreadID})
+	feed, _ := json.Marshal(item.DisplayFields())
 	b.appendFeed(ctx, req.UserID, req.SessionID, "inbox.opened", feed)
 	return nil, seams.ErrParked
 }
@@ -135,10 +135,13 @@ func (b *Brain) execBrainTool(ctx context.Context, req *middleware.ToolReq) (*mi
 			if a.BotID != "" {
 				bot, err = b.Repo.GetBot(ctx, uid, a.BotID)
 			} else {
-				bot, err = b.Repo.GetBotBySlug(ctx, uid, req.SessionID, a.Slug)
+				bot, err = b.resolveBot(ctx, req, a.Slug, false)
 			}
 			if err != nil {
 				return nil, err
+			}
+			if bot.LifecycleStatus != "ACTIVE" || bot.BotID == botID || bot.ThreadID == req.ThreadID {
+				return nil, seams.ErrNotFound
 			}
 			tid = bot.ThreadID
 		}
@@ -147,6 +150,9 @@ func (b *Brain) execBrainTool(ctx context.Context, req *middleware.ToolReq) (*mi
 			return nil, err
 		}
 		if th.UserID != uid {
+			return nil, seams.ErrForbidden
+		}
+		if a.ThreadID != "" && (tid == req.ThreadID || (botID != "" && th.OwnerBotID == botID)) {
 			return nil, seams.ErrForbidden
 		}
 		var messages []seams.ChatMessage

@@ -128,4 +128,20 @@ func TestBotBundlesIsolation(t *testing.T) {
 	if a = request(user, "botA/bundles/mcp:legacy", mount, 200); len(a.Mounted) != 3 || a.Bundle.ID != "mcp:legacy" {
 		t.Fatal(a)
 	}
+	if _, err := repo.UpsertMCPServer(ctx, seams.MCPServer{UserID: "u1", ServerID: "child", Name: "child", PackageID: "office", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	request(user, "botB/bundles/office", mount, 200)
+	request(user, "botB/bundles/mcp:child", `{"enabled":true,"disabled_tools":[]}`, 409)
+	request(user, "botB/mcps/child", `{"enabled":true,"tool_permissions":{"query":"ALLOW"}}`, 409)
+	request(user, "botB/bundles/office", `{"enabled":false}`, 200)
+	if rows := request(user, "botB/bundles", "", 200).Mounted; len(rows) != 0 {
+		t.Fatal("child survived parent removal", rows)
+	}
+	request(user, "botB/bundles/office", mount, 200)
+	request(user, "botB/mcps/child", mount, 200)
+	request(user, "botB/bundles/office", `{"enabled":false}`, 200)
+	if rows := request(user, "botB/bundles", "", 200).Mounted; len(rows) != 1 || rows[0].ID != "mcp:child" || rows[0].Inherited {
+		t.Fatal("direct child lost", rows)
+	}
 }

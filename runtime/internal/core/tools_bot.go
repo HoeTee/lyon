@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,49 +14,69 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
-func (b *Brain) listAccountBots(ctx context.Context, userID, sessionID string) ([]seams.Bot, error) {
-	bots, err := b.Repo.ListBotsByUser(ctx, userID, true)
-	if err == nil && len(bots) > 0 {
-		active := make([]seams.Bot, 0, len(bots))
-		for _, bt := range bots {
-			if bt.LifecycleStatus == "ACTIVE" || bt.LifecycleStatus == "" {
-				active = append(active, bt)
-			}
-		}
-		if len(active) > 0 {
-			return active, nil
-		}
+func botLabel(bt seams.Bot) string {
+	profile := ParseBotProfile(bt.ProfileJSON)
+	if name := strings.TrimSpace(profile.DisplayName); name != "" {
+		return name
 	}
-	return b.Repo.ListBots(ctx, userID, sessionID)
+	if name := strings.TrimSpace(profile.Name); name != "" {
+		return name
+	}
+	return bt.Slug
 }
 
-func (b *Brain) findAccountBotBySlug(ctx context.Context, userID, sessionID, ref string) (*seams.Bot, error) {
-	slug := strings.TrimPrefix(strings.TrimSpace(ref), "@")
-	if slug == "" {
-		return nil, seams.ErrNotFound
+func invalidPeer(ref string) bool {
+	return ref == "" || strings.HasPrefix(ref, "@") || ref == "*" || strings.EqualFold(ref, "everyone") || strings.EqualFold(ref, "all") || strings.EqualFold(ref, "broadcast")
+}
+
+// Spawn only compares slugs. A display name or an ID must never claim a new slug.
+func (b *Brain) resolveBot(ctx context.Context, req *middleware.ToolReq, ref string, slugOnly bool) (*seams.Bot, error) {
+	ref = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "@"))
+	if invalidPeer(ref) {
+		return nil, fmt.Errorf("invalid bot reference")
 	}
-	if bt, err := b.Repo.GetBotBySlug(ctx, userID, sessionID, slug); err == nil && bt != nil && bt.LifecycleStatus == "ACTIVE" {
-		return bt, nil
-	}
-	bots, err := b.Repo.ListBotsByUser(ctx, userID, true)
+	bots, err := b.Repo.ListBotsByUser(ctx, req.UserID, true)
 	if err != nil {
 		return nil, err
 	}
 	var match *seams.Bot
+	best, count := 0, 0
 	for i := range bots {
-		bt := bots[i]
-		if bt.LifecycleStatus != "ACTIVE" && bt.LifecycleStatus != "" {
+		bt := &bots[i]
+		if bt.UserID != req.UserID {
 			continue
 		}
-		if strings.EqualFold(bt.Slug, slug) || bt.BotID == slug {
-			cp := bt
-			match = &cp
+		rank := 0
+		switch {
+		case !slugOnly && bt.BotID == ref:
+			rank = 4
+		case strings.EqualFold(bt.Slug, ref):
+			rank = 2
+			if bt.SessionID == req.SessionID {
+				rank = 3
+			}
+		case !slugOnly && (strings.EqualFold(botLabel(*bt), ref) || strings.EqualFold(strings.TrimSpace(ParseBotProfile(bt.ProfileJSON).Name), ref)):
+			rank = 1
+		}
+		if rank > best {
+			best, match, count = rank, bt, 1
+		} else if rank == best {
+			count++
 		}
 	}
-	if match != nil {
-		return match, nil
+	if match == nil {
+		return nil, seams.ErrNotFound
 	}
-	return nil, seams.ErrNotFound
+	if count > 1 {
+		return nil, fmt.Errorf("ambiguous bot reference; use a bot ID")
+	}
+	if match.LifecycleStatus != "ACTIVE" || match.ThreadID == "" {
+		return nil, fmt.Errorf("bot unavailable")
+	}
+	if !slugOnly && (match.ThreadID == req.ThreadID || match.BotID == getToolExecCtx(ctx).botID()) {
+		return nil, fmt.Errorf("cannot target self")
+	}
+	return match, nil
 }
 
 func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
@@ -94,11 +115,12 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 
 	switch action {
 	case "list":
-		bots, err := b.listAccountBots(ctx, req.UserID, req.SessionID)
+		bots, err := b.Repo.ListBotsByUser(ctx, req.UserID, true)
 		if err != nil {
 			return nil, err
 		}
 		type botInfo struct {
+			DisplayName     string `json:"display_name"`
 			BotID           string `json:"bot_id"`
 			Slug            string `json:"slug"`
 			ThreadID        string `json:"thread_id"`
@@ -107,7 +129,11 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 		}
 		out := make([]botInfo, 0, len(bots))
 		for _, bt := range bots {
+			if bt.LifecycleStatus != "ACTIVE" {
+				continue
+			}
 			out = append(out, botInfo{
+				DisplayName:     botLabel(bt),
 				BotID:           bt.BotID,
 				Slug:            bt.Slug,
 				ThreadID:        bt.ThreadID,
@@ -121,7 +147,7 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 	case "progress":
 		// Cold-read bots.progress_json directly from PG (ZERO workspace wake!).
 		if a.TargetSlug != "" {
-			bt, err := b.findAccountBotBySlug(ctx, req.UserID, req.SessionID, a.TargetSlug)
+			bt, err := b.resolveBot(ctx, req, a.TargetSlug, false)
 			if err != nil {
 				return &middleware.ToolResp{IsError: true, ErrorCode: "BOT_NOT_FOUND", Output: err.Error()}, nil
 			}
@@ -132,12 +158,15 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 			})
 			return &middleware.ToolResp{Output: string(data), Data: data}, nil
 		}
-		bots, err := b.listAccountBots(ctx, req.UserID, req.SessionID)
+		bots, err := b.Repo.ListBotsByUser(ctx, req.UserID, true)
 		if err != nil {
 			return nil, err
 		}
 		all := make([]map[string]any, 0, len(bots))
 		for _, bt := range bots {
+			if bt.LifecycleStatus != "ACTIVE" {
+				continue
+			}
 			all = append(all, map[string]any{
 				"slug":     bt.Slug,
 				"bot_id":   bt.BotID,
@@ -165,16 +194,8 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 		}
 		tc := getToolExecCtx(ctx)
 		nextHop := 1
-		senderSlug := "main"
-		senderID := req.ThreadID
-		senderBotID := ""
 		if tc != nil {
 			nextHop = tc.hopCount + 1
-			if tc.bot != nil {
-				senderSlug = tc.bot.Slug
-				senderID = tc.bot.BotID
-				senderBotID = tc.bot.BotID
-			}
 		}
 		if nextHop > maxBotMessageHopCount {
 			return &middleware.ToolResp{
@@ -201,13 +222,15 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 
 		for idx, sp := range specs {
 			slug := strings.TrimPrefix(strings.TrimSpace(sp.Slug), "@")
-			if slug == "" || strings.EqualFold(slug, "everyone") || slug == "*" {
+			if invalidPeer(slug) {
 				return &middleware.ToolResp{IsError: true, ErrorCode: "INVALID_ARGS", Output: fmt.Sprintf("INVALID_ARGS: invalid slug at index %d", idx)}, nil
 			}
 			var target *seams.Bot
 			created := false
-			if existing, gErr := b.findAccountBotBySlug(ctx, req.UserID, req.SessionID, slug); gErr == nil && existing != nil {
+			if existing, gErr := b.resolveBot(ctx, req, slug, true); gErr == nil && existing != nil {
 				target = existing
+			} else if !errors.Is(gErr, seams.ErrNotFound) {
+				return invalidBrainArgs(gErr.Error())
 			} else {
 				if activeCount >= maxActiveBotsPerSession {
 					return &middleware.ToolResp{
@@ -286,27 +309,8 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 			dispatched := false
 			if taskText != "" {
 				reqID := fmt.Sprintf("botspawn:%s:%d", req.StepID, idx)
-				b.recordBotDispatch(ctx, req.UserID, senderBotID, req.TurnID, target.BotID, reqID, a.TimeoutSec)
-				wrapped := WrapProvenance("bot:"+senderSlug, "bot_message", "INFORMATION_ONLY", taskText)
-				msgPayload, _ := json.Marshal(map[string]any{
-					"content":        wrapped,
-					"from_slug":      senderSlug,
-					"from_thread_id": req.ThreadID,
-					"hop_count":      nextHop,
-				})
-				if err := b.Repo.DeliverCrossBotMessage(ctx, req.ThreadID, target.ThreadID, seams.ControlInboxItem{
-					UserID:     req.UserID,
-					ThreadID:   target.ThreadID,
-					RequestID:  reqID,
-					Kind:       "BOT_MESSAGE",
-					SenderKind: "BOT",
-					SenderID:   senderID,
-					HopCount:   nextHop,
-					Payload:    msgPayload,
-					Status:     "PENDING",
-					CreatedAt:  time.Now().UTC(),
-				}); err != nil {
-					return &middleware.ToolResp{IsError: true, ErrorCode: "BOT_SEND_FAILED", Output: err.Error()}, nil
+				if err := b.deliverTask(ctx, req, target, reqID, taskText, nextHop, a.TimeoutSec); err != nil {
+					return peerSendError(err)
 				}
 				dispatched = true
 				dispatchedAny = true
@@ -328,7 +332,7 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 
 	case "create":
 		slug := strings.TrimSpace(a.TargetSlug)
-		if slug == "" || strings.EqualFold(slug, "@everyone") || slug == "*" {
+		if invalidPeer(strings.TrimSpace(strings.TrimPrefix(slug, "@"))) {
 			return &middleware.ToolResp{IsError: true, ErrorCode: "INVALID_ARGS", Output: "INVALID_ARGS: valid target_slug is required"}, nil
 		}
 		activeCount, err := b.Repo.CountActiveBots(ctx, req.SessionID)
@@ -349,29 +353,21 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 
 	case "send":
 		slug := strings.TrimSpace(a.TargetSlug)
-		if slug == "" || strings.EqualFold(slug, "@everyone") || slug == "*" {
+		if invalidPeer(strings.TrimSpace(strings.TrimPrefix(slug, "@"))) {
 			return &middleware.ToolResp{IsError: true, ErrorCode: "BROADCAST_FORBIDDEN", Output: "BROADCAST_FORBIDDEN: @everyone broadcast is forbidden"}, nil
 		}
 		if strings.TrimSpace(a.Message) == "" {
 			return &middleware.ToolResp{IsError: true, ErrorCode: "INVALID_ARGS", Output: "INVALID_ARGS: message is required for send"}, nil
 		}
-		target, err := b.findAccountBotBySlug(ctx, req.UserID, req.SessionID, slug)
+		target, err := b.resolveBot(ctx, req, slug, false)
 		if err != nil {
 			return &middleware.ToolResp{IsError: true, ErrorCode: "BOT_NOT_FOUND", Output: err.Error()}, nil
 		}
 
 		tc := getToolExecCtx(ctx)
 		nextHop := 1
-		senderSlug := "bot"
-		senderID := req.ThreadID
-		senderBotID := ""
 		if tc != nil {
 			nextHop = tc.hopCount + 1
-			if tc.bot != nil {
-				senderSlug = tc.bot.Slug
-				senderID = tc.bot.BotID
-				senderBotID = tc.bot.BotID
-			}
 		}
 		if nextHop > maxBotMessageHopCount {
 			return &middleware.ToolResp{
@@ -382,30 +378,8 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 		}
 
 		reqID := "botmsg:" + req.StepID
-		b.recordBotDispatch(ctx, req.UserID, senderBotID, req.TurnID, target.BotID, reqID, a.TimeoutSec)
-
-		// Wrap body with anti-spoof provenance envelope (Invariant I10).
-		wrapped := WrapProvenance("bot:"+senderSlug, "bot_message", "INFORMATION_ONLY", a.Message)
-		msgPayload, _ := json.Marshal(map[string]any{
-			"content":        wrapped,
-			"from_slug":      senderSlug,
-			"from_thread_id": req.ThreadID,
-			"hop_count":      nextHop,
-		})
-		err = b.Repo.DeliverCrossBotMessage(ctx, req.ThreadID, target.ThreadID, seams.ControlInboxItem{
-			UserID:     req.UserID,
-			ThreadID:   target.ThreadID,
-			RequestID:  reqID,
-			Kind:       "BOT_MESSAGE",
-			SenderKind: "BOT",
-			SenderID:   senderID,
-			HopCount:   nextHop,
-			Payload:    msgPayload,
-			Status:     "PENDING",
-			CreatedAt:  time.Now().UTC(),
-		})
-		if err != nil {
-			return &middleware.ToolResp{IsError: true, ErrorCode: "BOT_SEND_FAILED", Output: err.Error()}, nil
+		if err := b.deliverTask(ctx, req, target, reqID, a.Message, nextHop, a.TimeoutSec); err != nil {
+			return peerSendError(err)
 		}
 		b.triggerPoll()
 		out, _ := json.Marshal(map[string]any{

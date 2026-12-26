@@ -315,6 +315,7 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("DELETE /v1/schedules/{id}", s.handleSchedules)
 	authed.HandleFunc("GET /v1/me/webhooks", s.handleWebhooks)
 	authed.HandleFunc("PUT /v1/me/webhooks", s.handleWebhooks)
+	authed.HandleFunc("DELETE /v1/me/webhooks/{id}", s.handleWebhooks)
 
 	// Sessions & Plane 1 SSE
 	authed.HandleFunc("GET /v1/sessions", s.handleListSessions)
@@ -340,6 +341,7 @@ func (s *PublicServer) Handler() http.Handler {
 
 	// Unified Needs You Inbox
 	authed.HandleFunc("GET /v1/inbox", s.handleListInbox)
+	authed.HandleFunc("GET /v1/inbox/{item_id}", s.handleGetInbox)
 	authed.HandleFunc("GET /v1/inbox/events", s.handleInboxEventsSSE)
 	authed.HandleFunc("POST /v1/inbox/{item_id}/resolve", s.handleResolveInbox)
 
@@ -409,6 +411,7 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("PATCH /v1/mcp/servers/{sid}", s.handlePatchMCPServer)
 	authed.HandleFunc("DELETE /v1/mcp/servers/{sid}", s.handleDeleteMCPServer)
 	authed.HandleFunc("PUT /v1/bots/{bid}/mcp/{sid}", s.handleUpsertBotMCPBinding)
+	authed.HandleFunc("PUT /v1/bots/{bid}/mcps/{mid}", s.handleUpsertBotMCPBinding)
 
 	// Capability Market & Hot-Pluggable Packages
 	authed.HandleFunc("GET /v1/market/presets", s.handleListMarketPresets)
@@ -1362,12 +1365,7 @@ func (s *PublicServer) onDaemonMcpCatalog(workspaceID string, evt *handsv1.McpCa
 	})
 	if err == nil && item != nil {
 		s.publishWake(ctx, seams.WakeInboxChannel(ws.UserID))
-		s.appendSessionFeed(ctx, ws.UserID, ws.SessionID, "inbox.opened", map[string]any{
-			"item_id":      item.ItemID,
-			"item_kind":    item.Kind,
-			"workspace_id": workspaceID,
-			"title":        item.Title,
-		})
+		s.appendSessionFeed(ctx, ws.UserID, ws.SessionID, "inbox.opened", item.DisplayFields())
 	}
 }
 

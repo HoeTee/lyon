@@ -432,14 +432,13 @@ func (s *PublicServer) handleWorkspaceMCPStatus(w http.ResponseWriter, r *http.R
 	if found && len(cat.Servers) > 0 {
 		servers = cat.Servers
 	}
-	var bindings []seams.MCPBinding
+	bindings := []map[string]any{}
 	if ws.SessionID != "" {
 		if list, bErr := s.repo.ListMCPBindings(r.Context(), p.UserID, ws.SessionID); bErr == nil {
-			bindings = list
+			for _, binding := range list {
+				bindings = append(bindings, publicMCPBinding(binding))
+			}
 		}
-	}
-	if bindings == nil {
-		bindings = []seams.MCPBinding{}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -500,5 +499,9 @@ func (s *PublicServer) handleBindSessionMCP(w http.ResponseWriter, r *http.Reque
 		mapError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, binding)
+	writeJSON(w, http.StatusCreated, publicMCPBinding(binding))
+}
+
+func publicMCPBinding(b seams.MCPBinding) map[string]any {
+	return map[string]any{"binding_id": b.BindingID, "scope_kind": b.ScopeKind, "scope_id": b.ScopeID, "user_id": b.UserID, "name": b.Name, "transport": b.Transport, "enabled": b.Enabled, "created_at": b.CreatedAt, "has_credentials": b.SecretRef != ""}
 }

@@ -372,27 +372,17 @@ func (s *Service) installRemoteMCP(ctx context.Context, userID, scope string, re
 	}
 
 	plainHeaders := make(map[string]string, len(req.Headers))
-	encHeaders := make(map[string]string, len(req.Headers))
 	for k, v := range req.Headers {
 		k = strings.TrimSpace(k)
 		if k == "" {
 			continue
 		}
 		plainHeaders[k] = v
-		if isSensitiveHeaderName(k) && strings.TrimSpace(v) != "" {
-			if s.SecretBox == nil {
-				return nil, fmt.Errorf("secret box unavailable: refusing to store sensitive header %q in plaintext", k)
-			}
-			enc, err := s.SecretBox.Encrypt(v)
-			if err != nil {
-				return nil, fmt.Errorf("encrypt header %s: %w", k, err)
-			}
-			encHeaders[k] = enc
-		} else {
-			encHeaders[k] = v
-		}
 	}
-	headersJSON, _ := json.Marshal(encHeaders)
+	headersJSON, err := ProtectMCPHeaders(s.SecretBox, plainHeaders)
+	if err != nil {
+		return nil, err
+	}
 
 	// Pre-commit 10s SSRF-protected MCP tools/list probe before writing PG state.
 	probeCtx, cancelProbe := context.WithTimeout(ctx, remoteMCPProbeTimeout)
@@ -513,6 +503,13 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 		return nil, err
 	}
 
+	protected := make([]json.RawMessage, len(bundle.MCPServers))
+	for i, m := range bundle.MCPServers {
+		protected[i], err = ProtectMCPHeaders(s.SecretBox, m.Headers)
+		if err != nil {
+			return nil, err
+		}
+	}
 	archiveKey := fmt.Sprintf("users/%s/packages/%s/%s.tar.gz", userID, bundle.PackageID, bundle.ChecksumSHA)
 	if s.Artifacts != nil && len(bundle.ArchiveTar) > 0 {
 		if err := putArtifactObject(ctx, s.Artifacts, userID, archiveKey, bundle.ArchiveTar, "application/gzip"); err != nil {
@@ -534,6 +531,9 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 	skillsCount := 0
 	for _, sk := range bundle.Skills {
 		slug := SanitizePackageID(sk.Frontmatter.Name)
+		if len(bundle.Skills) == 1 && strings.HasPrefix(bundle.SourceRef, "upload:") && strings.HasSuffix(strings.ToLower(bundle.SourceRef), ".md") {
+			slug = bundle.PackageID
+		}
 		if len(bundle.Skills) > 1 && !strings.HasPrefix(slug, bundle.PackageID) {
 			slug = SanitizePackageID(bundle.PackageID + "-" + sk.Frontmatter.Name)
 		}
@@ -562,7 +562,7 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 
 	// Register discovered MCP servers into 0005 mcp_servers table.
 	var savedMCP []seams.MCPServer
-	for _, m := range bundle.MCPServers {
+	for i, m := range bundle.MCPServers {
 		transport := strings.ToUpper(strings.TrimSpace(m.Transport))
 		placement := "CLOUD_WORKSPACE"
 		if strings.TrimSpace(m.URL) != "" {
@@ -578,7 +578,6 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 			"args":     m.Args,
 			"work_dir": m.WorkDir,
 		})
-		headersJSON, _ := json.Marshal(m.Headers)
 		srv, err := s.Repo.UpsertMCPServer(ctx, seams.MCPServer{
 			UserID:       userID,
 			Name:         cmp.Or(m.Name, bundle.PackageID),
@@ -589,7 +588,7 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 			Placement:    placement,
 			EndpointURL:  m.URL,
 			CommandJSON:  cmdJSON,
-			HeadersJSON:  headersJSON,
+			HeadersJSON:  protected[i],
 			Enabled:      true,
 		})
 		if err != nil {
@@ -839,9 +838,20 @@ func (s *Service) lookupGitHubToken(ctx context.Context, userID string) string {
 	return strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
 }
 
-func isSensitiveHeaderName(name string) bool {
-	up := strings.ToUpper(strings.TrimSpace(name))
-	return up == "AUTHORIZATION" || strings.Contains(up, "TOKEN") || strings.Contains(up, "KEY") || strings.Contains(up, "SECRET")
+// ProtectMCPHeaders treats custom header names as potentially credential-bearing.
+func ProtectMCPHeaders(box *secretbox.Box, headers map[string]string) (json.RawMessage, error) {
+	sealed := make(map[string]string, len(headers))
+	for name, value := range headers {
+		if box == nil {
+			return nil, fmt.Errorf("refusing to store MCP headers in plaintext")
+		}
+		enc, err := box.Encrypt(value)
+		if err != nil {
+			return nil, err
+		}
+		sealed[name] = enc
+	}
+	return json.Marshal(sealed)
 }
 
 func putArtifactObject(ctx context.Context, store seams.ArtifactStore, userID, key string, data []byte, contentType string) error {
