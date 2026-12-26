@@ -90,6 +90,7 @@ describe('voice session', () => {
     emit('done', 'turn.completed', 'terminal reply');
     expect(finalReply(useAppStore.getState().threads[tid], 'done')).toBe('terminal reply');
     emit('next', 'turn.cancelled');
+    expect(reply()).toBe('hello');
     expect(finalReply(useAppStore.getState().threads[tid], 'next')).toBeNull();
   });
 });
@@ -106,7 +107,7 @@ describe('REQ-UI-009/010 voice routing and cleanup', () => {
     'uses native speech with no provider in %s',
     async (voiceEngine) => {
       useAppStore.setState({ voiceEngine, voiceProviderId: '' });
-      const list = vi.spyOn(api, 'listProviders').mockResolvedValue([]);
+      const list = vi.spyOn(api, 'getSpeechCapabilities').mockRejectedValue(new APIError(503, { code: 'UNAVAILABLE' }));
       const cloud = vi.spyOn(api, 'synthesizeSpeech');
       const speak = vi.fn((u) => u.onend());
       vi.stubGlobal('window', {
@@ -125,10 +126,10 @@ describe('REQ-UI-009/010 voice routing and cleanup', () => {
     const cloud = vi.spyOn(api, 'synthesizeSpeech').mockRejectedValue(new APIError(503, {}));
     const { signal } = new AbortController();
     await expect(speakVoice('hello', signal)).rejects.toMatchObject({ status: 503 });
-    expect(cloud).toHaveBeenLastCalledWith({ text: 'hello', voice: 'nova', mode: 'cloud', speechProviderId: 'dedicated' });
+    expect(cloud).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'hello', voice: undefined, mode: 'cloud', speechProviderId: 'dedicated', model: undefined, signal: expect.any(AbortSignal) }));
     useAppStore.setState({ localTts: true });
     await expect(speakVoice('hello', signal)).rejects.toMatchObject({ status: 503 });
-    expect(cloud).toHaveBeenLastCalledWith({ text: 'hello', voice: 'nova', mode: 'local' });
+    expect(cloud).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'hello', voice: undefined, mode: 'local', model: undefined }));
   });
 
   it('preserves custom relay options and falls back only for auto 503', async () => {
@@ -147,12 +148,12 @@ describe('REQ-UI-009/010 voice routing and cleanup', () => {
     });
     const { signal } = new AbortController();
     await speakVoice('hi', signal);
-    expect(cloud).toHaveBeenCalledWith({
+    expect(cloud).toHaveBeenCalledWith(expect.objectContaining({
       providerId: 'relay',
       model: 'custom/model',
       voice: 'custom-voice',
       text: 'hi',
-    });
+    }));
     cloud.mockRejectedValueOnce(new APIError(400, {}));
     await expect(speakVoice('hi', signal)).rejects.toMatchObject({ status: 400 });
     useAppStore.setState({ voiceEngine: 'cloud' });

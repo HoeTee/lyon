@@ -4,6 +4,26 @@ import { LyonClient } from '../client';
 const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe('LyonClient protocol guarantees', () => {
+  it('passes signals through speech negotiation, WAV upload, voice discovery and synthesis', async () => {
+    const client = new LyonClient();
+    const { signal } = new AbortController();
+    const fetch = vi.fn(async (url: string, _init: RequestInit) => url.endsWith('/audio/speech')
+      ? new Response('audio') : Response.json({ features: { dedicated_speech: true } }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      await client.getSpeechCapabilities(signal);
+      await client.listAudioVoices({ mode: 'cloud', speechProviderId: 'a/b' }, signal);
+      await client.transcribeAudio(new Blob(['audio'], { type: 'audio/wav' }), { mode: 'local', signal });
+      await client.synthesizeSpeech({ text: 'sample', mode: 'local', signal });
+      expect(fetch.mock.calls.map(([url]) => new URL(url, 'https://localhost').href.split('/v1/')[1])).toEqual([
+        'speech/capabilities', 'audio/voices?engine=cloud&speech_provider_id=a%2Fb', 'capabilities', 'audio/transcriptions', 'audio/speech',
+      ]);
+      for (const [, init] of fetch.mock.calls) expect(init.signal).toBe(signal);
+      expect((fetch.mock.calls[3][1].body as FormData).get('file')).toMatchObject({ name: 'voice.wav' });
+      expect(JSON.parse(String(fetch.mock.calls[4][1].body))).toEqual({ input: 'sample', mode: 'local', response_format: 'mp3' });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('reads account preferences and usage, and saves partial preferences with a UUIDv7', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const prefs = { timezone: 'auto', accent: 'bot_color', language: 'auto', spell_check: true };
@@ -103,6 +123,24 @@ describe('speech and per-Bot bundle contracts', () => {
     });
     return requests;
   }
+
+  it('encodes call addresses and supplies distinct UUIDv7 write receipts', async () => {
+    const requests = mockGateway();
+    const client = new LyonClient();
+    try {
+      const body = { call_id: 'c?', started_at: new Date().toISOString(), turn_ids: ['a'] };
+      await client.listVoiceCalls('t/1');
+      await client.saveVoiceCall('t/1', body);
+      await client.updateVoiceCall('t/1', 'c?', { feedback: 'down' });
+      const path = '/v1/threads/t%2F1/voice-calls';
+      expect(requests).toEqual([
+        { method: 'GET', path },
+        { method: 'POST', path, body: { ...body, request_id: expect.stringMatching(UUIDV7_RE) } },
+        { method: 'PATCH', path: `${path}/c%3F`, body: { feedback: 'down', request_id: expect.stringMatching(UUIDV7_RE) } },
+      ]);
+      expect(new Set(requests.slice(1).map(r => (r.body as { request_id: string }).request_id)).size).toBe(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
 
   it('uses the dedicated catalog and provider routes including 202 and 204', async () => {
     const requests = mockGateway();

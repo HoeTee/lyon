@@ -1,0 +1,127 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { api } from '../../../api/client';
+import type { VoiceCall } from '../../../api/types';
+import { loadVoiceCalls, useAppStore, upsertVoiceCall, type ChatMessage } from '../../../state/store';
+import { createVoiceCall, recoverHistoryTurns } from '../../../utils/voiceCall';
+import { messageGrouping } from '../../../utils/messageGrouping';
+import { callDuration, saveCallFeedback, voiceTimeline } from '../voiceTimeline';
+
+const at = (seconds: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
+const call: VoiceCall = {
+  call_id: 'abc', thread_id: 't', bot_id: 'bot', started_at: at(10), ended_at: at(45), duration_sec: 35,
+  status: 'completed', title: '', summary: '', feedback: '', turn_ids: ['a', 'b'],
+};
+function message(seq: number, turnId?: string, role: ChatMessage['role'] = 'user'): ChatMessage {
+  return { id: `m${seq}`, seq, createdAt: at(seq), content: 'same text', role, turnId };
+}
+const source = {
+  threadId: 't', activeTurnId: null, streamingText: '', streamingThinking: '', nextBeforeSeq: 0,
+  voiceCalls: [call], messages: [message(1), message(11, 'a'), message(12, 'a', 'assistant'),
+    message(20, 'typed'), message(30, 'b'), message(32, 'b', 'assistant'), message(50)],
+};
+
+describe('voice feedback', () => {
+  const original = useAppStore.getState().threads;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    useAppStore.setState({ threads: original });
+  });
+
+  it('recovers missing history membership from durable seq without replaying deltas or moving live cursors', async () => {
+    const state = useAppStore.getState();
+    state.hydrateThreadHistory('t', [11, 12, 20].map(seq => ({ seq, role: 'user' as const, content: 'same text' })), 0);
+    vi.spyOn(api, 'listVoiceCalls').mockResolvedValue({ calls: [call] });
+    await loadVoiceCalls('t', new AbortController().signal);
+    const frames = [[11, 'a'], [12, 'a'], [20, 'typed'], [25, 'other']].map(([seq, turn_id]) =>
+      `id: ${seq}\nevent: durable\ndata: ${JSON.stringify({ seq, turn_id, thread_id: 't' })}\n\n`);
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => new Response(`event: delta\ndata: {"text":"unexpected"}\n\n${frames.join('')}`));
+    vi.stubGlobal('fetch', fetch);
+    const close = recoverHistoryTurns('t', 11, 20);
+    try {
+      await vi.waitFor(() => expect(fetch.mock.calls[0][1].signal?.aborted).toBe(true));
+      expect(fetch.mock.calls[0][0]).toContain('/threads/t/events?cursor=10');
+      const thread = useAppStore.getState().threads.t;
+      expect(thread).toMatchObject({ appliedSeq: 20, streamingText: '' });
+      expect(voiceTimeline(thread).rows.map(row => row.id)).toEqual(['call-abc', 'seq-20']);
+    } finally { close(); }
+  });
+
+  it('does not save empty calls and includes late receipts once with the original end time', async () => {
+    const save = vi.spyOn(api, 'saveVoiceCall').mockResolvedValue(call);
+    const session = createVoiceCall('t');
+    await session.finish();
+    expect(save).not.toHaveBeenCalled();
+    await session.member('a');
+    await session.member('a');
+    await session.finish();
+    expect(save).toHaveBeenCalledExactlyOnceWith('t', expect.objectContaining({ ended_at: expect.any(String), turn_ids: ['a'] }));
+  });
+
+  it.each([['', 'up', 'up'], ['up', 'down', 'down'], ['down', 'down', '']] as const)(
+    'changes %s via %s and publishes only the authoritative receipt', async (before, value, feedback) => {
+      const prior = { ...call, feedback: before };
+      upsertVoiceCall(prior);
+      const receipt = { ...call, feedback, summary: 'Updated' };
+      const patch = vi.spyOn(api, 'updateVoiceCall').mockResolvedValue(receipt);
+      const result = saveCallFeedback(prior, value);
+      expect(useAppStore.getState().threads.t.voiceCalls).toEqual([prior]);
+      await result;
+      expect(patch).toHaveBeenCalledWith('t', 'abc', { feedback });
+      expect(useAppStore.getState().threads.t.voiceCalls).toEqual([receipt]);
+    },
+  );
+
+  it('keeps the previous feedback on failure', async () => {
+    upsertVoiceCall(call);
+    vi.spyOn(api, 'updateVoiceCall').mockRejectedValue(new Error('offline'));
+    await expect(saveCallFeedback(call, 'up')).rejects.toThrow('offline');
+    expect(useAppStore.getState().threads.t.voiceCalls).toEqual([call]);
+  });
+});
+
+describe('voice timeline', () => {
+  it('folds only identified members, leaves typed rows in order and breaks adjacent bubble groups', () => {
+    const { rows } = voiceTimeline(source);
+    expect(rows.map(row => row.id)).toEqual(['m1', 'call-abc', 'm20', 'm50']);
+    expect(rows[1]).toMatchObject({ call, transcript: [source.messages[1], source.messages[2], source.messages[4], source.messages[5]] });
+    const groups = messageGrouping(rows);
+    expect(groups[0].isLastInGroup).toBe(true);
+    expect(groups[2].isFirstInGroup).toBe(true);
+    expect(groups[3].isFirstInGroup).toBe(false);
+  });
+
+  it('maps old unread anchors to the same row after membership arrives or more history loads', () => {
+    expect(voiceTimeline(source, 'm32').divider).toBe(2);
+    expect(voiceTimeline(source, 'call-abc').divider).toBe(2);
+    expect(voiceTimeline(source, 'm1').divider).toBe(1);
+    expect(voiceTimeline(source, 'missing').divider).toBe(-1);
+    const page = voiceTimeline({ ...source, nextBeforeSeq: 4, messages: source.messages.slice(4) }, 'm32');
+    expect(page.rows.map(row => row.id)).toEqual(['call-abc', 'm50']);
+    expect(page.divider).toBe(1);
+    expect(voiceTimeline({ ...source, nextBeforeSeq: 4, messages: [message(50)] }).rows).toEqual([message(50)]);
+  });
+
+  it('absorbs only the matching live stream and replaces it with a delayed terminal message', () => {
+    const live = { ...source, messages: source.messages.slice(0, 5), streamingText: 'partial', activeTurnId: 'b' };
+    const { rows } = voiceTimeline(live);
+    expect(rows.map(row => row.id)).toEqual(['m1', 'call-abc', 'm20']);
+    expect(rows[1]).toMatchObject({ transcript: expect.arrayContaining([expect.objectContaining({ id: 'stream', content: 'partial' })]) });
+    expect(voiceTimeline({ ...live, activeTurnId: 'typed' }).rows.at(-1)?.id).toBe('stream');
+    expect(voiceTimeline({ ...live, activeTurnId: null, streamingText: '', streamingThinking: '…' }).rows.at(-1)?.id).toBe('stream');
+    expect(voiceTimeline(source).rows[1]).toMatchObject({ id: rows[1].id, transcript: expect.not.arrayContaining([expect.objectContaining({ id: 'stream' })]) });
+  });
+
+  it('handles metadata-first hydration, duplicate updates, unrelated threads and empty starts', () => {
+    const updated = { ...call, feedback: 'up' as const, summary: 'Saved' };
+    const { rows } = voiceTimeline({ ...source, messages: [message(1), message(50)], voiceCalls: [call, updated] });
+    expect(rows.map(row => row.id)).toEqual(['m1', 'call-abc', 'm50']);
+    expect(rows[1]).toMatchObject({ call: updated, transcript: [] });
+    expect(voiceTimeline({ ...source, voiceCalls: [{ ...call, thread_id: 'other' }, { ...call, turn_ids: [] }] }).rows).toEqual(source.messages);
+    expect(voiceTimeline({ ...source, voiceCalls: undefined }).rows).toEqual(source.messages);
+  });
+
+  it.each([[31, '00:31'], [35, '00:35'], [164, '02:44'], [3605, '60:05']])('formats %i elapsed seconds from call boundaries', (seconds, expected) => {
+    expect(callDuration({ ...call, ended_at: at(10 + seconds) })).toBe(expected);
+  });
+});

@@ -1,5 +1,8 @@
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUp, Plus, X, Check, Paperclip, CircleDot, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
+import { ArrowUp, Plus, X, Paperclip, CircleDot, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
+import { stopOutput, unlockAudio } from '../../utils/audioOutput';
+import { isDictating, setDictating } from '../../utils/localDictation';
+import { DictationDraft, type Selection } from '../../utils/dictationDraft';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
@@ -14,6 +17,16 @@ interface UploadedAttachment {
   artifactId: string;
   file: File;
 }
+
+type Run = {
+  controller: AbortController;
+  draft: DictationDraft;
+  held: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  stop?: () => void;
+  intent?: 'send' | 'keep';
+  deferred?: () => void;
+};
 
 function Thumbnail({ file }: { file: File }) {
   const [url, setUrl] = useState('');
@@ -53,8 +66,14 @@ export function Composer({
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
-  const dictation = useRef<AbortController | null>(null);
-  const finish = useRef<() => void>(undefined);
+  const dictation = useRef<Run | null>(null);
+  const draft = useRef('');
+  const version = useRef(0);
+  const submitting = useRef(false);
+  const upload = useRef<symbol | null>(null);
+  const composing = useRef(false);
+  const restore = useRef<Selection | null>(null);
+  const before = useRef<Selection | undefined>(undefined);
   const menu = usePopover();
   const level = useRef<HTMLSpanElement>(null);
   const [diagnostic, setDiagnostic] = useState('');
@@ -79,12 +98,59 @@ export function Composer({
   const t = getMessages(locale);
   const zh = locale === 'zh-CN';
 
+  function selection(): Selection {
+    const el = textareaRef.current;
+    return restore.current ?? { start: el?.selectionStart ?? draft.current.length,
+      end: el?.selectionEnd ?? draft.current.length, direction: el?.selectionDirection };
+  }
+
+  function edit(value: string, caret = value.length, previous?: Selection) {
+    const run = dictation.current;
+    run?.draft.edit(value, caret, previous);
+    if (run?.intent === 'send') run.intent = 'keep';
+    version.current++;
+    restore.current = null;
+    draft.current = value;
+    setText(value);
+  }
+
+  function renderSpeech(run: Run, caret: Selection) {
+    if (draft.current === run.draft.value) return;
+    restore.current = caret;
+    draft.current = run.draft.value;
+    setText(draft.current);
+  }
+
+  function release(run: Run) {
+    clearTimeout(run.timer);
+    dictation.current = null;
+    setDictating(false);
+    run.controller.abort();
+    setRecording(false);
+    setTranscribing(false);
+  }
+
+  function cancel() {
+    const run = dictation.current;
+    if (!run) return;
+    renderSpeech(run, run.draft.cancel(selection()));
+    release(run);
+  }
+
+  useLayoutEffect(() => {
+    edit('');
+    setAttachments([]);
+    setUploading(false);
+    setDiagnostic('');
+    composing.current = false;
+    return () => { upload.current = null; };
+  }, [threadId]);
+
   useLayoutEffect(() => {
     setRecording(false);
     setTranscribing(false);
     return () => {
-      dictation.current?.abort();
-      dictation.current = null;
+      if (dictation.current) release(dictation.current);
     };
   }, [voiceSessionOpen, threadId]);
 
@@ -98,7 +164,7 @@ export function Composer({
   useImperativeHandle(
     quoteRef,
     () => (content: string) => {
-      setText((draft) => `${content.replace(/^/gm, '> ')}\n\n${draft}`);
+      edit(`${content.replace(/^/gm, '> ')}\n\n${draft.current}`, 0, { start: 0, end: 0 });
       setMentionOpen(false);
       textareaRef.current?.focus();
     },
@@ -116,6 +182,11 @@ export function Composer({
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    if (restore.current) {
+      const { start, end, direction } = restore.current;
+      el.setSelectionRange(start, end, direction);
+      restore.current = null;
+    }
   }, [text, recording]);
 
   const updateMentionState = (val: string, caret: number) => {
@@ -139,7 +210,7 @@ export function Composer({
     const start = mentionStart >= 0 ? mentionStart : text.lastIndexOf('@');
     if (start >= 0) {
       const next = text.slice(0, start) + opt.insertText + text.slice(caret);
-      setText(next);
+      edit(next, start + opt.insertText.length, { start, end: caret });
       setMentionOpen(false);
       setMentionStart(-1);
       requestAnimationFrame(() => {
@@ -152,57 +223,151 @@ export function Composer({
     }
   };
 
-  const handleToggleVoice = async () => {
-    setDiagnostic('');
-    if (dictation.current || voiceSessionOpen) return;
-    const run = new AbortController();
+  const target = JSON.stringify([threadId, activeTurnId, activeTurnRevision, activeTurnStatus, attachments.map(a => a.artifactId)]);
+  const latest = useRef({ target, submit: handleSubmit });
+  useLayoutEffect(() => { latest.current = { target, submit: handleSubmit }; });
+
+  function deadline(run: Run, ms: number) {
+    clearTimeout(run.timer);
+    run.timer = setTimeout(() => {
+      if (dictation.current !== run) return;
+      release(run);
+      setDiagnostic(t.chat.dictationFailed);
+    }, ms);
+  }
+
+  function draining(run: Run) {
+    run.intent ??= 'keep';
+    run.stop = undefined;
+    setRecording(false);
+    setTranscribing(true);
+    deadline(run, 30000);
+  }
+
+  function finish(intent: 'send' | 'keep') {
+    const run = dictation.current;
+    if (!run || run.intent) return;
+    if (!run.stop) return cancel();
+    const stop = run.stop;
+    run.intent = intent;
+    draining(run);
+    try { stop(); } catch {
+      release(run);
+      setDiagnostic(t.chat.dictationFailed);
+    }
+  }
+
+  const startVoice = async (held: boolean) => {
+    if (isDictating() || voiceSessionOpen || submitting.current || stopping || upload.current || composing.current) return;
+    const run: Run = { controller: new AbortController(), draft: new DictationDraft(draft.current, selection()), held };
     dictation.current = run;
+    setDictating(true);
+    setDiagnostic('');
+    menu.setOpen(false);
     setMentionOpen(false);
     setTranscribing(true);
+    textareaRef.current?.focus({ preventScroll: true });
+    deadline(run, 20000);
     try {
-      const transcript = await captureVoice(run.signal, {
+      stopOutput();
+      unlockAudio();
+      const transcript = await captureVoice(run.controller.signal, {
         dictation: true,
-        meter: value => level.current?.style.setProperty('--level', String(value)),
+        meter: value => {
+          if (dictation.current === run) level.current?.style.setProperty('--level', String(value));
+        },
+        text: (snapshot, final = false, stable) => {
+          if (dictation.current !== run) return;
+          const apply = () => {
+            const caret = stable ? run.draft.apply(stable, true, selection()) : selection();
+            renderSpeech(run, run.draft.apply(snapshot, final, caret));
+          };
+          if (composing.current) run.deferred = apply;
+          else apply();
+        },
         listening: (stop) => {
-          finish.current = stop;
+          if (dictation.current !== run || run.intent) return;
+          run.stop = stop;
+          deadline(run, 610000);
           setSeconds(0);
           setTranscribing(false);
           setRecording(true);
         },
         recorded: () => {
-          setRecording(false);
-          setTranscribing(true);
+          if (dictation.current === run) draining(run);
         },
       });
-      if (!run.signal.aborted && transcript) {
-        setText(prev => prev.trimEnd() ? `${prev.trimEnd()} ${transcript}` : transcript);
-        requestAnimationFrame(() => textareaRef.current?.focus());
-      }
+      if (dictation.current !== run) return;
+      if (!transcript.trim()) throw new DOMException('No speech', 'NoSpeechError');
+      draining(run);
+      const complete = () => {
+        renderSpeech(run, run.draft.apply(transcript, true, selection()));
+        release(run);
+        if (run.intent === 'send' && latest.current.target === target) void latest.current.submit(run.draft.value);
+      };
+      if (composing.current) run.deferred = complete;
+      else complete();
     } catch (error) {
-      if (!run.signal.aborted) setDiagnostic(error instanceof DOMException && error.name === 'NotSupportedError'
-        ? t.chat.voiceUnsupported : t.voiceSession[voiceError(error, error instanceof DOMException ? 'capture' : 'audio')]);
-    } finally {
-      if (dictation.current === run) {
-        dictation.current = null;
-        setRecording(false);
-        setTranscribing(false);
-      }
+      if (dictation.current !== run) return;
+      release(run);
+      setDiagnostic(error instanceof DOMException && error.name === 'NotSupportedError'
+        ? t.chat.voiceUnsupported : error instanceof DOMException && ['NoSpeechError', 'TimeoutError'].includes(error.name)
+          ? t.chat.dictationFailed : t.voiceSession[voiceError(error, error instanceof DOMException ? 'capture' : 'audio')]);
     }
   };
 
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || composing.current || e.keyCode === 229) return;
+      const el = e.target instanceof Element ? e.target : document.activeElement;
+      if (el?.closest('[role="dialog"],dialog,[contenteditable],input,select') ||
+        (el?.matches('textarea') && el !== textareaRef.current) || document.querySelector('[aria-modal="true"],dialog[open]')) return;
+      if (e.key === 'Escape' && dictation.current) {
+        e.preventDefault();
+        cancel();
+      }
+      if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== 'd') return;
+      if (dictation.current?.held) return e.preventDefault();
+      if (e.repeat || isDictating() || voiceSessionOpen || submitting.current || uploading || stopping) return;
+      e.preventDefault();
+      void startVoice(true);
+    };
+    const up = (e: KeyboardEvent) => {
+      if (dictation.current?.held && (e.key === 'Control' || e.key.toLowerCase() === 'd')) finish('keep');
+    };
+    const blur = () => { if (dictation.current?.held || dictation.current?.stop) finish('keep'); };
+    const visibility = () => { if (document.hidden) blur(); };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    window.addEventListener('blur', blur);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      window.removeEventListener('blur', blur);
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  });
+
   const stageFiles = async (files: File[]) => {
-    if (uploading || isRunning || !files.length) return;
+    if (dictation.current || upload.current || isRunning || !files.length) return;
+    const id = Symbol();
+    upload.current = id;
     setUploading(true);
     try {
       for (const file of files) {
         if (!textareaRef.current) break;
         const artifactId = await api.uploadFile(file, session?.session_id);
+        if (upload.current !== id) return;
         setAttachments((prev) => [...prev, { artifactId, file }]);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.chat.uploadFailed);
     } finally {
-      setUploading(false);
+      if (upload.current === id) {
+        upload.current = null;
+        setUploading(false);
+      }
     }
   };
 
@@ -221,11 +386,14 @@ export function Composer({
     }
   };
 
-  const handleSubmit = async () => {
-    const content = text.trim();
-    if (!content && attachments.length === 0) return;
-    if (dictation.current || recording || transcribing || sending || stopping || uploading || (isRunning && (!activeTurnId || !content))) return;
+  async function handleSubmit(finalized?: string) {
+    if (dictation.current) return finish('send');
+    const content = finalized ?? draft.current.trim();
+    if (!content.trim() && (finalized !== undefined || attachments.length === 0)) return;
+    if (submitting.current || stopping || upload.current || (isRunning && (!activeTurnId || !content))) return;
 
+    const submitted = version.current;
+    submitting.current = true;
     setSending(true);
     setMentionOpen(false);
     try {
@@ -235,8 +403,6 @@ export function Composer({
           text: content,
           expectedRevision: activeTurnRevision || undefined,
         });
-        setText(draft => draft === text ? '' : draft);
-        onSent?.();
       } else {
         const attachmentIds = attachments.map((a) => a.artifactId);
         const options: Record<string, unknown> = {};
@@ -250,20 +416,20 @@ export function Composer({
         }, attachments.map(({ artifactId, file }) => ({
           artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size,
         })));
-        setText(draft => draft === text ? '' : draft);
         setAttachments(files => files.filter(file => !attachmentIds.includes(file.artifactId)));
-        onSent?.();
       }
+      if (version.current === submitted) edit('');
+      onSent?.();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
     } finally {
+      submitting.current = false;
       setSending(false);
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && (dictation.current || recording || transcribing)) return;
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (mentionOpen) {
       const opts = mentionOptionsRef.current;
       if (e.key === 'ArrowDown' && opts.length > 0) {
@@ -291,15 +457,17 @@ export function Composer({
 
     if (e.key === 'Enter' && !e.shiftKey && (!useAppStore.getState().requireCtrlEnter || e.ctrlKey)) {
       e.preventDefault();
-      void handleSubmit();
+      if (!e.repeat && !transcribing) void handleSubmit();
     }
   };
 
   const hasInput = Boolean(text.trim()) || (!isRunning && attachments.length > 0);
-  const actionTitle = isRunning ? (hasInput ? t.chat.steer : t.chat.stop) : t.chat.send;
-  const primaryAction = isRunning && !hasInput ? handleStop : handleSubmit;
-  const iconButton = 'grid size-8 shrink-0 place-items-center rounded-full bg-white/5 hover:text-white disabled:opacity-40';
-  const accentButton = 'grid size-8 shrink-0 place-items-center rounded-full bg-[var(--bot-accent)] text-white hover:brightness-110 disabled:opacity-50';
+  const stopTurn = isRunning && !hasInput && !recording && !transcribing;
+  const actionTitle = stopTurn ? t.chat.stop : isRunning ? t.chat.steer : t.chat.send;
+  const circle = 'group relative grid size-[26px] pointer-coarse:size-11 shrink-0 place-items-center rounded-full disabled:opacity-50';
+  const iconButton = `${circle} bg-white/5 hover:text-white`;
+  const accentButton = `${circle} bg-[var(--bot-accent)] text-white hover:brightness-110`;
+  const tip = 'pointer-events-none absolute right-0 bottom-full z-20 mb-2 hidden whitespace-nowrap rounded-lg bg-neutral-800 px-2 py-1 text-xs text-white shadow-lg group-hover:block group-focus-visible:block';
 
   return (
     <div
@@ -362,7 +530,7 @@ export function Composer({
         </div>
       )}
 
-      <div className="flex min-h-[44px] items-center gap-1.5 rounded-[22px] bg-[#202020] px-2 py-1.5 text-[#a0a0a0] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]">
+      <div className="mx-auto flex min-h-[42px] max-w-[720px] items-center gap-2 rounded-[21px] bg-[#202020] p-2 text-[#a0a0a0] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]">
         <input
           ref={fileInputRef}
           type="file"
@@ -388,59 +556,60 @@ export function Composer({
               menu.setOpen(false);
               const starter = zh ? '请帮我整理一个可重复执行的任务。提交前请先让我确认。\n目标：\n步骤：\n执行时间：'
                 : 'Help me plan a repeatable task. Ask for confirmation before scheduling it.\nGoal: \nSteps: \nSchedule: ';
-              setText(draft => draft ? `${draft}\n\n${starter}` : starter);
+              edit(draft.current ? `${draft.current}\n\n${starter}` : starter);
               textareaRef.current?.focus();
             }}><CircleDot size={15} className="text-red-400" />{zh ? '教助手执行任务' : 'Teach a task'}</button>
           </div>}
         </div>
-        {recording && <div role="status" className="flex min-w-0 flex-1 items-center gap-2 text-sm text-white">
-          <span className="mr-auto truncate text-white/60">{t.voiceSession.listening}</span>
-          <span className="tabular-nums">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
-          <span ref={level} aria-hidden className="flex items-center gap-0.5">
-            {[6, 12, 18, 10, 14, 7].map(height => <i key={height} className="w-0.5 rounded-full bg-white/70" style={{ height: `calc(3px + var(--level, 0) * ${height}px)` }} />)}
-          </span>
-          <button title={t.common.cancel} className={iconButton} onClick={() => {
-            dictation.current?.abort();
-            dictation.current = null;
-            setRecording(false);
-            requestAnimationFrame(() => textareaRef.current?.focus());
-          }}><X size={17} /></button>
-          <button title={zh ? '完成听写' : 'Finish dictation'} className={accentButton} onClick={() => {
-            finish.current?.();
-            finish.current = undefined;
-            setRecording(false);
-            setTranscribing(true);
-          }}><Check size={17} /></button>
-        </div>}
-        <textarea spellCheck={spellCheck} hidden={recording}
+        <textarea spellCheck={spellCheck}
           ref={textareaRef}
           rows={1}
           value={text}
+          onBeforeInput={() => { before.current = selection(); }}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={e => {
+            composing.current = false;
+            if (draft.current !== e.currentTarget.value) edit(e.currentTarget.value, e.currentTarget.selectionStart);
+            const run = dictation.current;
+            if (run?.deferred) {
+              run.deferred();
+              run.deferred = undefined;
+            }
+          }}
           onChange={(e) => {
-            setText(e.target.value);
+            edit(e.target.value, e.target.selectionStart, before.current);
+            before.current = undefined;
             updateMentionState(e.target.value, e.target.selectionStart);
           }}
           onKeyDown={handleKeyDown}
-          placeholder={formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
-          className="min-w-0 flex-1 resize-none bg-transparent text-[1.0rem] leading-[1.5rem] text-white outline-none placeholder:text-[#898989]"
+          placeholder={recording ? t.voiceSession.listening : formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
+          className="min-w-0 flex-1 resize-none bg-transparent text-sm pointer-coarse:text-base leading-6 text-white outline-none placeholder:text-[#898989]"
         />
-        {!recording && <>
-          <button type="button" disabled={transcribing || voiceSessionOpen} onClick={handleToggleVoice}
-            title={transcribing ? t.chat.voiceTranscribing : t.chat.voiceStart} className={iconButton}>
-            {transcribing ? <Loader2 size={16} className="animate-spin" /> : <Mic size={16} />}
-          </button>
-          <button type="button" disabled={transcribing || voiceSessionOpen || sending || stopping}
-            onClick={onOpenVoiceSession} aria-pressed={voiceSessionOpen} title={t.voiceSession.title} className={accentButton}>
+        {recording ? <button type="button" title={t.chat.finishDictation} aria-label={t.chat.finishDictation}
+          onMouseDown={e => e.preventDefault()} onClick={() => finish('keep')}
+          className="flex h-[26px] pointer-coarse:h-11 shrink-0 items-center justify-center gap-1.5 rounded-full bg-white/10 px-2 text-sm text-white hover:bg-white/15">
+          <Square size={10} className="fill-current" />
+          <span className="min-w-[5ch] tabular-nums">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
+          <span ref={level} aria-hidden className="flex items-center gap-0.5">
+            {[5, 10, 14, 9, 6].map(height => <i key={height} className="w-0.5 rounded-full bg-white/70" style={{ height: `calc(3px + var(--level, 0) * ${height}px)` }} />)}
+          </span>
+        </button> : transcribing ? <button type="button" title={t.common.cancel} aria-label={t.common.cancel} className={iconButton} onClick={cancel}><X size={16} /></button>
+          : <button type="button" disabled={voiceSessionOpen || sending || stopping || uploading} onClick={() => void startVoice(false)}
+            onMouseDown={e => e.preventDefault()} aria-label={t.chat.voiceStart} aria-keyshortcuts="Control+d" className={iconButton}>
+            <Mic size={16} /><span className={tip}>{t.chat.dictateHint} <kbd>Ctrl</kbd>+<kbd>D</kbd>{t.chat.dictateSuffix}</span>
+          </button>}
+        {!(isRunning || hasInput || recording || transcribing || sending || stopping) ? !voiceSessionOpen && <button type="button" disabled={uploading}
+            onClick={onOpenVoiceSession} aria-pressed={voiceSessionOpen} aria-label={t.chat.startVoiceChat} className={accentButton}>
             <AudioLines size={18} />
-          </button>
-          {(isRunning || hasInput || sending || stopping) && <button type="button"
+            <span className={tip}>{t.chat.startVoiceChat}</span>
+          </button> : <button type="button"
             disabled={transcribing || sending || stopping || uploading || (isRunning && !activeTurnId)}
-            onClick={primaryAction} title={actionTitle} className={accentButton}>
-            {sending || stopping ? <Loader2 size={16} className="animate-spin" /> : isRunning
-              ? (hasInput ? <CornerDownRight size={18} /> : <Square size={13} className="fill-current" />)
+            onMouseDown={e => e.preventDefault()} onClick={() => stopTurn ? void handleStop() : void handleSubmit()}
+            title={transcribing ? t.chat.voiceTranscribing : actionTitle} aria-label={actionTitle} className={accentButton}>
+            {sending || stopping || transcribing ? <Loader2 size={16} className="animate-spin" /> : isRunning && !recording
+              ? (stopTurn ? <Square size={13} className="fill-current" /> : <CornerDownRight size={18} />)
               : <ArrowUp size={19} />}
           </button>}
-        </>}
       </div>
     </div>
   );

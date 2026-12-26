@@ -1,0 +1,92 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { api } from '../../../api/client';
+import type { SpeechModel, SpeechProvider } from '../../../api/types';
+import { useAppStore } from '../../../state/store';
+import { VoiceSettings } from '../../../views/VoiceSettings';
+import { resolveSpeech } from '../../../utils/speechRoute';
+import { speakVoice, unlockAudio } from '../../../utils/audioOutput';
+
+vi.mock('../../../utils/audioOutput', () => ({ speakVoice: vi.fn(), unlockAudio: vi.fn() }));
+
+const initial = useAppStore.getState();
+const provider = { id: 'p', name: 'My provider', protocol: 'volcengine_doubao' } as SpeechProvider;
+const model = { id: 'kokoro-zh', name: 'Kokoro', kind: 'tts', languages: ['zh'], status: 'in_use', active: true } as SpeechModel;
+let root: Root;
+const click = async (label: string) => {
+  const button = [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === label || b.textContent === label);
+  expect(button, label).toBeTruthy();
+  await act(async () => button!.click());
+};
+
+beforeEach(async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('speechSynthesis', Object.assign(new EventTarget(), { getVoices: () => [{ voiceURI: 'native-id', name: 'Native', lang: 'en-US' }] }));
+  useAppStore.setState({ locale: 'en-US', voiceEngine: 'cloud', speechProviderId: 'p', localTts: false, localStt: false, browserStt: false, browserTts: false });
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [provider] });
+  vi.spyOn(api, 'listSpeechModels').mockResolvedValue({ models: [model], active_stt_id: '', active_tts_id: model.id, language: 'auto', local_endpoint_ready: true });
+  vi.spyOn(api, 'listAudioVoices').mockResolvedValue({ voices: [{ id: 'server-id', name: 'Server' }], default_voice: '', num_speakers: 1 });
+  vi.spyOn(api, 'getSpeechCapabilities').mockRejectedValue(new Error('Offline'));
+  root = createRoot(document.body.appendChild(document.createElement('div')));
+  await act(async () => root.render(createElement(VoiceSettings)));
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  document.body.replaceChildren();
+  useAppStore.setState(initial);
+  localStorage.clear();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+it('switches browser legs independently and clears the right overrides on local, provider and Auto selections', async () => {
+  vi.spyOn(api, 'activateSpeechModel').mockResolvedValue(model);
+  await click('Browser recognition');
+  expect((await resolveSpeech('stt')).browser).toBe(true);
+  expect(document.querySelector('[title="Server"]')).toBeTruthy();
+  await click('Browser synthesis');
+  expect(document.querySelector('[title="Native"]')).toBeTruthy();
+  await click('On this server');
+  await click('Use');
+  expect(useAppStore.getState()).toMatchObject({ localTts: true, browserStt: true, browserTts: false });
+  await click('Cloud');
+  await click('Use');
+  expect(useAppStore.getState()).toMatchObject({ localTts: false, browserStt: false, browserTts: false });
+  await click('Browser synthesis');
+  await click('Auto routing');
+  expect(useAppStore.getState()).toMatchObject({ browserStt: false, browserTts: false, speechProviderId: '', voiceProviderId: '', voiceEngine: 'auto' });
+  await click('Browser speech');
+  expect(document.querySelectorAll('[role="switch"]')).toHaveLength(1);
+});
+
+it('unlocks and previews a scoped candidate without committing it, then aborts on change', async () => {
+  vi.mocked(speakVoice).mockImplementationOnce(() => new Promise(() => {}));
+  const { scope } = await resolveSpeech('tts');
+  await click('Preview Server');
+  expect(unlockAudio).toHaveBeenCalledBefore(vi.mocked(speakVoice));
+  const [, signal, options] = vi.mocked(speakVoice).mock.calls[0];
+  expect(options).toMatchObject({ candidate: 'server-id', scope });
+  expect(useAppStore.getState().voiceSelections[scope]).toBeUndefined();
+  await click('Browser synthesis');
+  expect(signal.aborted).toBe(true);
+});
+
+it('sends separate optional Doubao resource IDs without a cluster or shared resource', async () => {
+  const create = vi.spyOn(api, 'createSpeechProvider').mockResolvedValue(provider);
+  const setup = [...document.querySelectorAll('button')].find(b => b.closest('section')?.textContent?.includes('Volcengine') && b.textContent === 'Set up');
+  await act(async () => setup!.click());
+  const form = document.querySelector('form')!;
+  const asr = form.querySelector<HTMLInputElement>('[name="asr_resource_id"]')!;
+  const tts = form.querySelector<HTMLInputElement>('[name="tts_resource_id"]')!;
+  expect(asr.required || tts.required).toBe(false);
+  asr.value = ' input ';
+  tts.value = 'output';
+  await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  const payload = create.mock.calls[0][0];
+  expect(payload).toMatchObject({ asr_resource_id: 'input', tts_resource_id: 'output' });
+  expect(payload).not.toHaveProperty('resource_id');
+  expect(payload).not.toHaveProperty('cluster');
+});
