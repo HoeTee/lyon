@@ -22,6 +22,10 @@ export function markdownToSpeech(markdown: string) {
     .replace(/\s+/g, ' ').trim();
 }
 
+export function hasSpeech(markdown: string) {
+  return /[\p{L}\p{N}]/u.test(markdownToSpeech(markdown));
+}
+
 export function speechChunks(text: string, limit = 3500) {
   const chunks: string[] = [];
   let chunk = '';

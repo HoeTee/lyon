@@ -53,11 +53,28 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
     ALLOW: { label: zh ? '始终允许' : 'Always allow', icon: <CircleCheck size={17} className="text-green-500" /> },
     DENY: { label: zh ? '始终拒绝' : 'Always deny', icon: <Ban size={17} className="text-red-500" /> },
   };
+  async function mount() {
+    setBusy(true);
+    try {
+      await api.upsertBotMcpBinding(botId, selected.id.slice(4), { enabled: true });
+      const latest = await api.getBotBundles(botId);
+      setServers(latest.mounted.filter(b => b.kind === 'mcp'));
+    } catch {
+      toast.error(zh ? '无法挂载或刷新服务' : 'Could not mount or refresh this server.');
+    } finally {
+      setBusy(false);
+    }
+  }
   async function save(remove?: string) {
     setBusy(true);
     try {
       const latest = await api.getBotBundles(botId);
       const fresh = latest.mounted.find((b) => b.id === selected.id);
+      if (fresh?.inherited) {
+        setServers(latest.mounted.filter(b => b.kind === 'mcp'));
+        setEditing(false);
+        return;
+      }
       const body = fresh && (remove || tools(fresh).includes(tool)) && mergeRule(fresh, remove || tool, remove ? null : rule);
       if (!body) throw new Error();
       const result = await api.upsertBotMcpBinding(botId, selected.id.slice(4), body);
@@ -88,6 +105,7 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
           value={selected.id}
           onChange={(e) => {
             setServerId(e.target.value);
+            setEditing(false);
             setTool('');
             setRule('ASK');
           }}
@@ -99,6 +117,10 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
           ))}
         </select>
       </label>
+      {selected.inherited ? <div className="settings-line">
+        <span>{zh ? '从软件包继承' : 'Inherited from package'}</span>
+        <button disabled={busy} onClick={mount}>{zh ? '直接挂载以编辑规则' : 'Mount directly to edit rules'}</button>
+      </div> : <>
       {permissions &&
         Object.entries(permissions).map(([name, value]) => (
           <div key={name} className="settings-line">
@@ -148,6 +170,7 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
           </button>
         </fieldset>
       )}
+      </>}
     </>
   );
 }

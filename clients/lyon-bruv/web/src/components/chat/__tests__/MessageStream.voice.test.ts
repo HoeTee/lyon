@@ -42,6 +42,14 @@ function stream(activeTurnId: string, title = call.title) {
 const render = (activeTurnId: string) => renderToStaticMarkup(stream(activeTurnId));
 
 describe('voice rows in MessageStream', () => {
+  it('disables read aloud and explains why for code-only replies', () => {
+    const node = stream('');
+    node.props.thread.messages.push({ id: 'code', seq: 3, role: 'assistant', content: '```ts\nx()\n```' });
+    const host = document.createElement('div');
+    host.innerHTML = renderToStaticMarkup(node);
+    const hint = getMessages(useAppStore.getState().locale).voiceSession.noSpeech;
+    expect(host.querySelector(`button[disabled][title="${hint}"]`)).toBeTruthy();
+  });
   it('toggles a timed row without disturbing typed messages', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });

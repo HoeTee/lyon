@@ -52,15 +52,17 @@ export function createVoiceCall(threadId: string) {
   let ended_at: string | undefined;
   let pending = Promise.resolve();
 
-  // POST replaces membership. Serialize snapshots, including receipts arriving after hang-up.
-  function persist() {
+  // A closing keepalive must start synchronously, even during a pending membership POST.
+  function persist(closeNow = false) {
     if (!turns.size) return pending;
     const body = { call_id, started_at, ended_at, turn_ids: [...turns] };
-    pending = pending.then(async () => {
-      if (account !== useAppStore.getState().user?.user_id) return;
+    async function save() {
+      if (body.ended_at !== ended_at || account !== useAppStore.getState().user?.user_id) return;
       const call = await api.saveVoiceCall(threadId, body);
-      if (account === useAppStore.getState().user?.user_id) upsertVoiceCall(call);
-    }).catch(() => {
+      if (body.ended_at === ended_at && account === useAppStore.getState().user?.user_id) upsertVoiceCall(call);
+    }
+    pending = (closeNow ? save() : pending.then(save)).catch(() => {
+      if (body.ended_at !== ended_at) return;
       toast.error(useAppStore.getState().locale === 'zh-CN' ? '无法保存语音通话' : 'Could not save voice chat');
     });
     return pending;
@@ -75,7 +77,7 @@ export function createVoiceCall(threadId: string) {
     finish() {
       if (ended_at) return pending;
       ended_at = new Date().toISOString();
-      return persist();
+      return persist(true);
     },
   };
 }

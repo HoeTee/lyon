@@ -244,6 +244,8 @@ export const zhCN = {
     swarmProgress: '{done} / {total} 位已完成',
   },
   voiceSession: {
+    noSpeech: '无可读文本',
+    submitUnknown: '提交超时，结果未知。请先查看聊天记录再决定是否重发。',
     speechBusy: '语音引擎正忙，请稍后重试。',
     microphoneMissing: '麦克风不可用，请重新连接或在设置中选择系统默认。',
     unconfigured: '本地模型权重已保存，但尚未配置语音推理服务。请在服务器上设置 LYON_LOCAL_SPEECH_URL。',

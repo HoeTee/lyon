@@ -19,6 +19,10 @@ export class DictationDraft {
   private stable = '';
   private owns = false;
 
+  get originalStart() {
+    return !this.owns && this.original ? this.start : undefined;
+  }
+
   constructor(public value: string, selection: Selection) {
     this.start = selection.start;
     this.end = selection.end;

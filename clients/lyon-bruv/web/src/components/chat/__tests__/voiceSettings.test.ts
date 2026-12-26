@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { api } from '../../../api/client';
+import { api, APIError } from '../../../api/client';
 import type { SpeechModel, SpeechProvider } from '../../../api/types';
 import { useAppStore } from '../../../state/store';
 import { VoiceSettings } from '../../../views/VoiceSettings';
@@ -60,6 +60,35 @@ it('switches browser legs independently and clears the right overrides on local,
   expect(useAppStore.getState()).toMatchObject({ browserStt: false, browserTts: false, speechProviderId: '', voiceProviderId: '', voiceEngine: 'auto' });
   await click('Browser speech');
   expect(document.querySelectorAll('[role="switch"]')).toHaveLength(1);
+});
+
+it('uses a loadable pre-extracted sidecar bank without activating an absent archive', async () => {
+  const activate = vi.spyOn(api, 'activateSpeechModel');
+  await click('Browser synthesis');
+  await click('On this server');
+  expect(document.body.textContent).not.toContain('In use');
+  vi.mocked(api.listSpeechModels).mockResolvedValue({ models: [{ ...model, active: false, status: 'not_downloaded', local_endpoint_ready: true }],
+    active_stt_id: '', active_tts_id: '', language: 'auto', local_endpoint_ready: true,
+    tts: { ready: true, effective_engine: 'local', active_model_id: model.id, active_provider_id: 'local', provider_name: '', reason: '' } });
+  await click('Refresh');
+  await click('Use');
+  expect(activate).not.toHaveBeenCalled();
+  expect((await resolveSpeech('tts')).params.mode).toBe('local');
+  expect(document.body.textContent).toContain('In use');
+});
+
+it('offers Use for another loadable sidecar model and keeps browser routing on gateway rejection', async () => {
+  const whisper = { ...model, id: 'whisper-tiny', kind: 'stt', active: false, status: 'not_downloaded' } as SpeechModel;
+  const activate = vi.spyOn(api, 'activateSpeechModel').mockRejectedValue(new APIError(409, { code: 'CONFLICT' }));
+  await click('Browser recognition');
+  vi.mocked(api.listSpeechModels).mockResolvedValue({ models: [whisper], active_stt_id: '', active_tts_id: '',
+    language: 'auto', local_endpoint_ready: true, local_sidecar: { configured: true, reachable: true, provider_device: 'cpu',
+      models: { [whisper.id]: { installed: true, loadable: true, loaded_generation: '', execution_provider: 'cpu' } } } });
+  await click('On this server');
+  await click('Use');
+  expect(activate).toHaveBeenCalledWith(whisper.id, 'auto');
+  expect((await resolveSpeech('stt')).browser).toBe(true);
+  expect(document.body.textContent).not.toContain('In use');
 });
 
 it('unlocks and previews a scoped candidate without committing it, then aborts on change', async () => {

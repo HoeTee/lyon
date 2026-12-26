@@ -1,5 +1,6 @@
 import { InlineMentions, RelayRow } from './mentions';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { hasSpeech } from '../../utils/markdownToSpeech';
 import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import {
   ArrowDown,
@@ -56,6 +57,7 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
 }
 
 function SpeakButton({ text, labeled, incomplete }: { text: string; labeled?: boolean; incomplete?: boolean }) {
+  const speakable = useMemo(() => !incomplete && hasSpeech(text), [text, incomplete]);
   const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
   const [retry, setRetry] = useState<() => void>();
   const current = useRef<AbortController | null>(null);
@@ -78,7 +80,7 @@ function SpeakButton({ text, labeled, incomplete }: { text: string; labeled?: bo
       setState('idle');
       return;
     }
-    if (incomplete || !text.trim()) return;
+    if (!speakable) return;
     const run = new AbortController();
     current.current = run;
     setState('loading');
@@ -104,9 +106,9 @@ function SpeakButton({ text, labeled, incomplete }: { text: string; labeled?: bo
     <button
       type="button"
       onClick={() => void toggle()}
-      disabled={incomplete || !text.trim()}
+      disabled={!speakable}
       className="disabled:opacity-40"
-      title={state !== 'idle' ? t.chat.voiceStopPlay : t.chat.voicePlay}
+      title={!incomplete && !speakable ? t.voiceSession.noSpeech : state !== 'idle' ? t.chat.voiceStopPlay : t.chat.voicePlay}
     >
       {retry ? (locale === 'zh-CN' ? '点击播放' : 'Tap to play') : state === 'loading' ? (
         <Loader2 className="h-3 w-3 animate-spin" />

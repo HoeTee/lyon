@@ -279,6 +279,7 @@ export interface AppState {
   workspaces: Workspace[];
   workspacesLoaded: boolean;
   inboxItems: InboxItem[];
+  inboxCursor?: string;
   inboxUnavailable: boolean;
   inboxFocus?: string;
   models: ModelInfo[];
@@ -357,7 +358,7 @@ export interface AppState {
   setBots: (bots: Bot[]) => void;
   upsertBot: (bot: Bot) => void;
   setWorkspaces: (workspaces: Workspace[]) => void;
-  setInboxItems: (items: InboxItem[]) => void;
+  setInboxItems: (items: InboxItem[], cursor?: string) => void;
   removeInboxItem: (itemId: string) => void;
   setModels: (models: ModelInfo[]) => void;
   setMarketData: (presets: MarketPreset[], packages: InstalledPackage[]) => void;
@@ -435,6 +436,20 @@ export async function removeBot(bot: Bot) {
   throw new Error('Deletion not confirmed');
 }
 
+let inboxVersion = 0;
+export async function refreshInbox(cursor?: string) {
+  const version = ++inboxVersion;
+  const initial = useAppStore.getState();
+  const page = await api.listInbox('OPEN', cursor).catch(() => null);
+  const state = useAppStore.getState();
+  if (version !== inboxVersion || state.sessionEpoch !== initial.sessionEpoch) return;
+  if (!page) return useAppStore.setState({ inboxUnavailable: true });
+  const retained = cursor ? state.inboxItems : state.inboxItems.filter(i => !initial.inboxItems.includes(i));
+  const merged = new Map(retained.map(i => [i.item_id, i]));
+  for (const item of page.items) merged.set(item.item_id, item);
+  state.setInboxItems([...merged.values()], page.next_cursor);
+}
+
 export async function hydrateInbox(summary: InboxItem) {
   const owner = useAppStore.getState().sessionEpoch;
   const item = await api.getInboxItem(summary.item_id).catch(() => null);
@@ -444,7 +459,7 @@ export async function hydrateInbox(summary: InboxItem) {
       return { inboxItems: state.inboxItems.map(i => i === summary ? { ...i, hydration: 'failed' as const } : i) };
     }
     const turn = item.turn_id || item.payload_json?.turn_id;
-    const closed = item.status !== 'OPEN' || state.threads[item.thread_id]?.finishedTurns?.some(t => t.id === turn);
+    const closed = item.status !== 'OPEN' || (item.kind !== 'UNKNOWN_RECONCILE' && state.threads[item.thread_id]?.finishedTurns?.some(t => t.id === turn));
     return { inboxItems: state.inboxItems.flatMap(i => i !== summary ? [i] : closed ? [] : [{ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' }]) };
   });
 }
@@ -654,8 +669,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     }),
 
   setWorkspaces: (workspaces) => set((state) => ({ ...workspaceUpdate(state, workspaces), workspacesLoaded: true })),
-  setInboxItems: (items) => set(state => ({
+  setInboxItems: (items, inboxCursor) => set(state => ({
+    inboxCursor,
     inboxItems: items.filter(item => {
+      if (item.kind === 'UNKNOWN_RECONCILE') return true;
       const id = item.turn_id || item.payload_json?.turn_id;
       return !id || !state.threads[item.thread_id]?.finishedTurns?.some(turn => turn.id === id);
     }).map(item => item.hydration ? item : ({ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' })),
@@ -931,7 +948,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const turnId = snap.turn_id || existing.activeTurnId || undefined;
       const nextSeq = typeof snap.applied_seq === 'number' ? snap.applied_seq : snap.last_seq ?? 0;
       return {
-        inboxItems: terminal && turnId ? state.inboxItems.filter(item =>
+        inboxItems: terminal && turnId ? state.inboxItems.filter(item => item.kind === 'UNKNOWN_RECONCILE' ||
           (item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id) !== turnId) : state.inboxItems,
         threads: {
           ...state.threads,
@@ -1149,6 +1166,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const id = frame.turn_id || activeTurnId;
         if (id) {
           if (!succeeded) inboxItems = inboxItems.filter(item => {
+            if (item.kind === 'UNKNOWN_RECONCILE') return true;
             const owner = item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id;
             return owner ? owner !== id : item.thread_id !== tid;
           });
@@ -1398,7 +1416,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       bots: [],
       workspacesLoaded: false,
       workspaces: [],
-      inboxItems: [], inboxUnavailable: false, inboxFocus: undefined,
+      inboxItems: [], inboxCursor: undefined, inboxUnavailable: false, inboxFocus: undefined,
       models: [],
       presets: [],
       packages: [],

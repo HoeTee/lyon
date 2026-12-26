@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../api/client';
+import { api, APIError } from '../api/client';
 import type { SpeechModel, SpeechCatalog, SpeechProvider } from '../api/types';
 import { useSpeechRoute, useVoiceChoices, VoiceSpeedPicker } from '../components/chat/VoiceSpeedPicker';
 import { isBrowserSttSupported, isBrowserTtsSupported } from '../utils/browserSpeech';
@@ -93,23 +93,41 @@ export function VoiceSettings({ addProvider = false } = {}) {
   function modelAction(model: SpeechModel) {
     const { id, kind, status } = model;
     const localKey = kind === 'stt' ? 'localStt' : 'localTts';
-    const using = status === 'in_use' && !browser && (kind === 'stt' ? localStt && !browserStt : localTts && !browserTts);
+    const route = kind === 'stt' ? recognition : choices.route;
+    const leg = catalog?.[kind];
+    const health = catalog?.local_sidecar?.models?.[id];
+    const loadable = health ? catalog?.local_sidecar?.reachable && health.installed && health.loadable : model.local_endpoint_ready;
+    const cached = status === 'ready' || status === 'in_use';
+    const configured = kind === 'stt' ? catalog?.active_stt_id : catalog?.active_tts_id;
+    const preferred = kind === 'stt' ? 'sensevoice-small' : 'kokoro-zh';
+    const active = leg ? leg.ready && leg.effective_engine === 'local' && leg.active_model_id === id
+      : configured ? configured === id : loadable && (route?.model || preferred) === id;
+    const using = route?.params.mode === 'local' && active;
     const selectLocal = () => configure({ voiceEngine: speechProviderId || legacy ? 'cloud' : 'auto', [localKey]: true,
       [kind === 'stt' ? 'browserStt' : 'browserTts']: false, speechLanguage: language });
     const remove = () => run(async () => {
       await api.deleteSpeechModel(id);
       if (model.active) configure({ [localKey]: false, [kind === 'stt' ? 'browserStt' : 'browserTts']: true });
     });
-    if (status === 'downloading') return <>
+    if (status === 'downloading' && !loadable) return <>
       <div className="grid text-xs tabular-nums">{model.progress}%<progress className="h-2 w-14 accent-blue-500" value={model.progress} max={100} /></div>
       <button aria-label={t.common.cancel} onClick={remove}><X size={14} /></button>
     </>;
-    if (status === 'not_downloaded' || status === 'error') return <button onClick={() => run(() => api.downloadSpeechModel(id))}>{zh ? '下载' : 'Download'}</button>;
+    const download = <button onClick={() => run(() => api.downloadSpeechModel(id))}>{zh ? '下载' : 'Download'}</button>;
+    if (!cached && !loadable) return download;
     return <>
-      <button aria-label={t.common.delete} onClick={remove}><Trash2 size={14} /></button>
+      {!cached && !active && status !== 'downloading' && download}
+      {cached && <button aria-label={t.common.delete} onClick={remove}><Trash2 size={14} /></button>}
       {using ? <span className="inline-flex items-center gap-1"><Check size={14} />{zh ? '使用中' : 'In use'}</span> :
         <button onClick={() => run(async () => {
-          await api.activateSpeechModel(id, language);
+          if (!active) {
+            try { await api.activateSpeechModel(id, language); }
+            catch (error) {
+              if (cached || !(error instanceof APIError) || error.status !== 409) throw error;
+              toast.error(zh ? '网关无法启用此模型，请先下载。' : 'The gateway could not activate this model. Download it first.');
+              return;
+            }
+          }
           selectLocal();
         })}>{zh ? '使用' : 'Use'}</button>}
     </>;
@@ -172,8 +190,6 @@ export function VoiceSettings({ addProvider = false } = {}) {
                 {model.status === 'downloading' && <p>{(model.downloaded_bytes / 1e6).toFixed(1)} MB {zh ? '已下载' : 'transferred'}</p>}
                 {model.progress === 100 && !model.local_endpoint_ready && <p>{zh ? '推理主机尚未就绪' : 'Not ready on inference host'}</p>}
                 <p className="compact-metric text-xs">{model.quality} · {size}</p>
-                {model.status === 'in_use' && (browser || !(kind === 'stt' ? localStt && !browserStt : localTts && !browserTts)) &&
-                  <small className="text-emerald-600 dark:text-emerald-300">✓ {zh ? '本地使用中' : 'In use locally'}</small>}
                 {model.error && <p className="text-xs text-rose-500">{model.error}</p>}
               </div>
               <span className="metric">{model.quality}</span><span className="metric">{size}</span>

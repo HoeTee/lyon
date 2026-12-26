@@ -8,13 +8,14 @@ import { deadline, resolveSpeech, speechLocale } from '../../utils/speechRoute';
 import { localDictation } from '../../utils/localDictation';
 import { VoiceSpeedPicker } from './VoiceSpeedPicker';
 import { createVoiceCall } from '../../utils/voiceCall';
+import { hasSpeech } from '../../utils/markdownToSpeech';
 import { useAppStore, type ThreadProjection } from '../../state/store';
 import { startBrowserDictation } from '../../utils/browserSpeech';
 export { speakVoice } from '../../utils/audioOutput';
 
 export type VoiceState = {
   phase: 'connecting' | 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
-  error?: 'denied' | 'unavailable' | 'failed' | 'unconfigured' | 'inactive' | 'unreachable' | 'upstream' | 'speechBusy' | 'microphoneMissing';
+  error?: 'noSpeech' | 'submitUnknown' | 'denied' | 'unavailable' | 'failed' | 'unconfigured' | 'inactive' | 'unreachable' | 'upstream' | 'speechBusy' | 'microphoneMissing';
 };
 type VoiceEvent =
   | 'connect'
@@ -29,7 +30,7 @@ type VoiceEvent =
 
 export function transition(state: VoiceState, event: VoiceEvent): VoiceState {
   if (event === 'cancel') return { phase: 'idle' };
-  if (event === 'denied' || event === 'unavailable' || event === 'failed' || event === 'unconfigured' ||
+  if (event === 'noSpeech' || event === 'submitUnknown' || event === 'denied' || event === 'unavailable' || event === 'failed' || event === 'unconfigured' ||
       event === 'inactive' || event === 'unreachable' || event === 'upstream' || event === 'speechBusy' || event === 'microphoneMissing')
     return { phase: 'idle', error: event };
   if (state.phase === 'idle' && event === 'connect') return { phase: 'connecting' };
@@ -103,11 +104,18 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   const options: Record<string, string> = {};
   if (selectedModelOverride) options.model = selectedModelOverride;
   if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
-  const { turn_id } = await api.submitTurn(threadId, { text: text.trim(), options });
+  const submitting = deadline(signal, 30000);
+  submitting.throwIfAborted();
+  const { turn_id } = await api.submitTurn(threadId, { text: text.trim(), options }, submitting).catch(error => {
+    if (submitting.aborted && !signal.aborted) throw new DOMException('Unknown submission outcome', 'SubmitTimeout');
+    throw error;
+  });
   member?.(turn_id);
   const interrupt = () => {
     if (finalReply(useAppStore.getState().threads[threadId], turn_id) === undefined) {
-      void api.controlTurn(threadId, turn_id, { kind: 'CANCEL' }).catch(() => {});
+      void api.controlTurn(threadId, turn_id, { kind: 'CANCEL' }).catch(() => {
+        toast.error(useAppStore.getState().locale === 'zh-CN' ? '无法取消任务，请检查聊天记录。' : 'Could not cancel the task. Check the chat.');
+      });
     }
   };
   if (signal.aborted) {
@@ -405,6 +413,11 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         signal.throwIfAborted();
         setLeg('playback');
         setTranscript(rows => [...rows, { role: 'assistant', text: response }]);
+        if (!hasSpeech(response)) {
+          dispatch('noSpeech');
+          setPanel('transcript');
+          return;
+        }
         operation = 'audio';
         levels.current.fill(0);
         playback.current = new AbortController();
@@ -423,7 +436,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
           setPanel('transcript');
           return;
         }
-        dispatch(voiceError(error, operation));
+        dispatch(error instanceof DOMException && error.name === 'SubmitTimeout' ? 'submitUnknown' : voiceError(error, operation));
         setPanel('transcript');
       } finally {
         if (current.current === run) {
@@ -481,7 +494,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         >
           {muted ? <MicOff /> : <Mic />}
         </button>
-        <button title={labels.hangup} onClick={() => { void call.finish(); onClose(); }}>
+        <button title={labels.hangup} onClick={() => { current.current?.abort(); void call.finish(); onClose(); }}>
           <Phone className="rotate-[135deg] fill-current" />
         </button>
       </div>
@@ -497,7 +510,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
           {state.error && (
             <div className="mt-3 flex flex-wrap gap-3 text-left text-xs underline">
               <button onClick={() => dispatch('cancel')}>{labels.start}</button>
-              <SpeechRecovery onSwitch={() => dispatch('cancel')} />
+              {state.error !== 'noSpeech' && state.error !== 'submitUnknown' && <SpeechRecovery onSwitch={() => dispatch('cancel')} />}
             </div>
           )}
         </div>

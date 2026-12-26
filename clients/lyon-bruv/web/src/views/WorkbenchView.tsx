@@ -12,7 +12,7 @@ import { api } from '../api/client';
 import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { createEmptyThreadProjection, refreshBots, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { createEmptyThreadProjection, refreshBots, refreshInbox, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
 import { stopOutput, unlockAudio } from '../utils/audioOutput';
 import { isDictating } from '../utils/localDictation';
 import { recoverHistoryTurns } from '../utils/voiceCall';
@@ -74,6 +74,23 @@ export function navigateAssistant(bot: Bot, navigate: (path: string, options: { 
   navigate(`/assistant/${encodeURIComponent(bot.bot_id)}`, { replace: !!history.state?.lyonOverlay });
 }
 
+export function VoiceCallHistory({ threadId }: { threadId: string }) {
+  const locale = useAppStore(s => s.locale);
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const run = new AbortController();
+    void loadVoiceCalls(threadId, run.signal).catch(() => {
+      if (!run.signal.aborted) setFailed(true);
+    });
+    return () => run.abort();
+  }, [threadId, attempt]);
+  return failed ? <p role="alert" className="p-2 text-center text-sm">
+    {locale === 'zh-CN' ? '无法加载语音通话记录' : 'Could not load voice calls.'}
+    <button className="ml-2 underline" onClick={() => { setFailed(false); setAttempt(n => n + 1); }}>{getMessages(locale).common.retry}</button>
+  </p> : null;
+}
+
 export function WorkbenchView() {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [, setLocation] = useLocation();
@@ -96,7 +113,6 @@ export function WorkbenchView() {
   const setSession = useAppStore((s) => s.setSession);
   const userId = useAppStore(s => s.user?.user_id);
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
-  const setInboxItems = useAppStore((s) => s.setInboxItems);
   const setModels = useAppStore((s) => s.setModels);
   const setMarketData = useAppStore((s) => s.setMarketData);
   const selectBot = useAppStore((s) => s.selectBot);
@@ -139,14 +155,13 @@ export function WorkbenchView() {
         if (cancelled) return;
         setSession(activeSession);
 
-        const initialInbox = useAppStore.getState().inboxItems;
-        const [botList, wsList, inbox, modelList, presetList, pkgList] = await Promise.all([
+        const [botList, wsList, modelList, presetList, pkgList] = await Promise.all([
           refreshBots().catch(() => null),
           api.listWorkspaces().catch(() => null),
-          api.listInbox('OPEN').catch(() => null),
           api.listModels().catch(() => null),
           api.listMarketPresets().catch(() => null),
           api.listMarketPackages().catch(() => null),
+          refreshInbox(),
         ]);
         if (cancelled) return;
 
@@ -168,8 +183,6 @@ export function WorkbenchView() {
           for (let i = 0; i < 3; i++) void loadPreviews();
         }
         if (wsList) setWorkspaces(wsList);
-        if (inbox) setInboxItems([...useAppStore.getState().inboxItems.filter(i => !initialInbox.includes(i) && !inbox.some(x => x.item_id === i.item_id)), ...inbox]);
-        else useAppStore.setState({ inboxUnavailable: true });
         if (modelList) setModels(modelList);
         if (presetList && pkgList) setMarketData(presetList, pkgList);
         if (!botList || !wsList || !modelList || !presetList || !pkgList) toast.error(t.common.unknownError);
@@ -286,12 +299,7 @@ export function WorkbenchView() {
     if (activeThreadId && firstMissing && lastMissing) return recoverHistoryTurns(activeThreadId, firstMissing, lastMissing);
   }, [activeThreadId, firstMissing, lastMissing]);
 
-  useEffect(() => {
-    if (!activeThreadId) return;
-    const run = new AbortController();
-    void loadVoiceCalls(activeThreadId, run.signal).catch(() => {});
-    return () => { run.abort(); stopOutput(); };
-  }, [activeThreadId]);
+  useEffect(() => () => stopOutput(), [activeThreadId]);
 
   useEffect(() => {
     if (!activeThreadId) return;
@@ -685,6 +693,7 @@ export function WorkbenchView() {
         <ErrorBoundary regionName="chat">
           {activeBot && activeThread ? (
             <div className="flex min-h-0 flex-1 flex-col">
+              <VoiceCallHistory key={activeThread.threadId} threadId={activeThread.threadId} />
               <div className="relative min-h-0 flex-1">
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-16 bg-linear-to-b from-[var(--bg-pane)] to-transparent" />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />

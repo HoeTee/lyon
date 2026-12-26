@@ -1,5 +1,5 @@
 import { Blob, mentionQueryAt, tokenStyle, type Mention } from './mentions';
-import { rebaseTokens, serializeDraft } from './mentionDraft';
+import { rebaseTokens, serializeDraft, shiftTokens } from './mentionDraft';
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUp, Plus, X, Paperclip, CircleDot, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
 import { stopOutput, unlockAudio } from '../../utils/audioOutput';
@@ -23,6 +23,7 @@ interface UploadedAttachment {
 type Run = {
   controller: AbortController;
   draft: DictationDraft;
+  replaced: Mention[];
   held: boolean;
   timer?: ReturnType<typeof setTimeout>;
   stop?: () => void;
@@ -124,6 +125,11 @@ export function Composer({
     if (draft.current === run.draft.value) return;
     restore.current = caret;
     tokens.current = rebaseTokens(tokens.current, draft.current, run.draft.value, caret.start);
+    const start = run.draft.originalStart;
+    if (start !== undefined && run.replaced.length) {
+      tokens.current.push(...shiftTokens(run.replaced, start));
+      tokens.current.sort((a, b) => a.start - b.start);
+    }
     draft.current = run.draft.value;
     setText(draft.current);
   }
@@ -267,7 +273,10 @@ export function Composer({
 
   const startVoice = async (held: boolean) => {
     if (isDictating() || voiceSessionOpen || submitting.current || stopping || upload.current || composing.current) return;
-    const run: Run = { controller: new AbortController(), draft: new DictationDraft(draft.current, selection()), held };
+    const range = selection();
+    const selected = tokens.current.filter(t => t.start >= range.start && t.end <= range.end);
+    const run: Run = { controller: new AbortController(), draft: new DictationDraft(draft.current, range), held,
+      replaced: shiftTokens(selected, -range.start) };
     dictation.current = run;
     setDictating(true);
     setDiagnostic('');
