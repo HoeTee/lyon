@@ -10,11 +10,16 @@ import {
   Volume2,
   Square,
   Loader2,
+  AudioLines,
+  ThumbsUp,
+  ThumbsDown,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { speakVoice, voiceError } from './VoiceSession';
-import type { Bot, InboxItem } from '../../api/types';
+import type { Bot, InboxItem, VoiceCall } from '../../api/types';
 import { useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
+import { unlockAudio } from '../../utils/audioOutput';
+import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
 import { messageGrouping } from '../../utils/messageGrouping';
 import { botDisplayName } from '../common/Avatar';
@@ -49,31 +54,45 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
   );
 }
 
-function SpeakButton({ text, labeled }: { text: string; labeled?: boolean }) {
+function SpeakButton({ text, labeled, incomplete }: { text: string; labeled?: boolean; incomplete?: boolean }) {
   const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
+  const [retry, setRetry] = useState<() => void>();
   const current = useRef<AbortController | null>(null);
-  const t = getMessages(useAppStore((s) => s.locale));
-  useEffect(() => () => current.current?.abort(), []);
+  const locale = useAppStore((s) => s.locale);
+  const t = getMessages(locale);
+  useLayoutEffect(() => {
+    setState('idle');
+    setRetry(undefined);
+    return () => {
+      current.current?.abort();
+      current.current = null;
+    };
+  }, [text, incomplete]);
 
   const toggle = async () => {
+    if (retry) return retry();
     if (current.current) {
       current.current.abort();
       current.current = null;
       setState('idle');
       return;
     }
-    if (!text.trim()) return;
+    if (incomplete || !text.trim()) return;
     const run = new AbortController();
     current.current = run;
     setState('loading');
     try {
-      await speakVoice(text.slice(0, 4000), run.signal, () => setState('playing'));
+      unlockAudio();
+      await speakVoice(text, run.signal, {
+        ready: () => { if (current.current === run) setState('playing'); },
+        blocked: labeled ? action => setRetry(() => action) : undefined,
+      });
     } catch (error) {
       if (!run.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
         toast.error(t.voiceSession[voiceError(error, 'audio')]);
       }
     } finally {
-      if (!run.signal.aborted) {
+      if (current.current === run) {
         current.current = null;
         setState('idle');
       }
@@ -84,22 +103,25 @@ function SpeakButton({ text, labeled }: { text: string; labeled?: boolean }) {
     <button
       type="button"
       onClick={() => void toggle()}
-      title={state === 'playing' ? t.chat.voiceStopPlay : t.chat.voicePlay}
+      disabled={incomplete || !text.trim()}
+      className="disabled:opacity-40"
+      title={state !== 'idle' ? t.chat.voiceStopPlay : t.chat.voicePlay}
     >
-      {state === 'loading' ? (
+      {retry ? (locale === 'zh-CN' ? '点击播放' : 'Tap to play') : state === 'loading' ? (
         <Loader2 className="h-3 w-3 animate-spin" />
       ) : state === 'playing' ? (
         <Square className="h-3 w-3 fill-current" />
       ) : (
         <Volume2 className="h-3 w-3" />
       )}
-      {labeled && (state === 'playing' ? t.chat.voiceStopPlay : t.chat.voicePlay)}
+      {labeled && !retry && (state !== 'idle' ? t.chat.voiceStopPlay : t.chat.voicePlay)}
     </button>
   );
 }
 
-export function MessageActions({ text, onQuote, onClose }: {
+export function MessageActions({ text, onQuote, onClose, incomplete }: {
   text: string;
+  incomplete?: boolean;
   onQuote: (text: string) => void;
   onClose: () => void;
 }) {
@@ -120,7 +142,7 @@ export function MessageActions({ text, onQuote, onClose }: {
         <button type="button" onClick={() => { void copyMessage(text, t); onClose(); }}>
           <Copy size={16} />{t.common.copy}
         </button>
-        <SpeakButton text={text} labeled />
+        <SpeakButton text={text} labeled incomplete={incomplete} />
         <button type="button" onClick={() => { dialog.current?.close(); onClose(); onQuote(text); }}>
           <Reply size={16} />{t.chat.quote}
         </button>
@@ -155,6 +177,8 @@ function MessageBubble({
 }) {
   // Latch only at mount: a later delta must neither cancel nor restart the entrance.
   const [animate] = useState(entering);
+  const [partialSelection, setPartialSelection] = useState('');
+  const incomplete = streaming || message.failed;
   const user = message.role === 'user';
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
@@ -175,7 +199,8 @@ function MessageBubble({
           const timer = window.setTimeout(() => {
             // Suppress the synthetic tap on the newly opened sheet at finger lift.
             bubble.addEventListener('touchend', (end) => end.preventDefault(), { signal, passive: false });
-            onLongPress(message.content);
+            if (incomplete) setPartialSelection(message.content);
+            else onLongPress(message.content);
           }, 450);
           signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
         }}
@@ -211,13 +236,57 @@ function MessageBubble({
             <button type="button" title={t.common.copy} onClick={() => void copyMessage(message.content, t)}>
               <Copy size={14} />
             </button>
-            <SpeakButton text={message.content} />
+            <SpeakButton text={message.content} incomplete={incomplete} />
             <button type="button" title={t.chat.quote} onClick={() => onQuote(message.content)}>
               <Reply size={14} />
             </button>
           </div>
         )}
       </div>
+      {partialSelection && <MessageActions text={partialSelection} incomplete onQuote={onQuote}
+        onClose={() => setPartialSelection('')} />}
+    </div>
+  );
+}
+
+function VoiceCallRow({ row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
+  row: CallRow;
+  expanded: boolean;
+  toggle: () => void;
+  saving: boolean;
+  rate: (value: 'up' | 'down') => void;
+} & Pick<StreamProps, 'onQuote' | 'onLongPress'>) {
+  const locale = useAppStore(s => s.locale);
+  const zh = locale === 'zh-CN';
+  const { call, transcript } = row;
+  const groups = expanded ? messageGrouping(transcript) : [];
+  return (
+    <div className="mt-3">
+      <div className="flex items-center justify-center text-xs text-[var(--text-muted)] [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)]">
+        <button type="button" aria-expanded={expanded} onClick={toggle}
+          className="flex min-h-8 min-w-0 items-center gap-1.5 px-2">
+          <AudioLines size={14} className="shrink-0" />
+          <span className="truncate">{call.title.trim() || getMessages(locale).voiceSession.title}</span>
+          <span className="shrink-0 tabular-nums">· {call.ended_at ? callDuration(call) : zh ? '通话中' : 'In progress'}</span>
+          <ChevronDown size={13} className={`shrink-0 motion-safe:transition-transform ${expanded ? 'rotate-180' : ''}`} />
+        </button>
+        {call.ended_at && (['up', 'down'] as const).map(value => {
+          const Icon = value === 'up' ? ThumbsUp : ThumbsDown;
+          const label = value === 'up' ? (zh ? '赞' : 'Thumbs up') : (zh ? '踩' : 'Thumbs down');
+          return <button key={value} type="button" aria-label={label} title={label} disabled={saving}
+            aria-pressed={call.feedback === value} onClick={() => rate(value)}
+            className="grid size-8 shrink-0 place-items-center aria-pressed:text-[var(--bot-accent)] disabled:opacity-50">
+            <Icon size={13} fill={call.feedback === value ? 'currentColor' : 'none'} />
+          </button>;
+        })}
+      </div>
+      {expanded && <div className="pb-2">
+        {call.summary.trim() && <p className="mt-2 text-sm whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{call.summary}</p>}
+        {!transcript.length && <p className="mt-2 text-center text-xs text-[var(--text-muted)]">{zh ? '暂无文字记录' : 'No transcript available'}</p>}
+        {transcript.map((message, index) => <MessageBubble key={message.id} message={message}
+          group={groups[index]} streaming={message.id === 'stream'} entering={false}
+          onQuote={onQuote} onLongPress={onLongPress} />)}
+      </div>}
     </div>
   );
 }
@@ -260,21 +329,31 @@ function ThreadStream({
   const defaultStarters =
     starterPrompts.length > 0 ? starterPrompts.slice(0, 3) : [...t.onboarding.templates.daily.starters];
 
-  const messages = thread.messages.slice();
-  if (thread.streamingText || thread.streamingThinking) {
-    messages.push({
-      id: 'stream',
-      seq: 0,
-      role: 'assistant',
-      content: thread.streamingText,
-      thinking: thread.streamingThinking,
-    });
+  const [expanded, setExpanded] = useState(new Set<string>());
+  const [saving, setSaving] = useState(new Set<string>());
+  async function rate(call: VoiceCall, value: 'up' | 'down') {
+    const id = call.call_id;
+    if (saving.has(id)) return;
+    setSaving(ids => new Set(ids).add(id));
+    try {
+      await saveCallFeedback(call, value);
+    } catch {
+      toast.error(locale === 'zh-CN' ? '反馈保存失败，请重试。' : 'Could not save feedback. Please try again.');
+    } finally {
+      setSaving(ids => {
+        const next = new Set(ids);
+        next.delete(id);
+        return next;
+      });
+    }
   }
+  const { rows: messages, divider } = voiceTimeline(thread, unreadAfter);
+  const streaming = messages.at(-1)?.id === 'stream';
   // Only the newly appended suffix can enter. History prepends and virtual remounts stay still.
-  const previous = useRef({ messages: thread.messages, streaming: messages.length > thread.messages.length });
+  const previous = useRef({ messages: thread.messages, streaming });
   useLayoutEffect(() => {
-    previous.current = { messages: thread.messages, streaming: messages.length > thread.messages.length };
-  }, [thread.messages, messages.length]);
+    previous.current = { messages: thread.messages, streaming };
+  }, [thread.messages, streaming]);
   const appendedFrom = thread.messages === previous.current.messages ? thread.messages.length
     : previous.current.messages.length ? thread.messages.lastIndexOf(previous.current.messages.at(-1)!) + 1 : 0;
   const hasSwarm = thread.swarmWorkers.length > 0;
@@ -288,8 +367,6 @@ function ThreadStream({
     running || thread.activeTools.some((step) => step.status === 'running') ? keys.length : -1;
   if (taskIndex !== -1) keys.push(`task-${thread.activeTurnId}`);
   const totalVirtualItems = keys.length;
-  const previousIndex = messages.findIndex((m) => m.id === unreadAfter);
-  const divider = previousIndex >= 0 ? previousIndex + 1 : -1;
   const groups = messageGrouping(messages, divider);
   const virtualizer = useVirtualizer({
     count: totalVirtualItems,
@@ -305,10 +382,9 @@ function ThreadStream({
     initialMeasurementsCache: saved?.measurements,
   });
 
-  const lastFinal = thread.messages.at(-1)?.id;
+  const lastFinal = messages.at(streaming ? -2 : -1)?.id;
   const lastSeen = useRef(saved?.unreadAfter ?? lastFinal);
   const atBottom = useRef(!saved);
-  const streaming = messages.length > thread.messages.length;
   useLayoutEffect(() => {
     if (!totalVirtualItems) return;
     if (atBottom.current) {
@@ -434,14 +510,21 @@ function ThreadStream({
                         <span className="h-px flex-1 bg-current opacity-25" />
                       </div>
                     )}
-                    <MessageBubble
+                    {'call' in message ? <VoiceCallRow row={message} expanded={expanded.has(message.id)}
+                      toggle={() => setExpanded(ids => {
+                        const next = new Set(ids);
+                        if (!next.delete(message.id)) next.add(message.id);
+                        return next;
+                      })}
+                      saving={saving.has(message.call.call_id)} rate={value => void rate(message.call, value)}
+                      onQuote={onQuote} onLongPress={onLongPress} /> : <MessageBubble
                       message={message}
                       group={groups[index]}
                       streaming={message.id === 'stream'}
-                      entering={message.id === 'stream' ? !previous.current.streaming : index >= appendedFrom && !!message.liveAppend}
+                      entering={message.id === 'stream' ? !previous.current.streaming : !!message.liveAppend && thread.messages.includes(message, appendedFrom)}
                       onQuote={onQuote}
                       onLongPress={onLongPress}
-                    />
+                    />}
                   </>
                 ) : index === taskIndex ? (
                   <FloatingTaskBar bot={bot} thread={thread} />

@@ -80,10 +80,11 @@ export function MicrophonePicker({ zh }: { zh: boolean }) {
       <select
         className="truncate"
         style={{ maxWidth: '60%' }}
-        value={inputs.some((d) => d.deviceId === id) ? id : ''}
+        value={id}
         onChange={(e) => useAppStore.getState().setPreferredMicrophoneId(e.target.value)}
       >
         <option value="">{zh ? '系统默认' : 'System default'}</option>
+        {id && !inputs.some(d => d.deviceId === id) && <option value={id} disabled>{zh ? '所选麦克风不可用' : 'Selected microphone unavailable'}</option>}
         {inputs.map((d) => (
           <option key={d.deviceId} value={d.deviceId}>
             {d.label}

@@ -24,9 +24,10 @@ import type { Bot, FSTreeEntry, LocalPairResp } from '../../api/types';
 import { useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
-import { usesBrowserSpeech } from '../chat/VoiceSession';
+import { useVoiceChoices, VoiceSpeedPicker } from '../chat/VoiceSpeedPicker';
+import { createPortal } from 'react-dom';
+import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/react-dom';
 import { Library } from './Library';
-import { usePopover } from '../common/usePopover';
 
 function buildCron(
   freq: 'daily' | 'weekly' | 'monthly',
@@ -74,6 +75,59 @@ function Section({ title, children }: { title: React.ReactNode; children: React.
 
 type WatchHandler = (workspaceId?: string) => void;
 
+function InspectorVoiceMenu() {
+  const locale = useAppStore(s => s.locale);
+  const zh = locale === 'zh-CN';
+  const speed = useAppStore(s => s.voiceSpeed);
+  const [open, setOpen] = useState(false);
+  const settingsOpen = useAppStore(s => s.settingsOpen);
+  const choices = useVoiceChoices(Number(settingsOpen));
+  const { refs, floatingStyles } = useFloating<HTMLButtonElement>({
+    open, placement: 'bottom-end', strategy: 'fixed', whileElementsMounted: autoUpdate,
+    middleware: [offset(4), flip({ padding: 8 }), shift({ padding: 8, crossAxis: true })],
+  });
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: Event) => {
+      const target = event.target as Node;
+      if (target instanceof Element && target.closest('[data-sonner-toast]')) return;
+      if (!refs.reference.current?.contains(target) && !refs.floating.current?.contains(target)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      refs.reference.current?.focus();
+    };
+    refs.floating.current?.querySelector('input')?.focus({ preventScroll: true });
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('keydown', escape, true);
+    };
+  }, [open, refs]);
+  const voice = choices.selected?.name || (choices.loading ? '…' : choices.failed ? (zh ? '不可用' : 'Unavailable') : (zh ? '默认' : 'Default'));
+  const label = getMessages(locale).voiceSession.openSettings;
+  return <>
+    <button ref={refs.setReference} className="ml-auto flex min-w-0 items-center gap-1 p-3 text-[13px] whitespace-nowrap" aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>
+      <span className="truncate">{voice}</span> · {Number.isInteger(speed) ? speed.toFixed(1) : speed}x<ChevronDown size={14} className="shrink-0" />
+    </button>
+    {open && createPortal(<div ref={refs.setFloating} role="dialog" aria-label={zh ? '声音与语速' : 'Voice and speed'} data-popover
+      className="z-[100] flex max-h-[calc(100dvh-16px)] w-[282px] max-w-[calc(100vw-16px)] flex-col overflow-y-auto rounded-2xl border border-white/10 bg-[#202020] text-white shadow-xl"
+      style={{ ...floatingStyles, '--bot-accent': refs.reference.current && getComputedStyle(refs.reference.current).getPropertyValue('--bot-accent') } as React.CSSProperties}>
+      <VoiceSpeedPicker choices={choices} />
+      <button className="flex shrink-0 items-center gap-2 px-3 pb-3 text-xs opacity-75 hover:opacity-100" onClick={() => {
+        setOpen(false);
+        useAppStore.getState().setSettingsOpen(true, 'voice');
+      }}><Settings size={14} />{label}</button>
+    </div>, document.body)}
+  </>;
+}
+
 export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: () => void; onWatch: WatchHandler }) {
   const tab = useAppStore((s) => s.drawerTab);
   const { setDrawerTab, setDrawerOpen, setManageBotId, setNeedsYouOpen } =
@@ -88,23 +142,6 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
     setHidden(value);
     try { localStorage.setItem('lyon-bruv:hideSuggested', String(value)); } catch { /* Private browsing */ }
   }
-  const menu = usePopover();
-  const engine = useAppStore(s => s.voiceEngine);
-  const [autoBrowser, setAutoBrowser] = useState(false);
-  useEffect(() => {
-    if (engine !== 'auto' || tab !== 'activity') return;
-    let active = true;
-    void usesBrowserSpeech().then(value => { if (active) setAutoBrowser(value); }).catch(() => {});
-    return () => { active = false; };
-  }, [engine, tab]);
-  const browser = engine === 'browser' || (engine === 'auto' && autoBrowser);
-  const voice = useAppStore(s => browser ? s.browserVoice : s.voiceTtsVoice);
-  const localTts = useAppStore(s => s.localTts);
-  const speed = useAppStore(s => s.voiceSpeed);
-  const configure = useAppStore(s => s.setVoiceConfig);
-  const defaultVoice = zh ? '默认' : 'Default';
-  const voiceLabel = zh ? '声音' : 'Voice';
-  const speedLabel = (rate: number) => `${rate === 1 ? '1.0' : rate}x`;
   const approvals = useAppStore((s) => s.inboxItems).filter(
     (i) =>
       i.status === 'OPEN' &&
@@ -196,28 +233,9 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
             <h3 className="mb-2 px-3 text-[13px] text-[var(--text-secondary)]">{t.voiceSession.title}</h3>
             <div className="relative flex items-center rounded-xl bg-[var(--bg-subtle)] text-sm dark:bg-[#1F1F1F]">
               <button className="flex shrink-0 items-center gap-2 p-3" onClick={onVoice} title={t.voiceSession.start}>
-                <AudioLines size={16} />{voiceLabel}
+                <AudioLines size={16} />{zh ? '声音' : 'Voice'}
               </button>
-              <div ref={menu.ref} className="ml-auto min-w-0">
-                <button className="flex w-full items-center gap-1 p-3 text-[13px]" aria-expanded={menu.open} onClick={() => menu.setOpen(!menu.open)}>
-                  <span className="truncate">{voice || defaultVoice}</span> · {speedLabel(speed)}<ChevronDown size={14} className="shrink-0" />
-                </button>
-                {menu.open && <div data-popover className="absolute inset-x-0 top-full z-10 mt-1 grid gap-3 rounded-xl border border-current/10 bg-[var(--bg-surface)] p-3 shadow-xl dark:bg-[#202020]">
-                  <label className="flex items-center justify-between">{voiceLabel}
-                    <input list="inspector-voices" className="w-32 rounded-md bg-[var(--bg-hover)] p-1" value={voice} placeholder={defaultVoice}
-                      onChange={e => configure({ [browser ? 'browserVoice' : 'voiceTtsVoice']: e.target.value })} />
-                    <datalist id="inspector-voices">{(browser ? window.speechSynthesis?.getVoices().map(v => v.name) ?? [] : localTts ? [] : ['alloy', 'ash', 'coral', 'nova', 'sage', 'shimmer']).map((v, i) => <option key={i} value={v} />)}</datalist>
-                  </label>
-                  <label className="flex items-center justify-between">{zh ? '语速' : 'Speed'}
-                    <select className="rounded-md bg-[var(--bg-subtle)] p-1" value={speed} onChange={e => configure({ voiceSpeed: Number(e.target.value) })}>
-                      {[0.85, 1, 1.15, 1.25].map(rate => <option key={rate} value={rate}>{speedLabel(rate)}</option>)}
-                    </select>
-                  </label>
-                  <button className="flex items-center gap-2" onClick={() => { menu.setOpen(false); useAppStore.getState().setSettingsOpen(true, 'voice'); }}>
-                    <Settings size={15} />{t.voiceSession.openSettings}
-                  </button>
-                </div>}
-              </div>
+              <InspectorVoiceMenu />
             </div>
           </section>
           {approvals.length > 0 && (

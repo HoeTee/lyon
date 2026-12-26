@@ -206,6 +206,9 @@ export const zhCN = {
     mobileInbox: '待办',
     mobileSettings: '设置',
     voiceStart: '听写',
+    dictateHint: '点击或按住', dictateSuffix: ' 听写',
+    finishDictation: '完成听写', startVoiceChat: '开始语音聊天',
+    dictationFailed: '无法确认语音，请检查草稿或重试。',
     voiceStop: '停止录音并转写',
     voiceTranscribing: '正在转写语音…',
     voicePlay: '朗读回复',
@@ -241,6 +244,8 @@ export const zhCN = {
     swarmProgress: '{done} / {total} 位已完成',
   },
   voiceSession: {
+    speechBusy: '语音引擎正忙，请稍后重试。',
+    microphoneMissing: '麦克风不可用，请重新连接或在设置中选择系统默认。',
     unconfigured: '本地模型权重已保存，但尚未配置语音推理服务。请在服务器上设置 LYON_LOCAL_SPEECH_URL。',
     inactive: '请在设置 → 语音中下载并启用本地语音识别或合成模型。',
     unreachable: '本地语音引擎暂时无法连接。请重试或切换到浏览器语音。',
@@ -426,7 +431,7 @@ export const zhCN = {
     voiceTtsLabel: '文字转语音模型',
     voiceTimbreLabel: '播报音色',
     voiceProviderLabel: '语音服务商',
-    voiceProviderAuto: '自动匹配（优先 OpenAI / ChatGPT）',
+    voiceProviderAuto: '自动匹配（优先就绪的本地语音引擎）',
   },
   botManage: {
     title: '助手设定',

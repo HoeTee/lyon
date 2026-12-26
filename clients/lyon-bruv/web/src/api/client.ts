@@ -1,4 +1,5 @@
 import { uuidv7 } from './uuidv7';
+import type { AudioVoice, SpeechCapabilities, VoiceCall } from './types';
 import type {
   APIErrorBody,
   AccountUsage, Preferences, McpBinding, McpBindingUpdate,
@@ -106,6 +107,7 @@ export class LyonClient {
       body?: unknown;
       formData?: FormData;
       signal?: AbortSignal;
+      keepalive?: boolean;
     },
   ): Promise<T> {
     const headers = this.buildAuthHeaders();
@@ -124,6 +126,7 @@ export class LyonClient {
       body: payload,
       credentials: 'include',
       signal: options?.signal,
+      keepalive: options?.keepalive,
     });
 
     if (res.status === 204) {
@@ -150,8 +153,8 @@ export class LyonClient {
 
   // ---- Capabilities & Auth ----
 
-  async getCapabilities(): Promise<CapabilitiesResp> {
-    const caps = await this.request<CapabilitiesResp>('GET', '/v1/capabilities');
+  async getCapabilities(signal?: AbortSignal): Promise<CapabilitiesResp> {
+    const caps = await this.request<CapabilitiesResp>('GET', '/v1/capabilities', { signal });
     this.capabilities = caps;
     return caps;
   }
@@ -699,9 +702,42 @@ export class LyonClient {
     return this.request<void>('DELETE', `/v1/speech/providers/${encodeURIComponent(id)}`);
   }
 
+  getSpeechCapabilities(signal?: AbortSignal) {
+    return this.request<SpeechCapabilities>('GET', '/v1/speech/capabilities', { signal });
+  }
+
+  listAudioVoices(params: AudioRoute & { engine?: 'auto' | AudioRoute['mode'] } = {}, signal?: AbortSignal) {
+    const query = new URLSearchParams();
+    const engine = params.engine || params.mode;
+    if (engine) query.set('engine', engine);
+    if (params.speechProviderId) query.set('speech_provider_id', params.speechProviderId);
+    if (params.providerId) query.set('provider_id', params.providerId);
+    return this.request<{ voices: AudioVoice[]; default_voice: string; num_speakers: number }>(
+      'GET', `/v1/audio/voices${query.size ? `?${query}` : ''}`, { signal: signal ?? params.signal },
+    );
+  }
+
+  listVoiceCalls(threadId: string, signal?: AbortSignal) {
+    return this.request<{ calls: VoiceCall[] }>('GET', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls`, { signal });
+  }
+
+  saveVoiceCall(threadId: string, body: Pick<VoiceCall, 'call_id' | 'started_at' | 'turn_ids'> & Partial<VoiceCall>) {
+    return this.request<VoiceCall>('POST', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls`, {
+      keepalive: !!body.ended_at, signal: AbortSignal.timeout(15000),
+      body: { ...body, request_id: uuidv7() },
+    });
+  }
+
+  updateVoiceCall(threadId: string, callId: string, body: Partial<Pick<VoiceCall, 'feedback' | 'title' | 'summary'>>) {
+    return this.request<VoiceCall>('PATCH', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls/${encodeURIComponent(callId)}`, {
+      body: { ...body, request_id: uuidv7() },
+    });
+  }
+
   private async checkAudioRoute(route?: AudioRoute) {
+    route?.signal?.throwIfAborted();
     if (!route?.mode && !route?.speechProviderId) return;
-    const caps = this.capabilities ?? await this.getCapabilities();
+    const caps = this.capabilities ?? await this.getCapabilities(route.signal);
     if (!caps.features.dedicated_speech) throw new APIError(503, { code: 'UNAVAILABLE' });
   }
 
@@ -711,7 +747,7 @@ export class LyonClient {
   ): Promise<{ text: string; model: string; provider?: string }> {
     await this.checkAudioRoute(opts);
     const formData = new FormData();
-    const ext = audioBlob.type.includes('mp4') ? 'm4a' : audioBlob.type.includes('ogg') ? 'ogg' : 'webm';
+    const ext = audioBlob.type.includes('wav') ? 'wav' : audioBlob.type.includes('mp4') ? 'm4a' : audioBlob.type.includes('ogg') ? 'ogg' : 'webm';
     formData.append('file', audioBlob, opts?.filename || `voice.${ext}`);
     if (opts?.model) formData.append('model', opts.model);
     if (opts?.language) formData.append('language', opts.language);
@@ -719,23 +755,26 @@ export class LyonClient {
     if (opts?.mode) formData.append('mode', opts.mode);
     if (opts?.providerId) formData.append('provider_id', opts.providerId);
     return this.request<{ text: string; model: string; provider?: string }>('POST', '/v1/audio/transcriptions', {
-      formData,
+      formData, signal: opts?.signal,
     });
   }
 
   async synthesizeSpeech(input: AudioRoute & {
     text: string;
+    language?: string;
     model?: string;
     voice?: string;
     responseFormat?: 'mp3' | 'opus' | 'wav';
   }): Promise<Blob> {
     await this.checkAudioRoute(input);
     const res = await fetch(this.buildUrl('/v1/audio/speech'), {
+      signal: input.signal,
       method: 'POST',
       credentials: 'include',
       headers: this.buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         input: input.text,
+        language: input.language,
         model: input.model,
         voice: input.voice,
         speech_provider_id: input.speechProviderId,

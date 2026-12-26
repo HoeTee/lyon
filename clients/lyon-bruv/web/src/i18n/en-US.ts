@@ -216,6 +216,9 @@ export const enUS: DeepStringify<Messages> = {
     mobileInbox: 'Inbox',
     mobileSettings: 'Settings',
     voiceStart: 'Dictate',
+    dictateHint: 'Click or hold', dictateSuffix: ' to dictate',
+    finishDictation: 'Finish dictation', startVoiceChat: 'Start voice chat',
+    dictationFailed: 'Speech could not be confirmed. Review your draft or try again.',
     voiceStop: 'Stop recording & transcribe',
     voiceTranscribing: 'Transcribing voice…',
     voicePlay: 'Read aloud',
@@ -251,6 +254,8 @@ export const enUS: DeepStringify<Messages> = {
     swarmProgress: '{done} / {total} completed',
   },
   voiceSession: {
+    speechBusy: 'The speech engine is busy. Try again in a moment.',
+    microphoneMissing: 'Microphone unavailable. Reconnect it or select System default in Settings.',
     unconfigured: 'Local weights are saved, but the speech sidecar is not configured. Set LYON_LOCAL_SPEECH_URL on the server.',
     inactive: 'Please download and activate a local STT/TTS model in Settings → Speech.',
     unreachable: 'Local speech engine is temporarily unreachable. Retry or switch to Browser Speech.',
@@ -436,7 +441,7 @@ export const enUS: DeepStringify<Messages> = {
     voiceTtsLabel: 'Text-to-speech model',
     voiceTimbreLabel: 'Voice timbre',
     voiceProviderLabel: 'Audio provider',
-    voiceProviderAuto: 'Auto (prefer OpenAI / ChatGPT)',
+    voiceProviderAuto: 'Auto (prefer ready local speech)',
   },
   botManage: {
     title: 'Assistant settings',

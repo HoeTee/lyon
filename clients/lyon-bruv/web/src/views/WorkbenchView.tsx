@@ -11,7 +11,10 @@ import { api } from '../api/client';
 import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { createEmptyThreadProjection, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { createEmptyThreadProjection, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { stopOutput, unlockAudio } from '../utils/audioOutput';
+import { isDictating } from '../utils/localDictation';
+import { recoverHistoryTurns } from '../utils/voiceCall';
 import { RafDeltaBatcher } from '../state/rafBatcher';
 import { applyUiScale, stepUiScale, getUiScale, resetUiScale, formatUiScalePercent } from '../utils/uiScale';
 import { botAppearance } from '../utils/botAppearance';
@@ -221,6 +224,12 @@ export function WorkbenchView() {
   const [resizing, setResizing] = useState(false);
   const voiceActive = !!voiceThread && voiceThread === activeThreadId;
   const openVoice = () => {
+    if (isDictating()) {
+      toast.info(locale === 'zh-CN' ? '请先结束听写' : 'Finish dictation first');
+      return;
+    }
+    unlockAudio();
+    stopOutput();
     if (island.current && !voiceActive && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       island.current.style.setProperty('--name-width', `${island.current.offsetWidth}px`);
       // Establish a numeric starting width before switching the pill contents.
@@ -232,6 +241,21 @@ export function WorkbenchView() {
   const activeThread = activeThreadId
     ? threads[activeThreadId] || createEmptyThreadProjection(activeThreadId)
     : null;
+
+  const missingTurns = activeThread?.voiceCalls?.length && activeThread.historyLoaded
+    ? activeThread.messages.filter(m => m.seq > 0 && !m.turnId) : [];
+  const firstMissing = missingTurns[0]?.seq;
+  const lastMissing = missingTurns.at(-1)?.seq;
+  useEffect(() => {
+    if (activeThreadId && firstMissing && lastMissing) return recoverHistoryTurns(activeThreadId, firstMissing, lastMissing);
+  }, [activeThreadId, firstMissing, lastMissing]);
+
+  useEffect(() => {
+    if (!activeThreadId) return;
+    const run = new AbortController();
+    void loadVoiceCalls(activeThreadId, run.signal).catch(() => {});
+    return () => { run.abort(); stopOutput(); };
+  }, [activeThreadId]);
 
   useEffect(() => {
     if (!activeThreadId) return;
@@ -382,6 +406,7 @@ export function WorkbenchView() {
   useEffect(() => {
     function back(event: Event) {
       if (event instanceof KeyboardEvent && (event.key !== 'Escape' || event.isComposing)) return;
+      if (event instanceof KeyboardEvent && isDictating()) return;
       if (event instanceof KeyboardEvent && document.querySelector('[data-sidebar-menu], [data-popover]')) return;
       const bridge = window as Window & { __lyonBackConsumed?: boolean };
       bridge.__lyonBackConsumed = !!overlay;

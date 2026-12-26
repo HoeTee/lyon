@@ -528,6 +528,8 @@ interface SpeechConfig {
   protocol: 'openai_compatible' | 'volcengine_doubao' | 'cliproxy_relay';
   app_id?: string;
   resource_id?: string;
+  asr_resource_id?: string;
+  tts_resource_id?: string;
   cluster?: string;
   stt_model?: string;
   tts_model?: string;
@@ -553,7 +555,51 @@ export interface CreateSpeechProvider extends SpeechConfig {
 export interface AudioRoute {
   providerId?: string;
   speechProviderId?: string;
-  mode?: 'local' | 'cloud';
+  mode?: 'local' | 'cloud' | 'dedicated' | 'llm';
+  signal?: AbortSignal;
+}
+
+export interface AudioVoice {
+  id: string;
+  name: string;
+  gender?: string;
+  language?: string;
+  speaker_id?: number;
+  description?: string;
+}
+
+export interface SpeechLeg {
+  ready: boolean;
+  effective_engine: 'local' | 'dedicated' | 'llm' | 'none';
+  active_provider_id: string;
+  provider_name: string;
+  active_model_id: string;
+  reason: string;
+}
+
+export interface SpeechCapabilities {
+  stt: SpeechLeg;
+  tts: SpeechLeg & { voices: AudioVoice[]; default_voice: string };
+  local_sidecar: {
+    configured: boolean;
+    reachable: boolean;
+    provider_device: string;
+    models: Record<string, { installed: boolean; loadable: boolean; execution_provider: string; loaded_generation: string }>;
+  };
+}
+
+export interface VoiceCall {
+  call_id: string;
+  thread_id: string;
+  bot_id: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_sec: number;
+  status: string;
+  title: string;
+  summary: string;
+  turn_ids: string[];
+  feedback: '' | 'up' | 'down';
 }
 
 export interface BotBundleView {

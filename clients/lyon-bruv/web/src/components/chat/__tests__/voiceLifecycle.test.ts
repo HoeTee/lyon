@@ -1,0 +1,124 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, expect, it, vi } from 'vitest';
+import { api } from '../../../api/client';
+import type { VoiceCall } from '../../../api/types';
+import { useAppStore } from '../../../state/store';
+import { VoiceSession } from '../VoiceSession';
+
+const initial = useAppStore.getState();
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  useAppStore.setState(initial);
+});
+
+it('pauses recognition for the preview only and resumes without submitting its audio', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US' });
+  const start = vi.fn();
+  const abort = vi.fn();
+  vi.stubGlobal('SpeechRecognition', class { start = start; abort = abort; });
+  vi.stubGlobal('SpeechSynthesisUtterance', class {});
+  const speak = vi.fn(u => { expect(abort).toHaveBeenCalledOnce(); u.onstart(); });
+  vi.stubGlobal('speechSynthesis', Object.assign(new EventTarget(), {
+    getVoices: () => [{ name: 'English', voiceURI: 'en', lang: 'en-US' }], speak, cancel: vi.fn(),
+  }));
+  const submit = vi.spyOn(api, 'submitTurn');
+  const save = vi.spyOn(api, 'saveVoiceCall');
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 'preview', onClose: vi.fn() })));
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button')!.click());
+    expect(abort).not.toHaveBeenCalled();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Preview English"]')!.click());
+    expect(speak).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+    expect(abort).toHaveBeenCalledOnce();
+    await act(async () => { speak.mock.calls[0][0].onend(); });
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(submit).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('interrupts only playback, resumes listening unless muted and persists both turns under one identity', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US' });
+  const abort = vi.fn();
+  let mic: SpeechRecognitionMock;
+  class SpeechRecognitionMock {
+    onresult = vi.fn();
+    onend = vi.fn();
+    start() { mic = this; }
+    abort = abort;
+    stop() {
+      this.onresult({ results: [Object.assign([{ transcript: 'question' }], { isFinal: true })] });
+      this.onend();
+    }
+  }
+  vi.stubGlobal('SpeechRecognition', SpeechRecognitionMock);
+  vi.stubGlobal('SpeechSynthesisUtterance', class {});
+  const cancel = vi.fn();
+  vi.stubGlobal('speechSynthesis', Object.assign(new EventTarget(), {
+    getVoices: () => [{ name: 'English', voiceURI: 'en', lang: 'en-US' }],
+    speak: (u: SpeechSynthesisUtterance) => u.onstart?.(new Event('start') as SpeechSynthesisEvent), cancel,
+  }));
+  let seq = 0;
+  const submit = vi.spyOn(api, 'submitTurn').mockImplementation(async thread_id => {
+    const turn_id = `turn-${seq}`;
+    for (const [kind, text] of [['user.message', 'question'], ['assistant.message', `answer ${seq}`], ['turn.completed', '']]) {
+      useAppStore.getState().applyPlane2Durable({ thread_id, turn_id, kind, seq: ++seq, payload: { text } });
+    }
+    return { thread_id, turn_id, status: 'IDLE', cursor: seq };
+  });
+  const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id } as VoiceCall));
+  const control = vi.spyOn(api, 'controlTurn');
+  const host = document.createElement('div');
+  host.className = 'voice-island';
+  document.body.append(host);
+  const root = createRoot(host);
+  const click = (selector: string) => act(async () => { host.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const wave = '.voice-wave';
+  const action = (n: number) => `.voice-actions button:nth-child(${n})`;
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: () => root.unmount() })));
+    const first = mic!;
+    await click(action(1));
+    expect(host.querySelector('input[type=range]')).toBeTruthy();
+    expect(abort).not.toHaveBeenCalled();
+    await click(action(2));
+    await act(async () => { first.onresult({ results: [Object.assign([{ transcript: 'provisional' }], { isFinal: false })] }); });
+    expect(host.textContent).toContain('provisional');
+    await click(wave);
+    expect(host.textContent).not.toContain('provisional');
+    expect(host.querySelector(wave)?.getAttribute('title')).toBe('Stop speaking');
+    await click(wave);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(mic!).not.toBe(first);
+    expect(host.textContent).toContain('answer 0');
+    await click(wave);
+    await click(action(3));
+    expect(cancel).toHaveBeenCalledOnce();
+    const second = mic!;
+    await click(wave);
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(mic!).toBe(second);
+    await click(action(1));
+    await click(action(2));
+    expect(host.querySelectorAll('.voice-bubble')).toHaveLength(4);
+    await click(action(3));
+    expect(mic!).not.toBe(second);
+    await click(action(4));
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(control).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(save.mock.calls[2][1]).toMatchObject({ call_id: save.mock.calls[0][1].call_id, ended_at: expect.any(String), turn_ids: ['turn-0', 'turn-3'] });
+    expect(useAppStore.getState().threads.t.messages.map(m => m.turnId)).toEqual(['turn-0', 'turn-0', 'turn-3', 'turn-3']);
+  } finally {
+    if (host.firstChild) await act(async () => root.unmount());
+    host.remove();
+  }
+});

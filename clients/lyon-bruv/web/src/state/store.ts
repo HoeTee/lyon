@@ -20,9 +20,36 @@ import type {
   UsageSnapshot,
   UserMemory,
   UserProfile,
+  VoiceCall,
   Workspace,
 } from '../api/types';
 import type { Locale } from '../i18n';
+
+export function upsertVoiceCall(call: VoiceCall) {
+  useAppStore.setState(({ threads }) => {
+    const id = call.thread_id;
+    const thread = threads[id] ?? createEmptyThreadProjection(id);
+    const calls = (thread.voiceCalls ?? []).filter(item => item.call_id !== call.call_id);
+    calls.push(call);
+    calls.sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
+    return { threads: { ...threads, [id]: { ...thread, voiceCalls: calls } } };
+  });
+}
+
+export async function loadVoiceCalls(id: string, signal: AbortSignal) {
+  const before = useAppStore.getState().threads[id]?.voiceCalls;
+  const { calls } = await api.listVoiceCalls(id, signal);
+  if (signal.aborted) return;
+  useAppStore.setState(({ threads }) => {
+    const thread = threads[id] ?? createEmptyThreadProjection(id);
+    // Preserve POST/PATCH receipts that raced the history fetch.
+    const merged = new Map(calls.map(call => [call.call_id, call]));
+    for (const call of thread.voiceCalls ?? []) {
+      if (!before?.includes(call)) merged.set(call.call_id, call);
+    }
+    return { threads: { ...threads, [id]: { ...thread, voiceCalls: [...merged.values()] } } };
+  });
+}
 
 export interface ChatArtifactRef {
   artifactId: string;
@@ -78,6 +105,8 @@ export interface ThreadProjection {
   activeTurnRevision: number;
   finishedAt?: number;
   lastFinishedTurn?: { id: string; reply: string | null };
+  finishedTurns?: { id: string; reply: string | null }[];
+  voiceCalls?: VoiceCall[];
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
   cloudWaking?: boolean;
   livePhase?: 'preparing';
@@ -301,6 +330,7 @@ export interface AppState {
   voiceSttModel: string;
   voiceTtsModel: string;
   voiceTtsVoice: string;
+  voiceSelections: Record<string, string>;
   browserVoice: string;
   voiceProviderId: string;
   voiceSpeed: number;
@@ -308,6 +338,8 @@ export interface AppState {
   speechLanguage: string;
   localStt: boolean;
   localTts: boolean;
+  browserStt: boolean;
+  browserTts: boolean;
 
   // Actions
   setAuthState: (user: UserProfile | null, checked?: boolean) => void;
@@ -344,6 +376,7 @@ export interface AppState {
     voiceSttModel?: string;
     voiceTtsModel?: string;
     voiceTtsVoice?: string;
+    voiceSelections?: Record<string, string>;
     browserVoice?: string;
     voiceProviderId?: string;
     voiceSpeed?: number;
@@ -351,6 +384,8 @@ export interface AppState {
     speechLanguage?: string;
     localStt?: boolean;
     localTts?: boolean;
+    browserStt?: boolean;
+    browserTts?: boolean;
   }) => void;
 
   // Thread projection actions
@@ -510,9 +545,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectedModelOverride: '',
   reasoningEffort: 'medium',
   voiceEngine: savedEngine === 'browser' || savedEngine === 'cloud' ? savedEngine : 'auto',
-  voiceSttModel: readStorage<string>('lyon-bruv:voiceSttModel', 'gpt-4o-mini-transcribe'),
-  voiceTtsModel: readStorage<string>('lyon-bruv:voiceTtsModel', 'gpt-4o-mini-tts'),
-  voiceTtsVoice: readStorage<string>('lyon-bruv:voiceTtsVoice', 'alloy'),
+  voiceSttModel: readStorage<string>('lyon-bruv:voiceSttModel', ''),
+  voiceTtsModel: readStorage<string>('lyon-bruv:voiceTtsModel', ''),
+  voiceTtsVoice: readStorage<string>('lyon-bruv:voiceTtsVoice', ''),
+  voiceSelections: readStorage<Record<string, string>>('lyon-bruv:voiceSelections', {}),
   browserVoice: readStorage<string>('lyon-bruv:browserVoice', ''),
   voiceProviderId: readStorage<string>('lyon-bruv:voiceProviderId', ''),
   voiceSpeed: readStorage<number>('lyon-bruv:voiceSpeed', 1),
@@ -520,8 +556,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   speechLanguage: readStorage<string>('lyon-bruv:speechLanguage', ''),
   localStt: readStorage<boolean>('lyon-bruv:localStt', false),
   localTts: readStorage<boolean>('lyon-bruv:localTts', false),
+  browserStt: readStorage<boolean>('lyon-bruv:browserStt', false),
+  browserTts: readStorage<boolean>('lyon-bruv:browserTts', false),
 
-  setAuthState: (user, checked = true) => set({ user, authChecked: checked }),
+  setAuthState: (user, checked = true) => {
+    if (user) {
+      const previous = readStorage('lyon-bruv:speechAccount', '');
+      if (previous && previous !== user.user_id) {
+        get().setVoiceConfig({ voiceEngine: 'auto', localStt: false, localTts: false, browserStt: false,
+          browserTts: false, speechProviderId: '', voiceProviderId: '', voiceTtsVoice: '', voiceSttModel: '', voiceTtsModel: '' });
+      }
+      writeStorage('lyon-bruv:speechAccount', user.user_id);
+    }
+    set({ user, authChecked: checked });
+  },
   setCapabilities: (capabilities) => set({ capabilities }),
   setSession: (session) => set({ session }),
 
@@ -619,6 +667,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         voiceSttModel: patch.voiceSttModel ?? state.voiceSttModel,
         voiceTtsModel: patch.voiceTtsModel ?? state.voiceTtsModel,
         voiceTtsVoice: patch.voiceTtsVoice ?? state.voiceTtsVoice,
+        voiceSelections: patch.voiceSelections ?? state.voiceSelections,
         browserVoice: patch.browserVoice ?? state.browserVoice,
         voiceProviderId: patch.voiceProviderId ?? state.voiceProviderId,
         voiceSpeed: patch.voiceSpeed ?? state.voiceSpeed,
@@ -626,11 +675,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         speechLanguage: patch.speechLanguage ?? state.speechLanguage,
         localStt: patch.localStt ?? state.localStt,
         localTts: patch.localTts ?? state.localTts,
+        browserStt: patch.browserStt ?? state.browserStt,
+        browserTts: patch.browserTts ?? state.browserTts,
       };
       writeStorage('lyon-bruv:voiceEngine', next.voiceEngine);
       writeStorage('lyon-bruv:voiceSttModel', next.voiceSttModel);
       writeStorage('lyon-bruv:voiceTtsModel', next.voiceTtsModel);
       writeStorage('lyon-bruv:voiceTtsVoice', next.voiceTtsVoice);
+      writeStorage('lyon-bruv:voiceSelections', next.voiceSelections);
       writeStorage('lyon-bruv:browserVoice', next.browserVoice);
       writeStorage('lyon-bruv:voiceProviderId', next.voiceProviderId);
       writeStorage('lyon-bruv:voiceSpeed', next.voiceSpeed);
@@ -638,6 +690,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       writeStorage('lyon-bruv:speechLanguage', next.speechLanguage);
       writeStorage('lyon-bruv:localStt', next.localStt);
       writeStorage('lyon-bruv:localTts', next.localTts);
+      writeStorage('lyon-bruv:browserStt', next.browserStt);
+      writeStorage('lyon-bruv:browserTts', next.browserTts);
       return next;
     }),
 
@@ -704,6 +758,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       const msg: ChatMessage = {
         id: `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        turnId,
         seq: 0,
         role: 'user',
         content,
@@ -820,6 +875,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             id: `seq-${frame.seq}`,
             seq: frame.seq,
             role: 'user',
+            turnId: frame.turn_id || pending?.turnId,
             artifacts: attachments,
             liveAppend: priorCount === messages.length && frame.seq > existing.appliedSeq,
             content: text,
@@ -968,6 +1024,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             finishedAt,
             ...(resetSwarm && { swarmWorkers: [], swarmRunId: undefined }),
             lastFinishedTurn,
+            ...(lastFinishedTurn && lastFinishedTurn !== existing.lastFinishedTurn && {
+              finishedTurns: [lastFinishedTurn, ...(existing.finishedTurns ?? []).slice(0, 31)],
+            }),
             activeTools,
             usage,
           },
