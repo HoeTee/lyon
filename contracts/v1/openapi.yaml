@@ -23,7 +23,62 @@ components:
       in: cookie
       name: lyon_session
       description: HttpOnly SameSite=Lax browser session cookie (state-changing requests require same-origin CSRF validation)
+  parameters:
+    SpeechID: { name: id, in: path, required: true, schema: { type: string } }
+  responses:
+    SpeechModel:
+      description: Current model state
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SpeechModel' }
+    SpeechError:
+      description: Speech operation failed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
   schemas:
+    SpeechModel:
+      type: object
+      required: [id, name, kind, engine, quality, size_bytes, languages, description, status, progress, downloaded_bytes, active, local_endpoint_ready]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        kind: { enum: [stt, tts] }
+        engine: { type: string }
+        quality: { type: string }
+        size_bytes: { type: integer, format: int64, description: Approximate catalog size }
+        languages: { type: array, items: { type: string } }
+        description: { type: string }
+        status: { enum: [not_downloaded, downloading, ready, in_use, error] }
+        progress: { type: integer, minimum: 0, maximum: 100 }
+        downloaded_bytes: { type: integer, format: int64 }
+        active: { type: boolean }
+        local_endpoint_ready: { type: boolean, description: Local inference URL is configured }
+        error: { type: string }
+    SpeechProviderConfig:
+      type: object
+      required: [name, protocol]
+      properties:
+        name: { type: string }
+        protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay] }
+        base_url: { type: string, format: uri, description: Required except for Doubao (defaults to https://openspeech.bytedance.com) }
+        app_id: { type: string }
+        resource_id: { type: string, description: Defaults to volc.bigasr.auc_turbo for STT and volc.service_type.10029 for TTS }
+        cluster: { type: string }
+        stt_model: { type: string }
+        tts_model: { type: string }
+        voice: { type: string }
+        is_default: { type: boolean }
+    SpeechProvider:
+      allOf:
+        - $ref: '#/components/schemas/SpeechProviderConfig'
+        - type: object
+          required: [id, has_secret, secret_hint, created_at]
+          properties:
+            id: { type: string }
+            has_secret: { type: boolean }
+            secret_hint: { type: string }
+            created_at: { type: string, format: date-time }
     APIError:
       type: object
       required: [code, message]
@@ -50,6 +105,7 @@ components:
         features:
           type: object
           properties:
+            dedicated_speech: { type: boolean, description: Speech management and audio routing options supported }
             cookie_auth:
               type: boolean
               description: Server supports HttpOnly lyon_session cookie authentication and optional cookie_only login/register
@@ -224,7 +280,7 @@ paths:
           schema: { type: string, enum: [tail] }
           description: When cursor is omitted or 0 and from=tail, start streaming from the latest user_feed sequence without replaying historical events.
       responses:
-        "200": { description: text/event-stream (event: user_feed, including kind workspace.package.sync) }
+        "200": { description: 'text/event-stream (event: user_feed, including kind workspace.package.sync)' }
 
   /v1/sessions:
     get:
@@ -262,7 +318,7 @@ paths:
       parameters:
         - { name: sid, in: path, required: true, schema: { type: string } }
       responses:
-        "200": { description: text/event-stream (event: session_feed) }
+        "200": { description: 'text/event-stream (event: session_feed)' }
 
   /v1/bots:
     get:
@@ -433,8 +489,8 @@ paths:
       summary: List unified Needs You inbox items (APPROVAL, QUESTION, MCP_TRUST, UNKNOWN_RECONCILE, BOT_ESCALATION, BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL)
       parameters:
         - { name: status, in: query, schema: { type: string, enum: [OPEN, RESOLVED, CANCELLED] } }
-        - { name: limit, in: query, description: Maximum number of items to return (default 50, max 200), schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
-        - { name: cursor, in: query, description: Opaque base64url keyset cursor encoding (priority, created_at, item_id) from previous page next_cursor, schema: { type: string } }
+        - { name: limit, in: query, description: 'Maximum number of items to return (default 50, max 200)', schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, description: 'Opaque base64url keyset cursor encoding (priority, created_at, item_id) from previous page next_cursor', schema: { type: string } }
       responses:
         "200":
           description: Inbox items page
@@ -1046,7 +1102,7 @@ paths:
       responses:
         "201": { description: Installed package and registered skills/MCP servers }
         "400":
-          description: Invalid or unsupported source (structured APIError code: UNSUPPORTED_SOURCE | SSRF_BLOCKED | INVALID_PACKAGE | MCP_UNREACHABLE)
+          description: 'Invalid or unsupported source (structured APIError code: UNSUPPORTED_SOURCE | SSRF_BLOCKED | INVALID_PACKAGE | MCP_UNREACHABLE)'
           content:
             application/json:
               schema: { $ref: "#/components/schemas/APIError" }
@@ -1088,9 +1144,99 @@ paths:
         "403": { description: Forbidden (HUMAN_ORIGIN or ownership required) }
         "404": { description: Package not found }
 
+  /v1/speech/models:
+    get:
+      summary: List local speech artifacts and active selections
+      responses:
+        '200':
+          description: Disk and download state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models, active_stt_id, active_tts_id, language, local_endpoint_ready]
+                properties:
+                  models: { type: array, items: { $ref: '#/components/schemas/SpeechModel' } }
+                  active_stt_id: { type: string }
+                  active_tts_id: { type: string }
+                  language: { type: string, default: auto }
+                  local_endpoint_ready: { type: boolean }
+  /v1/speech/models/{id}/download:
+    post:
+      summary: Start or inspect a background model download
+      parameters: [{ $ref: '#/components/parameters/SpeechID' }]
+      responses:
+        '200': { $ref: '#/components/responses/SpeechModel' }
+        '202': { $ref: '#/components/responses/SpeechModel' }
+        '404': { $ref: '#/components/responses/SpeechError' }
+  /v1/speech/models/{id}/activate:
+    put:
+      summary: Activate downloaded weights for their kind
+      parameters: [{ $ref: '#/components/parameters/SpeechID' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                language: { type: string, example: zh, description: Language preference or auto }
+      responses:
+        '200': { $ref: '#/components/responses/SpeechModel' }
+        '404': { $ref: '#/components/responses/SpeechError' }
+        '409': { $ref: '#/components/responses/SpeechError' }
+  /v1/speech/models/{id}:
+    delete:
+      summary: Cancel download and remove model weights and selection
+      parameters: [{ $ref: '#/components/parameters/SpeechID' }]
+      responses:
+        '204': { description: Model removed }
+        '404': { $ref: '#/components/responses/SpeechError' }
+  /v1/speech/providers:
+    get:
+      summary: List the current user's masked speech providers
+      responses:
+        '200':
+          description: Speech providers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [providers]
+                properties:
+                  providers: { type: array, items: { $ref: '#/components/schemas/SpeechProvider' } }
+    post:
+      summary: Create a speech provider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/SpeechProviderConfig'
+                - type: object
+                  properties:
+                    api_key: { type: string, writeOnly: true }
+                    access_token: { type: string, writeOnly: true }
+                  if: { properties: { protocol: { const: volcengine_doubao } } }
+                  then: { required: [access_token] }
+                  else: { required: [base_url, api_key] }
+      responses:
+        '201':
+          description: Created provider with masked credential
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpeechProvider' }
+        '400': { $ref: '#/components/responses/SpeechError' }
+  /v1/speech/providers/{id}:
+    delete:
+      summary: Remove a speech provider owned by the current user
+      parameters: [{ $ref: '#/components/parameters/SpeechID' }]
+      responses:
+        '204': { description: Provider removed }
+        '404': { $ref: '#/components/responses/SpeechError' }
   /v1/audio/transcriptions:
     post:
-      summary: Transcribe client audio using server-managed OpenAI / ChatGPT audio models (gpt-4o-mini-transcribe, whisper-1)
+      summary: Transcribe audio via a dedicated provider, local runner or OpenAI fallback
       requestBody:
         required: true
         content:
@@ -1103,6 +1249,9 @@ paths:
                 model: { type: string, example: gpt-4o-mini-transcribe }
                 language: { type: string, example: zh }
                 provider_id: { type: string }
+                speech_provider_id: { type: string }
+                prefer_local: { type: boolean }
+                mode: { type: string, example: local }
       responses:
         "200":
           description: Transcription text
@@ -1116,14 +1265,14 @@ paths:
                   model: { type: string }
                   provider: { type: string }
         "503":
-          description: No OpenAI/ChatGPT audio provider configured
+          description: Requested speech provider or local runner unavailable
           content:
             application/json:
               schema: { $ref: "#/components/schemas/APIError" }
 
   /v1/audio/speech:
     post:
-      summary: Synthesize assistant speech using server-managed OpenAI / ChatGPT TTS models (gpt-4o-mini-tts, tts-1)
+      summary: Synthesize speech via a dedicated provider, local runner or OpenAI fallback
       requestBody:
         required: true
         content:
@@ -1137,6 +1286,9 @@ paths:
                 voice: { type: string, example: alloy }
                 response_format: { type: string, enum: [mp3, opus, wav], example: mp3 }
                 provider_id: { type: string }
+                speech_provider_id: { type: string }
+                prefer_local: { type: boolean }
+                mode: { type: string, example: local }
       responses:
         "200":
           description: Synthesized audio stream
@@ -1144,7 +1296,7 @@ paths:
             audio/mpeg:
               schema: { type: string, format: binary }
         "503":
-          description: No OpenAI/ChatGPT audio provider configured
+          description: Requested speech provider or local runner unavailable
           content:
             application/json:
               schema: { $ref: "#/components/schemas/APIError" }

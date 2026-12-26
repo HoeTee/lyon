@@ -100,6 +100,7 @@ type PublicServer struct {
 	cloudProvisioner     seams.WorkspaceProvisioner
 	policy               seams.PolicyAndApproval
 	secretBox            *secretbox.Box
+	speech               *SpeechModelManager
 	pluginRegistry       *pluginbus.Registry
 	pluginsDir           string
 	webDir               string
@@ -179,6 +180,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		cloudProvisioner:     cfg.CloudProvisioner,
 		policy:               cfg.Policy,
 		secretBox:            sbox,
+		speech:               newSpeechModelManager(),
 		pluginRegistry:       cfg.PluginRegistry,
 		pluginsDir:           market.ResolvePluginsDir(cfg.PluginsDir),
 		webDir:               webDir,
@@ -380,6 +382,13 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("GET /v1/providers", s.handleListProviders)
 	authed.HandleFunc("POST /v1/providers", s.handleUpsertProvider)
 	authed.HandleFunc("DELETE /v1/providers/{pid}", s.handleDeleteProvider)
+	authed.HandleFunc("GET /v1/speech/models", s.handleSpeechModels)
+	authed.HandleFunc("POST /v1/speech/models/{id}/download", s.handleDownloadSpeechModel)
+	authed.HandleFunc("PUT /v1/speech/models/{id}/activate", s.handleActivateSpeechModel)
+	authed.HandleFunc("DELETE /v1/speech/models/{id}", s.handleDeleteSpeechModel)
+	authed.HandleFunc("GET /v1/speech/providers", s.handleSpeechProviders)
+	authed.HandleFunc("POST /v1/speech/providers", s.handleCreateSpeechProvider)
+	authed.HandleFunc("DELETE /v1/speech/providers/{id}", s.handleDeleteSpeechProvider)
 	authed.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
 	authed.HandleFunc("POST /v1/audio/speech", s.handleAudioSpeech)
 	authed.HandleFunc("GET /v1/workspaces/{wid}/mcp/status", s.handleWorkspaceMCPStatus)

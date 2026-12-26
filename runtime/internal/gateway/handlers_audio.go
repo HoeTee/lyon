@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/king-ly01/lyon-core/internal/netguard"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
@@ -25,12 +27,15 @@ const (
 )
 
 type resolvedAudioProvider struct {
-	BaseURL string
-	APIKey  string
-	Label   string
+	Config   speechConfig
+	Local    bool
+	Language string
+	BaseURL  string
+	APIKey   string
+	Label    string
 }
 
-func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Principal, requestedProviderID string) (resolvedAudioProvider, error) {
+func (s *PublicServer) resolveLLMAudioProvider(ctx context.Context, p seams.Principal, requestedProviderID string) (resolvedAudioProvider, error) {
 	reqID := strings.TrimSpace(requestedProviderID)
 	var providers []seams.LLMProvider
 	if ps, ok := s.platformStore(); ok && ps != nil {
@@ -121,14 +126,99 @@ func audioEndpointURL(baseURL, suffix string) string {
 	return u.JoinPath(suffix).String()
 }
 
-func newAudioHTTPClient(isAdmin bool) *http.Client {
-	if allowPrivateLLMEndpoints(isAdmin) {
-		return &http.Client{Timeout: 60 * time.Second}
-	}
-	return netguard.NewSSRFProtectedClient(60*time.Second, nil)
+type audioOptions struct {
+	ProviderID       string `json:"provider_id"`
+	SpeechProviderID string `json:"speech_provider_id"`
+	Mode             string `json:"mode"`
+	PreferLocal      bool   `json:"prefer_local"`
 }
 
-// POST /v1/audio/transcriptions — Speech-to-Text backed by server-managed OpenAI / ChatGPT audio models.
+func (s *PublicServer) resolveAudioProvider(ctx context.Context, p seams.Principal, kind string, opt audioOptions) (resolvedAudioProvider, error) {
+	id := cmp.Or(strings.TrimSpace(opt.SpeechProviderID), strings.TrimSpace(opt.ProviderID))
+	explicitLocal := id == "local" || opt.Mode == "local"
+	if explicitLocal || id == "" {
+		base := localSpeechURL()
+		if base != "" {
+			m := s.speech
+			m.mu.Lock()
+			for _, item := range speechCatalog {
+				if item.Kind == kind && m.snapshot(item).Active {
+					language := m.selection.Language
+					m.mu.Unlock()
+					if language == "auto" {
+						language = ""
+					}
+					return resolvedAudioProvider{Local: true, Language: language, Label: "local", BaseURL: base, Config: speechConfig{STTModel: item.ID, TTSModel: item.ID}}, nil
+				}
+			}
+			m.mu.Unlock()
+		}
+		if explicitLocal {
+			if base == "" {
+				return resolvedAudioProvider{}, fmt.Errorf("downloaded weights require a running local inference sidecar; configure LYON_LOCAL_SPEECH_URL")
+			}
+			return resolvedAudioProvider{}, fmt.Errorf("download and activate a local %s model first", kind)
+		}
+	}
+	if id != "" || !opt.PreferLocal {
+		providers, err := s.speechProviders(p.UserID)
+		if err != nil {
+			return resolvedAudioProvider{}, fmt.Errorf("speech provider store unavailable")
+		}
+		for _, provider := range providers {
+			if provider.ID != id && !(id == "" && provider.Default) {
+				continue
+			}
+			if s.secretBox == nil {
+				return resolvedAudioProvider{}, fmt.Errorf("credential encryption unavailable")
+			}
+			key, err := s.secretBox.Decrypt(provider.SecretEnc)
+			if err != nil || key == "" {
+				return resolvedAudioProvider{}, fmt.Errorf("speech provider credential unavailable")
+			}
+			return resolvedAudioProvider{Config: provider.speechConfig, Label: provider.Name, BaseURL: provider.BaseURL, APIKey: key}, nil
+		}
+		if opt.SpeechProviderID != "" {
+			return resolvedAudioProvider{}, fmt.Errorf("requested speech provider unavailable")
+		}
+	}
+	return s.resolveLLMAudioProvider(ctx, p, id)
+}
+
+func (prov resolvedAudioProvider) post(ctx context.Context, admin bool, suffix, contentType string, body []byte) (*http.Response, error) {
+	endpoint := audioEndpointURL(prov.BaseURL, suffix)
+	if prov.Config.Protocol == doubao {
+		endpoint = strings.TrimSuffix(prov.BaseURL, "/api/v3") + "/api/v3" + suffix
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	if prov.Config.Protocol == doubao {
+		resource := "volc.bigasr.auc_turbo"
+		if suffix == "/tts/unidirectional" {
+			resource = "volc.service_type.10029"
+		}
+		req.Header.Set("X-Api-Key", prov.APIKey)
+		req.Header.Set("X-Api-Resource-Id", cmp.Or(prov.Config.ResourceID, resource))
+		req.Header.Set("X-Api-Request-Id", uuid.NewString())
+		if prov.Config.AppID != "" {
+			req.Header.Set("X-Api-App-Key", prov.Config.AppID)
+		}
+	} else if prov.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	}
+	client := &http.Client{Timeout: 60 * time.Second}
+	if !prov.Local && !allowPrivateLLMEndpoints(admin) {
+		client = netguard.NewSSRFProtectedClient(60*time.Second, nil)
+	}
+	// Never forward credentials or recordings to a redirect destination.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client.Do(req)
+}
+
+// POST /v1/audio/transcriptions
 func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
 	if err := s.auth.RequireHumanOrigin(p); err != nil {
@@ -168,77 +258,85 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 		return
 	}
 
-	modelName := cmp.Or(strings.TrimSpace(r.FormValue("model")), "gpt-4o-mini-transcribe")
-	language := strings.TrimSpace(r.FormValue("language"))
-	providerID := strings.TrimSpace(r.FormValue("provider_id"))
-
-	prov, err := s.resolveAudioProvider(r.Context(), p, providerID)
+	opt := audioOptions{ProviderID: r.FormValue("provider_id"), SpeechProviderID: r.FormValue("speech_provider_id"), Mode: r.FormValue("mode"), PreferLocal: r.FormValue("prefer_local") == "true"}
+	prov, err := s.resolveAudioProvider(r.Context(), p, "stt", opt)
 	if err != nil {
 		writeError(w, r, http.StatusServiceUnavailable, "UNAVAILABLE", err.Error())
 		return
 	}
-	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, isAdminPrincipal(p)); err != nil {
+	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, prov.Local || isAdminPrincipal(p)); err != nil {
 		mapError(w, r, err)
 		return
 	}
 
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	filename := "recording.webm"
-	if header != nil && strings.TrimSpace(header.Filename) != "" {
-		filename = filepath.Base(header.Filename)
+	modelName := cmp.Or(strings.TrimSpace(r.FormValue("model")), prov.Config.STTModel, "gpt-4o-mini-transcribe")
+	language := strings.TrimSpace(r.FormValue("language"))
+	if prov.Local {
+		modelName = prov.Config.STTModel
+		language = cmp.Or(prov.Language, language)
 	}
-	part, err := mw.CreateFormFile("file", filename)
-	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "INTERNAL", "failed to build upstream audio payload")
-		return
-	}
-	if _, err := part.Write(audioBytes); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "INTERNAL", "failed to write audio bytes")
-		return
-	}
-	_ = mw.WriteField("model", modelName)
-	if language != "" {
-		_ = mw.WriteField("language", language)
-	}
-	if err := mw.Close(); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "INTERNAL", "failed to finalize audio payload")
-		return
-	}
+	var resp *http.Response
+	if prov.Config.Protocol == doubao {
+		modelName = "bigmodel"
+		payload, _ := json.Marshal(map[string]any{"user": map[string]string{"uid": "lyon"}, "audio": map[string][]byte{"data": audioBytes}, "request": map[string]string{"model_name": modelName}})
+		resp, err = prov.post(r.Context(), isAdminPrincipal(p), "/auc/bigmodel/recognize/flash", "application/json", payload)
+	} else {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		filename := "recording.webm"
+		if header != nil && strings.TrimSpace(header.Filename) != "" {
+			filename = filepath.Base(header.Filename)
+		}
+		part, createErr := mw.CreateFormFile("file", filename)
+		if createErr != nil {
+			writeError(w, r, http.StatusInternalServerError, "INTERNAL", "failed to build upstream audio payload")
+			return
+		}
+		if _, err := part.Write(audioBytes); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "INTERNAL", "failed to write audio bytes")
+			return
+		}
+		_ = mw.WriteField("model", modelName)
+		if language != "" {
+			_ = mw.WriteField("language", language)
+		}
+		if err := mw.Close(); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "INTERNAL", "failed to finalize audio payload")
+			return
+		}
 
-	upURL := audioEndpointURL(prov.BaseURL, "/audio/transcriptions")
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, &body)
-	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "invalid upstream audio URL")
-		return
+		resp, err = prov.post(r.Context(), isAdminPrincipal(p), "/audio/transcriptions", mw.FormDataContentType(), body.Bytes())
 	}
-	upReq.Header.Set("Content-Type", mw.FormDataContentType())
-	if prov.APIKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+prov.APIKey)
-	}
-
-	resp, err := newAudioHTTPClient(isAdminPrincipal(p)).Do(upReq)
 	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "audio transcription upstream unreachable: "+err.Error())
+		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "audio transcription upstream unreachable")
 		return
 	}
 	defer resp.Body.Close()
 
-	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode >= 400 {
-		msg := strings.TrimSpace(string(rawResp))
-		if len(msg) > 400 {
-			msg = msg[:400]
-		}
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", cmp.Or(msg, fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode)))
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode != 200 || err != nil {
+		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
 		return
 	}
 
 	var parsed struct {
-		Text string `json:"text"`
+		Text         string `json:"text"`
+		Result, Resp struct{ Text *string }
 	}
-	if err := json.Unmarshal(rawResp, &parsed); err != nil {
+	err = json.Unmarshal(rawResp, &parsed)
+	if prov.Config.Protocol == doubao {
+		text := cmp.Or(parsed.Result.Text, parsed.Resp.Text)
+		if err != nil || text == nil {
+			writeError(w, r, 502, "UPSTREAM_ERROR", "invalid Doubao transcription response")
+			return
+		}
+		parsed.Text = *text
+	} else if err != nil {
 		parsed.Text = strings.TrimSpace(string(rawResp))
+	}
+	if prov.APIKey != "" && strings.Contains(parsed.Text, prov.APIKey) {
+		writeError(w, r, 502, "UPSTREAM_ERROR", "invalid transcription response")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"text":     strings.TrimSpace(parsed.Text),
@@ -247,7 +345,7 @@ func (s *PublicServer) handleAudioTranscriptions(w http.ResponseWriter, r *http.
 	})
 }
 
-// POST /v1/audio/speech — Text-to-Speech backed by server-managed OpenAI / ChatGPT TTS models.
+// POST /v1/audio/speech
 func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
 	if err := s.auth.RequireHumanOrigin(p); err != nil {
@@ -260,7 +358,7 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 		Model          string `json:"model"`
 		Voice          string `json:"voice"`
 		ResponseFormat string `json:"response_format"`
-		ProviderID     string `json:"provider_id"`
+		audioOptions
 	}
 	if err := decodeStrictJSON(r, &req, false); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
@@ -276,8 +374,6 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 		req.Input = string(runes[:maxSpeechInputChars])
 	}
 
-	modelName := cmp.Or(strings.TrimSpace(req.Model), "gpt-4o-mini-tts")
-	voice := cmp.Or(strings.TrimSpace(req.Voice), "alloy")
 	format := strings.ToLower(cmp.Or(strings.TrimSpace(req.ResponseFormat), "mp3"))
 	switch format {
 	case "mp3", "opus", "wav":
@@ -285,46 +381,59 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 		format = "mp3"
 	}
 
-	prov, err := s.resolveAudioProvider(r.Context(), p, req.ProviderID)
+	prov, err := s.resolveAudioProvider(r.Context(), p, "tts", req.audioOptions)
 	if err != nil {
 		writeError(w, r, http.StatusServiceUnavailable, "UNAVAILABLE", err.Error())
 		return
 	}
-	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, isAdminPrincipal(p)); err != nil {
+	if err := validateProviderBaseURL(r.Context(), prov.BaseURL, prov.Local || isAdminPrincipal(p)); err != nil {
 		mapError(w, r, err)
 		return
 	}
 
-	payload, _ := json.Marshal(map[string]any{
+	modelName := cmp.Or(strings.TrimSpace(req.Model), prov.Config.TTSModel, "gpt-4o-mini-tts")
+	voice := cmp.Or(strings.TrimSpace(req.Voice), prov.Config.Voice, "alloy")
+	params := map[string]any{
 		"model":           modelName,
 		"voice":           voice,
 		"input":           req.Input,
 		"response_format": format,
-	})
-
-	upURL := audioEndpointURL(prov.BaseURL, "/audio/speech")
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(payload))
-	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "invalid upstream speech URL")
-		return
 	}
-	upReq.Header.Set("Content-Type", "application/json")
-	if prov.APIKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	suffix := "/audio/speech"
+	if prov.Local {
+		params["model"] = prov.Config.TTSModel
+		if prov.Language != "" {
+			params["language"] = prov.Language
+		}
 	}
-
-	resp, err := newAudioHTTPClient(isAdminPrincipal(p)).Do(upReq)
+	if prov.Config.Protocol == doubao {
+		suffix = "/tts/unidirectional"
+		params = map[string]any{"user": map[string]string{"uid": "lyon"}, "req_params": map[string]any{"text": req.Input, "speaker": voice, "audio_params": map[string]any{"format": format, "sample_rate": 24000}}}
+	}
+	payload, _ := json.Marshal(params)
+	resp, err := prov.post(r.Context(), isAdminPrincipal(p), suffix, "application/json", payload)
+	if err == nil && prov.Config.Protocol == cliRelay && (resp.StatusCode == 404 || resp.StatusCode == 405) {
+		resp.Body.Close()
+		resp, err = prov.post(r.Context(), isAdminPrincipal(p), "/tts", "application/json", payload)
+	}
 	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "speech synthesis upstream unreachable: "+err.Error())
+		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", "speech synthesis upstream unreachable")
 		return
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		msg := strings.TrimSpace(string(rawErr))
-		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", cmp.Or(msg, fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode)))
+	if resp.StatusCode != 200 {
+		writeError(w, r, http.StatusBadGateway, "UPSTREAM_ERROR", fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
 		return
+	}
+	var audio io.Reader = resp.Body
+	if strings.Contains(resp.Header.Get("Content-Type"), "json") {
+		var decoded bytes.Buffer
+		if prov.Config.Protocol != doubao || decodeDoubaoSpeech(resp.Body, &decoded) != nil {
+			writeError(w, r, 502, "UPSTREAM_ERROR", "invalid speech response")
+			return
+		}
+		audio = &decoded
 	}
 
 	contentType := "audio/mpeg"
@@ -339,5 +448,31 @@ func (s *PublicServer) handleAudioSpeech(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 20<<20))
+	_, _ = io.Copy(w, io.LimitReader(audio, 20<<20))
+}
+
+func decodeDoubaoSpeech(body io.Reader, out *bytes.Buffer) error {
+	decoder := json.NewDecoder(io.LimitReader(body, 32<<20))
+	for {
+		var frame struct {
+			Code int
+			Data string
+		}
+		err := decoder.Decode(&frame)
+		if err == io.EOF || frame.Code == 20000000 {
+			break
+		}
+		if err != nil || frame.Code != 0 {
+			return fmt.Errorf("invalid speech frame")
+		}
+		chunk, err := base64.StdEncoding.DecodeString(frame.Data)
+		if err != nil {
+			return err
+		}
+		out.Write(chunk)
+	}
+	if out.Len() == 0 {
+		return fmt.Errorf("empty speech response")
+	}
+	return nil
 }
