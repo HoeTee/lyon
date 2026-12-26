@@ -1,7 +1,7 @@
 import { uuidv7 } from './uuidv7';
 import type {
   APIErrorBody,
-  AudioRoute, BotBundles, BotBundleUpdate, CreateSpeechProvider, SpeechCatalog, SpeechModel, SpeechProvider,
+  AccountSkill, McpServer, AudioRoute, BotBundles, BotBundleUpdate, CreateSpeechProvider, SpeechCatalog, SpeechModel, SpeechProvider,
   AuthLoginResp,
   AuthMethodsResp,
   Bot,
@@ -242,8 +242,8 @@ export class LyonClient {
     });
   }
 
-  async listBots(): Promise<Bot[]> {
-    const res = await this.request<{ bots: Bot[] }>('GET', '/v1/bots');
+  async listBots({ includeHidden = false } = {}): Promise<Bot[]> {
+    const res = await this.request<{ bots: Bot[] }>('GET', includeHidden ? '/v1/bots?include_hidden=true' : '/v1/bots');
     return res.bots || [];
   }
 
@@ -608,6 +608,23 @@ export class LyonClient {
         ...input,
       },
     });
+  }
+
+  async listSkills() {
+    const result = await this.request<{ skills: AccountSkill[] }>('GET', '/v1/skills');
+    return result.skills ?? [];
+  }
+
+  async createSkill(input: { name: string; description: string; body_md?: string }) {
+    const result = await this.request<AccountSkill | { skill: AccountSkill }>('POST', '/v1/skills', {
+      body: { request_id: uuidv7(), ...input },
+    });
+    return 'skill' in result ? result.skill : result;
+  }
+
+  async listMcpServers() {
+    const result = await this.request<{ servers: McpServer[] }>('GET', '/v1/mcp/servers');
+    return result.servers ?? [];
   }
 
   getBotBundles(botId: string) {

@@ -249,6 +249,7 @@ export interface AppState {
   setSidebarWidth: (width: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   togglePinBot: (botId: string) => void;
+  markBotUnread: (botId: string) => void;
   markBotRead: (botId: string) => void;
   requireCtrlEnter: boolean;
   setRequireCtrlEnter: (value: boolean) => void;
@@ -257,12 +258,16 @@ export interface AppState {
   locale: Locale;
   drawerOpen: boolean;
   drawerTab: DrawerTab;
+  searchOpen: boolean;
+  marketplaceTarget?: string;
   marketplaceOpen: boolean;
+  approvalsOnly?: boolean;
   needsYouOpen: boolean;
   createAssistantOpen: boolean;
   settingsOpen: boolean;
   settingsDetail: boolean;
-  settingsInitialTab?: 'models' | 'voice';
+  settingsInitialTab?: 'general' | 'models' | 'voice' | 'usage' | 'vault';
+  renameBot?: boolean;
   manageBotId: string | null;
   fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
   mobileSidebarOpen: boolean;
@@ -302,10 +307,10 @@ export interface AppState {
   setLocale: (locale: Locale) => void;
   setDrawerOpen: (open: boolean, tab?: DrawerTab | 'computer') => void;
   setDrawerTab: (tab: DrawerTab) => void;
-  setMarketplaceOpen: (open: boolean) => void;
-  setNeedsYouOpen: (open: boolean, itemId?: string) => void;
+  setMarketplaceOpen: (open: boolean, target?: string) => void;
+  setNeedsYouOpen: (open: boolean, itemId?: string, approvalsOnly?: boolean) => void;
   setCreateAssistantOpen: (open: boolean) => void;
-  setSettingsOpen: (open: boolean, tab?: 'models' | 'voice') => void;
+  setSettingsOpen: (open: boolean, tab?: AppState['settingsInitialTab']) => void;
   setManageBotId: (botId: string | null) => void;
   setFullscreenFile: (file: AppState['fullscreenFile']) => void;
   setMobileSidebarOpen: (open: boolean) => void;
@@ -344,13 +349,27 @@ function clampWidth(width: number) {
 const savedPins = readStorage<unknown>('lyon-bruv:pinnedBotIds', null);
 const savedUnread = readStorage<unknown>('lyon-bruv:unreadByBot', {});
 
+export function partitionBots(bots: Bot[]) {
+  return { visible: bots.filter(b => !b.hidden), hidden: bots.filter(b => b.hidden) };
+}
+
+function botListState(state: AppState, bots: Bot[]) {
+  const { visible } = partitionBots(bots);
+  const selectedBotId = visible.some(b => b.bot_id === state.selectedBotId) ? state.selectedBotId : visible[0]?.bot_id ?? null;
+  return {
+    bots, selectedBotId, pinnedBotIds: pinsFor(state, visible),
+    manageBotId: visible.some(b => b.bot_id === state.manageBotId) ? state.manageBotId : null,
+    delegation: selectedBotId === state.selectedBotId ? state.delegation : null,
+  };
+}
+
 function pinsFor(state: AppState, bots: Bot[]) {
   if (!state.pinsCustomized) return bots.filter((b) => b.is_primary).slice(0, 1).map((b) => b.bot_id);
   return state.pinnedBotIds.filter((id) => bots.some((b) => b.bot_id === id));
 }
 
-function updateUnread(state: AppState, id: string | undefined, unread: boolean) {
-  if (!id || (unread && (!state.selectedBotId || state.selectedBotId === id)) ||
+function updateUnread(state: AppState, id: string | undefined, unread: boolean, manual = false) {
+  if (!id || (unread && !manual && (!state.selectedBotId || state.selectedBotId === id)) ||
       (state.unreadByBot[id] === true) === unread) return state.unreadByBot;
   const next = { ...state.unreadByBot };
   if (unread) next[id] = true;
@@ -409,11 +428,12 @@ export const useAppStore = create<AppState>((set) => ({
     set({ sidebarCollapsed });
   },
   togglePinBot: (id) => set((state) => {
-    const pins = pinsFor(state, state.bots);
+    const pins = pinsFor(state, partitionBots(state.bots).visible);
     const pinnedBotIds = pins.includes(id) ? pins.filter((p) => p !== id) : [id, ...pins].slice(0, 8);
     writeStorage('lyon-bruv:pinnedBotIds', pinnedBotIds);
     return { pinnedBotIds, pinsCustomized: true };
   }),
+  markBotUnread: (id) => set((state) => ({ unreadByBot: updateUnread(state, id, true, true) })),
   markBotRead: (id) => set((state) => ({ unreadByBot: updateUnread(state, id, false) })),
   requireCtrlEnter: readStorage('lyon-bruv:requireCtrlEnter', false),
   setRequireCtrlEnter: (requireCtrlEnter) => {
@@ -425,6 +445,7 @@ export const useAppStore = create<AppState>((set) => ({
   locale: initialLocale,
   drawerOpen: false,
   drawerTab: 'activity',
+  searchOpen: false,
   marketplaceOpen: false,
   needsYouOpen: false,
   createAssistantOpen: false,
@@ -459,9 +480,7 @@ export const useAppStore = create<AppState>((set) => ({
         if (a.is_primary !== b.is_primary) return a.is_primary ? -1 : 1;
         return a.created_at.localeCompare(b.created_at);
       });
-      const currentValid = sorted.some((b) => b.bot_id === state.selectedBotId);
-      const selectedBotId = currentValid ? state.selectedBotId : sorted[0]?.bot_id ?? null;
-      return { bots: sorted, selectedBotId, pinnedBotIds: sorted.length ? pinsFor(state, sorted) : state.pinnedBotIds };
+      return botListState(state, sorted);
     }),
 
   upsertBot: (bot) =>
@@ -469,7 +488,7 @@ export const useAppStore = create<AppState>((set) => ({
       const idx = state.bots.findIndex((b) => b.bot_id === bot.bot_id);
       const next = idx >= 0 ? state.bots.map((b, i) => (i === idx ? bot : b)) : [...state.bots, bot];
       next.sort((a, b) => (a.is_primary === b.is_primary ? 0 : a.is_primary ? -1 : 1));
-      return { bots: next, pinnedBotIds: pinsFor(state, next) };
+      return botListState(state, next);
     }),
 
   setWorkspaces: (workspaces) => set((state) => workspaceUpdate(state, workspaces)),
@@ -523,11 +542,11 @@ export const useAppStore = create<AppState>((set) => ({
   setDrawerOpen: (drawerOpen, tab) =>
     set((state) => ({ drawerOpen, drawerTab: tab === 'computer' ? 'activity' : tab ?? state.drawerTab })),
   setDrawerTab: (drawerTab) => set({ drawerTab, drawerOpen: true }),
-  setMarketplaceOpen: (marketplaceOpen) => set({ marketplaceOpen }),
-  setNeedsYouOpen: (needsYouOpen, inboxFocus) => set({ needsYouOpen, inboxFocus }),
+  setMarketplaceOpen: (marketplaceOpen, marketplaceTarget) => set({ marketplaceOpen, marketplaceTarget }),
+  setNeedsYouOpen: (needsYouOpen, inboxFocus, approvalsOnly) => set({ needsYouOpen, inboxFocus, approvalsOnly }),
   setCreateAssistantOpen: (createAssistantOpen) => set({ createAssistantOpen }),
   setSettingsOpen: (settingsOpen, settingsInitialTab) => set({ settingsOpen, settingsInitialTab, settingsDetail: !!settingsInitialTab }),
-  setManageBotId: (manageBotId) => set({ manageBotId }),
+  setManageBotId: (manageBotId) => set({ manageBotId, renameBot: false }),
   setFullscreenFile: (fullscreenFile) => set({ fullscreenFile }),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
 
@@ -949,9 +968,7 @@ export const useAppStore = create<AppState>((set) => ({
 
       if (kind === 'bot.removed' && typeof p.bot_id === 'string') {
         const bots = state.bots.filter((b) => b.bot_id !== p.bot_id);
-        const selectedBotId =
-          state.selectedBotId === p.bot_id ? bots[0]?.bot_id ?? null : state.selectedBotId;
-        return { bots, selectedBotId, pinnedBotIds: pinsFor(state, bots), unreadByBot: updateUnread(state, p.bot_id, false) };
+        return { ...botListState(state, bots), unreadByBot: updateUnread(state, p.bot_id, false) };
       }
 
       if (kind === 'workspace.status' && typeof p.workspace_id === 'string') {
@@ -1089,6 +1106,9 @@ export const useAppStore = create<AppState>((set) => ({
       drawerOpen: false,
       fullscreenFile: null,
       drawerTab: 'activity',
+      searchOpen: false,
+      manageBotId: null,
+      marketplaceTarget: undefined,
       marketplaceOpen: false,
       needsYouOpen: false,
     }),

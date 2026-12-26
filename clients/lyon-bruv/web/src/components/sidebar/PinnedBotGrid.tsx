@@ -10,9 +10,9 @@ export function PinnedBotGrid({ bots, onSelect, onMenu }: { onMenu: OpenBotMenu;
   const togglePin = useAppStore((s) => s.togglePinBot);
   const threads = useAppStore(s => s.threads);
   const unread = useAppStore((s) => s.unreadByBot);
-  const selected = useAppStore((s) => s.selectedBotId);
+  const selected = useAppStore((s) => s.manageBotId ?? s.selectedBotId);
   return (
-    <div className="grid grid-cols-4 px-3 pt-2 pb-1">
+    <div className={`grid px-3 pt-2 pb-1 ${bots.length === 3 ? 'grid-cols-3' : 'grid-cols-4'}`}>
       {bots.map((bot) => {
         const working = isBotWorking(bot, threads[bot.main_thread_id || bot.thread_id]);
         return (

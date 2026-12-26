@@ -22,7 +22,8 @@ export function NeedsYouModal() {
   const unavailable = useAppStore(s => s.inboxUnavailable);
   const focus = useAppStore(s => s.inboxFocus);
   const [loading, setLoading] = useState(false);
-  useLayoutEffect(() => { if (open) setFilter('all'); }, [open, focus]);
+  const approvalsOnly = useAppStore(s => s.approvalsOnly);
+  useLayoutEffect(() => { if (open) setFilter(approvalsOnly ? 'approvals' : 'all'); }, [open, focus, approvalsOnly]);
   async function retry() {
     setLoading(true);
     const state = useAppStore.getState();
