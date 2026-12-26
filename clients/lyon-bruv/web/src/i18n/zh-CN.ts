@@ -379,9 +379,9 @@ export const zhCN = {
   },
   settings: {
     title: '设置',
-    tabGeneral: '外观与语言',
+    tabGeneral: '通用',
     tabModels: '模型与服务商',
-    tabVoice: '语音模型',
+    tabVoice: '语音',
     tabWebhooks: '通知推送',
     tabAccount: '账号',
     themeLabel: '外观主题',

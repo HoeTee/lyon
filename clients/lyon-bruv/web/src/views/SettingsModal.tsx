@@ -1,5 +1,6 @@
+import { SheetHeader } from './SheetHeader';
 import { useDialogExit } from './useDialogExit';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   X,
   Palette,
@@ -9,8 +10,7 @@ import {
   Square,
   BellRing,
   User,
-  Sun,
-  Moon,
+  ChevronRight,
   Check,
   Trash2,
   Plus,
@@ -29,9 +29,9 @@ type SettingsTab = 'general' | 'models' | 'voice' | 'webhooks' | 'account';
 
 function SettingsRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <section className="min-w-0 space-y-3 rounded-2xl bg-[var(--bg-subtle)] p-4 dark:bg-[#1F1F1F]">
-      <h3 className="border-b border-[var(--border-hairline)] pb-3 text-sm font-medium">{label}</h3>
-      {children}
+    <section className="settings-card">
+      <h3 className="settings-line font-medium">{label}</h3>
+      <div className="min-w-0 space-y-3 px-4 py-3">{children}</div>
     </section>
   );
 }
@@ -51,9 +51,11 @@ export function SettingsModal() {
   const t = getMessages(locale);
 
   const initialTab = useAppStore((s) => s.settingsInitialTab);
+  const detail = useAppStore(s => s.settingsDetail);
   const [tab, setTab] = useState<SettingsTab>('general');
-  useEffect(() => {
-    if (open && initialTab) setTab(initialTab);
+  useLayoutEffect(() => {
+    if (!open) return;
+    setTab(initialTab || 'general');
   }, [open, initialTab]);
   const [providers, setProviders] = useState<LLMProvider[]>([]);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
@@ -76,26 +78,29 @@ export function SettingsModal() {
   const webhookSecret = useRef<HTMLInputElement>(null);
   const [savingWh, setSavingWh] = useState(false);
 
+  const [loadFailed, setLoadFailed] = useState(false);
   const refreshModelsAndProviders = async () => {
     const [mList, pList, prList] = await Promise.all([
-      api.listModels().catch(() => []),
-      api.listProviders().catch(() => []),
-      api.listProviderPresets().catch(() => []),
+      api.listModels().catch(() => null),
+      api.listProviders().catch(() => null),
+      api.listProviderPresets().catch(() => null),
     ]);
-    setModels(mList);
-    setProviders(pList);
-    setPresets(prList);
+    setLoadFailed(!mList || !pList || !prList);
+    if (mList) setModels(mList);
+    if (pList) setProviders(pList);
+    if (prList) setPresets(prList);
   };
 
   useEffect(() => {
     if (!open) return;
+    setLoadFailed(false);
     if (tab === 'models' || tab === 'voice') {
       void refreshModelsAndProviders();
     } else if (tab === 'webhooks') {
       void api
         .listWebhooks()
         .then(setWebhooks)
-        .catch(() => {});
+        .catch(() => setLoadFailed(true));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, tab]);
@@ -235,8 +240,8 @@ export function SettingsModal() {
 
   const navItems: Array<{ id: SettingsTab; label: string; Icon: typeof Palette }> = [
     { id: 'general', label: t.settings.tabGeneral, Icon: Palette },
-    { id: 'models', label: t.settings.tabModels, Icon: Cpu },
     { id: 'voice', label: t.settings.tabVoice, Icon: Mic },
+    { id: 'models', label: t.settings.tabModels, Icon: Cpu },
     { id: 'webhooks', label: t.settings.tabWebhooks, Icon: BellRing },
     { id: 'account', label: t.settings.tabAccount, Icon: User },
   ];
@@ -249,130 +254,63 @@ export function SettingsModal() {
     >
       <div
         role="dialog" aria-modal="true" aria-label={t.settings.title}
-        className="grok-dialog flex h-[min(720px,88dvh)] w-full max-w-[960px] flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10 sm:flex-row"
-        onClick={(e) => e.stopPropagation()}
+        className="grok-dialog secondary-sheet relative flex h-[min(700px,86dvh)] w-full max-w-[920px] flex-col overflow-hidden rounded-[18px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#191919] dark:ring-white/10 sm:flex-row"
+        onClick={e => e.stopPropagation()}
       >
-        {/* Left Navigation (horizontal strip on mobile) */}
-        <div className="flex shrink-0 flex-row items-center justify-between gap-1 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 sm:w-52 md:w-60 sm:flex-col sm:items-stretch sm:justify-start sm:border-r sm:border-b-0 sm:p-3">
-          <div className="hidden px-2 pb-4 pt-2 text-lg font-semibold text-[var(--text-primary)] sm:block">
-            {t.settings.title}
-          </div>
-          <div className="flex min-w-0 flex-row gap-1 overflow-x-auto sm:flex-col">
-            {navItems.map(({ id, label, Icon }) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={tab === id}
-                onClick={() => setTab(id)}
-                className={`sand-transition flex items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2.5 text-sm font-medium ${
-                  tab === id
-                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5 shrink-0" />
-                <span>{label}</span>
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            onClick={() => setOpen(false)}
-            aria-label={t.common.close}
-            className="shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] sm:hidden"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Content Pane */}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <div className="hidden items-center justify-between px-6 pt-6 sm:flex">
-            <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-              {navItems.find((n) => n.id === tab)?.label}
-            </h2>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              aria-label={t.common.close}
-              className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <X className="h-4 w-4" />
+        <SheetHeader title={detail ? navItems.find(item => item.id === tab)!.label : t.settings.title}
+          label={detail ? t.settings.title : undefined} back={() => detail ? useAppStore.setState({ settingsDetail: false }) : setOpen(false)} />
+        <nav className={`sheet-body w-full shrink-0 overflow-y-auto border-r border-black/[0.06] bg-black/[0.02] p-3 dark:border-white/[0.06] dark:bg-[#151515] sm:block sm:w-[220px] ${detail ? 'hidden' : 'flex-1 sm:flex-none'}`}>
+          {navItems.map(({ id, label, Icon }) => (
+            <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); useAppStore.setState({ settingsDetail: true }); }}
+              className="mb-1 flex min-h-12 w-full items-center gap-3 rounded-lg px-3 text-left text-[14px] hover:bg-black/5 dark:hover:bg-white/5 sm:min-h-9 sm:aria-pressed:bg-black/[0.06] dark:sm:aria-pressed:bg-white/[0.08]">
+              <Icon size={16} />{label}<ChevronRight size={16} className="ml-auto opacity-50 sm:hidden" />
             </button>
-          </div>
-
-          <div key={tab} className="flex-1 overflow-y-auto p-3 sm:p-6">
+          ))}
+        </nav>
+        <button type="button" aria-label={t.common.close} onClick={() => setOpen(false)}
+          className="absolute top-4 right-4 hidden rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] sm:block"><X size={18} /></button>
+        <div key={tab} className={`settings-pane sheet-body min-w-0 flex-1 overflow-y-auto px-4 py-5 [overflow-wrap:anywhere] sm:block sm:px-8 sm:py-6 ${detail ? '' : 'hidden'}`}>
+          <h2 className="mb-6 hidden text-[20px] font-semibold sm:block">{navItems.find(item => item.id === tab)?.label}</h2>
+          <div>
+            {loadFailed && <p role="alert" className="mb-4 text-sm text-orange-500">{t.common.unknownError}</p>}
             {tab === 'general' && (
-              <div className="space-y-5">
-                <SettingsRow label={t.settings.themeLabel}>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setTheme('dark')}
-                      className={`sand-transition flex items-center justify-center gap-2 rounded-full border py-2.5 text-sm font-medium ${
-                        theme === 'dark'
-                          ? 'border-transparent bg-[var(--accent)] text-[var(--accent-fg)]'
-                          : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                      }`}
-                    >
-                      <Moon className="h-3.5 w-3.5" />
-                      <span>{t.sidebar.themeDark}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTheme('light')}
-                      className={`sand-transition flex items-center justify-center gap-2 rounded-full border py-2.5 text-sm font-medium ${
-                        theme === 'light'
-                          ? 'border-transparent bg-[var(--accent)] text-[var(--accent-fg)]'
-                          : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                      }`}
-                    >
-                      <Sun className="h-3.5 w-3.5" />
-                      <span>{t.sidebar.themeLight}</span>
-                    </button>
+              <div className="space-y-6">
+                <section>
+                  <h3 className="mb-2 px-4 text-[12.5px] text-[var(--text-muted)]">{locale === 'zh-CN' ? '外观' : 'Appearance'}</h3>
+                  <div className="settings-card">
+                    <label className="settings-line">{t.settings.themeLabel}
+                      <select value={theme} onChange={e => setTheme(e.target.value as typeof theme)}>
+                        <option value="system">{locale === 'zh-CN' ? '跟随系统' : 'Follow system'}</option>
+                        <option value="dark">{t.sidebar.themeDark}</option>
+                        <option value="light">{t.sidebar.themeLight}</option>
+                      </select>
+                    </label>
+                    <label className="settings-line">{t.settings.languageLabel}
+                      <select value={locale} onChange={e => setLocale(e.target.value as typeof locale)}>
+                        <option value="zh-CN">简体中文</option><option value="en-US">English</option>
+                      </select>
+                    </label>
                   </div>
-                </SettingsRow>
-
-                <SettingsRow label={t.settings.languageLabel}>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setLocale('zh-CN')}
-                      className={`sand-transition rounded-full border py-2.5 text-sm font-medium ${
-                        locale === 'zh-CN'
-                          ? 'border-transparent bg-[var(--accent)] text-[var(--accent-fg)]'
-                          : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                      }`}
-                    >
-                      简体中文
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLocale('en-US')}
-                      className={`sand-transition rounded-full border py-2.5 text-sm font-medium ${
-                        locale === 'en-US'
-                          ? 'border-transparent bg-[var(--accent)] text-[var(--accent-fg)]'
-                          : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                      }`}
-                    >
-                      English
-                    </button>
+                </section>
+                <section>
+                  <h3 className="mb-2 px-4 text-[12.5px] text-[var(--text-muted)]">{locale === 'zh-CN' ? '快捷键' : 'Keyboard shortcuts'}</h3>
+                  <div className="settings-card">
+                    <div className="settings-line">
+                      <span>{locale === 'zh-CN' ? '发送消息使用' : 'Send message with'} <kbd>Ctrl</kbd> <kbd>Enter</kbd></span>
+                      <button type="button" role="switch" aria-checked={requireCtrl}
+                        aria-label={locale === 'zh-CN' ? '使用 Ctrl + Enter 发送' : 'Require Ctrl + Enter to send'}
+                        onClick={() => useAppStore.getState().setRequireCtrlEnter(!requireCtrl)}
+                        className="group grid shrink-0 place-items-center">
+                        <span className="flex h-6 w-10 rounded-full bg-black/20 p-0.5 transition-colors group-aria-checked:bg-[#2563EB] dark:bg-white/15 dark:group-aria-checked:bg-[#2563EB]">
+                          <span className="size-5 rounded-full bg-white shadow-sm transition-transform group-aria-checked:translate-x-4" />
+                        </span>
+                      </button>
+                    </div>
+                    <div className="settings-line">{locale === 'zh-CN' ? '页面缩放' : 'Zoom'}
+                      <span><kbd>Ctrl</kbd> <kbd>+</kbd> / <kbd>−</kbd> / <kbd>0</kbd></span>
+                    </div>
                   </div>
-                </SettingsRow>
-                <SettingsRow label={locale === 'zh-CN' ? '键盘快捷键' : 'Keyboard shortcuts'}>
-                  <div className="flex items-center gap-2 text-sm">
-                    <span className="mr-auto">{locale === 'zh-CN' ? '按组合键发送' : 'Require shortcut to send'}</span>
-                    {['Ctrl', 'Enter'].map((key) => (
-                      <kbd key={key} className="rounded-md border border-b-2 border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-sans text-xs">{key}</kbd>
-                    ))}
-                    <button type="button" role="switch" aria-checked={requireCtrl}
-                      aria-label={locale === 'zh-CN' ? '使用 Ctrl + Enter 发送' : 'Require Ctrl + Enter to send'}
-                      onClick={() => useAppStore.getState().setRequireCtrlEnter(!requireCtrl)}
-                      className="group flex h-6 w-10 shrink-0 rounded-full bg-neutral-500 p-1 transition-colors aria-checked:bg-emerald-600">
-                      <span className="size-4 rounded-full bg-white shadow-sm transition-transform group-aria-checked:translate-x-4" />
-                    </button>
-                  </div>
-                </SettingsRow>
+                </section>
               </div>
             )}
 
@@ -385,7 +323,7 @@ export function SettingsModal() {
                   ) : (
                     <div className="divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
                       {models.map((m) => (
-                        <div key={m.id} className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+                        <div key={m.id} className="settings-line">
                           <div className="min-w-0">
                             <div className="truncate text-xs font-medium text-[var(--text-primary)]">
                               {m.display_name || m.id}
@@ -419,7 +357,7 @@ export function SettingsModal() {
                   <p className="text-sm leading-relaxed text-[var(--text-secondary)]">
                     {locale === 'zh-CN'
                       ? '在服务端保存 OpenAI、火山引擎方舟（豆包）或自定义 OpenAI 兼容中转服务后，即可用于聊天。支持音频接口的服务也可在语音设置中选择。'
-                      : 'Save OpenAI, Volcengine Ark (Doubao), or a custom OpenAI-compatible relay on the server for chat. If it supports audio endpoints, select it in Voice for cloud speech.'}
+                      : 'Save OpenAI, Volcengine Ark (Doubao), or a custom OpenAI-compatible relay on the server for chat. If it supports audio endpoints, select it in Speech for cloud playback.'}
                   </p>
                   <div className="flex items-center justify-between">
                     <div>
@@ -445,14 +383,14 @@ export function SettingsModal() {
                         setShowAddProvider(true);
                         handleApplyPreset(openAI);
                       }}
-                      className="flex w-full items-center gap-2 rounded-xl bg-[var(--bot-accent-soft)] px-3 py-3 text-left text-xs font-medium text-[var(--text-primary)] hover:brightness-110"
+                      className="inline-flex items-center gap-2 bg-[var(--bot-accent-soft)] text-left text-xs font-medium text-[var(--text-primary)] hover:brightness-110"
                     >
                       <Mic size={16} />
                       {t.inspector.preset}
                     </button>
                   )}
                   {showAddProvider && (
-                    <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                    <div className="settings-card space-y-2.5 p-4">
                       {presets.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {presets.map((pr) => (
@@ -564,7 +502,7 @@ export function SettingsModal() {
                   <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t.settings.webhooksHint}</p>
                 </SettingsRow>
 
-                <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                <div className="settings-card space-y-2.5 p-4">
                   <input
                     type="text"
                     value={whChannel}
@@ -717,10 +655,10 @@ function VoiceSettings({ providers }: { providers: LLMProvider[] }) {
   return (
     <div className="space-y-4">
       <SettingsRow label={locale === 'zh-CN' ? '语音引擎' : 'Voice engine'}>
-        <div className="grid gap-1 rounded-2xl bg-[var(--bg-canvas)] p-1 md:grid-cols-3 md:rounded-full">
+        <div className="flex flex-wrap gap-1.5">
           {engines.map(([id, label]) => (
             <button key={id} type="button" aria-pressed={voiceEngine === id} onClick={() => setVoiceConfig({ voiceEngine: id })}
-              className="rounded-full px-2 py-2 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent)] aria-pressed:text-[var(--accent-fg)]">
+              className="bg-white/[0.06] hover:bg-white/[0.11] aria-pressed:bg-[#2563EB] aria-pressed:text-white">
               {label}
             </button>
           ))}
@@ -731,9 +669,9 @@ function VoiceSettings({ providers }: { providers: LLMProvider[] }) {
               ? (locale === 'zh-CN' ? '使用浏览器内置的语音识别和朗读功能，无需 API 密钥。' : 'Use built-in browser speech recognition and playback without an API key.')
               : voiceEngine === 'auto'
                 ? (locale === 'zh-CN' ? '优先使用已配置的云端语音服务，不可用时切换到浏览器。' : 'Use configured cloud speech first, then fall back to the browser.')
-                : (locale === 'zh-CN' ? '在「模型与服务商」中添加支持音频的服务商，或填写服务端的服务商 ID。' : 'Add an audio provider under Models & Providers or enter its server-side ID.')}
+                : (locale === 'zh-CN' ? '在「模型与服务商」中添加支持音频的服务商，或填写服务端的服务商 ID。' : 'Add an audio provider under Models or enter its server-side ID.')}
           </p>
-          <button type="button" onClick={testVoice} className="inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent-fg)] hover:opacity-90">
+          <button type="button" onClick={testVoice} className="inline-flex items-center gap-2 bg-white/[0.06] hover:bg-white/[0.11]">
             {playing ? <Square size={14} /> : <Volume2 size={16} />}
             {playing ? (locale === 'zh-CN' ? '停止试听' : 'Stop preview') : (locale === 'zh-CN' ? '试听测试' : 'Test Voice')}
           </button>

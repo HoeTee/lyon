@@ -560,3 +560,46 @@
 }
 @keyframes grok-backdrop-out { to { opacity: 0; } }
 @keyframes grok-dialog-out { to { transform: scale(.98) translateY(5px); } }
+
+@media (width < 40rem) {
+  .secondary-sheet {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100dvh;
+    max-width: none;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+    overflow-wrap: anywhere;
+  }
+  .sheet-body {
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+  }
+  .sheet-footer { padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
+}
+
+.settings-card {
+  @apply min-w-0 divide-y divide-black/[0.06] rounded-[14px] border border-black/[0.06] bg-black/[0.04] dark:divide-white/[0.06] dark:border-white/[0.06] dark:bg-[#222222];
+}
+.settings-line {
+  @apply flex min-h-[54px] items-center justify-between gap-4 px-4 py-3 text-[14.5px];
+}
+.settings-pane :is(input, select) {
+  @apply min-w-0 max-w-full rounded-lg border border-black/10 bg-white px-3 py-1.5 text-[13.5px] dark:border-white/10 dark:bg-[#1A1A1A];
+}
+.settings-pane button:not([role="switch"]) {
+  @apply rounded-lg border border-black/10 px-3 py-1.5 text-[13px] dark:border-white/10;
+}
+.settings-pane kbd {
+  @apply inline-block rounded border border-current/10 bg-black/5 px-1.5 py-0.5 font-sans text-xs text-[var(--text-secondary)] dark:bg-white/[0.06];
+}
+.create-picker > div { max-width: none; }
+.create-picker [role="group"] { max-width: 280px; }
+.create-picker input {
+  @apply rounded-xl border border-white/15 bg-[#161616] px-3.5 py-2.5 text-[15px];
+}

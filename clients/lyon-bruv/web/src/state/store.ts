@@ -43,6 +43,7 @@ export interface ToolStepView {
 }
 
 export interface ChatMessage {
+  botId?: string;
   turnId?: string;
   id: string;
   seq: number;
@@ -50,6 +51,7 @@ export interface ChatMessage {
   content: string;
   thinking?: string;
   createdAt?: string;
+  failed?: boolean;
   optimistic?: boolean;
   liveAppend?: boolean;
   tools?: ToolStepView[];
@@ -73,12 +75,14 @@ export interface ThreadProjection {
   streamingThinking: string;
   activeTurnId: string | null;
   activeTurnRevision: number;
+  finishedAt?: number;
   lastFinishedTurn?: { id: string; reply: string | null };
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
   cloudWaking?: boolean;
   livePhase?: 'preparing';
   activeTools: ToolStepView[];
   swarmWorkers: SwarmWorkerView[];
+  swarmRunId?: string;
   usage: UsageSnapshot | null;
   historyLoaded: boolean;
   nextBeforeSeq: number;
@@ -92,7 +96,7 @@ export interface PackageSyncState {
 }
 
 export type DrawerTab = 'activity' | 'library';
-export type ThemeMode = 'light' | 'dark';
+export type ThemeMode = 'light' | 'dark' | 'system';
 
 export interface DelegationContext {
   fromBotId: string;
@@ -166,6 +170,53 @@ function extractArtifact(payload: Record<string, unknown> | undefined): ChatArti
   };
 }
 
+export function isBotWorking(bot: Bot, thread?: ThreadProjection) {
+  const status = thread?.activeTurnStatus;
+  if (status && status !== 'IDLE') return status === 'RUNNING' || status === 'QUEUED';
+  if (thread?.activeTools.some(step => step.status === 'running')) return true;
+  const progress = bot.progress_json;
+  if (thread?.finishedAt && !(Date.parse(progress?.updated_at || '') > thread.finishedAt)) return false;
+  return ['RUNNING', 'QUEUED'].includes(progress?.status ?? '');
+}
+
+function artifactsFor(payload: Record<string, unknown>, tools: ToolStepView[] = []) {
+  const files = new Map<string, ChatArtifactRef>();
+  for (const tool of tools) if (tool.artifact) files.set(tool.artifact.artifactId, tool.artifact);
+  for (const raw of [payload, ...(Array.isArray(payload.artifacts) ? payload.artifacts : [])]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const file = extractArtifact(raw);
+    if (file && !files.has(file.artifactId)) files.set(file.artifactId, file);
+  }
+  return files.size ? [...files.values()] : undefined;
+}
+
+function flushTurn(thread: ThreadProjection, seq: number, failed: boolean, turnId?: string,
+  createdAt?: string, payload: Record<string, unknown> = {}): ChatMessage[] {
+  const { messages, streamingText, streamingThinking, activeTools } = thread;
+  const files = artifactsFor(payload, activeTools);
+  const artifacts = files && turnId ? files.filter(file => !messages.some(m => m.turnId === turnId &&
+    m.artifacts?.some(previous => previous.artifactId === file.artifactId))) : files;
+  if (!streamingText.trim() && !streamingThinking && !activeTools.length && !artifacts?.length) {
+    if (!failed || !turnId) return messages;
+    const last = messages.slice().reverse().find(m => m.turnId === turnId && m.role === 'assistant');
+    return last ? messages.map(m => m === last ? { ...m, failed } : m) : messages;
+  }
+  const sameSeq = messages.find(m => m.seq === seq && seq > 0);
+  if (sameSeq?.role === 'assistant' && (!turnId || !sameSeq.turnId || turnId === sameSeq.turnId)) {
+    return messages.map(m => m === sameSeq ? {
+      ...m, failed: failed || m.failed, content: m.content || streamingText,
+      artifacts: artifacts?.length ? [...(m.artifacts ?? []), ...artifacts] : m.artifacts,
+    } : m);
+  }
+  return [...messages, {
+    id: `seq-${seq}-flush`, seq, turnId, createdAt: createdAt || new Date().toISOString(),
+    failed, role: 'assistant', content: streamingText,
+    thinking: streamingThinking || undefined, artifacts,
+    tools: activeTools.map(tool => tool.status === 'running'
+      ? { ...tool, status: failed ? 'failed' : 'completed' } : tool),
+  }];
+}
+
 export interface AppState {
   // Auth & Capabilities
   authChecked: boolean;
@@ -177,6 +228,8 @@ export interface AppState {
   bots: Bot[];
   workspaces: Workspace[];
   inboxItems: InboxItem[];
+  inboxUnavailable: boolean;
+  inboxFocus?: string;
   models: ModelInfo[];
   presets: MarketPreset[];
   packages: InstalledPackage[];
@@ -208,6 +261,7 @@ export interface AppState {
   needsYouOpen: boolean;
   createAssistantOpen: boolean;
   settingsOpen: boolean;
+  settingsDetail: boolean;
   settingsInitialTab?: 'models' | 'voice';
   manageBotId: string | null;
   fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
@@ -243,7 +297,7 @@ export interface AppState {
   setDrawerOpen: (open: boolean, tab?: DrawerTab | 'computer') => void;
   setDrawerTab: (tab: DrawerTab) => void;
   setMarketplaceOpen: (open: boolean) => void;
-  setNeedsYouOpen: (open: boolean) => void;
+  setNeedsYouOpen: (open: boolean, itemId?: string) => void;
   setCreateAssistantOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean, tab?: 'models' | 'voice') => void;
   setManageBotId: (botId: string | null) => void;
@@ -262,7 +316,7 @@ export interface AppState {
 
   // Thread projection actions
   hydrateThreadHistory: (threadId: string, items: HistoryMessage[], nextBeforeSeq: number, prepend?: boolean) => void;
-  appendOptimisticUserMessage: (threadId: string, content: string, turnId?: string) => void;
+  appendOptimisticUserMessage: (threadId: string, content: string, turnId?: string, artifacts?: ChatArtifactRef[]) => void;
   flushStreamingDelta: (threadId: string, textDelta: string, thinkingDelta: string) => void;
   applyThreadSnapshot: (threadId: string, snap: ThreadSnapshotResp) => void;
   applyPlane2Durable: (frame: Plane2DurableFrame) => void;
@@ -279,7 +333,7 @@ const savedPins = readStorage<unknown>('lyon-bruv:pinnedBotIds', null);
 const savedUnread = readStorage<unknown>('lyon-bruv:unreadByBot', {});
 
 function pinsFor(state: AppState, bots: Bot[]) {
-  if (!state.pinsCustomized) return bots.length >= 2 ? bots.slice(0, 4).map((b) => b.bot_id) : [];
+  if (!state.pinsCustomized) return bots.filter((b) => b.is_primary).slice(0, 1).map((b) => b.bot_id);
   return state.pinnedBotIds.filter((id) => bots.some((b) => b.bot_id === id));
 }
 
@@ -300,7 +354,7 @@ function threadActivity(state: AppState, tid: string) {
 
 const initialTheme: ThemeMode = (() => {
   const saved = readStorage<string>('lyon-bruv:theme', '');
-  if (saved === 'dark' || saved === 'light') return saved;
+  if (saved === 'dark' || saved === 'light' || saved === 'system') return saved;
   return 'dark';
 })();
 
@@ -316,6 +370,8 @@ export const useAppStore = create<AppState>((set) => ({
   bots: [],
   workspaces: [],
   inboxItems: [],
+  inboxUnavailable: false,
+  inboxFocus: undefined,
   models: [],
   presets: [],
   packages: [],
@@ -361,6 +417,7 @@ export const useAppStore = create<AppState>((set) => ({
   needsYouOpen: false,
   createAssistantOpen: false,
   settingsOpen: false,
+  settingsDetail: false,
   manageBotId: null,
   fullscreenFile: null,
   mobileSidebarOpen: false,
@@ -398,7 +455,7 @@ export const useAppStore = create<AppState>((set) => ({
     }),
 
   setWorkspaces: (workspaces) => set((state) => workspaceUpdate(state, workspaces)),
-  setInboxItems: (inboxItems) => set({ inboxItems }),
+  setInboxItems: (inboxItems) => set({ inboxItems, inboxUnavailable: false }),
   removeInboxItem: (itemId) =>
     set((state) => ({ inboxItems: state.inboxItems.filter((i) => i.item_id !== itemId) })),
   setModels: (models) => set({ models }),
@@ -437,11 +494,6 @@ export const useAppStore = create<AppState>((set) => ({
 
   setTheme: (theme) => {
     writeStorage('lyon-bruv:theme', theme);
-    if (typeof document !== 'undefined') {
-      document.documentElement.classList.toggle('dark', theme === 'dark');
-      const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', theme === 'dark' ? '#0e0e0e' : '#f5f5f5');
-    }
     set({ theme });
   },
 
@@ -454,9 +506,9 @@ export const useAppStore = create<AppState>((set) => ({
     set((state) => ({ drawerOpen, drawerTab: tab === 'computer' ? 'activity' : tab ?? state.drawerTab })),
   setDrawerTab: (drawerTab) => set({ drawerTab, drawerOpen: true }),
   setMarketplaceOpen: (marketplaceOpen) => set({ marketplaceOpen }),
-  setNeedsYouOpen: (needsYouOpen) => set({ needsYouOpen }),
+  setNeedsYouOpen: (needsYouOpen, inboxFocus) => set({ needsYouOpen, inboxFocus }),
   setCreateAssistantOpen: (createAssistantOpen) => set({ createAssistantOpen }),
-  setSettingsOpen: (settingsOpen, settingsInitialTab) => set({ settingsOpen, settingsInitialTab }),
+  setSettingsOpen: (settingsOpen, settingsInitialTab) => set({ settingsOpen, settingsInitialTab, settingsDetail: !!settingsInitialTab }),
   setManageBotId: (manageBotId) => set({ manageBotId }),
   setFullscreenFile: (fullscreenFile) => set({ fullscreenFile }),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
@@ -496,7 +548,12 @@ export const useAppStore = create<AppState>((set) => ({
         id: `seq-${m.seq}`,
         seq: m.seq,
         role: m.role === 'user' ? 'user' : 'assistant',
-        content: stripEnvelopeHeader(m.content),
+        content: stripEnvelopeHeader(m.content || ''),
+        createdAt: m.created_at || m.occurred_at,
+        turnId: m.turn_id,
+        botId: m.bot_id,
+        failed: m.failed,
+        artifacts: artifactsFor({ ...m }),
       }));
       const combined = [...mapped, ...existing.messages];
       const bySeq = new Map<number, ChatMessage>();
@@ -505,12 +562,24 @@ export const useAppStore = create<AppState>((set) => ({
         if (msg.optimistic && msg.seq <= 0) {
           optimistic.push(msg);
         } else {
-          bySeq.set(msg.seq, msg);
+          const prior = bySeq.get(msg.seq);
+          bySeq.set(msg.seq, prior ? {
+            ...msg, artifacts: msg.artifacts ?? prior.artifacts, createdAt: msg.createdAt ?? prior.createdAt,
+            failed: msg.failed || prior.failed, botId: msg.botId ?? prior.botId, turnId: msg.turnId ?? prior.turnId,
+          } : msg);
         }
       }
       const deduped = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-      const durableTexts = new Set(deduped.filter((m) => m.role === 'user').map((m) => m.content.trim()));
-      const pending = optimistic.filter((m) => m.role !== 'user' || !durableTexts.has(m.content.trim()));
+      const durable = new Map(deduped.filter(m => m.role === 'user').map(m => [m.content.trim(), m]));
+      const pending = optimistic.filter(m => {
+        const match = durable.get(m.content.trim());
+        if (!match || m.role !== 'user') return true;
+        if (m.artifacts && !match.artifacts) {
+          const index = deduped.indexOf(match);
+          deduped[index] = { ...match, artifacts: m.artifacts };
+        }
+        return false;
+      });
       const maxSeq = deduped.length ? deduped[deduped.length - 1]!.seq : existing.appliedSeq;
       return {
         threads: {
@@ -526,7 +595,7 @@ export const useAppStore = create<AppState>((set) => ({
       };
     }),
 
-  appendOptimisticUserMessage: (threadId, content, turnId) =>
+  appendOptimisticUserMessage: (threadId, content, turnId, artifacts) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       const msg: ChatMessage = {
@@ -534,6 +603,7 @@ export const useAppStore = create<AppState>((set) => ({
         seq: 0,
         role: 'user',
         content,
+        artifacts,
         optimistic: true,
         liveAppend: true,
         createdAt: new Date().toISOString(),
@@ -586,6 +656,9 @@ export const useAppStore = create<AppState>((set) => ({
           : statusUpper === 'FAILED'
             ? 'FAILED'
             : 'IDLE';
+      const terminal = mappedStatus === 'IDLE' || mappedStatus === 'FAILED';
+      const interrupted = ['FAILED', 'CANCELLED', 'CANCELED'].includes(statusUpper);
+      const turnId = snap.turn_id || existing.activeTurnId || undefined;
       const nextSeq = typeof snap.applied_seq === 'number' ? snap.applied_seq : snap.last_seq ?? 0;
       return {
         threads: {
@@ -595,12 +668,15 @@ export const useAppStore = create<AppState>((set) => ({
             // Rule 5: unconditionally replace cursor with applied_seq (even downward!)
             appliedSeq: nextSeq,
             deltaCursor: snap.delta_cursor || '0-0',
-            activeTurnId: mappedStatus === 'IDLE' ? null : snap.turn_id || existing.activeTurnId,
+            activeTurnId: terminal ? null : snap.turn_id || existing.activeTurnId,
             activeTurnRevision: snap.revision ?? existing.activeTurnRevision,
             activeTurnStatus: mappedStatus,
-            ...(['IDLE', 'FAILED'].includes(mappedStatus) && { cloudWaking: false, livePhase: undefined, activeTools: [] }),
-            streamingText: mappedStatus === 'IDLE' ? '' : existing.streamingText,
-            streamingThinking: mappedStatus === 'IDLE' ? '' : existing.streamingThinking,
+            ...(terminal && {
+              cloudWaking: false, livePhase: undefined, activeTools: [], swarmWorkers: [], swarmRunId: undefined,
+              streamingText: '', streamingThinking: '',
+              messages: flushTurn(existing, nextSeq, interrupted, turnId),
+              ...(interrupted && turnId && { lastFinishedTurn: { id: turnId, reply: null }, finishedAt: Date.now() }),
+            }),
           },
         },
       };
@@ -621,24 +697,29 @@ export const useAppStore = create<AppState>((set) => ({
       let activeTurnRevision = existing.activeTurnRevision;
       let activeTurnStatus = existing.activeTurnStatus;
       let lastFinishedTurn = existing.lastFinishedTurn;
+      let finishedAt = existing.finishedAt;
+      let resetSwarm = false;
       let activeTools = existing.activeTools;
       let usage = existing.usage;
 
       if (kind === 'user.message' || kind === 'user_message') {
         const text = stripEnvelopeHeader(extractText(payload));
+        const pending = messages.find(m => m.optimistic && m.role === 'user' && m.content.trim() === text.trim());
+        const attachments = artifactsFor(payload) ?? pending?.artifacts;
         const priorCount = messages.length;
         if (text) {
           const normalized = text.trim();
           messages = messages.filter((m) => !m.optimistic || m.role !== 'user' || m.content.trim() !== normalized);
         }
-        if (text && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
+        if ((text || attachments) && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
           messages = [...messages, {
             id: `seq-${frame.seq}`,
             seq: frame.seq,
             role: 'user',
+            artifacts: attachments,
             liveAppend: priorCount === messages.length && frame.seq > existing.appliedSeq,
             content: text,
-            createdAt: frame.occurred_at,
+            createdAt: frame.occurred_at || new Date().toISOString(),
           }];
         }
       } else if (
@@ -652,13 +733,10 @@ export const useAppStore = create<AppState>((set) => ({
           (typeof payload.reasoning_content === 'string' && payload.reasoning_content) ||
           streamingThinking ||
           undefined;
-        const art = extractArtifact(payload);
-        const toolArts = activeTools
-          .map((t) => t.artifact)
-          .filter((a): a is ChatArtifactRef => Boolean(a));
-        const allArts = [...toolArts, ...(art ? [art] : [])];
+        const finished = activeTools.filter(tool => tool.status !== 'running');
+        const allArts = artifactsFor(payload, finished);
 
-        if ((text || allArts.length > 0) && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
+        if ((text || allArts || finished.length) && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
           messages = [
             ...messages,
             {
@@ -669,15 +747,15 @@ export const useAppStore = create<AppState>((set) => ({
               content: text,
               liveAppend: !streamingText && !streamingThinking && frame.seq > existing.appliedSeq,
               thinking,
-              createdAt: frame.occurred_at,
-              tools: activeTools.length ? [...activeTools] : undefined,
-              artifacts: allArts.length ? allArts : undefined,
+              createdAt: frame.occurred_at || new Date().toISOString(),
+              tools: finished.length ? finished : undefined,
+              artifacts: allArts,
             },
           ];
         }
         streamingText = '';
         streamingThinking = '';
-        activeTools = [];
+        activeTools = activeTools.filter(tool => tool.status === 'running');
       } else if (kind === 'tool.started' || kind === 'tool_started') {
         const stepId = frame.step_id || String(payload.step_id || `step-${frame.seq}`);
         const toolName = String(payload.tool_name || payload.tool || payload.name || 'generic');
@@ -729,6 +807,7 @@ export const useAppStore = create<AppState>((set) => ({
           ];
         }
       } else if (kind === 'turn.started') {
+        resetSwarm = !!existing.activeTurnId && frame.turn_id !== existing.activeTurnId;
         activeTurnId = frame.turn_id || activeTurnId;
         activeTurnStatus = 'RUNNING';
         if (typeof payload.revision === 'number') activeTurnRevision = payload.revision;
@@ -747,20 +826,10 @@ export const useAppStore = create<AppState>((set) => ({
         kind === 'turn.failed' ||
         kind === 'turn_failed'
       ) {
-        if (streamingText.trim()) {
-          messages = [
-            ...messages,
-            {
-              id: `seq-${frame.seq}-flush`,
-              seq: frame.seq,
-              role: 'assistant',
-              turnId: frame.turn_id || activeTurnId || undefined,
-              content: streamingText,
-              thinking: streamingThinking || undefined,
-              tools: activeTools.length ? [...activeTools] : undefined,
-            },
-          ];
-        }
+        resetSwarm = true;
+        finishedAt = Date.parse(frame.occurred_at || '') || Date.now();
+        const succeeded = ['turn.succeeded', 'turn.completed', 'turn.done'].includes(kind);
+        messages = flushTurn(existing, frame.seq, !succeeded, frame.turn_id || activeTurnId || undefined, frame.occurred_at, payload);
         if (payload.usage && typeof payload.usage === 'object') {
           usage = payload.usage as UsageSnapshot;
         }
@@ -769,7 +838,6 @@ export const useAppStore = create<AppState>((set) => ({
         activeTools = [];
         const id = frame.turn_id || activeTurnId;
         if (id) {
-          const succeeded = ['turn.succeeded', 'turn.completed', 'turn.done'].includes(kind);
           const finalText = extractText(payload).trim() || messages.slice().reverse().find(
             (m) => m.turnId === id && m.role === 'assistant' && m.content.trim(),
           )?.content.trim();
@@ -793,6 +861,8 @@ export const useAppStore = create<AppState>((set) => ({
             activeTurnRevision,
             activeTurnStatus,
             ...((activeTurnStatus === 'IDLE' || activeTurnStatus === 'FAILED' || activeTools.length > 0) && { cloudWaking: false, livePhase: undefined }),
+            finishedAt,
+            ...(resetSwarm && { swarmWorkers: [], swarmRunId: undefined }),
             lastFinishedTurn,
             activeTools,
             usage,
@@ -835,6 +905,7 @@ export const useAppStore = create<AppState>((set) => ({
                 ...b,
                 progress_json: {
                   ...(b.progress_json || {}),
+                  updated_at: event.occurred_at || event.created_at || new Date().toISOString(),
                   status: typeof p.status === 'string' ? p.status : b.progress_json?.status,
                   summary: typeof p.summary === 'string' ? p.summary : b.progress_json?.summary,
                   current_action:
@@ -906,19 +977,17 @@ export const useAppStore = create<AppState>((set) => ({
       }
 
       if (kind === 'swarm.updated') {
-        const parentTid =
+        const targetTid =
           (typeof p.parent_thread_id === 'string' && p.parent_thread_id) ||
           (typeof p.thread_id === 'string' && p.thread_id) ||
           '';
-        const targetTid =
-          parentTid ||
-          (state.selectedBotId
-            ? state.bots.find((b) => b.bot_id === state.selectedBotId)?.main_thread_id || ''
-            : '');
         if (!targetTid) return state;
-
         const existing = state.threads[targetTid] || createEmptyThreadProjection(targetTid);
-        let workers = [...existing.swarmWorkers];
+        const turnId = p.parent_turn_id || p.turn_id;
+        if (turnId && (turnId === existing.lastFinishedTurn?.id || (existing.activeTurnId && existing.activeTurnId !== turnId))) return state;
+        const runId = String(p.run_id || p.swarm_id || turnId || existing.activeTurnId || '');
+        if (!runId) return state;
+        const workers = Array.isArray(p.workers) || existing.swarmRunId !== runId ? [] : [...existing.swarmWorkers];
 
         if (Array.isArray(p.workers)) {
           for (const raw of p.workers) {
@@ -941,14 +1010,16 @@ export const useAppStore = create<AppState>((set) => ({
           const wid = p.worker_id;
           const status = typeof p.status === 'string' ? p.status : 'RUNNING';
           const summaryText = typeof p.summary_text === 'string' ? p.summary_text : undefined;
+          const reportArtifactId = typeof p.report_artifact_id === 'string' ? p.report_artifact_id : undefined;
           const idx = workers.findIndex((x) => x.workerId === wid);
           if (idx >= 0) {
-            workers[idx] = { ...workers[idx]!, status, summaryText: summaryText ?? workers[idx]!.summaryText };
+            workers[idx] = { ...workers[idx]!, status, reportArtifactId: reportArtifactId ?? workers[idx]!.reportArtifactId, summaryText: summaryText ?? workers[idx]!.summaryText };
           } else {
             workers.push({
               workerId: wid,
               roleDesc: typeof p.role_desc === 'string' ? p.role_desc : '协作助手',
               status,
+              reportArtifactId,
               summaryText,
             });
           }
@@ -959,7 +1030,7 @@ export const useAppStore = create<AppState>((set) => ({
             ...state.threads,
             [targetTid]: {
               ...existing,
-              swarmWorkers: workers,
+              swarmRunId: runId, swarmWorkers: workers,
             },
           },
         };
@@ -975,7 +1046,7 @@ export const useAppStore = create<AppState>((set) => ({
       session: null,
       bots: [],
       workspaces: [],
-      inboxItems: [],
+      inboxItems: [], inboxUnavailable: false, inboxFocus: undefined,
       models: [],
       presets: [],
       packages: [],
@@ -1005,9 +1076,9 @@ function workspaceUpdate(state: AppState, workspaces: Workspace[]) {
 }
 
 // Keep pre-warming on the send path, never on hydration, navigation or workspace reads.
-export async function submitChatTurn(threadId: string, input: Parameters<typeof api.submitTurn>[1]) {
+export async function submitChatTurn(threadId: string, input: Parameters<typeof api.submitTurn>[1], attachments?: ChatArtifactRef[]) {
   const { session, workspaces, appendOptimisticUserMessage } = useAppStore.getState();
-  appendOptimisticUserMessage(threadId, input.text);
+  appendOptimisticUserMessage(threadId, input.text, undefined, attachments);
   const pending = useAppStore.getState().threads[threadId].messages.at(-1);
   const cloud = workspaces.find((w) => w.execution_kind === 'CLOUD' && w.status !== 'DELETED' &&
     (!w.session_id || w.session_id === session?.session_id));
@@ -1038,9 +1109,11 @@ export async function submitChatTurn(threadId: string, input: Parameters<typeof 
   } catch (error) {
     useAppStore.setState(({ threads }) => {
       const thread = threads[threadId];
-      if (thread?.activeTurnStatus !== 'QUEUED' || thread.messages.at(-1) !== pending) return {};
+      if (!thread || !pending || !thread.messages.includes(pending)) return {};
+      const current = thread.activeTurnStatus === 'QUEUED' && thread.messages.at(-1) === pending;
       return { threads: { ...threads, [threadId]: {
-        ...thread, activeTurnStatus: 'FAILED', cloudWaking: false, livePhase: undefined,
+        ...thread, messages: thread.messages.filter(m => m !== pending),
+        ...(current && { activeTurnStatus: 'FAILED' as const, cloudWaking: false, livePhase: undefined }),
       } } };
     });
     throw error;

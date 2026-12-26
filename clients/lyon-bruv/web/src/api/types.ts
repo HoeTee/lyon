@@ -150,6 +150,12 @@ export interface HistoryMessage {
   seq: number;
   role: 'user' | 'assistant' | 'bot' | string;
   content: string;
+  created_at?: string;
+  occurred_at?: string;
+  turn_id?: string;
+  bot_id?: string;
+  failed?: boolean;
+  artifacts?: Array<{ artifact_id: string; filename?: string; mime_type?: string; size_bytes?: number }>;
 }
 
 export interface HistoryResp {

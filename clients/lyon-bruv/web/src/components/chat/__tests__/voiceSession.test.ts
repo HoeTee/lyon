@@ -4,6 +4,7 @@ import { getMessages } from '../../../i18n';
 import { useAppStore } from '../../../state/store';
 import {
   captureVoice,
+  submitVoice,
   speakVoice,
   finalReply,
   transition,
@@ -244,4 +245,21 @@ describe('REQ-UI-009/010 voice routing and cleanup', () => {
     expect(result).toBe('repeat');
     expect(listening).toHaveBeenCalledTimes(2);
   });
+});
+
+it('stops waiting after three minutes without cancelling a pending voice turn during cleanup', async () => {
+  vi.useFakeTimers();
+  const run = new AbortController();
+  try {
+    vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 'waiting', turn_id: 'pending', status: 'WAITING', cursor: 1 });
+    const control = vi.spyOn(api, 'controlTurn').mockRejectedValue(new Error('unexpected control'));
+    const result = expect(submitVoice('waiting', 'question', run.signal)).rejects.toMatchObject({ name: 'TimeoutError' });
+    await vi.advanceTimersByTimeAsync(180000);
+    await result;
+    run.abort();
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
 });

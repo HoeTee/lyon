@@ -60,7 +60,6 @@ export function ApprovalCard({ item }: { item: InboxItem }) {
   const payload = item.payload_json || {};
   const detail =
     (typeof payload.summary === 'string' && payload.summary) ||
-    (typeof payload.command === 'string' && payload.command) ||
     (typeof payload.description === 'string' && payload.description) ||
     '';
 
@@ -93,6 +92,9 @@ export function ApprovalCard({ item }: { item: InboxItem }) {
             </p>
             <p className="text-xs text-[var(--text-secondary)]">{t.cards.approvalHint}</p>
           </div>
+          {typeof payload.command === 'string' && payload.command && (
+            <pre className="overflow-x-auto rounded-lg border border-white/10 bg-[#111] p-3 font-mono text-xs leading-5 text-neutral-100"><code>{payload.command}</code></pre>
+          )}
           {detail && (
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
               {detail}
@@ -147,7 +149,7 @@ export function QuestionCard({ item }: { item: InboxItem }) {
     : [];
 
   const submitAnswer = async (text: string) => {
-    if (!text.trim()) return;
+    if (busy || !text.trim()) return;
     setBusy(true);
     try {
       await api.resolveInboxItem(item.item_id, {
@@ -192,13 +194,13 @@ export function QuestionCard({ item }: { item: InboxItem }) {
               value={answer}
               onChange={(e) => setAnswer(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !busy && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
                   void submitAnswer(answer);
                 }
               }}
               placeholder={t.cards.questionPlaceholder}
-              className="flex-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-sky-500"
+              className="min-w-0 flex-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-sky-500"
             />
             <button
               type="button"
@@ -355,8 +357,8 @@ export function ArtifactCard({ artifact }: { artifact: ChatArtifactRef }) {
 
   return (
     <div className="my-2 overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] dark:bg-[#1c1c1c] shadow-xs">
-      <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+        <div className="flex min-w-0 max-w-full items-center gap-2.5">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
             <FileText className="h-4 w-4" />
           </div>

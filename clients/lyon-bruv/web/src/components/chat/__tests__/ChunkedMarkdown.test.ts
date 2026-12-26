@@ -27,3 +27,10 @@ describe('ChunkedMarkdown splitFrozenChunks', () => {
     ]);
   });
 });
+
+it.each(['ts title=foo', 'json'])('preserves prose after a fence with %s', info => {
+  expect(splitFrozenChunks(['```' + info, '{}', '```', '', 'After **code**'].join('\n'))).toEqual([
+    { type: 'code', lang: info.split(' ')[0], content: '{}' },
+    { type: 'markdown', content: 'After **code**' },
+  ]);
+});

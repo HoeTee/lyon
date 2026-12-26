@@ -58,26 +58,26 @@ export function finalReply(thread: ThreadProjection | undefined, id: string) {
 
 function waitForReply(threadId: string, id: string, signal: AbortSignal) {
   return new Promise<string>((resolve, reject) => {
-    const finish = (text?: string | null) => {
+    const finish = (text?: string | null, timedOut = false) => {
       unsubscribe();
       clearTimeout(timeout);
       signal.removeEventListener('abort', cancel);
       if (text) resolve(text);
-      else reject(new Error('No completed reply'));
+      else reject(timedOut ? new DOMException('Playback wait expired', 'TimeoutError') : new Error('No completed reply'));
     };
     const cancel = () => finish();
     const check = () => {
       const text = finalReply(useAppStore.getState().threads[threadId], id);
       if (text !== undefined) finish(text);
     };
-    const timeout = setTimeout(cancel, 180000);
+    const timeout = setTimeout(() => finish(null, true), 180000);
     const unsubscribe = useAppStore.subscribe(check);
     signal.addEventListener('abort', cancel);
     check();
   });
 }
 
-async function submitVoice(threadId: string, text: string, signal: AbortSignal) {
+export async function submitVoice(threadId: string, text: string, signal: AbortSignal) {
   const { selectedModelOverride, reasoningEffort } = useAppStore.getState();
   const options: Record<string, string> = {};
   if (selectedModelOverride) options.model = selectedModelOverride;
@@ -93,10 +93,13 @@ async function submitVoice(threadId: string, text: string, signal: AbortSignal) 
     signal.throwIfAborted();
   }
   signal.addEventListener('abort', interrupt);
-  const reply = await waitForReply(threadId, turn_id, signal);
-  signal.removeEventListener('abort', interrupt);
-  signal.throwIfAborted();
-  return reply;
+  try {
+    const reply = await waitForReply(threadId, turn_id, signal);
+    signal.throwIfAborted();
+    return reply;
+  } finally {
+    signal.removeEventListener('abort', interrupt);
+  }
 }
 
 async function withEngine<T>(
@@ -365,6 +368,13 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         if (!signal.aborted) dispatch('ended');
       } catch (error) {
         if (signal.aborted) return;
+        if (operation === 'submit' && error instanceof DOMException && error.name === 'TimeoutError') {
+          toast.info(useAppStore.getState().locale === 'zh-CN' ? '语音等待超时，任务仍在后台继续。' : 'Stopped waiting for speech. Your task can continue in the background.');
+          setMuted(true);
+          dispatch('cancel');
+          setShow(true);
+          return;
+        }
         dispatch(voiceError(error, operation));
         setShow(true);
       } finally {

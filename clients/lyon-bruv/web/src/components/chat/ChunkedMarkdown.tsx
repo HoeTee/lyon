@@ -22,10 +22,10 @@ interface ContentSegment {
  * so streaming updates only re-parse the trailing incomplete chunk.
  */
 export function splitFrozenChunks(source: string): ContentSegment[] {
-  const lines = source.split('\n');
+  const lines = source.split(/\r?\n/);
   const segments: ContentSegment[] = [];
   let mdBuf: string[] = [];
-  let inFence = false;
+  let fence = '';
   let fenceLang = '';
   let codeBuf: string[] = [];
 
@@ -40,29 +40,27 @@ export function splitFrozenChunks(source: string): ContentSegment[] {
   };
 
   for (const line of lines) {
-    const fenceMatch = line.match(/^```([\w.+-]*)\s*$/);
-    if (fenceMatch) {
-      if (!inFence) {
-        flushMd();
-        inFence = true;
-        fenceLang = fenceMatch[1] || '';
-        codeBuf = [];
-      } else {
-        segments.push({ type: 'code', lang: fenceLang, content: codeBuf.join('\n') });
-        inFence = false;
-        fenceLang = '';
-        codeBuf = [];
-      }
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (marker && !fence && !(marker[1][0] === '`' && marker[2].includes('`'))) {
+      flushMd();
+      fence = marker[1];
+      fenceLang = marker[2].trim().split(/\s+/)[0];
+      codeBuf = [];
       continue;
     }
-    if (inFence) {
+    if (marker && fence && marker[1].startsWith(fence) && !marker[2].trim()) {
+      segments.push({ type: 'code', lang: fenceLang, content: codeBuf.join('\n') });
+      fence = '';
+      continue;
+    }
+    if (fence) {
       codeBuf.push(line);
     } else {
       mdBuf.push(line);
     }
   }
 
-  if (inFence) {
+  if (fence) {
     segments.push({ type: 'code', lang: fenceLang, content: codeBuf.join('\n') });
   } else {
     flushMd();

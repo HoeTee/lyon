@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import {
   CloudCog, LayoutGrid, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pin, Plus, X,
 } from 'lucide-react';
 import type { Bot } from '../../api/types';
-import { useAppStore } from '../../state/store';
+import { BotContextMenu, RequestBadge, type MenuPosition, type OpenBotMenu } from './BotContextMenu';
+import { isBotWorking, useAppStore } from '../../state/store';
 import { getMessages } from '../../i18n';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 import { PinnedBotGrid } from './PinnedBotGrid';
@@ -15,6 +16,12 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
   onSelectAssistant: (bot: Bot) => void;
 }) {
   const [query, setQuery] = useState('');
+  const [menu, setMenu] = useState<MenuPosition | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const openMenu: OpenBotMenu = (event, bot) => {
+    event.preventDefault();
+    setMenu({ x: event.clientX, y: event.clientY, botId: bot.bot_id });
+  };
   const user = useAppStore((s) => s.user);
   const bots = useAppStore((s) => s.bots);
   const threads = useAppStore((s) => s.threads);
@@ -26,22 +33,29 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
   const setCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const inboxCount = useAppStore((s) => s.inboxItems.filter((i) => i.status === 'OPEN').length);
   const cloud = useAppStore((s) => s.workspaces.find((w) => w.execution_kind === 'CLOUD'));
-  const t = getMessages(useAppStore((s) => s.locale));
-  const { setMarketplaceOpen, setNeedsYouOpen, setCreateAssistantOpen, setSettingsOpen,
-    setManageBotId, setMobileSidebarOpen, setDrawerOpen } = useAppStore.getState();
+  const locale = useAppStore(s => s.locale);
+  const t = getMessages(locale);
+  const { setMarketplaceOpen, setNeedsYouOpen, setCreateAssistantOpen, setMobileSidebarOpen, setDrawerOpen } = useAppStore.getState();
 
   const userName = user?.display_name || user?.username || t.sidebar.settings;
   const search = collapsed ? '' : query.trim().toLowerCase();
   const pinned = pins.map((id) => bots.find((bot) => bot.bot_id === id)).filter((b): b is Bot => !!b);
   const conversations = bots.filter((bot) => search || collapsed || !pins.includes(bot.bot_id)).map((bot) => {
     const thread = threads[bot.main_thread_id || bot.thread_id];
-    const status = thread?.activeTurnStatus || bot.progress_json?.status;
-    const working = status === 'RUNNING' || status === 'QUEUED';
-    const summary = thread?.streamingText || thread?.messages.at(-1)?.content || bot.progress_json?.summary ||
-      (working ? t.sidebar.statusWorking : status === 'WAITING' ? t.sidebar.statusWaiting :
-        status === 'FAILED' ? t.sidebar.statusError : status === 'PAUSED' ? t.sidebar.statusPaused : t.sidebar.statusIdle);
-    return { bot, name: botDisplayName(bot), summary, working };
-  }).filter(({ name, summary }) => !search || `${name} ${summary}`.toLowerCase().includes(search));
+    const status = thread && thread.activeTurnStatus !== 'IDLE' ? thread.activeTurnStatus : bot.progress_json?.status;
+    const working = isBotWorking(bot, thread);
+    const last = thread?.messages.at(-1);
+    const progress = bot.progress_json;
+    const summary = working ? progress?.current_action || thread?.streamingText || progress?.summary || t.sidebar.statusWorking
+      : status === 'WAITING' ? t.sidebar.statusWaiting : status === 'FAILED' ? t.sidebar.statusError
+      : status === 'PAUSED' ? t.sidebar.statusPaused : last?.content || progress?.summary || t.sidebar.statusIdle;
+    const time = new Date(last?.createdAt || progress?.updated_at || '');
+    const stamp = !Number.isFinite(+time) ? '' : time.toDateString() === new Date().toDateString()
+      ? time.toLocaleTimeString(locale, { timeStyle: 'short' }) : time.toLocaleDateString(locale, { month: 'short', day: 'numeric' });
+    const name = botDisplayName(bot);
+    const keywords = [name, summary, last?.content, progress?.summary, progress?.current_action].join(' ');
+    return { bot, name, summary, working, stamp, keywords };
+  }).filter(({ keywords }) => !search || keywords.toLowerCase().includes(search));
 
   function select(bot: Bot) {
     setQuery('');
@@ -81,28 +95,32 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
       </div>
 
       <nav aria-label={t.sidebar.assistantsTitle} className="min-h-0 flex-1 overflow-y-auto pb-4">
-        {!collapsed && !search && pinned.length > 0 && <PinnedBotGrid bots={pinned} onSelect={select} />}
+        {!collapsed && !search && pinned.length > 0 && <PinnedBotGrid bots={pinned} onSelect={select} onMenu={openMenu} />}
         {search && !conversations.length && <p className="p-4 text-center text-sm text-[var(--text-muted)]">{t.sidebar.noMatches}</p>}
-        {conversations.map(({ bot, name, summary, working }) => (
-          <div key={bot.bot_id} onContextMenu={(e) => { e.preventDefault(); togglePin(bot.bot_id); }}
+        {conversations.map(({ bot, name, summary, working, stamp }) => (
+          <div key={bot.bot_id} onContextMenu={e => openMenu(e, bot)}
             className={`group relative mx-3 mb-1 flex h-[54px] items-center rounded-xl transition-colors duration-150 ${selected === bot.bot_id ? 'bg-[var(--bg-active)]' : 'hover:bg-[var(--bg-hover)]'}`}>
-            <button type="button" title={name} aria-current={selected === bot.bot_id} onClick={() => select(bot)}
+            <button type="button" title={working ? `${name} · ${t.sidebar.statusWorking}` : name} aria-current={selected === bot.bot_id} onClick={() => select(bot)}
               className={`flex h-full min-w-0 flex-1 items-center gap-2.5 px-2 text-left ${collapsed ? 'justify-center' : ''}`}>
               <AssistantAvatar bot={bot} working={working} />
               {!collapsed && (
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[14.5px] font-medium leading-5">{name}</span>
+                  <span className="flex items-center gap-1 text-[14.5px] font-medium leading-5">
+                    <span className="flex-1 truncate">{name}</span>
+                    <time className="text-[11px] font-normal text-[var(--text-muted)]">{stamp}</time>
+                  </span>
                   <span className="block truncate text-[13px] leading-5 text-[var(--text-secondary)]">{summary}</span>
                 </span>
               )}
               {unread[bot.bot_id] === true && <span className={`sidebar-unread ${collapsed ? 'absolute top-2 right-2' : 'mr-1'}`} aria-label={t.sidebar.unread} />}
             </button>
+            <RequestBadge bot={bot} />
             {!collapsed && (
               <div className="pointer-events-none absolute right-1 flex rounded-full bg-[var(--bg-elevated)] opacity-0 transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                 <button type="button" className="sidebar-action" title={pins.includes(bot.bot_id) ? t.sidebar.unpin : t.sidebar.pin}
                   onClick={() => togglePin(bot.bot_id)}><Pin size={14} /></button>
                 <button type="button" className="sidebar-action" title={t.sidebar.manageBot}
-                  onClick={() => open(() => setManageBotId(bot.bot_id))}><MoreHorizontal size={16} /></button>
+                  onClick={e => openMenu(e, bot)}><MoreHorizontal size={16} /></button>
               </div>
             )}
           </div>
@@ -113,7 +131,10 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
 
       <footer className="relative flex h-[68px] shrink-0 items-center gap-2 px-4 shadow-[0_-14px_16px_var(--bg-sidebar)]">
         <div className="relative min-w-0 flex-1">
-          <button type="button" title={t.sidebar.settings} onClick={() => open(() => setSettingsOpen(true))}
+          <button type="button" title={t.sidebar.settings} aria-expanded={!!menu && !menu.botId} onClick={e => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            setMenu({ x: rect.left, y: rect.top - 8 });
+          }}
             className={`flex w-full items-center gap-2.5 rounded-full transition-colors hover:bg-[var(--bg-hover)] text-sm text-[var(--text-secondary)] hover:text-[var(--text-primary)] ${collapsed ? 'justify-center' : ''}`}>
             <span className="grid size-9 shrink-0 place-items-center rounded-full bg-[var(--accent)] font-semibold text-[var(--accent-fg)]">{Array.from(userName)[0]}</span>
             {!collapsed && <span className="truncate">{userName}</span>}
@@ -134,6 +155,7 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
           </>
         )}
       </footer>
+      {menu && <BotContextMenu position={menu} close={closeMenu} select={select} />}
     </aside>
   );
 }

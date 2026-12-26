@@ -1,3 +1,4 @@
+import { SheetHeader } from './SheetHeader';
 import { useDialogExit } from './useDialogExit';
 import { useEffect, useState } from 'react';
 import { X, Loader2, Trash2, Check } from 'lucide-react';
@@ -29,7 +30,7 @@ export function BotManageModal() {
     ['skills', locale === 'zh-CN' ? '扩展能力' : 'Capabilities'],
   ] as const;
   const [tab, setTab] = useState<typeof tabs[number][0]>('appearance');
-  useEffect(() => { setTab('appearance'); }, [visibleId]);
+  useEffect(() => { if (manageBotId) setTab('appearance'); }, [manageBotId]);
   const [name, setName] = useState('');
   const [style, setStyle] = useState<BotStyle>({ shape: 'circle', hue_id: 'rose' });
   const [instructions, setInstructions] = useState('');
@@ -39,7 +40,7 @@ export function BotManageModal() {
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    if (!bot) return;
+    if (!bot || !manageBotId) return;
     const { shape, hueId } = botAppearance(bot);
     setName(botDisplayName(bot));
     setStyle({ shape, hue_id: hueId });
@@ -51,7 +52,7 @@ export function BotManageModal() {
     setModel(typeof bot.profile_json?.model === 'string' ? bot.profile_json.model : '');
     const rawEffort = bot.profile_json?.reasoning_effort;
     setEffort(rawEffort === 'low' || rawEffort === 'high' ? rawEffort : 'medium');
-  }, [bot]);
+  }, [visibleId, manageBotId, bot?.bot_id]);
 
   if (!bot) return null;
 
@@ -80,7 +81,7 @@ export function BotManageModal() {
     setDeleting(true);
     try {
       await api.deleteBot(bot.bot_id);
-      setBots(bots.filter((b) => b.bot_id !== bot.bot_id));
+      setBots(useAppStore.getState().bots.filter((b) => b.bot_id !== bot.bot_id));
       setManageBotId(null);
       toast.success(t.botManage.deleted);
     } catch (err) {
@@ -98,10 +99,11 @@ export function BotManageModal() {
     >
       <div
         role="dialog" aria-modal="true" aria-label={t.inspector.identity}
-        className="grok-dialog flex h-[min(740px,88dvh)] w-full max-w-lg flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10"
+        className="grok-dialog secondary-sheet flex h-[min(740px,88dvh)] w-full max-w-lg flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="relative h-24 shrink-0"
+        <SheetHeader title={name.trim() || t.inspector.identity} back={() => setManageBotId(null)} />
+        <div className="relative hidden h-24 shrink-0 sm:block"
           style={{ background: `linear-gradient(115deg, ${BOT_HUES[style.hue_id][1]}75, ${BOT_HUES[style.hue_id][0]}20)` }}>
           <div className="absolute -bottom-8 left-5 rounded-full bg-white p-1 dark:bg-[#181818]">
             <AssistantAvatar bot={{ ...bot, profile_json: style }} size="xl" switchKey={`${style.shape}-${style.hue_id}`} />
@@ -111,7 +113,7 @@ export function BotManageModal() {
             <X size={16} />
           </button>
         </div>
-        <h2 className="truncate px-5 pt-2 pl-[104px] text-base font-semibold">{name.trim() || t.inspector.identity}</h2>
+        <h2 className="hidden truncate sm:block px-5 pt-2 pl-[104px] text-base font-semibold">{name.trim() || t.inspector.identity}</h2>
         <div className="mx-4 mt-4 flex shrink-0 gap-1 rounded-2xl bg-[var(--bg-subtle)] p-1">
           {tabs.map(([id, label]) => (
             <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}
@@ -120,9 +122,9 @@ export function BotManageModal() {
             </button>
           ))}
         </div>
-        <div key={tab} className="flex-1 space-y-5 overflow-y-auto p-5">
+        <div key={tab} className="sheet-body flex-1 space-y-5 overflow-y-auto p-5">
           {tab === 'appearance' && (
-            <div className="space-y-5 [&>div:first-child>svg]:hidden">
+            <div className="space-y-5 sm:[&>div:first-child>svg]:hidden">
               <BotPicker value={style} onChange={setStyle} name={name} onNameChange={setName} />
               {!bot.is_primary && (
                 <section className="flex items-center justify-between rounded-xl border border-rose-500/25 p-3">
@@ -226,7 +228,7 @@ export function BotManageModal() {
           )}
           {tab === 'skills' && (
             <div className="space-y-1.5">
-              <div className="text-xs font-medium text-[var(--text-secondary)]">{t.botManage.skillsLabel}</div>
+              <div className="text-xs font-medium text-[var(--text-secondary)]">{locale === 'zh-CN' ? '工作区已安装的扩展（此助手的授权未知）' : 'Installed in workspace · Access for this Bot is unknown'}</div>
               {packages.length === 0 ? (
                 <p className="text-xs text-[var(--text-muted)]">{t.drawer.overview.noCapabilities}</p>
               ) : (
@@ -245,7 +247,7 @@ export function BotManageModal() {
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-5 py-3.5">
+        <div className="sheet-footer flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -256,7 +258,7 @@ export function BotManageModal() {
             </button>
             <button
               type="button"
-              disabled={saving || !name.trim()}
+              disabled={saving || !name.trim() || tab === 'skills'}
               onClick={handleSave}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-40"
             >

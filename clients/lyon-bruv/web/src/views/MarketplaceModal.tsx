@@ -1,3 +1,4 @@
+import { SheetHeader } from './SheetHeader';
 import { useDialogExit } from './useDialogExit';
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -36,12 +37,16 @@ export function MarketplaceModal() {
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
+  const [unavailable, setUnavailable] = useState(false);
   const refresh = async () => {
     try {
       const [pr, pk] = await Promise.all([api.listMarketPresets(), api.listMarketPackages()]);
       setMarketData(pr, pk);
+      setUnavailable(false);
+      return true;
     } catch {
-      // Non-fatal
+      setUnavailable(true);
+      return false;
     }
   };
 
@@ -67,7 +72,7 @@ export function MarketplaceModal() {
     setBusyId(presetId);
     try {
       await api.installMarketPreset(presetId);
-      await refresh();
+      if (!await refresh()) return;
       toast.success(t.marketplace.installSuccess);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
@@ -80,7 +85,7 @@ export function MarketplaceModal() {
     setBusyId(packageId);
     try {
       await api.uninstallMarketPackage(packageId);
-      await refresh();
+      if (!await refresh()) return;
       toast.success(t.marketplace.uninstallSuccess);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
@@ -96,7 +101,7 @@ export function MarketplaceModal() {
       await api.uploadMarketPackage(selectedFile, displayName);
       setSelectedFile(null);
       setDisplayName('');
-      await refresh();
+      if (!await refresh()) return;
       setTab('installed');
       toast.success(t.marketplace.uploadSuccess);
     } catch (err) {
@@ -133,6 +138,7 @@ export function MarketplaceModal() {
         </span>
       );
     }
+    if (up !== 'SYNCED') return null;
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
         <CheckCircle2 className="h-2.5 w-2.5" />
@@ -149,11 +155,12 @@ export function MarketplaceModal() {
     >
       <div
         role="dialog" aria-modal="true" aria-label={t.marketplace.title}
-        className="grok-dialog flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10"
+        className="grok-dialog secondary-sheet flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-4">
+        <SheetHeader title={t.marketplace.title} back={() => setOpen(false)} />
+        <div className="hidden sm:flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-4">
           <div>
             <h2 className="text-lg font-semibold text-[var(--text-primary)]">
               {t.marketplace.title}
@@ -171,8 +178,8 @@ export function MarketplaceModal() {
         </div>
 
         {/* Tabs + Search */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-3">
-          <div className="flex max-w-full gap-1 overflow-x-auto whitespace-nowrap rounded-xl bg-[var(--bg-subtle)] p-1">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-3">
+          <div className="flex max-w-full gap-1 flex-wrap rounded-xl bg-[var(--bg-subtle)] p-1">
             {(
               [
                 ['discover', t.marketplace.tabDiscover],
@@ -210,7 +217,9 @@ export function MarketplaceModal() {
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+        <div className="sheet-body flex-1 overflow-y-auto p-4 sm:p-6">
+          {unavailable && <button type="button" role="alert" onClick={() => void refresh()} className="mb-3 text-sm text-orange-500">{t.common.unknownError} · {t.common.retry}</button>}
+          {tab === 'discover' && !unavailable && !filteredPresets.length && <p>{t.common.empty}</p>}
           {tab === 'discover' && (
             <div className="grid gap-3.5 sm:grid-cols-2">
               {filteredPresets.map((preset) => {
