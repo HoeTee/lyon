@@ -158,6 +158,62 @@ components:
         bot_id: { type: string }
         mounted: { type: array, items: { $ref: '#/components/schemas/BotBundleView' } }
         available: { type: array, items: { $ref: '#/components/schemas/BotBundleView' } }
+    SpeechVoice:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        language: { type: string }
+        gender: { type: string }
+        speaker_id: { type: integer }
+        description: { type: string }
+    SpeechLeg:
+      type: object
+      properties:
+        ready: { type: boolean, description: Local model loadable or cloud credentials configured; cloud entitlement is not probed }
+        effective_engine: { type: string, enum: [local, dedicated, llm, none] }
+        active_model_id: { type: string }
+        active_provider_id: { type: string }
+        provider_name: { type: string }
+        reason: { type: string }
+        default_voice: { type: string }
+        voices: { type: array, items: { $ref: '#/components/schemas/SpeechVoice' } }
+    SpeechCapabilities:
+      type: object
+      properties:
+        stt: { $ref: '#/components/schemas/SpeechLeg' }
+        tts: { $ref: '#/components/schemas/SpeechLeg' }
+        local_sidecar:
+          type: object
+          properties:
+            configured: { type: boolean }
+            reachable: { type: boolean }
+            provider_device: { type: string }
+            models:
+              type: object
+              additionalProperties:
+                type: object
+                properties:
+                  installed: { type: boolean }
+                  loadable: { type: boolean }
+                  execution_provider: { type: string }
+                  loaded_generation: { type: string }
+    VoiceCall:
+      type: object
+      required: [call_id, started_at]
+      properties:
+        call_id: { type: string, minLength: 1, maxLength: 128 }
+        thread_id: { type: string, readOnly: true }
+        bot_id: { type: string, readOnly: true }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+        duration_sec: { type: integer, minimum: 0, description: Derived from timestamps when finalized }
+        status: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        turn_ids: { type: array, uniqueItems: true, items: { type: string } }
+        feedback: { type: string, enum: [up, down, ''] }
     SpeechModel:
       type: object
       required: [id, name, kind, engine, quality, size_bytes, languages, description, status, progress, downloaded_bytes, active, local_endpoint_ready]
@@ -168,6 +224,7 @@ components:
         engine: { type: string }
         quality: { type: string }
         size_bytes: { type: integer, format: int64, description: Approximate catalog size }
+        size_mb: { type: integer }
         languages: { type: array, items: { type: string } }
         description: { type: string }
         status: { enum: [not_downloaded, downloading, ready, in_use, error] }
@@ -184,7 +241,9 @@ components:
         protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay] }
         base_url: { type: string, format: uri, description: Required except for Doubao (defaults to https://openspeech.bytedance.com) }
         app_id: { type: string }
-        resource_id: { type: string, description: Defaults to volc.bigasr.auc_turbo for STT and volc.service_type.10029 for TTS }
+        resource_id: { type: string, deprecated: true, description: Legacy fallback for matching resource family }
+        asr_resource_id: { type: string, default: volc.bigasr.auc_turbo }
+        tts_resource_id: { type: string, default: volc.service_type.10029 }
         cluster: { type: string }
         stt_model: { type: string }
         tts_model: { type: string }
@@ -1369,6 +1428,100 @@ paths:
         "403": { description: Forbidden (HUMAN_ORIGIN or ownership required) }
         "404": { description: Package not found }
 
+  /v1/threads/{tid}/voice-calls:
+    parameters:
+      - { name: tid, in: path, required: true, schema: { type: string } }
+    get:
+      summary: List the owner's voice calls in start order
+      responses:
+        '200':
+          description: Thread voice calls
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  calls: { type: array, items: { $ref: '#/components/schemas/VoiceCall' } }
+        '404': { $ref: '#/components/responses/SpeechError' }
+    post:
+      summary: Upsert or finalize by call_id; request_id is a UUIDv7 replay key
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/VoiceCall'
+                - type: object
+                  required: [request_id]
+                  properties:
+                    request_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Saved call
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VoiceCall' }
+        '400': { $ref: '#/components/responses/SpeechError' }
+        '404': { $ref: '#/components/responses/SpeechError' }
+        '409': { $ref: '#/components/responses/SpeechError' }
+  /v1/threads/{tid}/voice-calls/{cid}:
+    patch:
+      summary: Edit call annotations; request_id is a UUIDv7 replay key
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_id]
+              properties:
+                request_id: { type: string, format: uuid }
+                feedback: { type: string, enum: [up, down, ''] }
+                title: { type: string }
+                summary: { type: string }
+      responses:
+        '200':
+          description: Updated call
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VoiceCall' }
+        '400': { $ref: '#/components/responses/SpeechError' }
+        '404': { $ref: '#/components/responses/SpeechError' }
+        '409': { $ref: '#/components/responses/SpeechError' }
+  /v1/speech/capabilities:
+    get:
+      summary: Resolve the account's automatic speech routes independently
+      responses:
+        '200':
+          description: Effective routes and inference-host readiness
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpeechCapabilities' }
+  /v1/audio/voices:
+    get:
+      summary: List installed or provider-specific voices
+      parameters:
+        - { name: engine, in: query, schema: { type: string, enum: [auto, local, dedicated, llm, cloud] } }
+        - { name: provider_id, in: query, schema: { type: string } }
+        - { name: speech_provider_id, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: Curated voices and total speaker count
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  voices: { type: array, items: { $ref: '#/components/schemas/SpeechVoice' } }
+                  num_speakers: { type: integer }
+                  default_voice: { type: string }
+        '400': { $ref: '#/components/responses/SpeechError' }
+        '502': { $ref: '#/components/responses/AudioFailure' }
+        '503': { $ref: '#/components/responses/SpeechError' }
   /v1/speech/models:
     get:
       summary: List local speech artifacts and active selections
@@ -1379,8 +1532,11 @@ paths:
             application/json:
               schema:
                 type: object
+                allOf: [{ $ref: '#/components/schemas/SpeechCapabilities' }]
                 required: [models, active_stt_id, active_tts_id, language, local_endpoint_ready]
                 properties:
+                  active_stt_model_id: { type: string }
+                  active_tts_model_id: { type: string }
                   models: { type: array, items: { $ref: '#/components/schemas/SpeechModel' } }
                   active_stt_id: { type: string }
                   active_tts_id: { type: string }
@@ -1406,6 +1562,7 @@ paths:
               type: object
               properties:
                 language: { type: string, example: zh, description: Language preference or auto }
+                mode: { type: string, enum: [local, browser, cloud], description: Browser and cloud update only the language preference }
       responses:
         '200': { $ref: '#/components/responses/SpeechModel' }
         '404': { $ref: '#/components/responses/SpeechError' }
@@ -1416,6 +1573,7 @@ paths:
       parameters: [{ $ref: '#/components/parameters/SpeechID' }]
       responses:
         '204': { description: Model removed }
+        '403': { description: Shared deletion requires administrator or sole account }
         '404': { $ref: '#/components/responses/SpeechError' }
   /v1/speech/providers:
     get:
@@ -1490,9 +1648,12 @@ paths:
                   text: { type: string }
                   model: { type: string }
                   provider: { type: string }
+        '400': { description: INVALID_AUDIO or INVALID_VOICE }
+        '413': { description: PAYLOAD_TOO_LARGE }
+        '422': { description: EMPTY_AUDIO }
         "502": { $ref: '#/components/responses/AudioFailure' }
         "503":
-          description: UNAVAILABLE, LOCAL_SIDECAR_UNCONFIGURED or LOCAL_MODEL_NOT_ACTIVE
+          description: UNAVAILABLE, SIDECAR_BUSY, MODEL_NOT_FOUND, LOCAL_SIDECAR_UNCONFIGURED or LOCAL_MODEL_NOT_ACTIVE
           content:
             application/json:
               schema: { $ref: "#/components/schemas/APIError" }
@@ -1511,6 +1672,7 @@ paths:
                 input: { type: string }
                 model: { type: string, example: gpt-4o-mini-tts }
                 voice: { type: string, example: alloy }
+                language: { type: string }
                 response_format: { type: string, enum: [mp3, opus, wav], example: mp3 }
                 provider_id: { type: string }
                 speech_provider_id: { type: string }
@@ -1522,9 +1684,16 @@ paths:
           content:
             audio/mpeg:
               schema: { type: string, format: binary }
+            audio/wav:
+              schema: { type: string, format: binary }
+            audio/ogg:
+              schema: { type: string, format: binary }
+        '400': { description: INVALID_AUDIO or INVALID_VOICE }
+        '413': { description: PAYLOAD_TOO_LARGE }
+        '422': { description: EMPTY_AUDIO }
         "502": { $ref: '#/components/responses/AudioFailure' }
         "503":
-          description: UNAVAILABLE, LOCAL_SIDECAR_UNCONFIGURED or LOCAL_MODEL_NOT_ACTIVE
+          description: UNAVAILABLE, SIDECAR_BUSY, MODEL_NOT_FOUND, LOCAL_SIDECAR_UNCONFIGURED or LOCAL_MODEL_NOT_ACTIVE
           content:
             application/json:
               schema: { $ref: "#/components/schemas/APIError" }
