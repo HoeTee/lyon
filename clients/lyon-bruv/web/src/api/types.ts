@@ -531,6 +531,9 @@ export interface SpeechModel {
 }
 
 export interface SpeechCatalog {
+  local_sidecar?: SpeechCapabilities['local_sidecar'];
+  stt?: SpeechLeg;
+  tts?: SpeechLeg;
   models: SpeechModel[];
   active_stt_id: string;
   active_tts_id: string;
@@ -619,6 +622,7 @@ export interface VoiceCall {
 }
 
 export interface BotBundleView {
+  inherited?: boolean;
   placement_override?: string;
   tool_permissions_json?: Record<string, ToolRule>;
   tool_permissions?: Record<string, ToolRule>;

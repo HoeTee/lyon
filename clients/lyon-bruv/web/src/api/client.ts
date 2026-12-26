@@ -329,6 +329,7 @@ export class LyonClient {
       attachmentArtifactIds?: string[];
       options?: Record<string, unknown>;
     },
+    signal?: AbortSignal,
   ): Promise<CreateTurnResp> {
     const body: Record<string, unknown> = {
       request_id: uuidv7(),
@@ -343,7 +344,7 @@ export class LyonClient {
       body.options = input.options;
     }
     return this.request<CreateTurnResp>('POST', `/v1/threads/${encodeURIComponent(threadId)}/turns`, {
-      body,
+      body, signal,
     });
   }
 
@@ -372,12 +373,17 @@ export class LyonClient {
     return { ...item, kind: item.kind || item.item_kind || 'UNKNOWN' };
   }
 
-  async listInbox(status: 'OPEN' | 'RESOLVED' | 'ALL' = 'OPEN'): Promise<InboxItem[]> {
-    const res = await this.request<{ items: InboxItem[] }>(
-      'GET',
-      `/v1/inbox?status=${encodeURIComponent(status)}`,
-    );
-    return (res.items || []).map(item => ({ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' }));
+  async listInbox(status: 'OPEN' | 'RESOLVED' | 'ALL' = 'OPEN', cursor?: string) {
+    const query = new URLSearchParams({ status });
+    if (cursor) query.set('cursor', cursor);
+    const res = await this.request<{ items: InboxItem[]; next_cursor?: string }>('GET', `/v1/inbox?${query}`);
+    return { next_cursor: res.next_cursor, items: (res.items || []).map(item => ({ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' })) };
+  }
+
+  reconcileStep(threadId: string, stepId: string, outcome: 'COMPLETED' | 'FAILED') {
+    return this.request('POST', `/v1/threads/${encodeURIComponent(threadId)}/steps/${encodeURIComponent(stepId)}/reconcile`, {
+      body: { request_id: uuidv7(), outcome },
+    });
   }
 
   async resolveInboxItem(
@@ -407,7 +413,7 @@ export class LyonClient {
     return this.request<AccountUsage>('GET', `/v1/me/usage?days=${days}`);
   }
 
-  upsertBotMcpBinding(botId: string, serverId: string, body: McpBindingUpdate) {
+  upsertBotMcpBinding(botId: string, serverId: string, body: McpBindingUpdate | { enabled: true; tool_permissions?: never }) {
     return this.request<McpBinding>('PUT', `/v1/bots/${encodeURIComponent(botId)}/mcp/${encodeURIComponent(serverId)}`, { body });
   }
 

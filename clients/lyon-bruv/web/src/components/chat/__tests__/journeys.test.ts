@@ -4,9 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../../api/client';
 import type { Bot, BotBundleView, InboxItem } from '../../../api/types';
-import { useAppStore } from '../../../state/store';
+import { refreshInbox, useAppStore } from '../../../state/store';
 import { RafDeltaBatcher } from '../../../state/rafBatcher';
-import { enqueueDelta, navigateAssistant } from '../../../views/WorkbenchView';
+import { enqueueDelta, navigateAssistant, VoiceCallHistory } from '../../../views/WorkbenchView';
+import { NeedsYouModal } from '../../../views/NeedsYouModal';
 import { CreateAssistantModal } from '../../../views/CreateAssistantModal';
 import { FullscreenFileViewer } from '../../../views/FullscreenFileViewer';
 import { SettingsModal } from '../../../views/SettingsModal';
@@ -207,6 +208,21 @@ it('loads bearer-only image previews through authenticated fetch and revokes the
   expect(revoke).toHaveBeenCalledWith('blob:preview');
 });
 
+it('mounts inherited servers without a rules map, then reloads authoritative permissions', async () => {
+  const server = { id: 'mcp:s', kind: 'mcp', display_name: 's', enabled: true, tool_names: ['read'], tool_permissions: {} } as BotBundleView;
+  vi.spyOn(api, 'getBotBundles').mockResolvedValueOnce({ bot_id: 'a', mounted: [{ ...server, inherited: true }], available: [] })
+    .mockResolvedValue({ bot_id: 'a', mounted: [{ ...server, tool_permissions: { read: 'DENY' } }], available: [] });
+  const fetch = vi.fn().mockResolvedValue(Response.json({ enabled: true }));
+  vi.stubGlobal('fetch', fetch);
+  await render(h(PermissionsSettings, { zh: false }));
+  expect(button('Add rule')).toBeUndefined();
+  await click('Mount directly to edit rules');
+  expect(fetch.mock.calls[0][0]).toBe('/v1/bots/a/mcp/s');
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ enabled: true });
+  expect(host.textContent).toContain('Always deny');
+  expect(button('Add rule')).toBeTruthy();
+});
+
 it('edits the first rule and removes the final rule with an explicit empty map', async () => {
   const server = { id: 'mcp:server', kind: 'mcp', display_name: 's', enabled: true, tool_names: ['read'], tool_permissions: {} } as BotBundleView;
   vi.spyOn(api, 'getBotBundles').mockImplementation(async () => ({ bot_id: 'a', mounted: [server], available: [] }));
@@ -223,6 +239,61 @@ it('edits the first rule and removes the final rule with an explicit empty map',
   await click('Save');
   await click('Remove');
   expect(put.mock.calls.map(c => c[2].tool_permissions)).toEqual([{ read: 'ASK' }, { read: 'DENY' }, {}]);
+});
+
+it.each([['Confirm completed', 'COMPLETED'], ['Mark failed & unblock', 'FAILED']])('lets an owner reconcile from page two: %s', async (label, outcome) => {
+  const items = Array.from({ length: 50 }, (_, i) => ({ item_id: String(i), status: 'OPEN', kind: 'QUESTION' }));
+  const step = { item_id: '50', status: 'OPEN', item_kind: 'UNKNOWN_RECONCILE', thread_id: 't/1',
+    payload_json: { step_id: 's/1', tool_name: 'write_file', probes: 8 } };
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({ items, next_cursor: 'a+/=' }))
+    .mockResolvedValueOnce(Response.json({ items: [items[49], step] }))
+    .mockResolvedValueOnce(Response.json({ outcome })).mockResolvedValueOnce(Response.json({ items: [] }));
+  vi.stubGlobal('fetch', fetch);
+  const bots = vi.spyOn(api, 'listBots').mockResolvedValue([bot]);
+  await refreshInbox();
+  state().setNeedsYouOpen(true);
+  await render(h(NeedsYouModal));
+  await click('Load more');
+  expect(fetch.mock.calls[1][0]).toBe('/v1/inbox?status=OPEN&cursor=a%2B%2F%3D');
+  expect(state().inboxItems).toHaveLength(51);
+  expect(button('Load more')).toBeUndefined();
+  expect(host.textContent).toMatch(/s\/1.*write_file.*Checks: 8/);
+  await click(label);
+  expect(fetch.mock.calls[2][0]).toBe('/v1/threads/t%2F1/steps/s%2F1/reconcile');
+  expect(fetch.mock.calls[2][1].method).toBe('POST');
+  expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({ outcome, request_id: expect.any(String) });
+  expect(bots).toHaveBeenCalledOnce();
+  expect(state().inboxItems).toHaveLength(0);
+});
+
+it('retries failed voice history without changing threads', async () => {
+  const calls = vi.spyOn(api, 'listVoiceCalls').mockRejectedValueOnce(new Error()).mockResolvedValue({ calls: [] });
+  await render(h(VoiceCallHistory, { threadId: 'chat' }));
+  expect(host.textContent).toContain('Could not load voice calls');
+  await click('Retry');
+  expect(calls).toHaveBeenCalledTimes(2);
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  expect(state().threads.chat.voiceCalls).toEqual([]);
+});
+
+it('restores the selected mention node and wire identity after interim dictation and Escape', async () => {
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ turn_id: 'id', thread_id: 'chat', status: 'QUEUED', cursor: 1 });
+  let mic: Recognition;
+  class Recognition { onresult = vi.fn(); start() { mic = this; } abort() {} }
+  vi.stubGlobal('SpeechRecognition', Recognition);
+  useAppStore.setState({ voiceEngine: 'browser' });
+  await render(composer());
+  input(editor(), 'Hi @');
+  key('Enter');
+  editor().setSelectionRange(3, editor().value.length - 1);
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Dictate"]')!.click());
+  act(() => { mic.onresult({ results: [Object.assign([{ transcript: 'hello' }], { isFinal: false })] }); });
+  expect(editor().value).toBe('Hi hello ');
+  expect(host.querySelector('[data-mention]')).toBeNull();
+  key('Escape');
+  expect(host.querySelector('[data-mention=b]')?.textContent).toBe('AI 俱乐部');
+  await click('Send');
+  expect(submit.mock.calls[0][1]).toMatchObject({ text: 'Hi @club', options: { mentions: [{ bot_id: 'b', slug: 'club', start: 3, end: 8 }] } });
 });
 
 it('uses the new skill envelope and counts credential-presence-only MCP rows', async () => {

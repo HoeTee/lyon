@@ -1,9 +1,8 @@
 import { SheetHeader } from './SheetHeader';
 import { useDialogExit } from './useDialogExit';
-import { api } from '../api/client';
 import { useLayoutEffect, useState } from 'react';
 import { X, CheckCircle2 } from 'lucide-react';
-import { useAppStore } from '../state/store';
+import { refreshInbox, useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
 import { InboxItemCard } from '../components/chat/InteractiveCards';
 import { botDisplayName } from '../components/common/Avatar';
@@ -20,17 +19,14 @@ export function NeedsYouModal() {
   const [filter, setFilter] = useState<InboxFilter>('all');
 
   const unavailable = useAppStore(s => s.inboxUnavailable);
+  const cursor = useAppStore(s => s.inboxCursor);
   const focus = useAppStore(s => s.inboxFocus);
   const [loading, setLoading] = useState(false);
   const approvalsOnly = useAppStore(s => s.approvalsOnly);
   useLayoutEffect(() => { if (open) setFilter(approvalsOnly ? 'approvals' : 'all'); }, [open, focus, approvalsOnly]);
   async function retry() {
     setLoading(true);
-    const state = useAppStore.getState();
-    try {
-      const items = await api.listInbox('OPEN');
-      if (state.session === useAppStore.getState().session) state.setInboxItems(items);
-    } catch { useAppStore.setState({ inboxUnavailable: true }); }
+    try { await refreshInbox(cursor); }
     finally { setLoading(false); }
   }
   const visible = useDialogExit(open);
@@ -104,7 +100,7 @@ export function NeedsYouModal() {
             {locale === 'zh-CN' ? '无法刷新待办，已显示的内容可能过期。' : 'Could not refresh requests. Shown items may be outdated.'}
             <button type="button" disabled={loading} onClick={retry} className="ml-2 underline">{t.common.retry}</button>
           </div>}
-          {filteredItems.length === 0 ? unavailable ? null : openItems.length ? <p className="py-10 text-center text-sm">{t.sidebar.noMatches}</p> : (
+          {filteredItems.length === 0 ? unavailable || cursor ? null : openItems.length ? <p className="py-10 text-center text-sm">{t.sidebar.noMatches}</p> : (
             <div className="flex flex-col items-center gap-2 py-12 text-center">
               <div className="flex h-10 w-10 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400">
                 <CheckCircle2 className="h-5 w-5" />
@@ -129,6 +125,9 @@ export function NeedsYouModal() {
               );
             })
           )}
+          {cursor && !unavailable && <button className="w-full p-2 underline" disabled={loading} onClick={retry}>
+            {locale === 'zh-CN' ? '加载更多' : 'Load more'}
+          </button>}
         </div>
       </div>
     </div>

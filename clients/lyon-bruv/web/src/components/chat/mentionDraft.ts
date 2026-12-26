@@ -2,6 +2,10 @@ import type { Bot } from '../../api/types';
 import { botDisplayName } from '../common/Avatar';
 import type { Mention } from './mentions';
 
+export function shiftTokens(tokens: Mention[], offset: number) {
+  return tokens.map(t => ({ ...t, start: t.start + offset, end: t.end + offset }));
+}
+
 // The native textarea measures a one-em spacer for each overlaid avatar. Track only
 // explicitly picked spans; typed/pasted lookalikes never acquire a target ID.
 export function rebaseTokens(tokens: Mention[], old: string, value: string, caret: number) {

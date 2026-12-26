@@ -14,6 +14,64 @@ afterEach(() => {
   useAppStore.setState(initial);
 });
 
+it.each(['pagehide', 'code', 'hangup', 'deadline'])('handles voice session %s without a silent restart', async scenario => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US' });
+  const start = vi.fn();
+  vi.stubGlobal('SpeechRecognition', class {
+    start = start;
+    onresult = vi.fn();
+    onend = vi.fn();
+    abort() {}
+    stop() {
+      this.onresult({ results: [Object.assign([{ transcript: 'question' }], { isFinal: true })] });
+      this.onend();
+    }
+  });
+  const timeout = new AbortController();
+  if (scenario === 'deadline') vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal);
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith('/turns') && (scenario === 'hangup' || scenario === 'deadline')) {
+      return new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    }
+    if (url.endsWith('/turns')) {
+      if (scenario === 'code') {
+        ['assistant.message', 'turn.completed'].forEach((kind, i) => useAppStore.getState().applyPlane2Durable({
+          thread_id: 'test', turn_id: 'turn', seq: i + 1, kind, payload: { text: '```js\nx()\n```' },
+        }));
+      }
+      return Response.json({ turn_id: 'turn' });
+    }
+    if (url.endsWith('/voice-calls') && !init.keepalive) return new Promise<Response>(() => {});
+    return Response.json({ ...JSON.parse(String(init.body)), thread_id: 'test' });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 'test', onClose: vi.fn() })));
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-wave')!.click());
+    const signal = fetch.mock.calls[0][1].signal!;
+    if (scenario === 'pagehide') {
+      expect(fetch.mock.calls[1][1].keepalive).toBe(false);
+      act(() => { window.dispatchEvent(new Event('pagehide')); });
+      const close = fetch.mock.calls.find(([url, init]) => url.endsWith('/voice-calls') && init.keepalive);
+      expect(JSON.parse(String(close?.[1].body))).toMatchObject({ turn_ids: ['turn'], ended_at: expect.any(String) });
+    } else if (scenario === 'code') {
+      expect(host.querySelector('[role=status]')?.textContent).toContain('No speakable text');
+    } else if (scenario === 'deadline') {
+      expect(AbortSignal.timeout).toHaveBeenCalledWith(30000);
+      await act(async () => timeout.abort(new DOMException('Timeout', 'TimeoutError')));
+      expect(host.textContent).toContain('Submission timed out');
+    } else {
+      expect(signal.aborted).toBe(false);
+      await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
+      expect(signal.aborted).toBe(true);
+    }
+    expect(start).toHaveBeenCalledOnce();
+  } finally { await act(async () => root.unmount()); }
+});
+
 it('pauses recognition for the preview only and resumes without submitting its audio', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US' });

@@ -17,7 +17,7 @@ import {
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { InboxItem } from '../../api/types';
-import { hydrateInbox, useAppStore, type ChatArtifactRef, type SwarmWorkerView } from '../../state/store';
+import { hydrateInbox, refreshBots, refreshInbox, useAppStore, type ChatArtifactRef, type SwarmWorkerView } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 
 const SAFE_INLINE_MIMES = new Set([
@@ -311,9 +311,43 @@ export function ProposalCard({ item }: { item: InboxItem }) {
   );
 }
 
-/**
- * Dispatcher for any InboxItem kind to the appropriate universal card.
- */
+function ReconcileCard({ item }: { item: InboxItem }) {
+  const locale = useAppStore(s => s.locale);
+  const zh = locale === 'zh-CN';
+  const [busy, setBusy] = useState(false);
+  const payload = item.payload_json ?? {};
+  const step = typeof payload.step_id === 'string' ? payload.step_id : '';
+  const thread = item.thread_id || String(payload.thread_id ?? '');
+  if (!step || !thread) return <button onClick={() => void hydrateInbox(item)}>{getMessages(locale).common.retry}</button>;
+  async function confirm(outcome: 'COMPLETED' | 'FAILED') {
+    const owner = useAppStore.getState().sessionEpoch;
+    setBusy(true);
+    try {
+      await api.reconcileStep(thread, step, outcome);
+      const state = useAppStore.getState();
+      if (owner !== state.sessionEpoch) return;
+      state.removeInboxItem(item.item_id);
+      await Promise.all([refreshInbox(), refreshBots()]);
+    } catch {
+      toast.error(getMessages(locale).common.unknownError);
+    } finally { setBusy(false); }
+  }
+  return <section className="space-y-3 rounded-xl border border-orange-500/40 p-4 text-sm break-words">
+    <h3 className="font-semibold">{zh ? '确认工具执行结果' : 'Confirm tool outcome'}</h3>
+    <p>{zh ? '请先核实工具是否已执行，再解除阻塞。' : 'Check whether the tool ran before unblocking this thread.'}</p>
+    <div className="text-xs">
+      <p>{zh ? '步骤' : 'Step'}: {step}</p>
+      <p>{zh ? '工具' : 'Tool'}: {String(payload.tool_name || payload.tool || item.title)}</p>
+      {!!payload.workspace_id && <p>{zh ? '工作区' : 'Workspace'}: {String(payload.workspace_id)}</p>}
+      {typeof payload.probes === 'number' && <p>{zh ? '探测次数' : 'Checks'}: {payload.probes}</p>}
+    </div>
+    <fieldset disabled={busy} className="flex flex-wrap gap-4 underline">
+      <button onClick={() => confirm('COMPLETED')}>{zh ? '确认已完成' : 'Confirm completed'}</button>
+      <button onClick={() => confirm('FAILED')}>{zh ? '标记失败并解除阻塞' : 'Mark failed & unblock'}</button>
+    </fieldset>
+  </section>;
+}
+
 export function InboxItemCard({ item }: { item: InboxItem }) {
   const t = getMessages(useAppStore(s => s.locale));
   if (item.hydration === 'pending') return <p role="status">{t.common.loading}</p>;
@@ -322,6 +356,7 @@ export function InboxItemCard({ item }: { item: InboxItem }) {
   }
   if (item.kind === 'APPROVAL') return <ApprovalCard item={item} />;
   if (item.kind === 'QUESTION') return <QuestionCard item={item} />;
+  if (item.kind === 'UNKNOWN_RECONCILE') return <ReconcileCard item={item} />;
   return <ProposalCard item={item} />;
 }
 

@@ -254,6 +254,8 @@ export const enUS: DeepStringify<Messages> = {
     swarmProgress: '{done} / {total} completed',
   },
   voiceSession: {
+    noSpeech: 'No speakable text',
+    submitUnknown: 'Submission timed out. Check the chat before sending again.',
     speechBusy: 'The speech engine is busy. Try again in a moment.',
     microphoneMissing: 'Microphone unavailable. Reconnect it or select System default in Settings.',
     unconfigured: 'Local weights are saved, but the speech sidecar is not configured. Set LYON_LOCAL_SPEECH_URL on the server.',
