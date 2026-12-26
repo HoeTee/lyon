@@ -17,6 +17,8 @@ import { botAppearance } from '../utils/botAppearance';
 import { getMessages } from '../i18n';
 import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
+import { useKnowledge } from '../state/botKnowledge';
+import { SidebarSearch } from '../components/sidebar/SidebarSearch';
 import { LeftSidebar } from '../components/sidebar/LeftSidebar';
 import { MessageActions, MessageStream } from '../components/chat/MessageStream';
 import { VoiceSession } from '../components/chat/VoiceSession';
@@ -102,7 +104,7 @@ export function WorkbenchView() {
         setSession(activeSession);
 
         const [botList, wsList, inbox, modelList, presetList, pkgList] = await Promise.all([
-          api.listBots().catch(() => null),
+          api.listBots({ includeHidden: true }).catch(() => null),
           api.listWorkspaces().catch(() => null),
           api.listInbox('OPEN').catch(() => null),
           api.listModels().catch(() => null),
@@ -114,7 +116,7 @@ export function WorkbenchView() {
         if (botList) {
           setBots(botList);
           const { pinnedBotIds, selectedBotId } = useAppStore.getState();
-          const previews = botList.filter(bot => bot.bot_id !== selectedBotId && !pinnedBotIds.includes(bot.bot_id));
+          const previews = botList.filter(bot => !bot.hidden && bot.bot_id !== selectedBotId && !pinnedBotIds.includes(bot.bot_id));
           // Fetch a single summary per conversation, without opening additional event streams.
           async function loadPreviews() {
             while (!cancelled && previews.length) {
@@ -153,10 +155,13 @@ export function WorkbenchView() {
 
   useEffect(() => {
     if (!matchAssistant || !params?.botId || !bots.length) return;
-    if (bots.some((b) => b.bot_id === params.botId) && selectedBotId !== params.botId) {
+    const target = bots.find(b => b.bot_id === params.botId);
+    if (target?.hidden) {
+      setLocation(selectedBotId ? `/assistant/${encodeURIComponent(selectedBotId)}` : '/', { replace: true });
+    } else if (target && selectedBotId !== params.botId) {
       selectBot(params.botId);
     }
-  }, [matchAssistant, params?.botId, bots, selectedBotId, selectBot]);
+  }, [matchAssistant, params?.botId, bots, selectedBotId, selectBot, setLocation]);
 
   useEffect(() => {
     const stop = startPlane1Leader({
@@ -164,7 +169,7 @@ export function WorkbenchView() {
       onEvent: (evt) => {
         applyPlane1Event(evt);
         if (evt.kind === 'bot.created' || evt.kind === 'bot.updated') {
-          void api.listBots().then(setBots).catch(() => {});
+          void api.listBots({ includeHidden: true }).then(setBots).catch(() => {});
         }
         if (evt.kind === 'workspace.status') {
           void api.listWorkspaces().then(setWorkspaces).catch(() => {});
@@ -182,7 +187,7 @@ export function WorkbenchView() {
   }, []);
 
   const activeBot: Bot | undefined =
-    bots.find((b) => b.bot_id === selectedBotId) || bots[0];
+    bots.find((b) => b.bot_id === selectedBotId) || bots.find(b => !b.hidden);
   useEffect(() => {
     if (!bootstrapping && selectedBotId) markBotRead(selectedBotId);
   }, [bootstrapping, selectedBotId, markBotRead]);
@@ -316,6 +321,7 @@ export function WorkbenchView() {
   }, [activeThreadId]);
 
   const handleSelectAssistant = (bot: Bot) => {
+    useAppStore.getState().setManageBotId(null);
     selectBot(bot.bot_id, null);
     setLocation(`/assistant/${encodeURIComponent(bot.bot_id)}`, { replace: !!history.state?.lyonOverlay });
   };
@@ -344,7 +350,7 @@ export function WorkbenchView() {
     }
   };
 
-  const primaryBot = bots.find((b) => b.is_primary) || bots[0];
+  const primaryBot = bots.find((b) => b.is_primary) || bots.find(b => !b.hidden);
   const showOnboarding =
     !bootstrapping &&
     !onboardingDismissed &&
@@ -354,13 +360,17 @@ export function WorkbenchView() {
 
   const [actionText, setActionText] = useState('');
   useEffect(() => setActionText(''), [activeThreadId]);
+  const managed = useAppStore(s => s.bots.find(bot => bot.bot_id === s.manageBotId));
+  const marketplaceTarget = useAppStore(s => s.marketplaceTarget);
+  const marketOpen = useAppStore(s => s.marketplaceOpen);
+  const knowledge = useKnowledge(!!managed || marketOpen, managed?.bot_id);
   const modal = useAppStore((s) =>
     s.createAssistantOpen ? 'create' :
     s.needsYouOpen ? 'inbox' :
     s.fullscreenFile ? 'viewer' :
-    s.manageBotId ? 'manage' :
+    s.searchOpen ? 'search' :
     s.settingsOpen ? 'settings' :
-    s.marketplaceOpen ? 'marketplace' : null,
+    s.marketplaceOpen ? 'marketplace' : s.manageBotId ? 'manage' : null,
   );
   const overlay = actionText ? 'actions' : modal ?? (
     showOnboarding ? 'onboarding' : watch ? 'watch' : voiceThread ? 'voice' :
@@ -381,6 +391,7 @@ export function WorkbenchView() {
         case 'create': store.setCreateAssistantOpen(false); break;
         case 'inbox': store.setNeedsYouOpen(false); break;
         case 'viewer': store.setFullscreenFile(null); break;
+        case 'search': useAppStore.setState({ searchOpen: false }); break;
         case 'manage': store.setManageBotId(null); break;
         case 'settings': {
           if (store.settingsDetail && window.innerWidth < 640) {
@@ -485,7 +496,7 @@ export function WorkbenchView() {
       } as React.CSSProperties}
     >
       {/* Desktop Left Sidebar sitting seamlessly on chrome */}
-      <div inert={!!watch} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
+      <div inert={!!watch || marketOpen} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
         <ErrorBoundary regionName="sidebar">
           <LeftSidebar rail={rail} onSelectAssistant={handleSelectAssistant} />
         </ErrorBoundary>
@@ -521,7 +532,7 @@ export function WorkbenchView() {
         </div>
       )}
 
-      <main inert={!!watch} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
+      <main inert={!!watch || !!managed} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
         {/* Grok Bot Floating Header Island (NO full-width border-b bar!) */}
         <div className="pointer-events-none absolute inset-x-0 top-[calc(10px+env(safe-area-inset-top))] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
           {/* Left mobile menu / back button */}
@@ -613,7 +624,7 @@ export function WorkbenchView() {
       </main>
 
       {drawerOpen && activeBot && (
-        <div inert={!!watch} className="fixed inset-0 z-40 flex justify-end bg-black/45 lg:relative lg:z-auto lg:min-w-0 lg:bg-transparent"
+        <div hidden={!!managed} inert={!!watch || !!managed} className="fixed inset-0 z-40 flex justify-end bg-black/45 lg:relative lg:z-auto lg:min-w-0 lg:bg-transparent"
           onClick={() => setDrawerOpen(false)}>
           <div className="relative h-full w-full md:w-[320px] lg:w-full" onClick={(e) => e.stopPropagation()}>
             <div role="separator" aria-orientation="vertical" aria-label={t.drawer.title}
@@ -649,11 +660,13 @@ export function WorkbenchView() {
       <Suspense fallback={null}>
         {activeBot && watch?.threadId === activeThreadId && <ComputerWatchModal bot={activeBot}
           workspaceId={watch.workspaceId} onClose={() => setWatch(undefined)} />}
-        <MarketplaceModal />
+        {managed && <BotManageModal key={managed.bot_id} bot={managed} knowledge={knowledge} />}
+        {marketOpen && <MarketplaceModal knowledge={knowledge} targetBotId={marketplaceTarget} />}
         <SettingsModal />
-        <BotManageModal />
+
         <FullscreenFileViewer />
       </Suspense>
+      <SidebarSearch select={handleSelectAssistant} />
       <NeedsYouModal />
       <CreateAssistantModal />
     </div>

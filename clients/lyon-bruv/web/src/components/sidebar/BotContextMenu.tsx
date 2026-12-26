@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Bell, CheckCheck, LogOut, PanelRight, Pin, PinOff, Settings, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Bell, Copy, Eye, EyeOff, Pencil, Mail, CheckCheck, LogOut, PanelRight, Pin, PinOff, Settings, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot, InboxItem } from '../../api/types';
@@ -30,11 +30,20 @@ export function RequestBadge({ bot }: { bot: Bot }) {
     }}><span className="min-w-5 rounded-full bg-orange-500 px-1 text-center text-xs font-semibold leading-5 text-black">{requests.length}</span></button>;
 }
 
+export async function changeVisibility(bot: Bot) {
+  const store = useAppStore.getState();
+  try {
+    const updated = await api.patchBot(bot.bot_id, { hidden: !bot.hidden });
+    if (store.user?.user_id === useAppStore.getState().user?.user_id) store.upsertBot(updated);
+  } catch { toast.error(getMessages(store.locale).common.unknownError); }
+}
+
 export function BotContextMenu({ position, close, select }: {
   position: MenuPosition; close: () => void; select: (bot: Bot) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const bot = useAppStore(s => s.bots.find(b => b.bot_id === position.botId));
+  const unread = useAppStore(s => !!bot && s.unreadByBot[bot.bot_id]);
   const pinned = useAppStore(s => !!bot && s.pinnedBotIds.includes(bot.bot_id));
   const thread = useAppStore(s => bot && s.threads[bot.main_thread_id || bot.thread_id]);
   const inbox = useAppStore(s => s.inboxItems);
@@ -67,6 +76,14 @@ export function BotContextMenu({ position, close, select }: {
       toast.success(t.botManage.deleted);
     } catch (error) { toast.error(error instanceof Error ? error.message : t.common.unknownError); }
   }
+  async function copyConversation() {
+    const id = bot?.main_thread_id || bot?.thread_id;
+    if (!id) return toast.error(t.common.unknownError);
+    try {
+      await navigator.clipboard.writeText(id);
+      toast.success(zh ? '已复制对话 ID' : 'Conversation ID copied');
+    } catch { toast.error(t.common.unknownError); }
+  }
   async function signOut() {
     try { await api.logout(); } catch { toast.error(t.common.unknownError); return; }
     state.resetSessionState();
@@ -87,10 +104,21 @@ export function BotContextMenu({ position, close, select }: {
           <span className="min-w-0 flex-1 truncate font-medium">{botDisplayName(bot)}</span>
           <span className="rounded-full bg-white/10 px-2 py-1 text-[11px] text-white/70">{blocked ? t.sidebar.needsYou : working ? t.sidebar.statusWorking : t.sidebar.statusIdle}</span>
         </div>
-        {action(pinned ? PinOff : Pin, pinned ? t.sidebar.unpin : t.sidebar.pin, () => state.togglePinBot(bot.bot_id))}
-        {action(PanelRight, zh ? '打开详情' : 'Open Inspector', () => { select(bot); state.setDrawerOpen(true, 'activity'); })}
-        {action(SlidersHorizontal, t.sidebar.manageBot, () => { state.setMobileSidebarOpen(false); state.setManageBotId(bot.bot_id); })}
-        {action(CheckCheck, zh ? '标为已读' : 'Mark as read', () => state.markBotRead(bot.bot_id))}
+        {!bot.hidden && <>
+          {action(pinned ? PinOff : Pin, pinned ? t.sidebar.unpin : t.sidebar.pin, () => state.togglePinBot(bot.bot_id))}
+          {unread ? action(CheckCheck, zh ? '标为已读' : 'Mark as read', () => state.markBotRead(bot.bot_id))
+            : action(Mail, zh ? '标为未读' : 'Mark as unread', () => state.markBotUnread(bot.bot_id))}
+          {action(Pencil, zh ? '重命名助手' : 'Rename Bot', () => {
+            state.setMobileSidebarOpen(false);
+            useAppStore.setState({ manageBotId: bot.bot_id, renameBot: true });
+          })}
+          <hr className="my-1 border-white/10" />
+          {action(PanelRight, zh ? '打开详情' : 'Open Inspector', () => { select(bot); state.setDrawerOpen(true, 'activity'); })}
+          {action(SlidersHorizontal, t.sidebar.manageBot, () => { state.setMobileSidebarOpen(false); state.setManageBotId(bot.bot_id); })}
+        </>}
+        {action(Copy, zh ? '复制对话 ID' : 'Copy conversation ID', copyConversation)}
+        {action(bot.hidden ? Eye : EyeOff, bot.hidden ? (zh ? '在侧栏显示' : 'Show in sidebar')
+          : (zh ? '从侧栏隐藏' : 'Hide from sidebar'), () => changeVisibility(bot))}
         {!bot.is_primary && <><hr className="my-1 border-white/10" />{action(Trash2, t.botManage.deleteBot, remove, true)}</>}
       </> : <>
         {action(Settings, t.sidebar.settings, () => { state.setMobileSidebarOpen(false); state.setSettingsOpen(true); })}

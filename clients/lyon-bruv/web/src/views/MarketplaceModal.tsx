@@ -1,16 +1,17 @@
 import { SheetHeader } from './SheetHeader';
-import { useDialogExit } from './useDialogExit';
-import React, { useEffect, useRef, useState } from 'react';
+import { attach, type Knowledge, type Resource } from '../state/botKnowledge';
+import { botDisplayName } from '../components/common/Avatar';
+import React, { useRef, useState } from 'react';
 import {
   X,
   Search,
-  Download,
+  BookOpen,
   Trash2,
   Upload,
   CheckCircle2,
   Loader2,
   AlertTriangle,
-  Sparkles,
+  Plug,
   Puzzle,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -18,13 +19,14 @@ import { api } from '../api/client';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
 
-export function MarketplaceModal() {
-  const open = useAppStore((s) => s.marketplaceOpen);
+export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: string; knowledge: Knowledge }) {
+  const target = useAppStore(s => s.bots.find(b => b.bot_id === targetBotId));
+  const { data, refresh, failed: unavailable } = knowledge;
   const setOpen = useAppStore((s) => s.setMarketplaceOpen);
   const presets = useAppStore((s) => s.presets);
   const packages = useAppStore((s) => s.packages);
   const packageSyncMap = useAppStore((s) => s.packageSyncMap);
-  const setMarketData = useAppStore((s) => s.setMarketData);
+  const [category, setCategory] = useState('');
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
@@ -37,36 +39,27 @@ export function MarketplaceModal() {
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const [unavailable, setUnavailable] = useState(false);
-  const refresh = async () => {
-    try {
-      const [pr, pk] = await Promise.all([api.listMarketPresets(), api.listMarketPackages()]);
-      setMarketData(pr, pk);
-      setUnavailable(false);
-      return true;
-    } catch {
-      setUnavailable(true);
-      return false;
-    }
-  };
-
-  useEffect(() => {
-    if (open) void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  const visible = useDialogExit(open);
-  if (!visible) return null;
-
+  const zh = locale === 'zh-CN';
+  const title = zh ? '连接应用' : 'Connect apps';
+  const tags = [...new Set(presets.flatMap(p => p.tags ?? []).filter(Boolean))];
   const q = query.trim().toLowerCase();
-  const filteredPresets = presets.filter((p) => {
-    if (!q) return true;
-    return (
-      (p.display_name || p.name).toLowerCase().includes(q) ||
-      (p.description || '').toLowerCase().includes(q) ||
-      (p.tags || []).some((tag) => tag.toLowerCase().includes(q))
-    );
-  });
+  const results = data?.catalog.filter(item => (!category || item.preset?.tags?.includes(category)) &&
+    [item.name, item.description, item.preset?.name, ...item.preset?.tags ?? []].join(' ').toLowerCase().includes(q));
+  const busy = knowledge.busy || !!busyId || uploading || unavailable;
+  const count = targetBotId ? `${data?.mounted.size ?? '—'} ${zh ? '已挂载' : 'mounted'}`
+    : `${new Set(packages.map(p => p.package_id)).size} ${zh ? '已安装' : 'installed'}`;
+
+  function status(item: Resource) {
+    const preset = item.preset;
+    if (!item.installed && preset) return <button disabled={busy} onClick={() => handleInstall(preset.id)}>{t.marketplace.install}</button>;
+    if (!targetBotId) return <span>{zh ? '已在账号库' : 'In library'}</span>;
+    if (data?.mounted.has(item.id)) return <span>✓ {zh ? '已挂载' : 'Mounted'}</span>;
+    if (!target || !data?.bundles.has(item.id)) return <span>{zh ? '暂不可用' : 'Unavailable'}</span>;
+    return <button disabled={busy} onClick={async () => {
+      try { await knowledge.update(item.id, attach); }
+      catch { toast.error(t.common.unknownError); }
+    }}>{zh ? '挂载到' : 'Mount to'} {botDisplayName(target)}</button>;
+  }
 
   const handleInstall = async (presetId: string) => {
     setBusyId(presetId);
@@ -149,23 +142,22 @@ export function MarketplaceModal() {
 
   return (
     <div
-      inert={!open}
       className="grok-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
-        role="dialog" aria-modal="true" aria-label={t.marketplace.title}
-        className="grok-dialog secondary-sheet flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#181818] dark:ring-white/10"
+        role="dialog" aria-modal="true" aria-label={title}
+        className="grok-dialog secondary-sheet flex max-h-[85vh] w-full max-w-[850px] flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#202020] dark:ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <SheetHeader title={t.marketplace.title} back={() => setOpen(false)} />
+        <SheetHeader title={`${title} · ${count}`} back={() => setOpen(false)} />
         <div className="hidden sm:flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-4">
           <div>
             <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-              {t.marketplace.title}
+              {title} <span className="ml-2 rounded-full bg-current/5 px-2 py-1 text-xs font-normal">{count}</span>
             </h2>
-            <p className="text-xs text-[var(--text-secondary)]">{t.marketplace.subtitle}</p>
+
           </div>
           <button
             type="button"
@@ -203,13 +195,13 @@ export function MarketplaceModal() {
           </div>
 
           {tab === 'discover' && (
-            <div className="relative min-w-0 basis-full sm:min-w-52 sm:flex-1 sm:max-w-xs">
+            <div className="relative min-w-0 basis-full sm:min-w-52 sm:flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
-                type="text"
+                autoFocus type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder={t.marketplace.searchPlaceholder}
+                placeholder={zh ? '搜索应用与技能' : 'Search across apps and skills'}
                 className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-1.5 pr-3 pl-8 text-xs text-[var(--text-primary)] outline-none focus:border-amber-500"
               />
             </div>
@@ -219,77 +211,36 @@ export function MarketplaceModal() {
         {/* Body */}
         <div className="sheet-body flex-1 overflow-y-auto p-4 sm:p-6">
           {unavailable && <button type="button" role="alert" onClick={() => void refresh()} className="mb-3 text-sm text-orange-500">{t.common.unknownError} · {t.common.retry}</button>}
-          {tab === 'discover' && !unavailable && !filteredPresets.length && <p>{t.common.empty}</p>}
-          {tab === 'discover' && (
-            <div className="grid gap-3.5 sm:grid-cols-2">
-              {filteredPresets.map((preset) => {
-                const isTool = preset.kind === 'TOOL_PACK';
-                const busy = busyId === preset.id;
-                return (
-                  <div
-                    key={preset.id}
-                    className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 transition-colors hover:border-[var(--border-strong)] dark:bg-[#1F1F1F]"
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
-                            {isTool ? <Puzzle className="h-4.5 w-4.5" /> : <Sparkles className="h-4.5 w-4.5" />}
-                          </div>
-                          <div>
-                            <div className="text-sm font-semibold text-[var(--text-primary)]">
-                              {preset.display_name || preset.name}
-                            </div>
-                            <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
-                              <span>{isTool ? t.marketplace.kindTool : t.marketplace.kindSkill}</span>
-                              {preset.builtin && (
-                                <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5">
-                                  {t.marketplace.builtinBadge}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                        {preset.installed && renderSyncPill(preset.id, preset.sync_status)}
-                      </div>
-                      {preset.description && (
-                        <p className="line-clamp-3 text-xs leading-relaxed text-[var(--text-secondary)]">
-                          {preset.description}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1">
-                      <span className="text-[11px] text-[var(--text-muted)]">
-                        {preset.version || ''}
-                      </span>
-                      {preset.installed ? (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleUninstall(preset.id)}
-                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-rose-300 hover:text-rose-600 disabled:opacity-50"
-                        >
-                          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                          {busy ? t.marketplace.uninstalling : t.marketplace.uninstall}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleInstall(preset.id)}
-                          className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
-                        >
-                          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                          {busy ? t.marketplace.installing : t.marketplace.install}
-                        </button>
-                      )}
-                    </div>
+          {!data && !unavailable && <p role="status">{t.common.loading}</p>}
+          {tab === 'discover' && !unavailable && data && <>
+            <div className="mb-5 flex flex-wrap gap-2 text-xs">
+              {['', ...tags.slice(0,5)].map(tag => <button key={tag} aria-pressed={category === tag}
+                className="rounded-full bg-current/5 px-3 py-1.5 aria-pressed:bg-[var(--text-primary)] aria-pressed:text-[var(--bg-pane)]"
+                onClick={() => setCategory(tag)}>{tag || (zh ? '全部' : 'All')}</button>)}
+              {tags.length > 5 && <select className="rounded-full bg-[var(--bg-subtle)] px-3" value={tags.slice(5).includes(category) ? category : ''}
+                onChange={e => setCategory(e.target.value)} aria-label={zh ? '更多' : 'More'}>
+                <option disabled value="">{zh ? '更多' : 'More'}</option>
+                {tags.slice(5).map(tag => <option key={tag}>{tag}</option>)}
+              </select>}
+            </div>
+            {!results?.length && <p>{t.common.empty}</p>}
+            <div className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
+              {results?.map(item => {
+                const Icon = item.id.startsWith('skill:') ? BookOpen : item.source === 'connector' ? Plug : Puzzle;
+                return <div key={item.id} className="flex min-w-0 items-center gap-2.5">
+                  <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--bg-subtle)]"><Icon size={20} /></div>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="truncate text-sm font-medium" title={item.name}>{item.name}</h3>
+                    <p className="truncate text-xs text-[var(--text-secondary)]" title={item.description}>{item.description || (item.parent && data.resources.get(item.parent)?.name)}</p>
+                    {item.preset && item.installed && renderSyncPill(item.preset.id, item.preset.sync_status)}
                   </div>
-                );
+                  <div className="max-w-[45%] truncate text-xs text-[var(--text-secondary)] [&>button]:max-w-full [&>button]:truncate [&>button]:rounded-full [&>button]:bg-current/5 [&>button]:px-3 [&>button]:py-1.5 [&>button]:hover:bg-current/10 [&>button]:disabled:opacity-50">
+                    {status(item)}
+                  </div>
+                </div>;
               })}
             </div>
-          )}
+          </>}
 
           {tab === 'installed' && (
             <div className="space-y-2.5">
@@ -299,7 +250,8 @@ export function MarketplaceModal() {
                 </p>
               ) : (
                 packages.map((pkg) => {
-                  const busy = busyId === pkg.package_id;
+                  const removing = busyId === pkg.package_id;
+                  const resource = data?.resources.get(`pkg:${pkg.package_id}`);
                   return (
                     <div
                       key={pkg.package_id}
@@ -316,15 +268,15 @@ export function MarketplaceModal() {
                           {pkg.version}
                         </p>
                       </div>
-                      <button
+                      {targetBotId ? <div className="text-xs">{resource && status(resource)}</div> : <button
                         type="button"
                         disabled={busy}
                         onClick={() => handleUninstall(pkg.package_id)}
                         className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-secondary)] transition hover:text-rose-500 disabled:opacity-50"
                       >
-                        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                        {removing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
                         {t.marketplace.uninstall}
-                      </button>
+                      </button>}
                     </div>
                   );
                 })
@@ -377,7 +329,7 @@ export function MarketplaceModal() {
 
               <button
                 type="button"
-                disabled={uploading || !selectedFile}
+                disabled={busy || !selectedFile}
                 onClick={handleUpload}
                 className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--accent)] py-2.5 text-xs font-semibold text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-40"
               >

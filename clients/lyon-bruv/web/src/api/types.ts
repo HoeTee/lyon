@@ -93,7 +93,28 @@ export interface Workspace {
   created_at: string;
 }
 
+export interface AccountSkill {
+  skill_id: string;
+  name: string;
+  description?: string;
+  summary?: string;
+  source?: string;
+  owner_user_id?: string;
+  package_id?: string;
+  status?: string;
+  enabled?: boolean;
+}
+
+export interface McpServer {
+  server_id: string;
+  name: string;
+  display_name?: string;
+  package_id?: string;
+  enabled?: boolean;
+}
+
 export interface BotProfile {
+  description?: string;
   shape?: string;
   hue_id?: string;
   model?: string;

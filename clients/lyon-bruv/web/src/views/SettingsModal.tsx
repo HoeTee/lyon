@@ -24,7 +24,7 @@ import type { LLMProvider, ProviderPreset, UserWebhook } from '../api/types';
 import { useAppStore } from '../state/store';
 import { formatMsg, getMessages } from '../i18n';
 
-type SettingsTab = 'general' | 'models' | 'voice' | 'webhooks' | 'account';
+type SettingsTab = 'general' | 'models' | 'voice' | 'webhooks' | 'account' | 'usage' | 'vault';
 
 function SettingsRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -49,6 +49,11 @@ export function SettingsModal() {
   const resetSessionState = useAppStore((s) => s.resetSessionState);
   const t = getMessages(locale);
 
+  const usage = useAppStore(s => {
+    const bot = s.bots.find(b => b.bot_id === s.selectedBotId);
+    return bot && s.threads[bot.main_thread_id || bot.thread_id]?.usage;
+  });
+  const zh = locale === 'zh-CN';
   const initialTab = useAppStore((s) => s.settingsInitialTab);
   const detail = useAppStore(s => s.settingsDetail);
   const [tab, setTab] = useState<SettingsTab>('general');
@@ -93,7 +98,7 @@ export function SettingsModal() {
   useEffect(() => {
     if (!open) return;
     setLoadFailed(false);
-    if (tab === 'models') {
+    if (tab === 'models' || tab === 'vault') {
       void refreshModelsAndProviders();
     } else if (tab === 'webhooks') {
       void api
@@ -242,6 +247,8 @@ export function SettingsModal() {
     { id: 'voice', label: t.settings.tabVoice, Icon: Mic },
     { id: 'models', label: t.settings.tabModels, Icon: Cpu },
     { id: 'webhooks', label: t.settings.tabWebhooks, Icon: BellRing },
+    { id: 'usage', label: zh ? '用量' : 'Usage', Icon: Cpu },
+    { id: 'vault', label: zh ? '凭据库' : 'Vault', Icon: User },
     { id: 'account', label: t.settings.tabAccount, Icon: User },
   ];
 
@@ -272,6 +279,15 @@ export function SettingsModal() {
           <h2 className="mb-6 hidden text-[20px] font-semibold sm:block">{navItems.find(item => item.id === tab)?.label}</h2>
           <div>
             {loadFailed && <p role="alert" className="mb-4 text-sm text-orange-500">{t.common.unknownError}</p>}
+            {tab === 'usage' && <SettingsRow label={zh ? '当前对话 · 最近一次用量' : 'Current conversation · Latest usage'}>
+              <div className="settings-line">{zh ? '输入' : 'Input tokens'}<span>{usage?.prompt_tokens ?? '—'}</span></div>
+              <div className="settings-line">{zh ? '输出' : 'Output tokens'}<span>{usage?.completion_tokens ?? '—'}</span></div>
+              <div className="settings-line">{zh ? '总计' : 'Total tokens'}<span>{usage?.total_tokens ?? '—'}</span></div>
+            </SettingsRow>}
+            {tab === 'vault' && <SettingsRow label={t.settings.providersTitle}>
+              {providers.map(p => <div className="settings-line" key={p.provider_id}>{p.name}<span>{p.key_hint ? '••••' : '—'}</span></div>)}
+              <button className="settings-line" onClick={() => setTab('models')}>{t.settings.tabModels} →</button>
+            </SettingsRow>}
             {tab === 'general' && (
               <div className="space-y-6">
                 <section>
