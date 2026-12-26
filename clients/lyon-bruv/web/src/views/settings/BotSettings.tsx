@@ -137,11 +137,13 @@ function ImportMemory({ zh, close }: { zh: boolean; close: () => void }) {
   async function submit() {
     setBusy(true);
     try {
+      const owner = useAppStore.getState().sessionEpoch;
       const memory = await api.createMemory({
         scope: 'USER',
         key: `import-${Date.now()}-${uuidv7()}`,
         content: text.trim(),
       });
+      if (useAppStore.getState().sessionEpoch !== owner) return;
       useAppStore.setState((s) => ({
         memories: [memory, ...s.memories.filter((m) => m.memory_id !== memory.memory_id)],
       }));

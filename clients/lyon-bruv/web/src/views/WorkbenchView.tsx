@@ -1,3 +1,4 @@
+import { NavigatePeer } from '../components/chat/mentions';
 import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useLocation, useRoute } from 'wouter';
 import {
@@ -11,7 +12,7 @@ import { api } from '../api/client';
 import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { createEmptyThreadProjection, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { createEmptyThreadProjection, refreshBots, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
 import { stopOutput, unlockAudio } from '../utils/audioOutput';
 import { isDictating } from '../utils/localDictation';
 import { recoverHistoryTurns } from '../utils/voiceCall';
@@ -49,6 +50,30 @@ const FullscreenFileViewer = React.lazy(() =>
   import('./FullscreenFileViewer').then((m) => ({ default: m.FullscreenFileViewer })),
 );
 
+export function enqueueDelta(batcher: RafDeltaBatcher, threadId: string, delta: Plane2DeltaFrame) {
+  const prior = useAppStore.getState().threads[threadId];
+  useAppStore.getState().applyPlane2Delta(threadId, delta);
+  if (prior === useAppStore.getState().threads[threadId]) return;
+  if (delta.kind === 'draft.reset') batcher.clear(threadId);
+  const chunk =
+    delta.text ||
+    delta.content ||
+    (typeof delta.payload?.text === 'string' ? delta.payload.text : '') ||
+    (typeof delta.payload?.content === 'string' ? delta.payload.content : '');
+  if (delta.kind === 'assistant.text.delta' && chunk) {
+    batcher.push(threadId, 'text', chunk);
+  } else if (delta.kind === 'assistant.thinking.delta' && chunk) {
+    batcher.push(threadId, 'thinking', chunk);
+  }
+}
+
+export function navigateAssistant(bot: Bot, navigate: (path: string, options: { replace: boolean }) => void) {
+  const state = useAppStore.getState();
+  state.setManageBotId(null);
+  state.selectBot(bot.bot_id, null);
+  navigate(`/assistant/${encodeURIComponent(bot.bot_id)}`, { replace: !!history.state?.lyonOverlay });
+}
+
 export function WorkbenchView() {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [, setLocation] = useLocation();
@@ -69,7 +94,7 @@ export function WorkbenchView() {
   const locale = useAppStore((s) => s.locale);
 
   const setSession = useAppStore((s) => s.setSession);
-  const setBots = useAppStore((s) => s.setBots);
+  const userId = useAppStore(s => s.user?.user_id);
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const setInboxItems = useAppStore((s) => s.setInboxItems);
   const setModels = useAppStore((s) => s.setModels);
@@ -81,18 +106,22 @@ export function WorkbenchView() {
   const applyThreadSnapshot = useAppStore((s) => s.applyThreadSnapshot);
   const applyPlane1Event = useAppStore((s) => s.applyPlane1Event);
   const applyPlane2Durable = useAppStore((s) => s.applyPlane2Durable);
-  const applyPlane2Delta = useAppStore((s) => s.applyPlane2Delta);
-  const flushStreamingDelta = useAppStore((s) => s.flushStreamingDelta);
+
+
   const resetSessionState = useAppStore((s) => s.resetSessionState);
 
   const t = getMessages(locale);
   const share = usePopover();
 
   const quoteRef = useRef<((text: string) => void) | null>(null);
+  const epoch = useAppStore(s => s.sessionEpoch);
   const batcherRef = useRef<RafDeltaBatcher | null>(null);
   if (!batcherRef.current) {
     batcherRef.current = new RafDeltaBatcher((tid, payload) => {
-      useAppStore.getState().flushStreamingDelta(tid, payload.text, payload.thinking);
+      const current = useAppStore.getState();
+      if (current.sessionEpoch === epoch && current.threads[tid]?.activeTurnStatus === 'RUNNING') {
+        current.flushStreamingDelta(tid, payload.text, payload.thinking);
+      }
     });
   }
 
@@ -101,6 +130,7 @@ export function WorkbenchView() {
     const boot = async () => {
       try {
         const sessions = await api.listSessions();
+        if (cancelled) return;
         let activeSession = sessions.find((s) => s.status === 'OPEN') || sessions[0];
         if (!activeSession) {
           const created = await api.createSession({ wake_cloud: false });
@@ -109,8 +139,9 @@ export function WorkbenchView() {
         if (cancelled) return;
         setSession(activeSession);
 
+        const initialInbox = useAppStore.getState().inboxItems;
         const [botList, wsList, inbox, modelList, presetList, pkgList] = await Promise.all([
-          api.listBots({ includeHidden: true }).catch(() => null),
+          refreshBots().catch(() => null),
           api.listWorkspaces().catch(() => null),
           api.listInbox('OPEN').catch(() => null),
           api.listModels().catch(() => null),
@@ -120,16 +151,15 @@ export function WorkbenchView() {
         if (cancelled) return;
 
         if (botList) {
-          setBots(botList);
           const { pinnedBotIds, selectedBotId } = useAppStore.getState();
           const previews = botList.filter(bot => !bot.hidden && bot.bot_id !== selectedBotId && !pinnedBotIds.includes(bot.bot_id));
-          // Fetch a single summary per conversation, without opening additional event streams.
+          // Include preceding public prose when the newest row is a relay marker.
           async function loadPreviews() {
             while (!cancelled && previews.length) {
               const bot = previews.shift()!;
               const id = bot.main_thread_id || bot.thread_id;
               if (!id || useAppStore.getState().threads[id]?.messages.length) continue;
-              const page = await api.getThreadHistory(id, { limit: 1 }).catch(() => null);
+              const page = await api.getThreadHistory(id, { limit: 10 }).catch(() => null);
               if (!cancelled && page?.items.length && !useAppStore.getState().threads[id]?.messages.length) {
                 hydrateThreadHistory(id, page.items, page.next_before_seq || 0);
               }
@@ -138,7 +168,7 @@ export function WorkbenchView() {
           for (let i = 0; i < 3; i++) void loadPreviews();
         }
         if (wsList) setWorkspaces(wsList);
-        if (inbox) setInboxItems(inbox);
+        if (inbox) setInboxItems([...useAppStore.getState().inboxItems.filter(i => !initialInbox.includes(i) && !inbox.some(x => x.item_id === i.item_id)), ...inbox]);
         else useAppStore.setState({ inboxUnavailable: true });
         if (modelList) setModels(modelList);
         if (presetList && pkgList) setMarketData(presetList, pkgList);
@@ -170,27 +200,33 @@ export function WorkbenchView() {
   }, [matchAssistant, params?.botId, bots, selectedBotId, selectBot, setLocation]);
 
   useEffect(() => {
+    if (!userId) return;
+    let active = true;
     const stop = startPlane1Leader({
+      userId,
       client: api,
       onEvent: (evt) => {
+        if (!active || epoch !== useAppStore.getState().sessionEpoch) return;
         applyPlane1Event(evt);
         if (evt.kind === 'bot.created' || evt.kind === 'bot.updated') {
-          void api.listBots({ includeHidden: true }).then(setBots).catch(() => {});
+          void refreshBots().catch(() => {});
         }
         if (evt.kind === 'workspace.status') {
-          void api.listWorkspaces().then(setWorkspaces).catch(() => {});
+          void api.listWorkspaces().then(list => { if (active) setWorkspaces(list); }).catch(() => {});
         }
       },
       onTerminalError: (status) => {
+        if (!active || epoch !== useAppStore.getState().sessionEpoch) return;
         if (status === 401 || status === 403) {
           toast.error(t.auth.sessionExpired);
+          api.setBearerToken(null);
           resetSessionState();
         }
       },
     });
-    return () => stop();
+    return () => { active = false; stop(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [userId]);
 
   const activeBot: Bot | undefined =
     bots.find((b) => b.bot_id === selectedBotId) || bots.find(b => !b.hidden);
@@ -260,6 +296,7 @@ export function WorkbenchView() {
   useEffect(() => {
     if (!activeThreadId) return;
     let disposed = false;
+    let retry: number | undefined;
     let stopPlane2: (() => void) | null = null;
     const batcher = batcherRef.current!;
 
@@ -268,17 +305,24 @@ export function WorkbenchView() {
       let startDelta = useAppStore.getState().threads[activeThreadId]?.deltaCursor || '0-0';
 
       try {
-        const [hist, snap] = await Promise.all([
-          api.getThreadHistory(activeThreadId, { limit: 60 }),
-          api.getThreadSnapshot(activeThreadId),
-        ]);
+        const before = useAppStore.getState().threads[activeThreadId];
+        const snap = await api.getThreadSnapshot(activeThreadId);
         if (disposed) return;
+        const hist = await api.getThreadHistory(activeThreadId, { limit: 60 });
+        if (disposed) return;
+        const now = useAppStore.getState().threads[activeThreadId];
+        if (now?.activeTurnStatus === 'QUEUED' && (!now.activeTurnId || before?.activeTurnId !== now.activeTurnId)) {
+          retry = window.setTimeout(connect, 100);
+          return;
+        }
         hydrateThreadHistory(activeThreadId, hist.items || [], hist.next_before_seq || 0);
         applyThreadSnapshot(activeThreadId, snap);
         startCursor = snap.applied_seq ?? snap.last_seq ?? 0;
-        startDelta = snap.delta_cursor || '0-0';
+        startDelta = useAppStore.getState().threads[activeThreadId].deltaCursor;
       } catch {
         if (disposed) return;
+        retry = window.setTimeout(connect, 3000);
+        return;
       }
 
       stopPlane2 = startSSEStream({
@@ -292,46 +336,45 @@ export function WorkbenchView() {
           return api.buildUrl(`/v1/threads/${encodeURIComponent(activeThreadId)}/events${suffix}`);
         },
         headers: () => api.buildAuthHeaders(),
-        onResync: () => api.getThreadSnapshot(activeThreadId),
+        onResync: async () => {
+          const snap = await api.getThreadSnapshot(activeThreadId);
+          const current = useAppStore.getState().threads[activeThreadId];
+          return snap.turn_id && current?.deltaTurnId === snap.turn_id && current.activeTurnId === snap.turn_id && current.deltaCursor !== '0-0'
+            ? { ...snap, delta_cursor: current.deltaCursor } : snap;
+        },
         onSnapshotApplied: (snap) => {
+          if (disposed) return;
           batcher.flushNow();
           applyThreadSnapshot(activeThreadId, snap);
           void api
             .getThreadHistory(activeThreadId, { limit: 60 })
-            .then((h) => hydrateThreadHistory(activeThreadId, h.items || [], h.next_before_seq || 0))
+            .then((h) => !disposed && hydrateThreadHistory(activeThreadId, h.items || [], h.next_before_seq || 0))
             .catch(() => {});
         },
         onEvent: (msg) => {
+          if (disposed || epoch !== useAppStore.getState().sessionEpoch) return;
           if (msg.event === 'durable') {
             batcher.flushNow();
             try {
               const frame = JSON.parse(msg.data) as Plane2DurableFrame;
-              applyPlane2Durable(frame);
+              if (frame.thread_id === activeThreadId) applyPlane2Durable(frame);
             } catch {
               // Ignore malformed frame
             }
           } else if (msg.event === 'delta') {
             try {
               const delta = JSON.parse(msg.data) as Plane2DeltaFrame;
-              applyPlane2Delta(activeThreadId, delta);
-              const chunk =
-                delta.text ||
-                delta.content ||
-                (typeof delta.payload?.text === 'string' ? delta.payload.text : '') ||
-                (typeof delta.payload?.content === 'string' ? delta.payload.content : '');
-              if (delta.kind === 'assistant.text.delta' && chunk) {
-                batcher.push(activeThreadId, 'text', chunk);
-              } else if (delta.kind === 'assistant.thinking.delta' && chunk) {
-                batcher.push(activeThreadId, 'thinking', chunk);
-              }
+              enqueueDelta(batcher, activeThreadId, delta);
             } catch {
               // Ignore malformed delta
             }
           }
         },
         onTerminalError: (status) => {
+          if (disposed || epoch !== useAppStore.getState().sessionEpoch) return;
           if (status === 401 || status === 403) {
             toast.error(t.auth.sessionExpired);
+            api.setBearerToken(null);
             resetSessionState();
           }
         },
@@ -341,17 +384,14 @@ export function WorkbenchView() {
     void connect();
     return () => {
       disposed = true;
+      window.clearTimeout(retry);
       batcher.flushNow();
       stopPlane2?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeThreadId]);
 
-  const handleSelectAssistant = (bot: Bot) => {
-    useAppStore.getState().setManageBotId(null);
-    selectBot(bot.bot_id, null);
-    setLocation(`/assistant/${encodeURIComponent(bot.bot_id)}`, { replace: !!history.state?.lyonOverlay });
-  };
+  const handleSelectAssistant = (bot: Bot) => navigateAssistant(bot, setLocation);
 
   const handleLoadOlder = async () => {
     if (!activeThreadId || !activeThread || activeThread.nextBeforeSeq <= 0) return;
@@ -360,6 +400,7 @@ export function WorkbenchView() {
         beforeSeq: activeThread.nextBeforeSeq,
         limit: 50,
       });
+      if (epoch !== useAppStore.getState().sessionEpoch || useAppStore.getState().threads[activeThreadId]?.nextBeforeSeq !== activeThread.nextBeforeSeq) return;
       hydrateThreadHistory(activeThreadId, res.items || [], res.next_before_seq || 0, true);
     } catch {
       // Non-fatal
@@ -487,7 +528,7 @@ export function WorkbenchView() {
       (i.bot_id ? i.bot_id === activeBot?.bot_id : !!activeThreadId && i.thread_id === activeThreadId),
   );
 
-  void flushStreamingDelta;
+
 
   useEffect(() => {
     const followSystem = () => {
@@ -496,7 +537,7 @@ export function WorkbenchView() {
     window.addEventListener('languagechange', followSystem);
     return () => window.removeEventListener('languagechange', followSystem);
   }, []);
-  const userId = useAppStore(s => s.user?.user_id);
+
   const accent = useAppStore(s => s.accentMode);
   useEffect(() => {
     if (userId) void useAppStore.getState().syncPreferences().catch(() => toast.error(getMessages(useAppStore.getState().locale).common.unknownError));
@@ -647,6 +688,7 @@ export function WorkbenchView() {
               <div className="relative min-h-0 flex-1">
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-16 bg-linear-to-b from-[var(--bg-pane)] to-transparent" />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />
+                <NavigatePeer.Provider value={handleSelectAssistant}>
                 <MessageStream
                   bot={activeBot}
                   thread={activeThread}
@@ -656,6 +698,7 @@ export function WorkbenchView() {
                   onLongPress={setActionText}
                   onQuote={(text) => quoteRef.current?.(text)}
                 />
+                </NavigatePeer.Provider>
               </div>
               <Composer
                 key={activeThreadId}
@@ -718,11 +761,11 @@ export function WorkbenchView() {
         {marketOpen && <MarketplaceModal knowledge={knowledge} targetBotId={marketplaceTarget} />}
         <SettingsModal />
 
-        <FullscreenFileViewer />
+        <ErrorBoundary regionName="viewer"><FullscreenFileViewer /></ErrorBoundary>
       </Suspense>
       <SidebarSearch select={handleSelectAssistant} />
       <NeedsYouModal />
-      <CreateAssistantModal />
+      <CreateAssistantModal select={handleSelectAssistant} />
     </div>
   );
 }

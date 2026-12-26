@@ -1,3 +1,4 @@
+import { ArtifactDownload, useArtifactPreview } from '../components/common/ArtifactAccess';
 import { useMemo, useState } from 'react';
 import { X, Copy, Check, Download } from 'lucide-react';
 import { useAppStore } from '../state/store';
@@ -6,7 +7,7 @@ import { highlightCode } from '../utils/highlight';
 import { ChunkedMarkdown } from '../components/chat/ChunkedMarkdown';
 
 function extFromPath(path: string): string {
-  const parts = path.toLowerCase().split('.');
+  const parts = (path || '').toLowerCase().split('.');
   return parts.length > 1 ? parts[parts.length - 1] || '' : '';
 }
 
@@ -17,6 +18,7 @@ export function FullscreenFileViewer() {
   const t = getMessages(locale);
   const [copiedPath, setCopiedPath] = useState(false);
 
+  const preview = useArtifactPreview(file?.previewUrl);
   const ext = file ? extFromPath(file.path) : '';
   const isHtml = ext === 'html' || ext === 'htm';
   const isMd = ext === 'md' || ext === 'markdown';
@@ -64,7 +66,7 @@ export function FullscreenFileViewer() {
               <span>{copiedPath ? t.drawer.files.pathCopied : t.drawer.files.copyPath}</span>
             </button>
             {file.downloadUrl && (
-              <a
+              <ArtifactDownload filename={file.path}
                 href={file.downloadUrl}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -72,7 +74,7 @@ export function FullscreenFileViewer() {
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>{t.cards.artifactDownload}</span>
-              </a>
+              </ArtifactDownload>
             )}
             <button
               type="button"
@@ -88,9 +90,9 @@ export function FullscreenFileViewer() {
           <div className="mx-auto max-w-5xl">
             {file.previewUrl ? (
               ext === 'pdf' ? (
-                <iframe title={file.path} src={file.previewUrl} sandbox="" className="h-[78vh] w-full" />
+                <iframe title={file.path} src={preview} sandbox="" className="h-[78vh] w-full" />
               ) : (
-                <img src={file.previewUrl} alt={file.path} className="mx-auto max-h-[78vh] object-contain" />
+                <img src={preview} alt={file.path} className="mx-auto max-h-[78vh] object-contain" />
               )
             ) : isHtml ? (
               <iframe

@@ -54,7 +54,7 @@ export function OnboardingModal({ onCompleted }: { onCompleted: () => void }) {
       // 1. Silently wake cloud computer in background / best-effort
       void api
         .wakeCloudComputer(session?.session_id)
-        .then(() => api.listWorkspaces().then(setWorkspaces))
+        .then(() => api.listWorkspaces().then(list => { if (session === useAppStore.getState().session) setWorkspaces(list); }))
         .catch(() => {});
 
       // 2. Install recommended presets that exist and are not yet installed
@@ -92,6 +92,7 @@ export function OnboardingModal({ onCompleted }: { onCompleted: () => void }) {
         }
       }
 
+      if (session !== useAppStore.getState().session) return;
       dismissOnboarding(starters.slice(0, 3));
       onCompleted();
     } finally {

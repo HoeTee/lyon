@@ -325,7 +325,7 @@
     min-width: 44px;
     min-height: 44px;
   }
-  .grok-composer textarea {
+  .grok-composer textarea, .grok-composer .draft-mirror {
     min-height: 44px;
     padding-block: 11px;
   }
@@ -637,4 +637,12 @@
   .speech-row, .speech-row.cloud { grid-template-columns: minmax(0, 1fr) auto; padding: .75rem; }
   .speech-row .metric { display: none; }
   .speech-row .compact-metric { display: block; margin-top: .3rem; }
+}
+
+.mention-blob {
+  width: 15px;
+  height: 15px;
+  border-radius: 43% 57% 44% 56%;
+  background: radial-gradient(ellipse 1px 2px at 36% 50%, #111 95%, transparent),
+    radial-gradient(ellipse 1px 2px at 64% 50%, #111 95%, transparent), currentColor;
 }

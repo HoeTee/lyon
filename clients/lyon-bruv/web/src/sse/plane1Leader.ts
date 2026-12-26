@@ -5,12 +5,13 @@ import { startSSEStream } from './stream';
 const CHANNEL_NAME = 'lyon-bruv-feed';
 const LOCK_NAME = 'lyon-bruv-plane1-leader';
 
-type BroadcastEnvelope =
+type BroadcastEnvelope = { scope: string } & (
   | { type: 'plane1_event'; event: Plane1Event }
-  | { type: 'plane1_terminal'; status: number };
+  | { type: 'plane1_terminal'; status: number });
 
 export interface Plane1LeaderOptions {
   client: LyonClient;
+  userId: string;
   onEvent: (event: Plane1Event) => void;
   onTerminalError?: (status: number) => void;
 }
@@ -25,15 +26,21 @@ export function startPlane1Leader(opts: Plane1LeaderOptions): () => void {
   let stopStream: (() => void) | null = null;
   let releaseLock: (() => void) | null = null;
 
-  const channel =
-    typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(CHANNEL_NAME) : null;
+  const scope = JSON.stringify([new URL(opts.client.buildUrl('/'), location.href).origin, opts.userId]);
+  const valid = (event: Plane1Event) => event && typeof event.kind === 'string' &&
+    (!event.user_id || event.user_id === opts.userId) && Number.isSafeInteger(event.feed_seq) && event.payload && typeof event.payload === 'object' &&
+    !Array.isArray(event.payload) && (!event.payload.user_id || event.payload.user_id === opts.userId);
+  let channel: BroadcastChannel | undefined;
+  if (opts.userId && Boolean(navigator.locks?.request) && typeof BroadcastChannel !== 'undefined') {
+    try { channel = new BroadcastChannel(`${CHANNEL_NAME}:${scope}`); } catch { /* direct stream */ }
+  }
 
   if (channel) {
     channel.onmessage = (ev: MessageEvent<BroadcastEnvelope>) => {
-      if (disposed || !ev.data) return;
-      if (ev.data.type === 'plane1_event') {
+      if (disposed || ev.data?.scope !== scope) return;
+      if (ev.data.type === 'plane1_event' && valid(ev.data.event)) {
         opts.onEvent(ev.data.event);
-      } else if (ev.data.type === 'plane1_terminal') {
+      } else if (ev.data.type === 'plane1_terminal' && [401, 403].includes(ev.data.status)) {
         opts.onTerminalError?.(ev.data.status);
       }
     };
@@ -55,24 +62,25 @@ export function startPlane1Leader(opts: Plane1LeaderOptions): () => void {
         }
         try {
           const parsed = JSON.parse(msg.data) as Plane1Event;
-          if (!parsed || typeof parsed.kind !== 'string') return;
+          if (disposed || !valid(parsed)) return;
           opts.onEvent(parsed);
-          channel?.postMessage({ type: 'plane1_event', event: parsed } satisfies BroadcastEnvelope);
+          channel?.postMessage({ scope, type: 'plane1_event', event: parsed } satisfies BroadcastEnvelope);
         } catch {
           // Ignore unknown or malformed event frames gracefully
         }
       },
       onTerminalError: (status) => {
+        if (disposed) return;
         opts.onTerminalError?.(status);
-        channel?.postMessage({ type: 'plane1_terminal', status } satisfies BroadcastEnvelope);
+        channel?.postMessage({ scope, type: 'plane1_terminal', status } satisfies BroadcastEnvelope);
       },
     });
   };
 
   const hasWebLocks = typeof navigator !== 'undefined' && Boolean(navigator.locks?.request);
-  if (hasWebLocks) {
+  if (hasWebLocks && channel) {
     void navigator.locks
-      .request(LOCK_NAME, { mode: 'exclusive' }, () => {
+      .request(`${LOCK_NAME}:${scope}`, { mode: 'exclusive' }, () => {
         if (disposed) return;
         startDirectStream();
         return new Promise<void>((resolve) => {

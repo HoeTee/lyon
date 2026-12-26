@@ -22,15 +22,18 @@ export function filterZones(zones: string[], query: string) {
   return zones.filter((zone) => normalize(zone).includes(term));
 }
 
-export function mergeRule(bundle: BotBundleView, tool: string, rule: ToolRule): McpBindingUpdate | null {
+export function mergeRule(bundle: BotBundleView, tool: string, rule: ToolRule | null): McpBindingUpdate | null {
   const existing = bundle.tool_permissions ?? bundle.tool_permissions_json;
   // The PUT replaces the whole binding. Missing permission data is not an empty map.
   if (!existing || !tool || !bundle.enabled) return null;
+  const permissions = { ...existing };
+  if (rule === null) delete permissions[tool];
+  else permissions[tool] = rule;
   return {
     enabled: bundle.enabled,
     disabled_tools: bundle.disabled_tools,
     placement_override: bundle.placement_override,
-    tool_permissions: { ...existing, [tool]: rule },
+    tool_permissions: permissions,
   };
 }
 
@@ -51,7 +54,7 @@ export function vaultItems(
     if (p.key_hint && p.key_hint !== '(none)') add('Models', p.provider_id, p.name, p.key_hint);
   for (const p of speech) if (p.has_secret || p.secret_hint) add('Speech', p.id, p.name, p.secret_hint);
   for (const p of servers)
-    if (p.has_secret || p.secret_ref === '***' || p.auth_hint || p.secret_hint)
+    if (p.has_credentials || p.has_secret || p.secret_ref === '***' || p.auth_hint || p.secret_hint)
       add('MCP', p.server_id, p.display_name || p.name, p.auth_hint || p.secret_hint);
   return [...index.values()];
 }

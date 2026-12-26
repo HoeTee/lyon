@@ -1,0 +1,166 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { api } from '../../api/client';
+import type { Bot, Session, ThreadSnapshotResp } from '../../api/types';
+import { buildBotSlug } from '../../utils/botSlug';
+import { inSession, isBotWorking, refreshBots, removeBot, submitChatTurn, useAppStore } from '../store';
+
+const state = useAppStore.getState;
+const chat = () => state().threads.chat;
+const bot: Bot = { bot_id: 'a', user_id: 'u', session_id: 's', thread_id: 'chat', main_thread_id: 'chat',
+  is_primary: false, slug: 'a', hidden: false, lifecycle_status: 'ACTIVE', created_at: '' };
+const emit = (seq: number, kind: string, payload = {}, turn_id = 't') => state().applyPlane2Durable({ thread_id: 'chat', turn_id, seq, kind, payload });
+const snapshot = (turn_id: string) => state().applyThreadSnapshot('chat', { turn_id, status: 'RUNNING',
+  applied_seq: 2, revision: 2, delta_cursor: '0-0' } as ThreadSnapshotResp);
+const delta = (delta_id: string, turn_id = 't', kind = 'assistant.text.delta') => state().applyPlane2Delta('chat', { delta_id, turn_id, kind });
+beforeEach(() => state().resetSessionState());
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it('binds an idle receipt, then reconciles the echo once', async () => {
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ turn_id: 't', thread_id: 'chat', status: 'QUEUED', cursor: 0 });
+  await submitChatTurn('chat', { text: 'one' });
+  expect(chat().activeTurnId).toBe('t');
+  emit(1, 'user_message', { content: 'one', revision: 1 });
+  expect(chat().messages).toHaveLength(1);
+  expect(chat()).toMatchObject({ activeTurnId: 't', activeTurnRevision: 1, activeTurnStatus: 'RUNNING' });
+});
+
+it('does not resurrect a turn when its HTTP receipt arrives after SSE completion', async () => {
+  vi.spyOn(api, 'submitTurn').mockImplementation(async () => {
+    emit(1, 'user_message', { content: 'one' });
+    emit(2, 'turn.succeeded');
+    return { turn_id: 't', thread_id: 'chat', status: 'QUEUED', cursor: 0 };
+  });
+  await submitChatTurn('chat', { text: 'one' });
+  expect(chat().activeTurnId).toBeNull();
+});
+
+it('keeps draft, tools and watermark together on replay, drops them for another turn', () => {
+  snapshot('t');
+  delta('20-10');
+  state().flushStreamingDelta('chat', 'oldnew', 'thought');
+  emit(3, 'tool_started', { name: 'exec' });
+  snapshot('t');
+  emit(4, 'turn.succeeded', {}, 'prior');
+  delta('20-9');
+  delta('21-0', 'prior', 'draft.reset');
+  expect(chat()).toMatchObject({ activeTurnId: 't', streamingText: 'oldnew', streamingThinking: 'thought', deltaCursor: '20-10' });
+  expect(chat().activeTools).toHaveLength(1);
+  snapshot('next');
+  expect(chat()).toMatchObject({ activeTurnId: 'next', streamingText: '', streamingThinking: '', activeTools: [], deltaCursor: '0-0' });
+});
+
+it('replaying historical messages cannot rewind a revision, clear a newer draft or reopen a terminal snapshot', () => {
+  snapshot('t');
+  state().flushStreamingDelta('chat', 'new draft', '');
+  emit(1, 'user_message', { content: 'one', revision: 1 });
+  emit(2, 'assistant_message', { content: 'earlier answer' });
+  expect(chat()).toMatchObject({ activeTurnRevision: 2, streamingText: 'new draft' });
+  state().applyThreadSnapshot('chat', { turn_id: 't', status: 'SUCCEEDED', applied_seq: 3 } as ThreadSnapshotResp);
+  emit(1, 'user_message', { content: 'one' });
+  expect(chat().activeTurnId).toBeNull();
+});
+
+it('resumes from waiting and paused with transition revisions', () => {
+  delta('5-0');
+  expect(chat().activeTurnId).toBe('t');
+  emit(1, 'turn.waiting', { revision: 3 });
+  expect(chat()).toMatchObject({ activeTurnStatus: 'WAITING', activeTurnRevision: 3 });
+  delta('6-0');
+  expect(chat().activeTurnStatus).toBe('RUNNING');
+  emit(2, 'turn.paused', { revision: 5 });
+  delta('7-0');
+  expect(chat()).toMatchObject({ activeTurnRevision: 5, activeTurnStatus: 'RUNNING' });
+});
+
+it('rejects a Computer instruction without disturbing live output', async () => {
+  snapshot('t');
+  state().flushStreamingDelta('chat', 'answer', '');
+  const send = vi.spyOn(api, 'submitTurn');
+  await expect(submitChatTurn('chat', { text: 'run', targetWorkspaceId: 'ws' })).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+  expect(chat().streamingText).toBe('answer');
+});
+
+it('uses an account cloud ID but keeps other local sessions isolated', () => {
+  const session = { cloud_workspace_id: 'shared', session_id: 'new' } as Session;
+  const ws = { workspace_id: 'shared', execution_kind: 'CLOUD', session_id: 'old', status: 'RUNNING', user_id: 'u', created_at: '', provisioner: '' };
+  expect(inSession(ws, session)).toBe(true);
+  expect(inSession({ ...ws, execution_kind: 'LOCAL' }, session)).toBe(false);
+});
+
+it('keeps the exhausted page frontier and one enriched output after a head refresh', () => {
+  emit(2, 'tool_result', { is_error: true, name: 'exec', artifact_id: 'x' });
+  expect(chat().activeTools[0]).toMatchObject({ status: 'failed', toolName: 'exec' });
+  emit(3, 'assistant_message', { content: 'answer' });
+  state().hydrateThreadHistory('chat', [{ role: 'user', content: 'start', seq: 1 }], 0, true);
+  state().hydrateThreadHistory('chat', [{ role: 'tool', content: '', seq: 2,
+    artifacts: [{ artifact_id: 'x', filename: 'out.csv' }] }], 2);
+  expect(chat().nextBeforeSeq).toBe(0);
+  expect(chat().messages.flatMap(m => m.artifacts ?? [])).toMatchObject([{ filename: 'out.csv' }]);
+});
+
+it('shows a safe keyed failure before any output, never raw upstream diagnostics', () => {
+  emit(1, 'user_message', { content: 'hello' });
+  emit(2, 'turn.failed', { reason: 'internal diagnostics' });
+  emit(2, 'turn.failed');
+  expect(chat().messages).toMatchObject([{ content: 'hello' }, { id: 'failure-t', failure: 'failed' }]);
+});
+
+it('keeps private relays out of previews, unread, order and draft while showing working status', () => {
+  state().setBots([bot, { ...bot, bot_id: 'b', main_thread_id: 'b' }]);
+  state().selectBot('b');
+  state().hydrateThreadHistory('chat', [{ seq: 1, role: 'assistant', content: 'preview' }], 0);
+  state().applyPlane1Event({ feed_seq: 1, kind: 'bot.progress', payload: { bot_id: 'a', status: 'RUNNING' } });
+  expect(isBotWorking(state().bots[0], chat())).toBe(true);
+  emit(2, 'bot_message', { subtype: 'batch', content: 'private' });
+  emit(3, 'assistant_message', { private: true, content: 'private' });
+  const marker = { peer_bot_id: 'b', delivery_id: 'sent', content: 'private' };
+  emit(4, 'message_to_bot', marker);
+  emit(5, 'message_to_bot', marker);
+  expect(chat().messages).toMatchObject([{ content: 'preview' }, { role: 'system', content: '', peer: { delivery_id: 'sent' } }]);
+  expect(state().unreadByBot.a).toBeFalsy();
+  expect(state().bots.map(b => b.bot_id)).toEqual(['a', 'b']);
+  expect(JSON.stringify(chat())).not.toContain('private');
+});
+
+it('preserves hidden pin preferences even while toggling another pin', () => {
+  state().setBots([bot, { ...bot, bot_id: 'b' }]);
+  state().togglePinBot('a');
+  state().upsertBot({ ...bot, hidden: true });
+  state().togglePinBot('b');
+  state().upsertBot(bot);
+  expect(state().pinnedBotIds).toEqual(['b', 'a']);
+});
+
+it('invalidates list reads across hide and account changes', async () => {
+  vi.spyOn(api, 'listBots').mockResolvedValue([bot]);
+  const before = refreshBots();
+  state().upsertBot({ ...bot, hidden: true });
+  await before;
+  expect(state().bots[0].hidden).toBe(true);
+  const old = refreshBots();
+  state().resetSessionState();
+  await old;
+  expect(state().bots).toEqual([]);
+});
+
+it('retains quarantined bots and removes only confirmed tombstones', async () => {
+  state().setBots([bot]);
+  vi.spyOn(api, 'deleteBot').mockResolvedValueOnce({ lifecycle_status: 'QUARANTINED_UNKNOWN', unresolved_count: 3 })
+    .mockResolvedValueOnce({ lifecycle_status: 'REMOVED', unresolved_count: 0 });
+  await expect(removeBot(bot)).rejects.toThrow('3');
+  expect(state().bots[0].unresolved_count).toBe(3);
+  await removeBot(bot);
+  expect(state().bots).toEqual([]);
+});
+
+it('hashes distinguishing non-ASCII text even beside digits', () => {
+  expect(buildBotSlug('项目1')).not.toBe(buildBotSlug('助手1'));
+});
+
+it('clears the bearer even when server logout fails', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+  api.setBearerToken('fixture');
+  await expect(api.logout()).rejects.toThrow('offline');
+  expect(api.getBearerToken()).toBeNull();
+});

@@ -46,8 +46,8 @@ export function KnowledgeCard({ bot, knowledge }: { bot: Bot; knowledge: Knowled
     setCreating(true);
     try {
       const skill = await api.createSkill({ name, description, body_md });
-      setCreator(false);
       if (!skill.skill_id) throw new Error();
+      setCreator(false);
       const id = `skill:${skill.skill_id}`;
       setPending(id);
       setExpanded(prev => ({ ...prev, personal: true }));

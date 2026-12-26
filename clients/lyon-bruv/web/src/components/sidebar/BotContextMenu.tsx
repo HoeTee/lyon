@@ -1,10 +1,11 @@
+import { signOut } from '../../state/logout';
 import { useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Bell, Copy, Eye, EyeOff, Pencil, Mail, CheckCheck, LogOut, PanelRight, Pin, PinOff, Settings, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot, InboxItem } from '../../api/types';
-import { isBotWorking, useAppStore } from '../../state/store';
+import { isBotWorking, removeBot, useAppStore } from '../../state/store';
 import { getMessages } from '../../i18n';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 
@@ -34,7 +35,7 @@ export async function changeVisibility(bot: Bot) {
   const store = useAppStore.getState();
   try {
     const updated = await api.patchBot(bot.bot_id, { hidden: !bot.hidden });
-    if (store.user?.user_id === useAppStore.getState().user?.user_id) store.upsertBot(updated);
+    if (store.sessionEpoch === useAppStore.getState().sessionEpoch) store.upsertBot(updated);
   } catch { toast.error(getMessages(store.locale).common.unknownError); }
 }
 
@@ -71,9 +72,7 @@ export function BotContextMenu({ position, close, select }: {
   async function remove() {
     if (!bot || bot.is_primary || !window.confirm(t.botManage.deleteConfirm)) return;
     try {
-      await api.deleteBot(bot.bot_id);
-      state.setBots(useAppStore.getState().bots.filter(b => b.bot_id !== bot.bot_id));
-      toast.success(t.botManage.deleted);
+      if (await removeBot(bot)) toast.success(t.botManage.deleted);
     } catch (error) { toast.error(error instanceof Error ? error.message : t.common.unknownError); }
   }
   async function copyConversation() {
@@ -83,11 +82,6 @@ export function BotContextMenu({ position, close, select }: {
       await navigator.clipboard.writeText(id);
       toast.success(zh ? '已复制对话 ID' : 'Conversation ID copied');
     } catch { toast.error(t.common.unknownError); }
-  }
-  async function signOut() {
-    try { await api.logout(); } catch { toast.error(t.common.unknownError); return; }
-    state.resetSessionState();
-    toast.success(t.auth.logoutDone);
   }
   function action(Icon: typeof Pin, label: string, run: () => void, danger = false) {
     return <button type="button" className={`flex h-[34px] w-full items-center gap-2.5 rounded-lg px-2.5 hover:bg-white/10 ${danger ? 'text-red-400' : ''}`}

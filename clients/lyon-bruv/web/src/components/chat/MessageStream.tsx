@@ -1,3 +1,4 @@
+import { InlineMentions, RelayRow } from './mentions';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import {
@@ -217,7 +218,7 @@ function MessageBubble({
         }`}
       >
         {user ? (
-          <div className="whitespace-pre-wrap">{message.content}</div>
+          <div className="whitespace-pre-wrap"><InlineMentions text={message.content} /></div>
         ) : (
           <>
             {message.thinking && <ThinkingAccordion thinking={message.thinking} />}
@@ -433,6 +434,7 @@ function ThreadStream({
     }
   };
 
+  if (!thread.historyLoaded && totalVirtualItems === 0) return <p role="status" className="p-10 text-center">{t.common.loading}</p>;
   if (totalVirtualItems === 0) {
     return (
       <div className="flex h-full flex-col items-center justify-center overflow-y-auto px-5 pt-16 pb-6">
@@ -517,7 +519,15 @@ function ThreadStream({
                         return next;
                       })}
                       saving={saving.has(message.call.call_id)} rate={value => void rate(message.call, value)}
-                      onQuote={onQuote} onLongPress={onLongPress} /> : <MessageBubble
+                      onQuote={onQuote} onLongPress={onLongPress} /> : message.peer ? <RelayRow peer={message.peer} /> : message.failure ? (
+                        <div role="alert" className="my-4 text-sm text-rose-400">
+                          {locale === 'zh-CN' ? '回复失败' : 'Reply failed'} · {message.failure}
+                          <button disabled={!!thread.activeTurnId || thread.activeTurnStatus === 'QUEUED'} className="ml-3 underline" onClick={() => {
+                            const prompt = thread.messages.find(m => m.turnId === message.turnId && m.role === 'user');
+                            if (prompt) onStarterClick(prompt.content);
+                          }}>{t.common.retry}</button>
+                        </div>
+                      ) : <MessageBubble
                       message={message}
                       group={groups[index]}
                       streaming={message.id === 'stream'}

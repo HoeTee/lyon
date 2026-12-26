@@ -105,12 +105,15 @@ export class LyonClient {
     path: string,
     options?: {
       body?: unknown;
+      ifMatch?: string;
+      onETag?: (etag: string) => void;
       formData?: FormData;
       signal?: AbortSignal;
       keepalive?: boolean;
     },
   ): Promise<T> {
     const headers = this.buildAuthHeaders();
+    if (options?.ifMatch) headers['If-Match'] = options.ifMatch;
     let payload: BodyInit | undefined;
 
     if (options?.formData) {
@@ -148,6 +151,7 @@ export class LyonClient {
       throw new APIError(res.status, errBody, text || res.statusText);
     }
 
+    options?.onETag?.(res.headers.get('ETag') || '');
     return parsed as T;
   }
 
@@ -209,8 +213,9 @@ export class LyonClient {
   }
 
   async logout(): Promise<void> {
-    await this.request<void>('POST', '/v1/auth/logout');
+    const pending = this.request<void>('POST', '/v1/auth/logout');
     this.bearerToken = null;
+    await pending;
   }
 
   async startOAuth(
@@ -265,17 +270,24 @@ export class LyonClient {
     });
   }
 
+  async botRevision(id: string) {
+    let etag = '';
+    const bot = await this.request<Bot>('GET', `/v1/bots/${encodeURIComponent(id)}`, { onETag: value => { etag = value; } });
+    return { bot, etag };
+  }
+
   async patchBot(
     botId: string,
     patch: { profile_json?: BotProfile; instructions?: string; model?: string; reasoning_effort?: string; hidden?: boolean },
+    ifMatch?: string,
   ): Promise<Bot> {
     return this.request<Bot>('PATCH', `/v1/bots/${encodeURIComponent(botId)}`, {
-      body: patch,
+      body: patch, ifMatch,
     });
   }
 
-  async deleteBot(botId: string): Promise<void> {
-    await this.request<void>('DELETE', `/v1/bots/${encodeURIComponent(botId)}`);
+  async deleteBot(botId: string) {
+    return this.request<{ lifecycle_status: string; unresolved_count: number }>('DELETE', `/v1/bots/${encodeURIComponent(botId)}`);
   }
 
   // ---- Conversations & Turns ----
@@ -355,24 +367,30 @@ export class LyonClient {
 
   // ---- Needs-You Inbox (Human-Only Actions) ----
 
+  async getInboxItem(id: string) {
+    const item = await this.request<InboxItem>('GET', `/v1/inbox/${encodeURIComponent(id)}`);
+    return { ...item, kind: item.kind || item.item_kind || 'UNKNOWN' };
+  }
+
   async listInbox(status: 'OPEN' | 'RESOLVED' | 'ALL' = 'OPEN'): Promise<InboxItem[]> {
     const res = await this.request<{ items: InboxItem[] }>(
       'GET',
       `/v1/inbox?status=${encodeURIComponent(status)}`,
     );
-    return res.items || [];
+    return (res.items || []).map(item => ({ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' }));
   }
 
   async resolveInboxItem(
     itemId: string,
     resolution: { decision?: string; comment?: string; answer?: string; config_sha256?: string },
   ): Promise<void> {
-    await this.request('POST', `/v1/inbox/${encodeURIComponent(itemId)}/resolve`, {
+    const result = await this.request<{status: string}>('POST', `/v1/inbox/${encodeURIComponent(itemId)}/resolve`, {
       body: {
         request_id: uuidv7(),
         ...resolution,
       },
     });
+    if (result?.status && result.status !== 'RESOLVED') throw new Error('Item already closed');
   }
 
   // ---- Memories ----
@@ -505,23 +523,24 @@ export class LyonClient {
     });
   }
 
-  async listWorkspaceTree(workspaceId: string, relPath = ''): Promise<FSTreeEntry[]> {
+  async listWorkspaceTree(workspaceId: string, relPath = '') {
     const qs = new URLSearchParams();
     if (relPath) qs.set('path', relPath);
     qs.set('limit', '200');
-    const res = await this.request<{ entries?: FSTreeEntry[]; files?: FSTreeEntry[] }>(
+    const res = await this.request<{ truncated?: boolean; entries?: FSTreeEntry[]; files?: FSTreeEntry[] }>(
       'GET',
       `/v1/workspaces/${encodeURIComponent(workspaceId)}/fs/tree?${qs.toString()}`,
     );
-    return res.entries || res.files || [];
+    return { entries: res.entries || res.files || [], truncated: !!res.truncated };
   }
 
   async readWorkspaceFile(workspaceId: string, relPath: string): Promise<FSReadResp> {
     const qs = new URLSearchParams({ path: relPath, limit: '262144' });
-    return this.request<FSReadResp>(
+    const result = await this.request<FSReadResp & { rel_path?: string }>(
       'GET',
       `/v1/workspaces/${encodeURIComponent(workspaceId)}/fs/read?${qs.toString()}`,
     );
+    return { ...result, path: result.path || result.rel_path || relPath, content: result.content ?? '' };
   }
 
   // ---- Uploads & Artifacts ----
@@ -607,6 +626,7 @@ export class LyonClient {
   }
 
   async upsertProvider(input: {
+    provider_id?: string;
     name: string;
     preset?: string;
     base_url: string;
@@ -632,6 +652,10 @@ export class LyonClient {
   async listWebhooks(): Promise<UserWebhook[]> {
     const res = await this.request<{ webhooks: UserWebhook[] }>('GET', '/v1/me/webhooks');
     return res.webhooks || [];
+  }
+
+  async deleteWebhook(id: string) {
+    await this.request<void>('DELETE', `/v1/me/webhooks/${encodeURIComponent(id)}`);
   }
 
   async upsertWebhook(input: {
