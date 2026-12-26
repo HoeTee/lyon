@@ -8,7 +8,7 @@ import { startBrowserDictation, speakWithBrowserTts } from '../../utils/browserS
 
 export type VoiceState = {
   phase: 'connecting' | 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
-  error?: 'denied' | 'unavailable' | 'failed';
+  error?: 'denied' | 'unavailable' | 'failed' | 'unconfigured' | 'inactive' | 'unreachable' | 'upstream';
 };
 type VoiceEvent =
   | 'connect'
@@ -23,7 +23,8 @@ type VoiceEvent =
 
 export function transition(state: VoiceState, event: VoiceEvent): VoiceState {
   if (event === 'cancel') return { phase: 'idle' };
-  if (event === 'denied' || event === 'unavailable' || event === 'failed')
+  if (event === 'denied' || event === 'unavailable' || event === 'failed' || event === 'unconfigured' ||
+      event === 'inactive' || event === 'unreachable' || event === 'upstream')
     return { phase: 'idle', error: event };
   if (state.phase === 'idle' && event === 'connect') return { phase: 'connecting' };
   if (state.phase === 'transcribing' && event === 'retry') return { phase: 'listening' };
@@ -42,8 +43,16 @@ export function voiceError(
   error: unknown,
   operation: VoiceOperation,
 ): NonNullable<VoiceState['error']> {
-  if (operation === 'audio' && error instanceof APIError && error.status === 503)
-    return 'unavailable';
+  if (operation === 'audio' && error instanceof APIError) {
+    switch (error.code) {
+      case 'LOCAL_SIDECAR_UNCONFIGURED': return 'unconfigured';
+      case 'LOCAL_MODEL_NOT_ACTIVE': return 'inactive';
+      case 'LOCAL_SIDECAR_UNREACHABLE': return 'unreachable';
+      case 'UPSTREAM_ERROR': return 'upstream';
+      case 'UNAVAILABLE': return 'unavailable';
+    }
+    if (error.status === 503) return 'unavailable';
+  }
   if (operation === 'capture' && error instanceof DOMException && error.name === 'NotAllowedError')
     return 'denied';
   return 'failed';
@@ -102,22 +111,29 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   }
 }
 
+export async function usesBrowserSpeech() {
+  const { voiceEngine, voiceProviderId, speechProviderId } = useAppStore.getState();
+  if (voiceEngine !== 'auto') return voiceEngine === 'browser';
+  if (speechProviderId || voiceProviderId) return false;
+  return !(await api.listProviders()).some(p => p.enabled);
+}
+
 async function withEngine<T>(
   signal: AbortSignal,
   cloud: () => Promise<T>,
   browser: () => Promise<T>,
 ) {
-  const { voiceEngine, voiceProviderId } = useAppStore.getState();
+  const { voiceEngine } = useAppStore.getState();
   signal.throwIfAborted();
   if (voiceEngine === 'browser') return browser();
   if (voiceEngine === 'cloud') return cloud();
   try {
-    const configured = voiceProviderId || (await api.listProviders()).some((p) => p.enabled);
+    const configured = !(await usesBrowserSpeech());
     signal.throwIfAborted();
     if (configured) return await cloud();
   } catch (error) {
     signal.throwIfAborted();
-    if (!(error instanceof APIError && error.status === 503)) throw error;
+    if (!(error instanceof APIError && error.status === 503) || error.code.startsWith('LOCAL_')) throw error;
   }
   return browser();
 }
@@ -159,6 +175,7 @@ type Capture = {
   recorded: () => void;
   text?: (text: string) => void;
   meter?: Meter;
+  dictation?: boolean;
 };
 
 async function record(signal: AbortSignal, capture: Capture) {
@@ -171,7 +188,7 @@ async function record(signal: AbortSignal, capture: Capture) {
     const stop = () => {
       if (mic.state === 'recording') mic.stop();
     };
-    if (capture.meter) close = monitor(stream, capture.meter, stop);
+    if (capture.meter) close = monitor(stream, capture.meter, capture.dictation ? undefined : stop);
     await new Promise<void>((resolve, reject) => {
       const abort = () => {
         stop();
@@ -222,7 +239,7 @@ export function captureVoice(signal: AbortSignal, capture: Capture) {
     },
     async () => {
       if (retry) toast.info(getMessages(locale).voiceSession.repeat);
-      const mic = startBrowserDictation(speechLocale(locale, speechLanguage), signal, capture.text, !capture.meter);
+      const mic = startBrowserDictation(speechLocale(locale, speechLanguage), signal, capture.text, capture.dictation ?? !capture.meter);
       capture.listening(mic.stop);
       // Recognition owns its input; tap a separate stream only for the live meter.
       let done = false;
@@ -301,8 +318,22 @@ export function speakVoice(text: string, signal: AbortSignal, ready?: () => void
   );
 }
 
+export function SpeechRecovery({ onSwitch }: { onSwitch: () => void }) {
+  const labels = getMessages(useAppStore(s => s.locale)).voiceSession;
+  const browser = useAppStore(s => s.voiceEngine === 'browser');
+  const settings = useAppStore(s => s.settingsOpen);
+  return <>
+    {!browser && <button onClick={() => {
+      useAppStore.getState().setVoiceConfig({ voiceEngine: 'browser' });
+      onSwitch();
+    }}>{labels.switchBrowser}</button>}
+    {!settings && <button onClick={() => useAppStore.getState().setSettingsOpen(true, 'voice')}>{labels.openSettings}</button>}
+  </>;
+}
+
 export function VoiceSession({ threadId, onClose }: { threadId: string; onClose: () => void }) {
   const [state, dispatch] = useReducer(transition, { phase: 'idle' });
+  const [leg, setLeg] = useState<'recognition' | 'playback'>('recognition');
   const [muted, setMuted] = useState(false);
   const [show, setShow] = useState(false);
   const [text, setText] = useState('');
@@ -344,6 +375,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
       try {
         await Promise.resolve();
         signal.throwIfAborted();
+        setLeg('recognition');
         meter(0);
         const input = await captureVoice(signal, {
           meter,
@@ -366,6 +398,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         dispatch('transcribed');
         const response = await submitVoice(threadId, input, signal);
         signal.throwIfAborted();
+        setLeg('playback');
         setReply(response);
         operation = 'audio';
         wave.current?.style.removeProperty('--level');
@@ -390,7 +423,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   }, [muted, settings, busy, state, threadId, capturing]);
 
   const statusText = state.error
-    ? labels[state.error]
+    ? `${labels[leg]} · ${labels[state.error]}`
     : muted && state.phase === 'idle'
       ? labels.mute
       : labels[state.phase];
@@ -452,9 +485,10 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
           {text && <p className="mt-2">{text}</p>}
           {reply && <p className="mt-2 text-white/80">{reply}</p>}
           {state.error && (
-            <button className="mt-2 underline" onClick={() => dispatch('cancel')}>
-              {labels.start}
-            </button>
+            <div className="mt-3 flex flex-wrap gap-3 text-left text-xs underline">
+              <button onClick={() => dispatch('cancel')}>{labels.start}</button>
+              <SpeechRecovery onSwitch={() => dispatch('cancel')} />
+            </div>
           )}
         </div>
       )}

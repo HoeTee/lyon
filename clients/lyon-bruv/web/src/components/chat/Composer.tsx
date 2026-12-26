@@ -1,12 +1,13 @@
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUp, Plus, X, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
+import { ArrowUp, Plus, X, Check, Paperclip, CircleDot, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
 import { submitChatTurn, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
-import { captureVoice, voiceError } from './VoiceSession';
+import { usePopover } from '../common/usePopover';
+import { captureVoice, SpeechRecovery, voiceError } from './VoiceSession';
 import { MentionPopover, type MentionOption } from './MentionPopover';
 
 interface UploadedAttachment {
@@ -54,6 +55,9 @@ export function Composer({
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const dictation = useRef<AbortController | null>(null);
   const finish = useRef<() => void>(undefined);
+  const menu = usePopover();
+  const level = useRef<HTMLSpanElement>(null);
+  const [diagnostic, setDiagnostic] = useState('');
   const [seconds, setSeconds] = useState(0);
 
   // @ mention state
@@ -72,6 +76,7 @@ export function Composer({
   const reasoningEffort = useAppStore((s) => s.reasoningEffort);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
+  const zh = locale === 'zh-CN';
 
   useLayoutEffect(() => {
     setRecording(false);
@@ -147,7 +152,7 @@ export function Composer({
   };
 
   const handleToggleVoice = async () => {
-    if (recording) return finish.current?.();
+    setDiagnostic('');
     if (dictation.current || voiceSessionOpen) return;
     const run = new AbortController();
     dictation.current = run;
@@ -155,6 +160,8 @@ export function Composer({
     setTranscribing(true);
     try {
       const transcript = await captureVoice(run.signal, {
+        dictation: true,
+        meter: value => level.current?.style.setProperty('--level', String(value)),
         listening: (stop) => {
           finish.current = stop;
           setSeconds(0);
@@ -171,7 +178,7 @@ export function Composer({
         requestAnimationFrame(() => textareaRef.current?.focus());
       }
     } catch (error) {
-      if (!run.signal.aborted) toast.error(error instanceof DOMException && error.name === 'NotSupportedError'
+      if (!run.signal.aborted) setDiagnostic(error instanceof DOMException && error.name === 'NotSupportedError'
         ? t.chat.voiceUnsupported : t.voiceSession[voiceError(error, error instanceof DOMException ? 'capture' : 'audio')]);
     } finally {
       if (dictation.current === run) {
@@ -288,23 +295,10 @@ export function Composer({
   };
 
   const hasInput = Boolean(text.trim()) || (!isRunning && attachments.length > 0);
-  const micTitle = recording
-    ? t.chat.voiceStop
-    : transcribing
-      ? t.chat.voiceTranscribing
-      : t.chat.voiceStart;
-  const actionTitle = isRunning
-    ? hasInput
-      ? t.chat.steer
-      : t.chat.stop
-    : hasInput
-      ? t.chat.send
-      : t.voiceSession.title;
-  const primaryAction = hasInput
-    ? handleSubmit
-    : isRunning
-      ? handleStop
-      : onOpenVoiceSession;
+  const actionTitle = isRunning ? (hasInput ? t.chat.steer : t.chat.stop) : t.chat.send;
+  const primaryAction = isRunning && !hasInput ? handleStop : handleSubmit;
+  const iconButton = 'grid size-8 shrink-0 place-items-center rounded-full bg-white/5 hover:text-white disabled:opacity-40';
+  const accentButton = 'grid size-8 shrink-0 place-items-center rounded-full bg-[var(--bot-accent)] text-white hover:brightness-110 disabled:opacity-50';
 
   return (
     <div
@@ -327,6 +321,11 @@ export function Composer({
         void stageFiles(images);
       }}
     >
+      {diagnostic && <div className="mb-2 rounded-xl bg-[var(--bg-subtle)] p-3 text-sm" role="alert">
+        <button className="float-right" title={t.common.close} onClick={() => setDiagnostic('')}><X size={15} /></button>
+        {t.voiceSession.recognition} · {diagnostic}
+        <div className="mt-2 flex flex-wrap gap-3 text-xs underline"><SpeechRecovery onSwitch={() => setDiagnostic('')} /></div>
+      </div>}
       <MentionPopover
         anchorEl={containerRef.current}
         query={mentionQuery}
@@ -373,18 +372,44 @@ export function Composer({
             e.target.value = '';
           }}
         />
-        <button
-          type="button"
-          disabled={uploading || isRunning}
-          onClick={() => fileInputRef.current?.click()}
-          title={t.chat.attachFile}
-          className="grid size-[30px] shrink-0 place-items-center rounded-full bg-white/5 hover:text-white disabled:opacity-40"
-        >
-          {uploading ? <Loader2 size={16} className="animate-spin" /> : <Plus size={20} />}
-        </button>
-        {recording && <div role="status" className="flex min-w-0 flex-1 items-center gap-3 px-2 text-sm text-white">
-          <span className="truncate">{t.voiceSession.listening}</span>
-          <span className="tabular-nums text-white/60">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
+        <div ref={menu.ref} className="relative shrink-0">
+          <button type="button" disabled={uploading || isRunning || recording || transcribing}
+            aria-expanded={menu.open} onClick={() => { setMentionOpen(false); menu.setOpen(!menu.open); }}
+            title={zh ? '更多操作' : 'More actions'} className={iconButton}>
+            {uploading ? <Loader2 size={16} className="animate-spin" /> : <Plus size={20} />}
+          </button>
+          {menu.open && <div data-popover className="absolute bottom-full -left-2 z-20 mb-2 w-48 rounded-[14px] border border-white/10 bg-[#202020] p-1 text-sm text-white shadow-xl">
+            <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5"
+              onClick={() => { menu.setOpen(false); fileInputRef.current?.click(); }}>
+              <Paperclip size={15} />{zh ? '添加文件' : 'Attach files'}
+            </button>
+            <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5" onClick={() => {
+              menu.setOpen(false);
+              const starter = zh ? '请帮我整理一个可重复执行的任务。提交前请先让我确认。\n目标：\n步骤：\n执行时间：'
+                : 'Help me plan a repeatable task. Ask for confirmation before scheduling it.\nGoal: \nSteps: \nSchedule: ';
+              setText(draft => draft ? `${draft}\n\n${starter}` : starter);
+              textareaRef.current?.focus();
+            }}><CircleDot size={15} className="text-red-400" />{zh ? '教助手执行任务' : 'Teach a task'}</button>
+          </div>}
+        </div>
+        {recording && <div role="status" className="flex min-w-0 flex-1 items-center gap-2 text-sm text-white">
+          <span className="mr-auto truncate text-white/60">{t.voiceSession.listening}</span>
+          <span className="tabular-nums">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
+          <span ref={level} aria-hidden className="flex items-center gap-0.5">
+            {[6, 12, 18, 10, 14, 7].map(height => <i key={height} className="w-0.5 rounded-full bg-white/70" style={{ height: `calc(3px + var(--level, 0) * ${height}px)` }} />)}
+          </span>
+          <button title={t.common.cancel} className={iconButton} onClick={() => {
+            dictation.current?.abort();
+            dictation.current = null;
+            setRecording(false);
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          }}><X size={17} /></button>
+          <button title={zh ? '完成听写' : 'Finish dictation'} className={accentButton} onClick={() => {
+            finish.current?.();
+            finish.current = undefined;
+            setRecording(false);
+            setTranscribing(true);
+          }}><Check size={17} /></button>
         </div>}
         <textarea hidden={recording}
           ref={textareaRef}
@@ -398,48 +423,23 @@ export function Composer({
           placeholder={formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
           className="min-w-0 flex-1 resize-none bg-transparent text-[1.0rem] leading-[1.5rem] text-white outline-none placeholder:text-[#898989]"
         />
-        <button
-          type="button"
-          disabled={transcribing || voiceSessionOpen}
-          onClick={handleToggleVoice}
-          title={micTitle}
-          className={`grid size-8 shrink-0 place-items-center rounded-full hover:text-white ${recording ? 'bg-rose-500/20 text-rose-400' : 'bg-white/5'}`}
-        >
-          {transcribing ? (
-            <Loader2 size={16} className="animate-spin" />
-          ) : recording ? (
-            <Square size={12} className="fill-current" />
-          ) : (
-            <Mic size={16} />
-          )}
-        </button>
-        <button
-          type="button"
-          disabled={
-            recording || transcribing || sending ||
-            stopping ||
-            uploading ||
-            (isRunning && !activeTurnId) ||
-            (!hasInput && !isRunning && voiceSessionOpen)
-          }
-          onClick={primaryAction}
-          title={actionTitle}
-          className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--bot-accent)] text-white hover:brightness-110 disabled:opacity-50"
-        >
-          {sending || stopping ? (
-            <Loader2 size={16} className="animate-spin" />
-          ) : isRunning ? (
-            hasInput ? (
-              <CornerDownRight size={18} />
-            ) : (
-              <Square size={13} className="fill-current" />
-            )
-          ) : hasInput ? (
-            <ArrowUp size={19} />
-          ) : (
+        {!recording && <>
+          <button type="button" disabled={transcribing || voiceSessionOpen} onClick={handleToggleVoice}
+            title={transcribing ? t.chat.voiceTranscribing : t.chat.voiceStart} className={iconButton}>
+            {transcribing ? <Loader2 size={16} className="animate-spin" /> : <Mic size={16} />}
+          </button>
+          <button type="button" disabled={transcribing || voiceSessionOpen || sending || stopping}
+            onClick={onOpenVoiceSession} aria-pressed={voiceSessionOpen} title={t.voiceSession.title} className={accentButton}>
             <AudioLines size={18} />
-          )}
-        </button>
+          </button>
+          {(isRunning || hasInput || sending || stopping) && <button type="button"
+            disabled={transcribing || sending || stopping || uploading || (isRunning && !activeTurnId)}
+            onClick={primaryAction} title={actionTitle} className={accentButton}>
+            {sending || stopping ? <Loader2 size={16} className="animate-spin" /> : isRunning
+              ? (hasInput ? <CornerDownRight size={18} /> : <Square size={13} className="fill-current" />)
+              : <ArrowUp size={19} />}
+          </button>}
+        </>}
       </div>
     </div>
   );

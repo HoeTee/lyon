@@ -167,6 +167,30 @@ export interface UsageSnapshot {
   total_tokens?: number;
 }
 
+export type ArtifactKind = 'all' | 'media' | 'files';
+
+export interface ArtifactRecord {
+  artifact_id: string;
+  filename?: string;
+  mime_type?: string;
+  size_bytes?: number;
+  kind?: Exclude<ArtifactKind, 'all'>;
+}
+
+export interface ThreadArtifact extends ArtifactRecord {
+  origin: string;
+  seq: number;
+  turn_id: string;
+  created_at: string;
+}
+
+export interface ThreadArtifactsPage {
+  thread_id: string;
+  items: ThreadArtifact[];
+  has_more: boolean;
+  next_before_seq?: number;
+}
+
 export interface HistoryMessage {
   seq: number;
   role: 'user' | 'assistant' | 'bot' | string;
@@ -176,7 +200,7 @@ export interface HistoryMessage {
   turn_id?: string;
   bot_id?: string;
   failed?: boolean;
-  artifacts?: Array<{ artifact_id: string; filename?: string; mime_type?: string; size_bytes?: number }>;
+  artifacts?: ArtifactRecord[];
 }
 
 export interface HistoryResp {
@@ -451,6 +475,7 @@ export interface SpeechCatalog {
   active_tts_id: string;
   language: string;
   local_endpoint_ready: boolean;
+  local_endpoint_error?: string;
 }
 
 interface SpeechConfig {

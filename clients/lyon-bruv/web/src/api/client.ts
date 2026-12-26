@@ -13,6 +13,8 @@ import type {
   FSReadResp,
   FSTreeEntry,
   HistoryResp,
+  ArtifactKind,
+  ThreadArtifactsPage,
   InboxItem,
   InstalledPackage,
   LLMProvider,
@@ -274,6 +276,19 @@ export class LyonClient {
 
   // ---- Conversations & Turns ----
 
+  async listThreadArtifacts(
+    threadId: string,
+    opts: { kind?: ArtifactKind; q?: string; limit?: number; beforeSeq?: number } = {},
+  ): Promise<ThreadArtifactsPage> {
+    const query = new URLSearchParams();
+    if (opts.kind) query.set('kind', opts.kind);
+    if (opts.q) query.set('q', opts.q);
+    if (opts.limit !== undefined) query.set('limit', String(opts.limit));
+    if (opts.beforeSeq !== undefined) query.set('before_seq', String(opts.beforeSeq));
+    const suffix = query.size ? `?${query}` : '';
+    return this.request('GET', `/v1/threads/${encodeURIComponent(threadId)}/artifacts${suffix}`);
+  }
+
   async getThreadHistory(
     threadId: string,
     opts?: { beforeSeq?: number; limit?: number },
@@ -532,6 +547,10 @@ export class LyonClient {
     });
     if (!res.ok) {
       throw new APIError(res.status, { code: 'ARTIFACT_FETCH_FAILED', message: res.statusText });
+    }
+    if (/^(audio|video|image)\//i.test(res.headers.get('Content-Type') || '')) {
+      await res.body?.cancel();
+      throw new APIError(415, { code: 'UNSUPPORTED_PREVIEW' });
     }
     return res.text();
   }

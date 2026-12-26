@@ -32,6 +32,18 @@ describe('voice session', () => {
     }
   });
 
+  it.each([
+    ['LOCAL_SIDECAR_UNCONFIGURED', 503, 'unconfigured', 'LYON_LOCAL_SPEECH_URL'],
+    ['LOCAL_MODEL_NOT_ACTIVE', 503, 'inactive', 'download and activate'],
+    ['LOCAL_SIDECAR_UNREACHABLE', 502, 'unreachable', 'temporarily unreachable'],
+    ['UPSTREAM_ERROR', 502, 'upstream', 'speech provider'],
+  ] as const)('retains the specific recovery guidance for %s', (code, status, key, hint) => {
+    const error = voiceError(new APIError(status, { code }), 'audio');
+    expect(transition({ phase: 'transcribing' }, error)).toEqual({ ...idle, error: key });
+    expect(getMessages('en-US').voiceSession[error]).toContain(hint);
+    expect(getMessages('zh-CN').voiceSession[error]).toBeTruthy();
+  });
+
   it('allows retry after microphone access is denied', () => {
     const error = voiceError(new DOMException('Blocked', 'NotAllowedError'), 'capture');
     const denied = transition({ phase: 'listening' }, error);
@@ -146,6 +158,29 @@ describe('REQ-UI-009/010 voice routing and cleanup', () => {
     useAppStore.setState({ voiceEngine: 'cloud' });
     await expect(speakVoice('hi', signal)).rejects.toBe(unavailable);
     expect(speak).toHaveBeenCalledOnce();
+  });
+
+  it('keeps metered dictation continuous until explicit finish', async () => {
+    useAppStore.setState({ voiceEngine: 'browser' });
+    const stop = vi.fn();
+    vi.stubGlobal('window', {
+      SpeechRecognition: class {
+        continuous = false;
+        onend = vi.fn();
+        onresult = vi.fn();
+        start() { expect(this.continuous).toBe(true); }
+        stop() {
+          stop();
+          this.onresult({ results: [[{ transcript: 'draft' }]] });
+          this.onend();
+        }
+      },
+    });
+    const result = await captureVoice(new AbortController().signal, {
+      dictation: true, meter: vi.fn(), recorded: vi.fn(), listening: finish => finish(),
+    });
+    expect(result).toBe('draft');
+    expect(stop).toHaveBeenCalledOnce();
   });
 
   it('mute aborts native listening and unmute can start a new capture', async () => {

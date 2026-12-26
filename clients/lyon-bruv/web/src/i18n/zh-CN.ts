@@ -241,6 +241,12 @@ export const zhCN = {
     swarmProgress: '{done} / {total} 位已完成',
   },
   voiceSession: {
+    unconfigured: '本地模型权重已保存，但尚未配置语音推理服务。请在服务器上设置 LYON_LOCAL_SPEECH_URL。',
+    inactive: '请在设置 → 语音中下载并启用本地语音识别或合成模型。',
+    unreachable: '本地语音引擎暂时无法连接。请重试或切换到浏览器语音。',
+    upstream: '语音服务未能完成请求。请重试或检查语音设置。',
+    switchBrowser: '切换到浏览器语音', openSettings: '打开语音设置',
+    recognition: '语音识别', playback: '语音播放',
     connecting: '正在连接…', transcript: '实时转写', mute: '静音', unmute: '取消静音', hangup: '挂断', repeat: '云端不可用，已切换到浏览器听写，请再说一次。',
     title: '语音聊天', idle: '准备就绪', listening: '正在聆听…', transcribing: '正在转写…',
     thinking: '正在等待回复…', speaking: '正在朗读…', start: '开始说话', send: '结束并发送',

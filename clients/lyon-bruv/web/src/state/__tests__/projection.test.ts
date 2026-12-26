@@ -200,6 +200,14 @@ describe('turn continuity', () => {
   });
   beforeEach(() => state().resetSessionState());
 
+  it('retains all same-name outputs of a live encoded tool result', () => {
+    const artifacts = ['a', 'b'].map(artifact_id => ({ artifact_id, filename: 'clip.mp4' }));
+    emit(1, 'tool.completed', { result: JSON.stringify({ artifacts }) });
+    expect(thread().activeTools[0].artifacts?.map(a => a.artifactId)).toEqual(['a', 'b']);
+    emit(2, 'turn.succeeded');
+    expect(thread().messages[0].artifacts?.map(a => a.artifactId)).toEqual(['a', 'b']);
+  });
+
   it('keeps a running step live across an acknowledgement and publishes its file once without prose', () => {
     emit(1, 'tool.started', { tool_name: 'report' });
     emit(2, 'assistant.message', { text: 'Checking' });
@@ -275,5 +283,21 @@ it('hydrates file-only replies and preserves attachment names across a send ackn
   expect(state().threads.chat.messages).toMatchObject([
     { createdAt: '2026-01-01T00:00:00Z', artifacts: [{ filename: 'report.csv' }] },
     { content: 'caption', artifacts: [{ filename: 'photo.png' }] },
+  ]);
+});
+
+
+it('hydrates dated tool-only history and merges a partial replay by id rather than filename', () => {
+  const store = useAppStore.getState();
+  const created_at = '2026-12-26T23:58:00Z';
+  const artifacts = ['first', 'second'].map(artifact_id => ({ artifact_id, filename: 'demo.mp4', mime_type: 'video/mp4', size_bytes: 120 }));
+  store.applyPlane2Durable({ thread_id: 'library', seq: 2, kind: 'assistant.message', payload: { artifacts: artifacts.slice(0, 1) } });
+  store.hydrateThreadHistory('library', [
+    { role: 'tool', seq: 1, content: '', created_at, artifacts: [{ artifact_id: 'notes', filename: 'notes.md' }] },
+    { role: 'assistant', seq: 2, content: '', created_at, artifacts },
+  ], 0);
+  expect(useAppStore.getState().threads.library.messages).toMatchObject([
+    { role: 'assistant', createdAt: created_at, artifacts: [{ artifactId: 'notes', filename: 'notes.md' }] },
+    { createdAt: created_at, artifacts: artifacts.map(a => ({ artifactId: a.artifact_id, filename: 'demo.mp4', mimeType: 'video/mp4', sizeBytes: 120 })) },
   ]);
 });

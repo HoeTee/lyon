@@ -12,6 +12,7 @@ import {
   Power,
   Settings,
   AudioLines,
+  ChevronDown,
   Copy,
   Check,
   Loader2,
@@ -23,6 +24,10 @@ import type { Bot, FSTreeEntry, LocalPairResp } from '../../api/types';
 import { useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
+import { usesBrowserSpeech } from '../chat/VoiceSession';
+import { Library } from './Library';
+import { usePopover } from '../common/usePopover';
+
 function buildCron(
   freq: 'daily' | 'weekly' | 'monthly',
   hour: number,
@@ -54,14 +59,14 @@ async function describeCronHuman(expr: string, locale: 'zh-CN' | 'en-US'): Promi
   }
 }
 
-const card = 'overflow-hidden rounded-xl bg-[var(--bg-subtle)] dark:bg-[#1B1B1B]';
+const card = 'overflow-hidden rounded-xl bg-[var(--bg-subtle)] dark:bg-[#1F1F1F]';
 const row =
   'flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-[14px] hover:bg-[var(--bg-hover)]';
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+function Section({ title, children }: { title: React.ReactNode; children: React.ReactNode }) {
   return (
     <section>
-      <h3 className="mb-2 px-3 text-[13px] text-[var(--text-secondary)]">{title}</h3>
+      <h3 className="mb-2 flex justify-between px-3 text-[13px] text-[var(--text-secondary)]">{title}</h3>
       <div className={card}>{children}</div>
     </section>
   );
@@ -71,29 +76,35 @@ type WatchHandler = (workspaceId?: string) => void;
 
 export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: () => void; onWatch: WatchHandler }) {
   const tab = useAppStore((s) => s.drawerTab);
-  const { setDrawerTab, setDrawerOpen, setManageBotId, setNeedsYouOpen, setFullscreenFile } =
+  const { setDrawerTab, setDrawerOpen, setManageBotId, setNeedsYouOpen } =
     useAppStore.getState();
   const t = getMessages(useAppStore((s) => s.locale));
-  const voice = useAppStore(s => s.voiceEngine === 'browser' ? s.browserVoice : s.voiceTtsVoice);
-  const speed = useAppStore(s => s.voiceSpeed);
   const zh = useAppStore(s => s.locale === 'zh-CN');
   const tid = bot.main_thread_id || bot.thread_id;
-  const messages = useAppStore((s) => s.threads[tid]?.messages);
-  const older = useAppStore(s => s.threads[tid]?.nextBeforeSeq);
-  const [retryHistory, setRetryHistory] = useState(false);
-  const [moreHistory, setMoreHistory] = useState(true);
+  const [hidden, setHidden] = useState(() => {
+    try { return localStorage.getItem('lyon-bruv:hideSuggested') === 'true'; } catch { return false; }
+  });
+  function hideSuggested(value: boolean) {
+    setHidden(value);
+    try { localStorage.setItem('lyon-bruv:hideSuggested', String(value)); } catch { /* Private browsing */ }
+  }
+  const menu = usePopover();
+  const engine = useAppStore(s => s.voiceEngine);
+  const [autoBrowser, setAutoBrowser] = useState(false);
   useEffect(() => {
-    if (tab !== 'library' || !older || retryHistory || !moreHistory) return;
+    if (engine !== 'auto' || tab !== 'activity') return;
     let active = true;
-    void api.getThreadHistory(tid, { beforeSeq: older, limit: 60 }).then(page => {
-      if (!active) return;
-      if (page.next_before_seq >= older) { setRetryHistory(true); return; }
-      setMoreHistory(false);
-      useAppStore.getState().hydrateThreadHistory(tid, page.items, page.next_before_seq || 0, true);
-    }).catch(() => { if (active) setRetryHistory(true); });
+    void usesBrowserSpeech().then(value => { if (active) setAutoBrowser(value); }).catch(() => {});
     return () => { active = false; };
-  }, [tab, older, retryHistory, moreHistory, tid]);
-  const artifacts = new Map(messages?.filter(m => m.role === 'assistant').flatMap((m) => m.artifacts ?? []).map((a) => [a.artifactId, a]));
+  }, [engine, tab]);
+  const browser = engine === 'browser' || (engine === 'auto' && autoBrowser);
+  const voice = useAppStore(s => browser ? s.browserVoice : s.voiceTtsVoice);
+  const localTts = useAppStore(s => s.localTts);
+  const speed = useAppStore(s => s.voiceSpeed);
+  const configure = useAppStore(s => s.setVoiceConfig);
+  const defaultVoice = zh ? '默认' : 'Default';
+  const voiceLabel = zh ? '声音' : 'Voice';
+  const speedLabel = (rate: number) => `${rate === 1 ? '1.0' : rate}x`;
   const approvals = useAppStore((s) => s.inboxItems).filter(
     (i) =>
       i.status === 'OPEN' &&
@@ -153,7 +164,11 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
       </div>
       {tab === 'activity' ? (
         <div className="space-y-5">
-          <Section title={t.inspector.suggested}>
+          <Section title={<>{t.inspector.suggested}
+            <button aria-expanded={!hidden} onClick={() => hideSuggested(!hidden)}>
+              {hidden ? (zh ? '显示' : 'Show') : (zh ? '隐藏' : 'Hide')}
+            </button></>}>
+            <div hidden={hidden}>
             <button
               className={row}
               aria-expanded={expanded === 'routine'}
@@ -172,23 +187,39 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
               {t.drawer.overview.memoriesLabel}
             </button>
             {expanded === 'memory' && <Memories />}
+            </div>
           </Section>
           <Section title={t.drawer.tabs.computer}>
             <ComputerTab bot={bot} onPreview={onWatch} />
           </Section>
-          <Section title={t.voiceSession.title}>
-            <div className="flex items-center gap-1 pr-2">
-              <button className={`${row} min-w-0 flex-1`} onClick={onVoice} title={t.voiceSession.start}>
-                <AudioLines size={17} className="shrink-0" />
-                <span className="truncate">{zh ? '声音' : 'Voice'} · {voice || (zh ? '默认' : 'Default')}</span>
+          <section>
+            <h3 className="mb-2 px-3 text-[13px] text-[var(--text-secondary)]">{t.voiceSession.title}</h3>
+            <div className="relative flex items-center rounded-xl bg-[var(--bg-subtle)] text-sm dark:bg-[#1F1F1F]">
+              <button className="flex shrink-0 items-center gap-2 p-3" onClick={onVoice} title={t.voiceSession.start}>
+                <AudioLines size={16} />{voiceLabel}
               </button>
-              <select className="rounded-lg bg-[var(--bg-subtle)] p-1 text-xs" aria-label={zh ? '语速' : 'Speed'} value={speed}
-                onChange={e => useAppStore.getState().setVoiceConfig({ voiceSpeed: Number(e.target.value) })}>
-                {[0.85, 1, 1.15, 1.25].map(rate => <option key={rate} value={rate}>{rate === 1 ? '1.0' : rate}x</option>)}
-              </select>
-              <button className="p-1.5" aria-label={t.settings.tabVoice} onClick={() => useAppStore.getState().setSettingsOpen(true, 'voice')}><Settings size={15} /></button>
+              <div ref={menu.ref} className="ml-auto min-w-0">
+                <button className="flex w-full items-center gap-1 p-3 text-[13px]" aria-expanded={menu.open} onClick={() => menu.setOpen(!menu.open)}>
+                  <span className="truncate">{voice || defaultVoice}</span> · {speedLabel(speed)}<ChevronDown size={14} className="shrink-0" />
+                </button>
+                {menu.open && <div data-popover className="absolute inset-x-0 top-full z-10 mt-1 grid gap-3 rounded-xl border border-current/10 bg-[var(--bg-surface)] p-3 shadow-xl dark:bg-[#202020]">
+                  <label className="flex items-center justify-between">{voiceLabel}
+                    <input list="inspector-voices" className="w-32 rounded-md bg-[var(--bg-hover)] p-1" value={voice} placeholder={defaultVoice}
+                      onChange={e => configure({ [browser ? 'browserVoice' : 'voiceTtsVoice']: e.target.value })} />
+                    <datalist id="inspector-voices">{(browser ? window.speechSynthesis?.getVoices().map(v => v.name) ?? [] : localTts ? [] : ['alloy', 'ash', 'coral', 'nova', 'sage', 'shimmer']).map((v, i) => <option key={i} value={v} />)}</datalist>
+                  </label>
+                  <label className="flex items-center justify-between">{zh ? '语速' : 'Speed'}
+                    <select className="rounded-md bg-[var(--bg-subtle)] p-1" value={speed} onChange={e => configure({ voiceSpeed: Number(e.target.value) })}>
+                      {[0.85, 1, 1.15, 1.25].map(rate => <option key={rate} value={rate}>{speedLabel(rate)}</option>)}
+                    </select>
+                  </label>
+                  <button className="flex items-center gap-2" onClick={() => { menu.setOpen(false); useAppStore.getState().setSettingsOpen(true, 'voice'); }}>
+                    <Settings size={15} />{t.voiceSession.openSettings}
+                  </button>
+                </div>}
+              </div>
             </div>
-          </Section>
+          </section>
           {approvals.length > 0 && (
             <Section title={t.cards.approvalTitle}>
               {approvals.map((item) => (
@@ -201,53 +232,14 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
           <Section title={t.drawer.tabs.schedules}>
             {scheduleError && <button className={row} onClick={() => setReload(n => n + 1)}>{t.common.unknownError} · {t.common.retry}</button>}
             {schedules?.length ? <SchedulesTab bot={bot} /> : !scheduleError && (
-              <button className={row} disabled={!schedules} onClick={() => setExpanded('routine')}>
+              <button className={row} disabled={!schedules} onClick={() => { hideSuggested(false); setExpanded('routine'); }}>
                 {schedules ? t.inspector.routine : t.common.loading}
               </button>
             )}
           </Section>
         </div>
       ) : (
-        <div className="space-y-5">
-          <Section title={t.drawer.tabs.files}>
-            <div className="p-3">
-              <FilesTab />
-            </div>
-          </Section>
-          <Section title={t.inspector.artifacts}>
-            {retryHistory && <button className={row} onClick={() => setRetryHistory(false)}>{t.common.unknownError} · {t.common.retry}</button>}
-            {!!older && !retryHistory && !moreHistory && <button className={row} onClick={() => setMoreHistory(true)}>
-              {t.chat.loadOlder}
-            </button>}
-            {!!older && !retryHistory && moreHistory && <p className="p-3 text-xs">{t.common.loading}</p>}
-            {!older && !retryHistory && !artifacts.size && <p className="p-3 text-[13px] text-[var(--text-muted)]">{t.common.empty}</p>}
-            {Array.from(artifacts.values(), (a) => (
-              <button
-                key={a.artifactId}
-                className={row}
-                onClick={async () => {
-                  try {
-                    const previewUrl = /\.(png|jpe?g|gif|webp|pdf)$/i.test(a.filename)
-                      ? api.artifactInlineUrl(a.artifactId)
-                      : undefined;
-                    const content = previewUrl ? '' : await api.fetchArtifactText(a.artifactId);
-                    setFullscreenFile({
-                      path: a.filename,
-                      content,
-                      previewUrl,
-                      downloadUrl: api.artifactDownloadUrl(a.artifactId),
-                    });
-                  } catch {
-                    toast.error(t.common.unknownError);
-                  }
-                }}
-              >
-                <FileText size={15} />
-                <span className="truncate">{a.filename}</span>
-              </button>
-            ))}
-          </Section>
-        </div>
+        <Library key={tid} tid={tid} />
       )}
     </aside>
   );

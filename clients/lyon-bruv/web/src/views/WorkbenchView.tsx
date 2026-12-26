@@ -2,6 +2,7 @@ import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useLocation, useRoute } from 'wouter';
 import {
   Menu,
+  Copy,
   ChevronLeft,
   Loader2,
 } from 'lucide-react';
@@ -15,6 +16,7 @@ import { RafDeltaBatcher } from '../state/rafBatcher';
 import { applyUiScale, stepUiScale, getUiScale, resetUiScale, formatUiScalePercent } from '../utils/uiScale';
 import { botAppearance } from '../utils/botAppearance';
 import { getMessages } from '../i18n';
+import { usePopover } from '../components/common/usePopover';
 import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
 import { useKnowledge } from '../state/botKnowledge';
@@ -81,6 +83,7 @@ export function WorkbenchView() {
   const resetSessionState = useAppStore((s) => s.resetSessionState);
 
   const t = getMessages(locale);
+  const share = usePopover();
 
   const quoteRef = useRef<((text: string) => void) | null>(null);
   const batcherRef = useRef<RafDeltaBatcher | null>(null);
@@ -379,7 +382,7 @@ export function WorkbenchView() {
   useEffect(() => {
     function back(event: Event) {
       if (event instanceof KeyboardEvent && (event.key !== 'Escape' || event.isComposing)) return;
-      if (event instanceof KeyboardEvent && document.querySelector('[data-sidebar-menu]')) return;
+      if (event instanceof KeyboardEvent && document.querySelector('[data-sidebar-menu], [data-popover]')) return;
       const bridge = window as Window & { __lyonBackConsumed?: boolean };
       bridge.__lyonBackConsumed = !!overlay;
       if (!overlay) return;
@@ -576,14 +579,21 @@ export function WorkbenchView() {
               {voiceActive && <VoiceSession key={activeThreadId} threadId={activeThreadId} onClose={() => setVoiceThread(null)} />}
             </div>
           )}
-          <button
-            type="button"
-            disabled={!activeThread?.messages.some((m) => m.role !== 'system' && m.content.trim())}
-            onClick={shareTranscript}
-            className="pointer-events-auto hidden md:block h-9 rounded-full bg-[#202020]/95 px-4 text-sm text-white backdrop-blur-md hover:bg-[#292929] disabled:opacity-50"
-          >
-            {t.chat.share}
-          </button>
+          <div ref={share.ref} className="pointer-events-auto relative hidden md:block">
+            <button type="button" aria-expanded={share.open} onClick={() => share.setOpen(!share.open)}
+              className="h-9 rounded-full bg-[#202020]/95 px-4 text-sm text-white backdrop-blur-md hover:bg-[#292929]">
+              {t.chat.share}
+            </button>
+            {share.open && <div data-popover className="absolute right-0 top-full mt-1 w-64 rounded-[14px] border border-white/10 bg-[#202020] p-1 text-sm text-white shadow-xl">
+              <button disabled={!activeThread?.messages.some(m => m.role !== 'system' && m.content.trim())}
+                className="flex w-full items-center gap-3 rounded-xl p-2 text-left hover:bg-white/5 disabled:opacity-50"
+                onClick={() => { share.setOpen(false); void shareTranscript(); }}>
+                <Copy size={15} /><span>{locale === 'zh-CN' ? '复制对话 Markdown' : 'Copy conversation Markdown'}
+                  <small className="block text-white/60">{locale === 'zh-CN' ? '最近 20 条已加载的文本消息' : 'Last 20 loaded text messages'}</small>
+                </span>
+              </button>
+            </div>}
+          </div>
         </div>
 
         {/* Chat Stream + Floating Pill Composer */}
