@@ -21,7 +21,7 @@ import {
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot, FSTreeEntry, LocalPairResp } from '../../api/types';
-import { useAppStore } from '../../state/store';
+import { inSession, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 import { useVoiceChoices, VoiceSpeedPicker } from '../chat/VoiceSpeedPicker';
@@ -266,6 +266,7 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
 function Memories() {
   const t = getMessages(useAppStore((s) => s.locale));
   const memories = useAppStore((s) => s.memories);
+  const owner = useAppStore(s => s.sessionEpoch);
   const setMemories = useAppStore((s) => s.setMemories);
 
   const [memKey, setMemKey] = useState('');
@@ -275,7 +276,7 @@ function Memories() {
   useEffect(() => {
     void api
       .listMemories()
-      .then(setMemories)
+      .then(list => { if (owner === useAppStore.getState().sessionEpoch && memories === useAppStore.getState().memories) setMemories(list); })
       .catch(() => {});
   }, [setMemories]);
 
@@ -288,7 +289,8 @@ function Memories() {
         content: memContent.trim(),
         scope: 'USER',
       });
-      setMemories([created, ...memories]);
+      if (owner !== useAppStore.getState().sessionEpoch) return;
+      setMemories([created, ...useAppStore.getState().memories]);
       setMemKey('');
       setMemContent('');
       toast.success(t.drawer.overview.memorySaved);
@@ -302,7 +304,8 @@ function Memories() {
   const handleDeleteMemory = async (memoryId: string) => {
     try {
       await api.deleteMemory(memoryId);
-      setMemories(memories.filter((m) => m.memory_id !== memoryId));
+      if (owner !== useAppStore.getState().sessionEpoch) return;
+      setMemories(useAppStore.getState().memories.filter((m) => m.memory_id !== memoryId));
       toast.success(t.drawer.overview.memoryDeleted);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
@@ -376,7 +379,7 @@ function Memories() {
 function useSessionWorkspaces() {
   const session = useAppStore((s) => s.session);
   return useAppStore((s) => s.workspaces).filter(
-    (w) => w.status !== 'DELETED' && (!w.session_id || w.session_id === session?.session_id),
+    (w) => w.status !== 'DELETED' && inSession(w, session),
   );
 }
 
@@ -396,6 +399,7 @@ export function FilesTab({ previewId }: { previewId?: string }) {
     workspaces[0];
 
   const [currentPath, setCurrentPath] = useState('');
+  const [truncated, setTruncated] = useState(false);
   const [entries, setEntries] = useState<FSTreeEntry[]>([]);
   const request = useRef(0);
   const [treeError, setTreeError] = useState(false);
@@ -410,7 +414,8 @@ export function FilesTab({ previewId }: { previewId?: string }) {
     try {
       const list = await api.listWorkspaceTree(wid, relPath);
       if (request.current !== version) return;
-      setEntries(list);
+      setEntries(list.entries);
+      setTruncated(list.truncated);
       setCurrentPath(relPath);
     } catch {
       if (request.current === version) setTreeError(true);
@@ -515,6 +520,7 @@ export function FilesTab({ previewId }: { previewId?: string }) {
         </button>
       </div>
 
+      {truncated && <p role="status" className="text-xs">{locale === 'zh-CN' ? '仅显示前 200 项，请打开子目录继续浏览。' : 'First 200 entries shown. Open a subdirectory to browse more.'}</p>}
       {treeError ? <p role="alert" className="text-xs">{t.common.unknownError}</p> : entries.length === 0 && !loadingTree ? (
         <p className="py-6 text-center text-[13px] text-[var(--text-muted)]">{t.drawer.files.emptyDir}</p>
       ) : (
@@ -533,7 +539,7 @@ export function FilesTab({ previewId }: { previewId?: string }) {
                 ) : (
                   <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                 )}
-                <span className="truncate">{entry.name}</span>
+                <span className="truncate">{entry.name || entry.path}</span>
               </button>
             );
           })}
@@ -823,7 +829,8 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) 
   }, [setWorkspaces]);
 
   const clouds = workspaces.filter(w => w.execution_kind === 'CLOUD');
-  const cloudWs = clouds.find(w => w.workspace_id === session?.default_workspace_id)
+  const cloudWs = clouds.find(w => w.workspace_id === session?.cloud_workspace_id)
+    ?? clouds.find(w => w.workspace_id === session?.default_workspace_id)
     ?? clouds.find(w => w.session_id === bot.session_id) ?? clouds[0];
   const cloudOnline = cloudWs?.status === 'RUNNING' || cloudWs?.status === 'AWAKE';
   const starting = waking || autoWaking || cloudWs?.status === 'CREATING' || cloudWs?.status === 'WAKING';

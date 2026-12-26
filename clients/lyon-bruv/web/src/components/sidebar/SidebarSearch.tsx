@@ -40,11 +40,14 @@ function Results({ select }: { select: (bot: Bot) => void }) {
   }).sort((a,b) => Number(pins.includes(b.bot_id)) - Number(pins.includes(a.bot_id)));
   const shortcuts = [
     { label: t.settings.tabGeneral, run: () => state.setSettingsOpen(true, 'general') },
+    { label: t.settings.tabAccount, run: () => state.setSettingsOpen(true, 'account') },
     { label: t.settings.tabVoice, run: () => state.setSettingsOpen(true, 'voice') },
     { label: t.settings.tabModels, run: () => state.setSettingsOpen(true, 'models') },
     { label: zh ? '用量' : 'Usage', run: () => state.setSettingsOpen(true, 'usage') },
-    ...(active ? [{ label: zh ? '助手' : 'Bot', run: () => state.setManageBotId(active) }] : []),
-    { label: zh ? '权限' : 'Permissions', run: () => state.setNeedsYouOpen(true, undefined, true) },
+    { label: zh ? '助手' : 'Bot', run: () => state.setSettingsOpen(true, 'bot') },
+    { label: t.sidebar.needsYou, run: () => state.setNeedsYouOpen(true) },
+    ...(active ? [{ label: zh ? '助手详情' : 'Bot Detail', run: () => state.setManageBotId(active) }] : []),
+    { label: zh ? '权限' : 'Permissions', run: () => state.setSettingsOpen(true, 'permissions') },
     { label: zh ? '凭据库' : 'Vault', run: () => state.setSettingsOpen(true, 'vault') },
   ].filter(item => `${t.sidebar.settings} ${item.label}`.toLowerCase().includes(q));
   const rows = [...matches.map(bot => ({ label: botDisplayName(bot), run: () => select(bot) })), ...shortcuts];

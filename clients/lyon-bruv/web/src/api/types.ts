@@ -146,6 +146,7 @@ export interface McpBinding extends Omit<McpBindingUpdate, 'tool_permissions'> {
 }
 
 export interface McpServer {
+  has_credentials?: boolean;
   auth_hint?: string;
   secret_hint?: string;
   secret_ref?: string;
@@ -179,6 +180,7 @@ export interface BotProgress {
 }
 
 export interface Bot {
+  unresolved_count?: number;
   bot_id: string;
   user_id: string;
   session_id: string;
@@ -236,7 +238,17 @@ export interface ThreadArtifactsPage {
   next_before_seq?: number;
 }
 
-export interface HistoryMessage {
+export interface PeerMarker {
+  kind: 'message_to_bot' | 'message_from_bot';
+  peer_bot_id?: string;
+  peer_slug?: string;
+  peer_display_name?: string;
+  delivery_id?: string;
+}
+
+export interface HistoryMessage extends Partial<PeerMarker> {
+  private?: boolean;
+  subtype?: string;
   seq: number;
   role: 'user' | 'assistant' | 'bot' | string;
   content: string;
@@ -286,6 +298,9 @@ export interface ControlTurnResp {
 }
 
 export interface InboxItem {
+  item_kind?: string;
+  turn_id?: string;
+  hydration?: 'pending' | 'failed';
   item_id: string;
   user_id: string;
   session_id: string;
@@ -462,6 +477,7 @@ export interface LocalPairResp {
 }
 
 export interface Plane1Event {
+  user_id?: string;
   feed_seq: number;
   kind: string;
   payload: Record<string, unknown>;

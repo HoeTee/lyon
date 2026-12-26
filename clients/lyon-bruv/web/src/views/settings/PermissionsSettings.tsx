@@ -53,12 +53,12 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
     ALLOW: { label: zh ? '始终允许' : 'Always allow', icon: <CircleCheck size={17} className="text-green-500" /> },
     DENY: { label: zh ? '始终拒绝' : 'Always deny', icon: <Ban size={17} className="text-red-500" /> },
   };
-  async function save() {
+  async function save(remove?: string) {
     setBusy(true);
     try {
       const latest = await api.getBotBundles(botId);
       const fresh = latest.mounted.find((b) => b.id === selected.id);
-      const body = fresh && tools(fresh).includes(tool) && mergeRule(fresh, tool, rule);
+      const body = fresh && (remove || tools(fresh).includes(tool)) && mergeRule(fresh, remove || tool, remove ? null : rule);
       if (!body) throw new Error();
       const result = await api.upsertBotMcpBinding(botId, selected.id.slice(4), body);
       setServers(
@@ -106,6 +106,8 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
             <span className="flex items-center gap-2">
               {choices[value].icon}
               {choices[value].label}
+              <button disabled={busy} onClick={() => { setTool(name); setRule(value); setEditing(true); }}>{zh ? '编辑' : 'Edit'}</button>
+              <button disabled={busy} onClick={() => void save(name)}>{zh ? '移除' : 'Remove'}</button>
             </span>
           </div>
         ))}
@@ -123,7 +125,7 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
       </div>
       {editing && (
         <fieldset disabled={busy} className="flex min-w-0 flex-wrap items-center gap-2 p-4">
-          <select aria-label={zh ? '工具' : 'Tool'} value={tool} onChange={(e) => setTool(e.target.value)}>
+          <select aria-label={zh ? '工具' : 'Tool'} value={tool} onChange={(e) => { setTool(e.target.value); setRule(permissions?.[e.target.value] ?? 'ASK'); }}>
             <option value="">{zh ? '选择工具' : 'Choose tool'}</option>
             {tools(selected).map((name) => (
               <option key={name}>{name}</option>
@@ -141,7 +143,7 @@ function Rules({ botId, zh }: { botId: string; zh: boolean }) {
               </option>
             ))}
           </select>
-          <button disabled={!tool || !permissions} onClick={save}>
+          <button disabled={!tool || !permissions} onClick={() => void save()}>
             {zh ? '保存' : 'Save'}
           </button>
         </fieldset>

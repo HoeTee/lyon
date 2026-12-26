@@ -1,3 +1,4 @@
+import { ArtifactDownload } from '../common/ArtifactAccess';
 import { useEffect, useState } from 'react';
 import { FileText, Film, Image, ListFilter, Music, Search } from 'lucide-react';
 import { toast } from 'sonner';
@@ -39,6 +40,8 @@ export function groupArtifacts(items: Item[], oldest: boolean, now = new Date())
   return groups;
 }
 
+let previewVersion = 0;
+
 function ArtifactRow({ item }: { item: Item }) {
   const t = getMessages(useAppStore(s => s.locale));
   const type = artifactType(item);
@@ -47,17 +50,22 @@ function ArtifactRow({ item }: { item: Item }) {
   const content = <><Icon size={18} className="shrink-0 text-[var(--text-secondary)]" /><span className="truncate">{item.filename}</span></>;
   const className = 'flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-[var(--bg-hover)]';
   if (type !== 'text' || (item.sizeBytes ?? 0) > 2 * 1024 * 1024) {
-    return <a className={className} href={downloadUrl} download={item.filename} title={`${t.cards.artifactDownload} · ${item.filename}`}>{content}</a>;
+    return <ArtifactDownload className={className} href={downloadUrl} filename={item.filename} title={`${t.cards.artifactDownload} · ${item.filename}`}>{content}</ArtifactDownload>;
   }
   return <button className={className} title={item.filename} onClick={async () => {
     try {
+      const version = ++previewVersion;
+      const { session, selectedBotId } = useAppStore.getState();
       const text = await api.fetchArtifactText(item.artifactId);
-      useAppStore.getState().setFullscreenFile({ path: item.filename, content: text, downloadUrl });
+      const state = useAppStore.getState();
+      if (version !== previewVersion || session !== state.session || selectedBotId !== state.selectedBotId) return;
+      state.setFullscreenFile({ path: item.filename, content: text, downloadUrl });
     } catch { toast.error(t.common.unknownError); }
   }}>{content}</button>;
 }
 
 export function Library({ tid }: { tid: string }) {
+  useEffect(() => () => { previewVersion++; }, [tid]);
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
   const t = getMessages(locale);

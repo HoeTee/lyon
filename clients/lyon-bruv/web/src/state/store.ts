@@ -11,6 +11,7 @@ import type {
   MarketPreset,
   ModelInfo,
   Preferences,
+  PeerMarker,
   Plane1Event,
   Plane2DeltaFrame,
   Plane2DurableFrame,
@@ -59,6 +60,7 @@ export interface ChatArtifactRef {
 }
 
 export interface ToolStepView {
+  resultSeq?: number;
   stepId: string;
   toolName: string;
   executionKind?: 'CLOUD' | 'LOCAL';
@@ -71,6 +73,9 @@ export interface ToolStepView {
 }
 
 export interface ChatMessage {
+  toolOutput?: boolean;
+  peer?: PeerMarker;
+  failure?: string;
   botId?: string;
   turnId?: string;
   id: string;
@@ -98,6 +103,7 @@ export interface ThreadProjection {
   threadId: string;
   appliedSeq: number;
   deltaCursor: string;
+  deltaTurnId?: string;
   messages: ChatMessage[];
   streamingText: string;
   streamingThinking: string;
@@ -115,6 +121,7 @@ export interface ThreadProjection {
   swarmRunId?: string;
   usage: UsageSnapshot | null;
   historyLoaded: boolean;
+  paginated?: boolean;
   nextBeforeSeq: number;
 }
 
@@ -261,6 +268,7 @@ function flushTurn(thread: ThreadProjection, seq: number, failed: boolean, turnI
 
 export interface AppState {
   // Auth & Capabilities
+  sessionEpoch: number;
   authChecked: boolean;
   user: UserProfile | null;
   capabilities: CapabilitiesResp | null;
@@ -286,6 +294,7 @@ export interface AppState {
   delegation: DelegationContext | null;
   sidebarWidth: number;
   sidebarCollapsed: boolean;
+  pinPreferences: string[];
   pinnedBotIds: string[];
   pinsCustomized: boolean;
   unreadByBot: Record<string, boolean>;
@@ -396,7 +405,55 @@ export interface AppState {
   applyPlane2Durable: (frame: Plane2DurableFrame) => void;
   applyPlane2Delta: (threadId: string, delta: Plane2DeltaFrame) => void;
   applyPlane1Event: (event: Plane1Event) => void;
+  reconcileControl: (tid: string, id: string, control: { status: string; revision?: number }) => void;
   resetSessionState: () => void;
+}
+
+let botVersion = 0;
+export async function refreshBots() {
+  const version = ++botVersion;
+  const epoch = useAppStore.getState().sessionEpoch;
+  const bots = await api.listBots({ includeHidden: true });
+  const state = useAppStore.getState();
+  if (version === botVersion && state.sessionEpoch === epoch) state.setBots(bots);
+  return useAppStore.getState().bots;
+}
+
+export async function removeBot(bot: Bot) {
+  const owner = useAppStore.getState().sessionEpoch;
+  const result = await api.deleteBot(bot.bot_id);
+  const state = useAppStore.getState();
+  if (state.sessionEpoch !== owner) return false;
+  if (result.lifecycle_status === 'REMOVED') {
+    state.applyPlane1Event({ kind: 'bot.removed', feed_seq: 0, payload: { bot_id: bot.bot_id } });
+    return true;
+  }
+  if (result.lifecycle_status === 'QUARANTINED_UNKNOWN') {
+    state.applyPlane1Event({ kind: 'bot.quarantined', feed_seq: 0, payload: { bot_id: bot.bot_id, unknown_steps: result.unresolved_count } });
+    throw new Error(`${state.locale === 'zh-CN' ? '助手已隔离，待处理步骤' : 'Bot quarantined · unresolved steps'}: ${result.unresolved_count}`);
+  }
+  throw new Error('Deletion not confirmed');
+}
+
+export async function hydrateInbox(summary: InboxItem) {
+  const owner = useAppStore.getState().sessionEpoch;
+  const item = await api.getInboxItem(summary.item_id).catch(() => null);
+  useAppStore.setState(state => {
+    if (state.sessionEpoch !== owner || !state.inboxItems.includes(summary)) return state;
+    if (!item || item.item_id !== summary.item_id || (state.user && item.user_id && item.user_id !== state.user.user_id)) {
+      return { inboxItems: state.inboxItems.map(i => i === summary ? { ...i, hydration: 'failed' as const } : i) };
+    }
+    const turn = item.turn_id || item.payload_json?.turn_id;
+    const closed = item.status !== 'OPEN' || state.threads[item.thread_id]?.finishedTurns?.some(t => t.id === turn);
+    return { inboxItems: state.inboxItems.flatMap(i => i !== summary ? [i] : closed ? [] : [{ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' }]) };
+  });
+}
+
+function marker(kind: string | undefined, raw: Partial<PeerMarker>): PeerMarker | undefined {
+  if (kind !== 'message_to_bot' && kind !== 'message_from_bot') return;
+  const { peer_bot_id, peer_slug, peer_display_name, delivery_id } = raw;
+  if (!peer_bot_id || !delivery_id) return { kind };
+  return { kind, peer_bot_id, peer_slug, peer_display_name, delivery_id };
 }
 
 function clampWidth(width: number) {
@@ -422,7 +479,7 @@ function botListState(state: AppState, bots: Bot[]) {
 
 function pinsFor(state: AppState, bots: Bot[]) {
   if (!state.pinsCustomized) return bots.filter((b) => b.is_primary).slice(0, 1).map((b) => b.bot_id);
-  return state.pinnedBotIds.filter((id) => bots.some((b) => b.bot_id === id));
+  return state.pinPreferences.filter((id) => bots.some((b) => b.bot_id === id));
 }
 
 function updateUnread(state: AppState, id: string | undefined, unread: boolean, manual = false) {
@@ -478,6 +535,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (get().user?.user_id === user.user_id) set({ savingPreferences: false });
     }
   },
+  sessionEpoch: 0,
   authChecked: false,
   user: null,
   capabilities: null,
@@ -502,7 +560,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   sidebarWidth: clampWidth(readStorage('lyon-bruv:sidebarWidth', 340)),
   sidebarCollapsed: readStorage('lyon-bruv:sidebarCollapsed', false),
   pinsCustomized: Array.isArray(savedPins),
-  pinnedBotIds: Array.isArray(savedPins) ? [...new Set(savedPins.filter((id) => typeof id === 'string'))].slice(0, 8) : [],
+  pinnedBotIds: [],
+  pinPreferences: Array.isArray(savedPins) ? [...new Set(savedPins.filter((id) => typeof id === 'string'))].slice(0, 8) : [],
   unreadByBot: Object.fromEntries(Object.entries(savedUnread ?? {}).filter(([, v]) => v === true)),
   setSidebarWidth: (width) => {
     const sidebarWidth = clampWidth(width);
@@ -514,10 +573,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ sidebarCollapsed });
   },
   togglePinBot: (id) => set((state) => {
-    const pins = pinsFor(state, partitionBots(state.bots).visible);
+    const pins = state.pinsCustomized ? state.pinPreferences : pinsFor(state, state.bots);
     const pinnedBotIds = pins.includes(id) ? pins.filter((p) => p !== id) : [id, ...pins].slice(0, 8);
     writeStorage('lyon-bruv:pinnedBotIds', pinnedBotIds);
-    return { pinnedBotIds, pinsCustomized: true };
+    return { pinPreferences: pinnedBotIds, pinnedBotIds: pinnedBotIds.filter(id => state.bots.some(b => b.bot_id === id && !b.hidden)), pinsCustomized: true };
   }),
   markBotUnread: (id) => set((state) => ({ unreadByBot: updateUnread(state, id, true, true) })),
   markBotRead: (id) => set((state) => ({ unreadByBot: updateUnread(state, id, false) })),
@@ -540,8 +599,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   manageBotId: null,
   fullscreenFile: null,
   mobileSidebarOpen: false,
-  onboardingDismissed: readStorage<boolean>('lyon-bruv:onboardingDone', false),
-  starterPrompts: readStorage<string[]>('lyon-bruv:starters', []),
+  onboardingDismissed: false, starterPrompts: [],
   selectedModelOverride: '',
   reasoningEffort: 'medium',
   voiceEngine: savedEngine === 'browser' || savedEngine === 'cloud' ? savedEngine : 'auto',
@@ -568,7 +626,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       writeStorage('lyon-bruv:speechAccount', user.user_id);
     }
-    set({ user, authChecked: checked });
+    if (get().user && get().user?.user_id !== user?.user_id) get().resetSessionState();
+    set({ user, authChecked: checked,
+      onboardingDismissed: !!user && readStorage(`lyon-bruv:onboardingDone:${user.user_id}`, false),
+      starterPrompts: user ? readStorage<string[]>(`lyon-bruv:starters:${user.user_id}`, []) : [],
+    });
   },
   setCapabilities: (capabilities) => set({ capabilities }),
   setSession: (session) => set({ session }),
@@ -584,6 +646,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   upsertBot: (bot) =>
     set((state) => {
+      botVersion++;
       const idx = state.bots.findIndex((b) => b.bot_id === bot.bot_id);
       const next = idx >= 0 ? state.bots.map((b, i) => (i === idx ? bot : b)) : [...state.bots, bot];
       next.sort((a, b) => (a.is_primary === b.is_primary ? 0 : a.is_primary ? -1 : 1));
@@ -591,7 +654,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }),
 
   setWorkspaces: (workspaces) => set((state) => ({ ...workspaceUpdate(state, workspaces), workspacesLoaded: true })),
-  setInboxItems: (inboxItems) => set({ inboxItems, inboxUnavailable: false }),
+  setInboxItems: (items) => set(state => ({
+    inboxItems: items.filter(item => {
+      const id = item.turn_id || item.payload_json?.turn_id;
+      return !id || !state.threads[item.thread_id]?.finishedTurns?.some(turn => turn.id === id);
+    }).map(item => item.hydration ? item : ({ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' })),
+    inboxUnavailable: false,
+  })),
   removeInboxItem: (itemId) =>
     set((state) => ({ inboxItems: state.inboxItems.filter((i) => i.item_id !== itemId) })),
   setModels: (models) => set({ models }),
@@ -650,8 +719,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
 
   dismissOnboarding: (starters) => {
-    writeStorage('lyon-bruv:onboardingDone', true);
-    if (starters?.length) writeStorage('lyon-bruv:starters', starters);
+    const id = get().user?.user_id;
+    if (id) writeStorage(`lyon-bruv:onboardingDone:${id}`, true);
+    if (id && starters?.length) writeStorage(`lyon-bruv:starters:${id}`, starters);
     set((state) => ({
       onboardingDismissed: true,
       starterPrompts: starters?.length ? starters : state.starterPrompts,
@@ -695,20 +765,26 @@ export const useAppStore = create<AppState>((set, get) => ({
       return next;
     }),
 
-  hydrateThreadHistory: (threadId, items, nextBeforeSeq) =>
+  hydrateThreadHistory: (threadId, items, nextBeforeSeq, prepend) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
-      const mapped: ChatMessage[] = items.map((m) => ({
-        id: `seq-${m.seq}`,
-        seq: m.seq,
-        role: m.role === 'user' ? 'user' : 'assistant',
-        content: stripEnvelopeHeader(m.content || ''),
-        createdAt: m.created_at || m.occurred_at,
-        turnId: m.turn_id,
-        botId: m.bot_id,
-        failed: m.failed,
-        artifacts: artifactsFor({ ...m }),
-      }));
+      const mapped: ChatMessage[] = items.filter(m => !m.private && m.subtype !== 'batch' && !(m.role === 'bot' && m.subtype)).map((m) => {
+        const peer = m.role === 'bot' && !m.kind ? marker('message_from_bot', {}) : marker(m.kind, m);
+        if (peer) return { id: `seq-${m.seq}`, seq: m.seq, turnId: m.turn_id, createdAt: m.created_at,
+          role: 'system', content: '', peer };
+        return {
+          toolOutput: m.role === 'tool',
+          id: `seq-${m.seq}`,
+          seq: m.seq,
+          role: m.role === 'user' ? 'user' : 'assistant',
+          content: stripEnvelopeHeader(m.content || ''),
+          createdAt: m.created_at || m.occurred_at,
+          turnId: m.turn_id,
+          botId: m.bot_id,
+          failed: m.failed,
+          artifacts: artifactsFor({ ...m }),
+        };
+      });
       const combined = [...mapped, ...existing.messages];
       const bySeq = new Map<number, ChatMessage>();
       const optimistic: ChatMessage[] = [];
@@ -727,11 +803,44 @@ export const useAppStore = create<AppState>((set, get) => ({
           } : msg);
         }
       }
-      const deduped = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      const deliveries = new Set<string>();
+      const ordered = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      // History can omit turn IDs. Link a tool-only row to the live result by
+      // source sequence and artifact ID, never by filename or message text.
+      const outputs = new Map<string, ChatArtifactRef>();
+      for (const m of ordered) if (m.toolOutput) {
+        for (const file of m.artifacts ?? []) outputs.set(`${m.seq}:${file.artifactId}`, file);
+      }
+      const attached = new Map<string, ChatArtifactRef>();
+      for (const m of ordered) for (const step of m.tools ?? []) {
+        for (const a of step.artifacts ?? []) {
+          const key = `${step.resultSeq}:${a.artifactId}`;
+          const metadata = outputs.get(key);
+          if (metadata) {
+            attached.set(`${m.seq}:${a.artifactId}`, metadata);
+            outputs.delete(key);
+          }
+        }
+      }
+      const deduped = ordered.flatMap(m => {
+        if (m.peer?.delivery_id) {
+          const id = `${m.peer.kind}:${m.peer.delivery_id}`;
+          if (deliveries.has(id)) return [];
+          deliveries.add(id);
+        }
+        if (!m.artifacts?.length) return [m];
+        const artifacts = m.artifacts.flatMap(file => {
+          const key = `${m.seq}:${file.artifactId}`;
+          if (m.toolOutput && !outputs.has(key)) return [];
+          return [attached.get(key) ?? file];
+        });
+        return m.toolOutput && !artifacts.length ? [] : [{ ...m, artifacts }];
+      });
       const durable = new Map(deduped.filter(m => m.role === 'user').map(m => [m.content.trim(), m]));
       const pending = optimistic.filter(m => {
         const match = durable.get(m.content.trim());
-        if (!match || m.role !== 'user') return true;
+        if (!match || m.role !== 'user' || (m.turnId && match.turnId !== m.turnId)) return true;
+        durable.delete(m.content.trim());
         if (m.artifacts && !match.artifacts) {
           const index = deduped.indexOf(match);
           deduped[index] = { ...match, artifacts: m.artifacts };
@@ -747,7 +856,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             appliedSeq: Math.max(existing.appliedSeq, maxSeq),
             messages: [...deduped, ...pending],
             historyLoaded: true,
-            nextBeforeSeq,
+            paginated: prepend || existing.paginated,
+            nextBeforeSeq: !prepend && existing.paginated ? existing.nextBeforeSeq : nextBeforeSeq,
           },
         },
       };
@@ -775,6 +885,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             messages: [...existing.messages, msg],
             activeTurnId: turnId ?? existing.activeTurnId,
             activeTurnStatus: 'QUEUED',
+            activeTurnRevision: 0,
+            deltaTurnId: turnId, deltaCursor: '0-0',
             cloudWaking: false,
             livePhase: undefined,
             streamingText: '',
@@ -796,10 +908,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             livePhase: undefined,
             streamingText: existing.streamingText + textDelta,
             streamingThinking: existing.streamingThinking + thinkingDelta,
-            activeTurnStatus:
-              existing.activeTurnStatus === 'IDLE' || existing.activeTurnStatus === 'QUEUED'
-                ? 'RUNNING'
-                : existing.activeTurnStatus,
+            activeTurnStatus: 'RUNNING',
           },
         },
       };
@@ -816,24 +925,30 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? 'FAILED'
             : 'IDLE';
       const terminal = mappedStatus === 'IDLE' || mappedStatus === 'FAILED';
+      const sameTurn = !!existing.activeTurnId && existing.activeTurnId === snap.turn_id;
+      const resume = sameTurn && existing.deltaTurnId === snap.turn_id && existing.deltaCursor !== '0-0';
       const interrupted = ['FAILED', 'CANCELLED', 'CANCELED'].includes(statusUpper);
       const turnId = snap.turn_id || existing.activeTurnId || undefined;
       const nextSeq = typeof snap.applied_seq === 'number' ? snap.applied_seq : snap.last_seq ?? 0;
       return {
+        inboxItems: terminal && turnId ? state.inboxItems.filter(item =>
+          (item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id) !== turnId) : state.inboxItems,
         threads: {
           ...state.threads,
           [threadId]: {
             ...existing,
             // Rule 5: unconditionally replace cursor with applied_seq (even downward!)
             appliedSeq: nextSeq,
-            deltaCursor: snap.delta_cursor || '0-0',
+            deltaTurnId: terminal ? undefined : snap.turn_id,
+            deltaCursor: !terminal && resume ? existing.deltaCursor : snap.delta_cursor || '0-0',
+            ...(!terminal && !sameTurn && { streamingText: '', streamingThinking: '', activeTools: [] }),
             activeTurnId: terminal ? null : snap.turn_id || existing.activeTurnId,
-            activeTurnRevision: snap.revision ?? existing.activeTurnRevision,
+            activeTurnRevision: snap.revision ?? (sameTurn ? existing.activeTurnRevision : 0),
             activeTurnStatus: mappedStatus,
             ...(terminal && {
               cloudWaking: false, livePhase: undefined, activeTools: [], swarmWorkers: [], swarmRunId: undefined,
               streamingText: '', streamingThinking: '',
-              messages: flushTurn(existing, nextSeq, interrupted, turnId),
+              messages: interrupted && (!snap.turn_id || sameTurn) ? flushTurn(existing, nextSeq, true, turnId) : existing.messages,
               ...(interrupted && turnId && { lastFinishedTurn: { id: turnId, reply: null }, finishedAt: Date.now() }),
             }),
           },
@@ -849,6 +964,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       const payload = frame.payload || {};
       const kind = frame.kind;
 
+      const advance = { threads: { ...state.threads, [tid]: { ...existing, appliedSeq: nextSeq } } };
+      const legacyRelay = kind === 'bot_message' || (kind === 'bot.message' && /INFORMATION_ONLY|botbatch:|From bot:dispatch/.test(extractText(payload)));
+      const peer = legacyRelay ? marker('message_from_bot', {}) : marker(kind, payload);
+      if (payload.private || payload.subtype === 'batch' || (payload.subtype && kind.startsWith('bot')) || payload.name === 'bot_dispatch') return advance;
+      if (peer) {
+        if (existing.messages.some(m => m.seq === frame.seq || (peer.delivery_id && m.peer?.kind === peer.kind && m.peer.delivery_id === peer.delivery_id))) return advance;
+        const row: ChatMessage = { id: `seq-${frame.seq}`, seq: frame.seq, role: 'system', content: '',
+          turnId: frame.turn_id, peer, createdAt: frame.occurred_at };
+        return { threads: { ...state.threads, [tid]: { ...existing, appliedSeq: nextSeq, messages: [...existing.messages, row] } } };
+      }
+      if (frame.turn_id && existing.finishedTurns?.some(t => t.id === frame.turn_id) && !/^(assistant|user)[._]message$/.test(kind)) return advance;
+      const foreign = frame.turn_id && existing.activeTurnId && frame.turn_id !== existing.activeTurnId;
+      if (foreign && !/^(assistant|user)[._]message$/.test(kind)) return advance;
+      let inboxItems = state.inboxItems;
       let messages = existing.messages;
       let streamingText = existing.streamingText;
       let streamingThinking = existing.streamingThinking;
@@ -862,14 +991,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       let usage = existing.usage;
 
       if (kind === 'user.message' || kind === 'user_message') {
-        const text = stripEnvelopeHeader(extractText(payload));
-        const pending = messages.find(m => m.optimistic && m.role === 'user' && m.content.trim() === text.trim());
-        const attachments = artifactsFor(payload) ?? pending?.artifacts;
-        const priorCount = messages.length;
-        if (text) {
-          const normalized = text.trim();
-          messages = messages.filter((m) => !m.optimistic || m.role !== 'user' || m.content.trim() !== normalized);
+        if (!foreign && frame.turn_id && frame.seq > existing.appliedSeq && !existing.finishedTurns?.some(t => t.id === frame.turn_id)) {
+          activeTurnId = frame.turn_id;
+          if (typeof payload.revision === 'number') activeTurnRevision = Math.max(activeTurnRevision, payload.revision);
+          if (['IDLE', 'QUEUED', 'FAILED'].includes(activeTurnStatus)) activeTurnStatus = 'RUNNING';
         }
+        const text = stripEnvelopeHeader(extractText(payload));
+        const pending = messages.find(m => m.optimistic && (!m.turnId || !frame.turn_id || m.turnId === frame.turn_id) && m.role === 'user' && m.content.trim() === text.trim());
+        const ids = Array.isArray(payload.attachment_artifact_ids) ? payload.attachment_artifact_ids : [];
+        const attachments = artifactsFor(payload) ?? pending?.artifacts ?? (ids.length ? ids.filter(id => typeof id === 'string')
+          .map(artifactId => ({ artifactId, filename: artifactId })) : undefined);
+        const priorCount = messages.length;
+        const echoed = messages.find(m => frame.seq > 0 && m.seq === frame.seq);
+        if (echoed && frame.turn_id && !echoed.turnId) {
+          messages = messages.map(m => m === echoed ? { ...m, turnId: frame.turn_id } : m);
+        }
+        if (pending) messages = messages.filter(m => m !== pending);
         if ((text || attachments) && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
           messages = [...messages, {
             id: `seq-${frame.seq}`,
@@ -885,17 +1022,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       } else if (
         kind === 'assistant.message' ||
         kind === 'assistant_message' ||
-        kind === 'bot.message' ||
-        kind === 'bot_message'
+        kind === 'bot.message'
       ) {
-        const text = stripEnvelopeHeader(extractText(payload) || streamingText);
+        const historical = foreign || (frame.seq > 0 && frame.seq <= existing.appliedSeq);
+        const text = stripEnvelopeHeader(extractText(payload) || (historical ? '' : streamingText));
         const thinking =
+          (typeof payload.thinking === 'string' && payload.thinking) ||
           (typeof payload.reasoning_content === 'string' && payload.reasoning_content) ||
-          streamingThinking ||
+          (!historical && streamingThinking) ||
           undefined;
-        const finished = activeTools.filter(tool => tool.status !== 'running');
+        const finished = historical ? [] : activeTools.filter(tool => tool.status !== 'running');
         const allArts = artifactsFor(payload, finished);
 
+        if (frame.turn_id && frame.seq > 0) {
+          messages = messages.map(m => m.seq === frame.seq && !m.turnId ? { ...m, turnId: frame.turn_id } : m);
+        }
         if ((text || allArts || finished.length) && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
           messages = [
             ...messages,
@@ -912,6 +1053,9 @@ export const useAppStore = create<AppState>((set, get) => ({
               artifacts: allArts,
             },
           ];
+        }
+        if (historical) {
+          return { threads: { ...state.threads, [tid]: { ...existing, messages, appliedSeq: nextSeq } } };
         }
         streamingText = '';
         streamingThinking = '';
@@ -933,7 +1077,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ];
       } else if (kind === 'tool.completed' || kind === 'tool_result' || kind === 'tool.result' || kind === 'tool.finished' || kind === 'tool.failed') {
         const stepId = frame.step_id || String(payload.step_id || '');
-        const failed = kind === 'tool.failed' || payload.status === 'FAILED' || Boolean(payload.error);
+        const failed = kind === 'tool.failed' || payload.status === 'FAILED' || payload.is_error === true || Boolean(payload.error);
         const summary =
           typeof payload.summary === 'string'
             ? payload.summary
@@ -947,6 +1091,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             t.stepId === stepId
               ? {
                   ...t,
+                  resultSeq: frame.seq,
                   status: failed ? 'failed' : 'completed',
                   durationMs: t.startedAt ? Math.max(1, Date.now() - t.startedAt) : undefined,
                   summary,
@@ -958,8 +1103,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           activeTools = [
             ...activeTools,
             {
+              resultSeq: frame.seq,
               stepId: stepId || `step-${frame.seq}`,
-              toolName: String(payload.tool_name || payload.tool || 'generic'),
+              toolName: String(payload.tool_name || payload.tool || payload.name || 'generic'),
               status: failed ? 'failed' : 'completed',
               summary,
               artifacts,
@@ -971,12 +1117,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeTurnId = frame.turn_id || activeTurnId;
         activeTurnStatus = 'RUNNING';
         if (typeof payload.revision === 'number') activeTurnRevision = payload.revision;
+      } else if (kind === 'draft.reset') {
+        streamingText = streamingThinking = '';
       } else if (kind === 'turn.waiting') {
         activeTurnId = frame.turn_id || activeTurnId;
         activeTurnStatus = 'WAITING';
+        if (typeof payload.revision === 'number') activeTurnRevision = payload.revision;
       } else if (kind === 'turn.paused') {
         activeTurnId = frame.turn_id || activeTurnId;
         activeTurnStatus = 'PAUSED';
+        if (typeof payload.revision === 'number') activeTurnRevision = payload.revision;
       } else if (
         kind === 'turn.succeeded' ||
         kind === 'turn.completed' ||
@@ -998,6 +1148,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeTools = [];
         const id = frame.turn_id || activeTurnId;
         if (id) {
+          if (!succeeded) inboxItems = inboxItems.filter(item => {
+            const owner = item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id;
+            return owner ? owner !== id : item.thread_id !== tid;
+          });
+          if ((kind === 'turn.failed' || kind === 'turn_failed') && !messages.some(m => m.turnId === id && m.role === 'assistant')) {
+            const reason = String(payload.reason || '').toLowerCase();
+            messages = [...messages, { id: `failure-${id}`, seq: frame.seq, turnId: id, role: 'assistant', content: '',
+              failed: true, failure: ['timeout', 'rate_limit', 'unavailable'].includes(reason) ? reason : 'failed' }];
+          }
           const finalText = extractText(payload).trim() || messages.slice().reverse().find(
             (m) => m.turnId === id && m.role === 'assistant' && m.content.trim(),
           )?.content.trim();
@@ -1008,7 +1167,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       return {
-        unreadByBot: frame.seq > existing.appliedSeq ? threadActivity(state, tid) : state.unreadByBot,
+        inboxItems,
+        unreadByBot: frame.seq > existing.appliedSeq && /^(user|assistant)[._]message$/.test(kind) ? threadActivity(state, tid) : state.unreadByBot,
         threads: {
           ...state.threads,
           [tid]: {
@@ -1037,19 +1197,25 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyPlane2Delta: (threadId, delta) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      if (delta.turn_id && (existing.activeTurnId && delta.turn_id !== existing.activeTurnId ||
+        existing.finishedTurns?.some(t => t.id === delta.turn_id) || existing.lastFinishedTurn?.id === delta.turn_id)) return state;
       const nextDeltaCursor = delta.delta_id || existing.deltaCursor;
+      if ((!delta.turn_id || existing.deltaTurnId === delta.turn_id) && delta.delta_id && compareCursor(delta.delta_id, existing.deltaCursor) <= 0) return state;
+      const token = delta.kind === 'assistant.text.delta' || delta.kind === 'assistant.thinking.delta';
       let usage = existing.usage;
       if (delta.kind === 'turn.usage') {
         const u = (delta.usage || delta.payload) as UsageSnapshot | undefined;
         if (u) usage = u;
       }
       return {
-        unreadByBot: delta.kind === 'assistant.text.delta' ? threadActivity(state, threadId) : state.unreadByBot,
         threads: {
           ...state.threads,
           [threadId]: {
             ...existing,
             deltaCursor: nextDeltaCursor,
+            deltaTurnId: delta.turn_id || existing.activeTurnId || undefined,
+            ...(token && { activeTurnId: delta.turn_id || existing.activeTurnId, activeTurnStatus: 'RUNNING' as const }),
+            ...(delta.kind === 'draft.reset' && { streamingText: '', streamingThinking: '' }),
             usage,
           },
         },
@@ -1077,12 +1243,20 @@ export const useAppStore = create<AppState>((set, get) => ({
               }
             : b,
         );
-        return { bots, unreadByBot: updateUnread(state, p.bot_id, true) };
+        return { bots };
+      }
+
+      if (kind === 'bot.quarantined') {
+        botVersion++;
+        return { bots: state.bots.map(b => b.bot_id === p.bot_id ? { ...b, lifecycle_status: 'QUARANTINED_UNKNOWN', unresolved_count: Number(p.unknown_steps) } : b) };
       }
 
       if (kind === 'bot.removed' && typeof p.bot_id === 'string') {
+        botVersion++;
+        const pinPreferences = state.pinPreferences.filter(id => id !== p.bot_id);
+        if (state.pinsCustomized) writeStorage('lyon-bruv:pinnedBotIds', pinPreferences);
         const bots = state.bots.filter((b) => b.bot_id !== p.bot_id);
-        return { ...botListState(state, bots), unreadByBot: updateUnread(state, p.bot_id, false) };
+        return { ...botListState(state, bots), pinPreferences, unreadByBot: updateUnread(state, p.bot_id, false) };
       }
 
       if (kind === 'workspace.status' && typeof p.workspace_id === 'string') {
@@ -1120,7 +1294,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           session_id: typeof p.session_id === 'string' ? p.session_id : event.session_id || '',
           thread_id: typeof p.thread_id === 'string' ? p.thread_id : '',
           bot_id: typeof p.bot_id === 'string' ? p.bot_id : undefined,
-          kind: typeof p.kind === 'string' ? p.kind : 'APPROVAL',
+          kind: String(p.item_kind || p.kind || 'UNKNOWN'),
+          hydration: 'pending',
+          turn_id: typeof p.turn_id === 'string' ? p.turn_id : undefined,
           priority: typeof p.priority === 'number' ? p.priority : 0,
           title: typeof p.title === 'string' ? p.title : '',
           payload_json:
@@ -1130,6 +1306,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           status: 'OPEN',
           created_at: event.created_at || event.occurred_at || new Date().toISOString(),
         };
+        void hydrateInbox(item);
         return { inboxItems: [item, ...state.inboxItems], unreadByBot: updateUnread(state, item.bot_id, true) };
       }
 
@@ -1201,9 +1378,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       return state;
     }),
 
+  reconcileControl: (tid, id, control) => {
+    const thread = get().threads[tid];
+    if (thread?.activeTurnId !== id) return;
+    if (control.status === 'CANCELLED') {
+      get().applyPlane2Durable({ thread_id: tid, turn_id: id, kind: 'turn.cancelled', seq: thread.appliedSeq, payload: {} });
+    } else if (control.revision && control.revision > thread.activeTurnRevision) {
+      set({ threads: { ...get().threads, [tid]: { ...thread, activeTurnRevision: control.revision } } });
+    }
+  },
+
   resetSessionState: () =>
     set({
       ...preferenceDefaults,
+      sessionEpoch: get().sessionEpoch + 1,
+      settingsOpen: false, createAssistantOpen: false, onboardingDismissed: false, starterPrompts: [],
       user: null,
       session: null,
       bots: [],
@@ -1230,9 +1419,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     }),
 }));
 
+function compareCursor(a: string, b: string) {
+  if (!/^\d+-\d+$/.test(a) || !/^\d+-\d+$/.test(b)) return a === b ? 0 : 1;
+  const [at, ai] = a.split('-').map(BigInt), [bt, bi] = b.split('-').map(BigInt);
+  return at === bt ? Number(ai - bi) : Number(at - bt);
+}
+
+export function inSession(w: Workspace, session: Session | null) {
+  return w.execution_kind === 'CLOUD' && session?.cloud_workspace_id ? w.workspace_id === session.cloud_workspace_id
+    : !w.session_id || w.session_id === session?.session_id;
+}
+
 function workspaceUpdate(state: AppState, workspaces: Workspace[]) {
   const ready = workspaces.some((w) => w.execution_kind === 'CLOUD' && ['RUNNING', 'AWAKE'].includes(w.status) &&
-    (!w.session_id || w.session_id === state.session?.session_id));
+    inSession(w, state.session));
   if (!ready) return { workspaces };
   const threads = { ...state.threads };
   for (const [id, thread] of Object.entries(threads)) {
@@ -1243,11 +1443,12 @@ function workspaceUpdate(state: AppState, workspaces: Workspace[]) {
 
 // Keep pre-warming on the send path, never on hydration, navigation or workspace reads.
 export async function submitChatTurn(threadId: string, input: Parameters<typeof api.submitTurn>[1], attachments?: ChatArtifactRef[]) {
-  const { session, workspaces, appendOptimisticUserMessage } = useAppStore.getState();
+  const { session, workspaces, threads, appendOptimisticUserMessage } = useAppStore.getState();
+  if (threads[threadId] && !['IDLE', 'FAILED'].includes(threads[threadId].activeTurnStatus)) throw new Error('Turn already active');
   appendOptimisticUserMessage(threadId, input.text, undefined, attachments);
   const pending = useAppStore.getState().threads[threadId].messages.at(-1);
   const cloud = workspaces.find((w) => w.execution_kind === 'CLOUD' && w.status !== 'DELETED' &&
-    (!w.session_id || w.session_id === session?.session_id));
+    inSession(w, session));
   if (cloud && ['SLEEPING', 'OFFLINE', 'CREATING', 'WAKING'].includes(cloud.status) && needsCloudComputer(input.text)) {
     const alreadyWaking = Object.values(useAppStore.getState().threads).some((thread) => thread.cloudWaking);
     useAppStore.setState(({ threads }) => ({ threads: {
@@ -1271,7 +1472,17 @@ export async function submitChatTurn(threadId: string, input: Parameters<typeof 
     }
   }
   try {
-    return await api.submitTurn(threadId, { ...input, executionHint: 'CLOUD' });
+    const receipt = await api.submitTurn(threadId, { ...input, executionHint: 'CLOUD' });
+    useAppStore.setState(state => {
+      const thread = state.threads[threadId];
+      if (!thread || state.session !== session || !receipt?.turn_id || !pending || !thread.messages.includes(pending) ||
+        thread.finishedTurns?.some(t => t.id === receipt.turn_id)) return state;
+      return { threads: { ...state.threads, [threadId]: { ...thread,
+        activeTurnId: thread.activeTurnId || receipt.turn_id,
+        messages: thread.messages.map(m => m === pending ? { ...m, turnId: receipt.turn_id } : m),
+      } } };
+    });
+    return receipt;
   } catch (error) {
     useAppStore.setState(({ threads }) => {
       const thread = threads[threadId];

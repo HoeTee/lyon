@@ -1,3 +1,4 @@
+import { signOut } from '../state/logout';
 import { SheetHeader } from './SheetHeader';
 import { useDialogExit } from './useDialogExit';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -51,7 +52,7 @@ export function SettingsModal() {
   const user = useAppStore((s) => s.user);
   const models = useAppStore((s) => s.models);
   const setModels = useAppStore((s) => s.setModels);
-  const resetSessionState = useAppStore((s) => s.resetSessionState);
+
   const t = getMessages(locale);
 
   const zh = locale === 'zh-CN';
@@ -81,6 +82,8 @@ export function SettingsModal() {
   }, [showAddProvider, tab, models.length]);
 
   // Provider form
+  const [editingProvider, setEditingProvider] = useState<LLMProvider>();
+  const probeVersion = useRef(0);
   const [provName, setProvName] = useState('');
   const [provPreset, setProvPreset] = useState('custom');
   const [provUrl, setProvUrl] = useState('');
@@ -91,6 +94,7 @@ export function SettingsModal() {
   const [savingProv, setSavingProv] = useState(false);
 
   // Webhook form
+  const [editingHook, setEditingHook] = useState<UserWebhook>();
   const [whChannel, setWhChannel] = useState('');
   const [whUrl, setWhUrl] = useState('');
   const webhookSecret = useRef<HTMLInputElement>(null);
@@ -148,13 +152,14 @@ export function SettingsModal() {
     setProvPreset(preset.id);
     setProvName(preset.name);
     setProvUrl(preset.base_url);
-    if (preset.default_models?.length) {
-      setProvModels(preset.default_models.join(', '));
-    }
+    probeVersion.current++;
+    setEditingProvider(undefined);
+    setProvModels((preset.default_models ?? []).join(', '));
   };
 
   const handleProbe = async () => {
     if (!provUrl.trim()) return;
+    const version = ++probeVersion.current;
     setProbing(true);
     try {
       const firstModel = provModels
@@ -166,6 +171,7 @@ export function SettingsModal() {
         api_key: keyInput.current?.value.trim() || undefined,
         test_model: firstModel,
       });
+      if (version !== probeVersion.current) return;
       if (res.ok) {
         const discovered = res.discovered_models || [];
         if (discovered.length > 0 && !provModels.trim()) {
@@ -196,12 +202,15 @@ export function SettingsModal() {
         .map((s) => s.trim())
         .filter(Boolean);
       await api.upsertProvider({
+        provider_id: editingProvider?.provider_id,
+        set_default_model: editingProvider ? models.find(m => m.is_default && m.id.startsWith(`${editingProvider.slug}/`))?.id : undefined,
         name: provName.trim(),
         preset: provPreset,
         base_url: provUrl.trim(),
         api_key: keyInput.current?.value.trim() || undefined,
         model_ids: modelIds,
       });
+      setEditingProvider(undefined);
       setProvName('');
       setProvUrl('');
       setProvPreset('custom');
@@ -226,41 +235,29 @@ export function SettingsModal() {
     }
   };
 
-  const handleSaveWebhook = async () => {
-    if (!whChannel.trim() || !whUrl.trim()) return;
+  function editHook(hook?: UserWebhook) {
+    setEditingHook(hook);
+    setWhChannel(hook?.channel ?? '');
+    setWhUrl(hook?.url ?? '');
+    if (webhookSecret.current) webhookSecret.current.value = '';
+  }
+
+  async function mutateHook(action: 'save' | 'toggle' | 'delete', hook = editingHook) {
+    if (savingWh || (action === 'save' && (!whChannel.trim() || !whUrl.trim()))) return;
     setSavingWh(true);
     try {
-      const saved = await api.upsertWebhook({
-        channel: whChannel.trim(),
-        url: whUrl.trim(),
-        secret: webhookSecret.current?.value.trim() || undefined,
-        enabled: true,
-      });
-      setWebhooks((prev) => {
-        const idx = prev.findIndex((w) => w.webhook_id === saved.webhook_id);
-        return idx >= 0 ? prev.map((w, i) => (i === idx ? saved : w)) : [saved, ...prev];
-      });
-      setWhChannel('');
-      setWhUrl('');
-      if (webhookSecret.current) webhookSecret.current.value = '';
+      if (action === 'delete' && hook) await api.deleteWebhook(hook.webhook_id);
+      else if (action === 'toggle' && hook) await api.upsertWebhook({ webhook_id: hook.webhook_id,
+        channel: hook.channel, url: hook.url, enabled: !hook.enabled });
+      else await api.upsertWebhook({ webhook_id: hook?.webhook_id, channel: whChannel.trim(), url: whUrl.trim(),
+        secret: webhookSecret.current?.value.trim() || undefined, enabled: hook?.enabled ?? true });
+      if (action === 'save' || hook?.webhook_id === editingHook?.webhook_id) editHook();
+      setWebhooks(await api.listWebhooks());
       toast.success(t.settings.webhookSaved);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
-    } finally {
-      setSavingWh(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await api.logout();
-    } catch {
-      // Clear local state regardless
-    }
-    setOpen(false);
-    resetSessionState();
-    toast.success(t.auth.logoutDone);
-  };
+    } finally { setSavingWh(false); }
+  }
 
   const navItems: Array<{ id: SettingsTab; label: string; Icon: typeof Settings }> = [
     { id: 'general', label: t.settings.tabGeneral, Icon: Settings },
@@ -456,7 +453,7 @@ export function SettingsModal() {
                       <input
                         type="url"
                         value={provUrl}
-                        onChange={(e) => setProvUrl(e.target.value)}
+                        onChange={(e) => { probeVersion.current++; setProvUrl(e.target.value); }}
                         placeholder={t.settings.providerUrl}
                         className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
                       />
@@ -515,6 +512,12 @@ export function SettingsModal() {
                               {p.base_url} {p.key_hint ? `· ${p.key_hint}` : ''}
                             </div>
                           </div>
+                          {p.scope === 'USER' && <button onClick={() => {
+                            handleApplyPreset({ id: p.preset || 'custom', name: p.name, base_url: p.base_url,
+                              default_models: models.filter(m => m.id.startsWith(`${p.slug}/`)).map(m => m.id.slice(p.slug.length + 1)) });
+                            setEditingProvider(p);
+                            setShowAddProvider(true);
+                          }}>{zh ? '编辑' : 'Edit'}</button>}
                           <button
                             type="button"
                             onClick={() => handleDeleteProvider(p.provider_id)}
@@ -562,13 +565,14 @@ export function SettingsModal() {
                   <button
                     type="button"
                     disabled={savingWh || !whChannel.trim() || !whUrl.trim()}
-                    onClick={handleSaveWebhook}
+                    onClick={() => void mutateHook('save')}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-40"
                   >
                     {savingWh && <Loader2 className="h-3 w-3 animate-spin" />}
                     <span>{t.settings.webhookSave}</span>
                   </button>
 
+                {editingHook && <button onClick={() => editHook()}>{t.common.cancel}</button>}
                 {webhooks.length === 0 ? (
                   <p className="text-xs text-[var(--text-muted)]">{t.settings.noWebhooks}</p>
                 ) : (
@@ -580,6 +584,11 @@ export function SettingsModal() {
                       >
                         <div className="text-xs font-medium text-[var(--text-primary)]">{w.channel}</div>
                         <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">{w.url}</div>
+                        <fieldset disabled={savingWh} className="mt-2 flex gap-4 text-xs">
+                          <button onClick={() => editHook(w)}>{zh ? '编辑' : 'Edit'}</button>
+                          <button onClick={() => void mutateHook('toggle', w)}>{w.enabled ? (zh ? '停用' : 'Disable') : (zh ? '启用' : 'Enable')}</button>
+                          <button onClick={() => void mutateHook('delete', w)}>{zh ? '删除' : 'Delete'}</button>
+                        </fieldset>
                       </div>
                     ))}
                   </div>
@@ -592,7 +601,7 @@ export function SettingsModal() {
               <div className="settings-card settings-line">
                 <span className="grid size-9 shrink-0 place-items-center rounded-full bg-[var(--bot-accent)] font-semibold text-white">{(user.display_name || user.username).slice(0,1)}</span>
                 <div className="min-w-0 flex-1">{user.display_name || user.username}<div className="text-xs text-[var(--text-muted)]">{user.email}</div></div>
-                <button className="shrink-0" onClick={handleLogout}>{t.auth.logout}</button>
+                <button className="shrink-0" onClick={signOut}>{t.auth.logout}</button>
               </div>
               <h3 className="settings-heading">{zh ? '关联账号' : 'Connected accounts'}</h3>
               <div className="settings-card">

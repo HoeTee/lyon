@@ -43,7 +43,7 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string) {
   const rows: (ChatMessage | CallRow)[] = [];
   let anchor = unreadAfter;
   function append(message: ChatMessage) {
-    const row = message.turnId && byTurn.get(message.turnId);
+    const row = !message.peer && !message.failure && message.turnId && byTurn.get(message.turnId);
     if (!row) {
       rows.push(message);
       return;

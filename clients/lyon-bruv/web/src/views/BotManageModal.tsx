@@ -3,7 +3,7 @@ import { ArrowLeft, LockKeyhole, Plug, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Bot, BotProfile } from '../api/types';
 import { api } from '../api/client';
-import { useAppStore } from '../state/store';
+import { removeBot, useAppStore } from '../state/store';
 import type { Knowledge } from '../state/botKnowledge';
 import { getMessages } from '../i18n';
 import { BotPicker } from '../components/common/BotPicker';
@@ -24,14 +24,24 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
   const store = useAppStore.getState();
   const profile = bot.profile_json;
   const { shape, hueId } = botAppearance(bot);
-  const [style, setStyle] = useState<BotStyle>({ shape, hue_id: hueId });
-  const [name, setName] = useState(botDisplayName(bot));
-  const [description, setDescription] = useState(typeof profile?.description === 'string' ? profile.description : '');
-  const [instructions, setInstructions] = useState(typeof profile?.instructions === 'string' ? profile.instructions
-    : typeof profile?.system_prompt === 'string' ? profile.system_prompt : '');
-  const [model, setModel] = useState(typeof profile?.model === 'string' ? profile.model : '');
-  const initialEffort = profile?.reasoning_effort;
-  const [effort, setEffort] = useState<string>(initialEffort === 'low' || initialEffort === 'high' ? initialEffort : 'medium');
+  const [draft, setDraft] = useState<BotProfile>({});
+  const base = useRef<BotProfile>({});
+  function change(values: BotProfile) {
+    const next = { ...draft };
+    for (const [key, value] of Object.entries(values)) {
+      if (!(key in next)) base.current[key] = profile?.[key];
+      if (value === profile?.[key]) delete next[key];
+      else next[key] = value;
+    }
+    setDraft(next);
+  }
+  const style = { shape: draft.shape ?? shape, hue_id: draft.hue_id ?? hueId } as BotStyle;
+  const name = draft.display_name ?? botDisplayName(bot);
+  const setName = (display_name: string) => change({ display_name });
+  const description = draft.description ?? profile?.description ?? '';
+  const instructions = draft.instructions ?? profile?.instructions ?? profile?.system_prompt ?? '';
+  const model = draft.model ?? profile?.model ?? '';
+  const effort = draft.reasoning_effort ?? profile?.reasoning_effort ?? 'medium';
   const [skills, setSkills] = useState(false);
   const [saving, setSaving] = useState(false);
   const returningFromMarket = useRef(false);
@@ -65,13 +75,20 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
   async function save(fields: BotProfile, config = false) {
     setSaving(true);
     try {
-      // Bundle writes can change profile fields before the account event arrives.
-      const current = config ? bot : (await api.listBots({ includeHidden: true })).find(b => b.bot_id === bot.bot_id);
-      if (!current || useAppStore.getState().user !== store.user) return;
-      const updated = await api.patchBot(bot.bot_id, config ? { instructions, model, reasoning_effort: effort }
-        : { profile_json: { ...current.profile_json, ...fields } });
-      if (useAppStore.getState().user !== store.user) return;
+      const changes = config ? { instructions, model, reasoning_effort: effort } : fields;
+      const dirty = Object.fromEntries(Object.entries(changes).filter(([key]) => key in draft));
+      if (!Object.keys(dirty).length) return;
+      const { bot: current, etag } = await api.botRevision(bot.bot_id);
+      if (useAppStore.getState().sessionEpoch !== store.sessionEpoch) return;
+      if (Object.keys(dirty).some(key => current.profile_json?.[key] !== base.current[key])) {
+        store.upsertBot(current);
+        toast.error(zh ? '字段已被修改，请重新打开并核对。' : 'Field changed elsewhere. Reopen to review.');
+        return;
+      }
+      const updated = await api.patchBot(bot.bot_id, config ? dirty : { profile_json: dirty }, etag);
+      if (useAppStore.getState().sessionEpoch !== store.sessionEpoch) return;
       store.upsertBot(updated);
+      setDraft(prev => Object.fromEntries(Object.entries(prev).filter(([k,v]) => !(k in dirty) || draft[k] !== v)));
       toast.success(t.botManage.saved);
     } catch { toast.error(t.common.unknownError); }
     finally { setSaving(false); }
@@ -80,10 +97,8 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
     if (bot.is_primary || !window.confirm(t.botManage.deleteConfirm)) return;
     setSaving(true);
     try {
-      await api.deleteBot(bot.bot_id);
-      store.setBots(useAppStore.getState().bots.filter(b => b.bot_id !== bot.bot_id));
-      toast.success(t.botManage.deleted);
-    } catch { toast.error(t.common.unknownError); }
+      if (await removeBot(bot)) toast.success(t.botManage.deleted);
+    } catch (error) { toast.error(error instanceof Error ? error.message : t.common.unknownError); }
     finally { setSaving(false); }
   }
   const nameChanged = name.trim() !== botDisplayName(bot);
@@ -105,7 +120,7 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
         <AssistantAvatar bot={preview} size="xl" />
         <input ref={title} required aria-label={t.createAssistant.nameLabel} value={name} onChange={e => setName(e.target.value)}
           className="block w-full rounded text-[26px] font-semibold outline-none focus:bg-white/5" />
-        <input value={description} onChange={e => setDescription(e.target.value)} placeholder={zh ? '添加一句话简介' : 'Add a one-line description'}
+        <input value={description} onChange={e => change({ description: e.target.value })} placeholder={zh ? '添加一句话简介' : 'Add a one-line description'}
           className="block w-full rounded py-1 text-white/75 outline-none placeholder:text-white/60 focus:bg-white/5" />
         <div className="flex items-center gap-1.5 text-white/60"><LockKeyhole size={14} />{zh ? '仅自己可见' : 'Private to you'}
           {(nameChanged || descriptionChanged) && <button disabled={saving || busy || !name.trim()} className={`${saveButton} ml-auto`}>{t.common.save}</button>}
@@ -126,21 +141,21 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
           {!connectors.length && <p className="flex items-center gap-2 text-white/75"><Plug className="shrink-0" size={15} />{zh ? '从账号库选择连接器，挂载后此助手即可使用。' : 'Available from your account pool — mount connectors below to enable them for this Bot.'}</p>}
         </div>}
         <details className={card}><summary className="cursor-pointer">{zh ? '外观' : 'Appearance'}</summary>
-          <div className="mt-4 text-center [&_input]:hidden"><BotPicker value={style} onChange={setStyle} name={name} onNameChange={setName} />
+          <div className="mt-4 text-center [&_input]:hidden"><BotPicker value={style} onChange={next => change(Object.fromEntries(Object.entries(next).filter(([k,v]) => v !== style[k as keyof BotStyle])))} name={name} onNameChange={setName} />
             <button className={`${saveButton} mt-4`} disabled={saving || busy} onClick={() => save(style)}>{t.common.save}</button></div>
         </details>
         <details className={card}><summary className="cursor-pointer">{zh ? '模型与指令' : 'Model & Instructions'}</summary>
           <div className="mt-4 grid gap-3 [&_select]:rounded-lg [&_select]:bg-[#303030] [&_select]:p-2">
             <label className="flex items-center justify-between">{t.botManage.modelLabel}
-              <select className="max-w-[65%]" value={model} onChange={e => setModel(e.target.value)}>
+              <select className="max-w-[65%]" value={model} onChange={e => change({ model: e.target.value })}>
                 <option value="">{t.chat.defaultModel}</option>
                 {models.map(m => <option key={m.id} value={m.id}>{m.display_name || m.id}</option>)}
               </select></label>
             <label className="flex items-center justify-between">{t.botManage.effortLabel}
-              <select value={effort} onChange={e => setEffort(e.target.value)}>
+              <select value={effort} onChange={e => change({ reasoning_effort: e.target.value })}>
                 <option value="low">{t.chat.effortLow}</option><option value="medium">{t.chat.effortMedium}</option><option value="high">{t.chat.effortHigh}</option>
               </select></label>
-            <label>{t.botManage.instructionsLabel}<textarea rows={6} className="mt-2 w-full rounded-xl bg-black/20 p-3" value={instructions} onChange={e => setInstructions(e.target.value)} /></label>
+            <label>{t.botManage.instructionsLabel}<textarea rows={6} className="mt-2 w-full rounded-xl bg-black/20 p-3" value={instructions} onChange={e => change({ instructions: e.target.value })} /></label>
             <button className={`${saveButton} justify-self-end`} disabled={saving} onClick={() => save({}, true)}>{t.common.save}</button>
           </div>
         </details>

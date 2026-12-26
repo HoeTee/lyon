@@ -1,3 +1,4 @@
+import type { Bot } from '../api/types';
 import { SheetHeader } from './SheetHeader';
 import { BotPicker } from '../components/common/BotPicker';
 import type { BotStyle } from '../utils/botAppearance';
@@ -9,15 +10,17 @@ import { api } from '../api/client';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
 
-export function CreateAssistantModal() {
+type Props = { select: (bot: Bot) => void };
+
+export function CreateAssistantModal(props: Props) {
   const open = useAppStore((s) => s.createAssistantOpen);
-  return open ? <CreateForm /> : null;
+  return open ? <CreateForm {...props} /> : null;
 }
 
-function CreateForm() {
+function CreateForm({ select }: Props) {
   const setOpen = useAppStore((s) => s.setCreateAssistantOpen);
   const upsertBot = useAppStore((s) => s.upsertBot);
-  const selectBot = useAppStore((s) => s.selectBot);
+  const owner = useAppStore(s => s.sessionEpoch);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
@@ -37,8 +40,9 @@ function CreateForm() {
         profile_json: { display_name, ...style },
         instructions: instructions.trim() || undefined,
       });
+      if (useAppStore.getState().sessionEpoch !== owner) return;
       upsertBot(bot);
-      selectBot(bot.bot_id);
+      select(bot);
       setOpen(false);
       toast.success(t.createAssistant.created);
     } catch (err) {

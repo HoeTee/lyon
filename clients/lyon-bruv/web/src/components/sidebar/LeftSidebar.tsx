@@ -43,11 +43,13 @@ export function LeftSidebar({ mobile = false, rail = false, onSelectAssistant }:
     const thread = threads[bot.main_thread_id || bot.thread_id];
     const status = thread && thread.activeTurnStatus !== 'IDLE' ? thread.activeTurnStatus : bot.progress_json?.status;
     const working = isBotWorking(bot, thread);
-    const last = thread?.messages.at(-1);
+    const last = thread?.messages.slice().reverse().find(m => !m.peer && m.content);
     const progress = bot.progress_json;
-    const summary = working ? progress?.current_action || thread?.streamingText || progress?.summary || t.sidebar.statusWorking
+    const summary = bot.lifecycle_status === 'QUARANTINED_UNKNOWN'
+      ? `${locale === 'zh-CN' ? '已隔离' : 'Quarantined'} · ${bot.unresolved_count ?? '—'}`
+      : working ? last?.content || t.sidebar.statusWorking
       : status === 'WAITING' ? t.sidebar.statusWaiting : status === 'FAILED' ? t.sidebar.statusError
-      : status === 'PAUSED' ? t.sidebar.statusPaused : last?.content || progress?.summary || t.sidebar.statusIdle;
+      : status === 'PAUSED' ? t.sidebar.statusPaused : last?.content || t.sidebar.statusIdle;
     const time = new Date(last?.createdAt || progress?.updated_at || '');
     const stamp = !Number.isFinite(+time) ? '' : time.toDateString() === new Date().toDateString()
       ? time.toLocaleTimeString(locale, { timeStyle: 'short' }) : time.toLocaleDateString(locale, { month: 'short', day: 'numeric' });

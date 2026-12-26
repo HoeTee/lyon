@@ -1,3 +1,4 @@
+import { ArtifactDownload, useArtifactPreview } from '../common/ArtifactAccess';
 import { useState } from 'react';
 import {
   ShieldCheck,
@@ -16,7 +17,7 @@ import {
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { InboxItem } from '../../api/types';
-import { useAppStore, type ChatArtifactRef, type SwarmWorkerView } from '../../state/store';
+import { hydrateInbox, useAppStore, type ChatArtifactRef, type SwarmWorkerView } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 
 const SAFE_INLINE_MIMES = new Set([
@@ -58,6 +59,7 @@ export function ApprovalCard({ item }: { item: InboxItem }) {
   const t = getMessages(locale);
 
   const payload = item.payload_json || {};
+  const command = (payload.args as Record<string, unknown> | undefined)?.command ?? payload.command;
   const detail =
     (typeof payload.summary === 'string' && payload.summary) ||
     (typeof payload.description === 'string' && payload.description) ||
@@ -92,8 +94,8 @@ export function ApprovalCard({ item }: { item: InboxItem }) {
             </p>
             <p className="text-xs text-[var(--text-secondary)]">{t.cards.approvalHint}</p>
           </div>
-          {typeof payload.command === 'string' && payload.command && (
-            <pre className="overflow-x-auto rounded-lg border border-white/10 bg-[#111] p-3 font-mono text-xs leading-5 text-neutral-100"><code>{payload.command}</code></pre>
+          {typeof command === 'string' && command && (
+            <pre className="overflow-x-auto rounded-lg border border-white/10 bg-[#111] p-3 font-mono text-xs leading-5 text-neutral-100"><code>{command}</code></pre>
           )}
           {detail && (
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
@@ -230,7 +232,7 @@ export function ProposalCard({ item }: { item: InboxItem }) {
   const payload = item.payload_json || {};
   const isTrust = item.kind === 'MCP_TRUST';
   const isEscalation = item.kind === 'BOT_ESCALATION';
-  const isAdminOnly = item.kind === 'UNKNOWN_RECONCILE';
+  const isAdminOnly = !isTrust && !isEscalation && !['BOT_CREATE_PROPOSAL', 'ROUTINE_CREATE_PROPOSAL', 'SKILL_CREATE_PROPOSAL'].includes(item.kind);
 
   const heading =
     item.kind === 'BOT_CREATE_PROPOSAL'
@@ -298,7 +300,7 @@ export function ProposalCard({ item }: { item: InboxItem }) {
                   onClick={() => resolve(false)}
                   className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                 >
-                  {t.cards.proposalReject}
+                  {isTrust ? t.cards.deny : t.cards.proposalReject}
                 </button>
               )}
             </div>
@@ -313,6 +315,11 @@ export function ProposalCard({ item }: { item: InboxItem }) {
  * Dispatcher for any InboxItem kind to the appropriate universal card.
  */
 export function InboxItemCard({ item }: { item: InboxItem }) {
+  const t = getMessages(useAppStore(s => s.locale));
+  if (item.hydration === 'pending') return <p role="status">{t.common.loading}</p>;
+  if (item.hydration || !item.payload_json || (item.kind === 'MCP_TRUST' && !item.payload_json.config_sha256)) {
+    return <button onClick={() => void hydrateInbox(item)}>{t.common.retry}</button>;
+  }
   if (item.kind === 'APPROVAL') return <ApprovalCard item={item} />;
   if (item.kind === 'QUESTION') return <QuestionCard item={item} />;
   return <ProposalCard item={item} />;
@@ -333,7 +340,8 @@ export function ArtifactCard({ artifact }: { artifact: ChatArtifactRef }) {
   const isImage = mime.startsWith('image/') && mime !== 'image/svg+xml';
   const isHtml = mime === 'text/html';
   const isSafeInline = SAFE_INLINE_MIMES.has(mime);
-  const canPreview = isSafeInline || isHtml;
+  const canPreview = (isSafeInline || isHtml) && (artifact.sizeBytes ?? 0) <= 20 * 1024 * 1024;
+  const preview = useArtifactPreview(previewOpen && isSafeInline ? api.artifactInlineUrl(artifact.artifactId) : undefined);
 
   const togglePreview = async () => {
     if (previewOpen) {
@@ -382,7 +390,7 @@ export function ArtifactCard({ artifact }: { artifact: ChatArtifactRef }) {
               {previewOpen ? t.cards.artifactClosePreview : t.cards.artifactPreview}
             </button>
           )}
-          <a
+          <ArtifactDownload filename={artifact.filename}
             href={api.artifactDownloadUrl(artifact.artifactId)}
             target="_blank"
             rel="noopener noreferrer"
@@ -390,23 +398,23 @@ export function ArtifactCard({ artifact }: { artifact: ChatArtifactRef }) {
           >
             <Download className="h-3.5 w-3.5" />
             {t.cards.artifactDownload}
-          </a>
+          </ArtifactDownload>
         </div>
       </div>
 
       {previewOpen && (
         <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-          {isImage && (
+          {preview && isImage && (
             <img
-              src={api.artifactInlineUrl(artifact.artifactId)}
+              src={preview}
               alt={artifact.filename}
               className="max-h-80 rounded-xl object-contain"
               loading="lazy"
             />
           )}
-          {!isImage && isSafeInline && (
+          {preview && !isImage && isSafeInline && (
             <iframe
-              src={api.artifactInlineUrl(artifact.artifactId)}
+              src={preview}
               title={artifact.filename}
               sandbox=""
               referrerPolicy="no-referrer"

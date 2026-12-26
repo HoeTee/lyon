@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles, Loader2, ChevronDown, Sun, Moon, Languages } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../api/client';
+import { api, APIError } from '../api/client';
 import type { AuthMethodItem } from '../api/types';
 import { useAppStore } from '../state/store';
+import { clearPendingLogout } from '../state/logout';
 import { getMessages } from '../i18n';
 
 interface AndroidBridge {
@@ -67,6 +68,18 @@ export function AuthView({ onAuthenticated }: { onAuthenticated: () => void }) {
   const locale = useAppStore((s) => s.locale);
   const setLocale = useAppStore((s) => s.setLocale);
   const setAuthState = useAppStore((s) => s.setAuthState);
+  async function confirmSession(id: string) {
+    try {
+      const me = await api.getMe();
+      if (me.user_id !== id) throw new Error(t.auth.sessionExpired);
+      clearPendingLogout();
+      setAuthState(me, true);
+      onAuthenticated();
+    } catch (error) {
+      api.setBearerToken(null);
+      toast.error(error instanceof APIError && error.status === 401 ? 'Session unavailable. Check browser cookies.' : t.common.unknownError);
+    }
+  }
   const t = getMessages(locale);
 
   useEffect(() => {
@@ -95,18 +108,18 @@ export function AuthView({ onAuthenticated }: { onAuthenticated: () => void }) {
       try {
         const res = await api.pollOAuth(pollingState);
         if (cancelled) return;
+        if (res.status === 'failed') throw new Error('Login failed');
         if (res.status === 'completed' && res.user) {
           if (res.token) api.setBearerToken(res.token);
           setPollingState(null);
           setOauthBusy(null);
-          setAuthState(res.user, true);
-          onAuthenticated();
+          await confirmSession(res.user.user_id);
           return;
         }
       } catch (err) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : t.common.unknownError;
-          if (/expired|failed|unauthorized/i.test(msg)) {
+          if ((err instanceof APIError && [400, 401, 403].includes(err.status)) || /expired|failed|unauthorized/i.test(msg)) {
             toast.error(msg);
             setPollingState(null);
             setOauthBusy(null);
@@ -150,8 +163,7 @@ export function AuthView({ onAuthenticated }: { onAuthenticated: () => void }) {
       if (resp.token) {
         api.setBearerToken(resp.token);
       }
-      setAuthState(resp.user, true);
-      onAuthenticated();
+      await confirmSession(resp.user.user_id);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
     } finally {

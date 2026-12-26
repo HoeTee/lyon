@@ -1,3 +1,5 @@
+import { Blob, mentionQueryAt, tokenStyle, type Mention } from './mentions';
+import { rebaseTokens, serializeDraft } from './mentionDraft';
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUp, Plus, X, Paperclip, CircleDot, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
 import { stopOutput, unlockAudio } from '../../utils/audioOutput';
@@ -84,6 +86,9 @@ export function Composer({
   const [mentionQuery, setMentionQuery] = useState('');
   const [mentionStart, setMentionStart] = useState(-1);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const tokens = useRef<Mention[]>([]);
+  const mirror = useRef<HTMLDivElement>(null);
+  const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
   const mentionOptionsRef = useRef<MentionOption[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -110,6 +115,7 @@ export function Composer({
     if (run?.intent === 'send') run.intent = 'keep';
     version.current++;
     restore.current = null;
+    tokens.current = rebaseTokens(tokens.current, draft.current, value, caret);
     draft.current = value;
     setText(value);
   }
@@ -117,6 +123,7 @@ export function Composer({
   function renderSpeech(run: Run, caret: Selection) {
     if (draft.current === run.draft.value) return;
     restore.current = caret;
+    tokens.current = rebaseTokens(tokens.current, draft.current, run.draft.value, caret.start);
     draft.current = run.draft.value;
     setText(draft.current);
   }
@@ -182,6 +189,7 @@ export function Composer({
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    if (mirror.current) mirror.current.scrollTop = el.scrollTop;
     if (restore.current) {
       const { start, end, direction } = restore.current;
       el.setSelectionRange(start, end, direction);
@@ -190,12 +198,11 @@ export function Composer({
   }, [text, recording]);
 
   const updateMentionState = (val: string, caret: number) => {
-    const before = val.slice(0, caret);
-    const match = before.match(/(^|\s)@([^\s@]*)$/);
+    const match = !composing.current && mentionQueryAt(val, caret);
     if (match) {
       setMentionOpen(true);
-      setMentionQuery(match[2] || '');
-      setMentionStart(caret - (match[2]?.length || 0) - 1);
+      setMentionQuery(match.query);
+      setMentionStart(match.start);
       setMentionIndex(0);
     } else {
       setMentionOpen(false);
@@ -209,17 +216,18 @@ export function Composer({
     const caret = el?.selectionStart ?? text.length;
     const start = mentionStart >= 0 ? mentionStart : text.lastIndexOf('@');
     if (start >= 0) {
-      const next = text.slice(0, start) + opt.insertText + text.slice(caret);
-      edit(next, start + opt.insertText.length, { start, end: caret });
+      const insert = opt.bot ? `\u2003${opt.label} ` : opt.insertText;
+      const next = text.slice(0, start) + insert + text.slice(caret);
+      edit(next, start + insert.length, { start, end: caret });
+      if (opt.bot) {
+        tokens.current.push({ start, end: start + insert.length - 1, bot: opt.bot });
+        tokens.current.sort((a,b) => a.start - b.start);
+      }
       setMentionOpen(false);
       setMentionStart(-1);
-      requestAnimationFrame(() => {
-        if (el) {
-          const pos = start + opt.insertText.length;
-          el.focus();
-          el.setSelectionRange(pos, pos);
-        }
-      });
+      const pos = start + insert.length;
+      restore.current = { start: pos, end: pos };
+      el?.focus();
     }
   };
 
@@ -371,11 +379,25 @@ export function Composer({
     }
   };
 
+  async function control(id: string, input: Parameters<typeof api.controlTurn>[2]) {
+    const epoch = useAppStore.getState().sessionEpoch;
+    try {
+      const receipt = await api.controlTurn(threadId, id, input);
+      if (receipt && useAppStore.getState().sessionEpoch === epoch) useAppStore.getState().reconcileControl(threadId, id, receipt);
+    } catch (error) {
+      if ((error as { status?: number }).status === 409) {
+        const snap = await api.getThreadSnapshot(threadId);
+        if (snap.turn_id === id && useAppStore.getState().sessionEpoch === epoch) useAppStore.getState().reconcileControl(threadId, id, snap);
+      }
+      throw error;
+    }
+  }
+
   const handleStop = async () => {
     if (!activeTurnId) return;
     setStopping(true);
     try {
-      await api.controlTurn(threadId, activeTurnId, {
+      await control(activeTurnId, {
         kind: 'CANCEL',
         expectedRevision: activeTurnRevision || undefined,
       });
@@ -388,7 +410,9 @@ export function Composer({
 
   async function handleSubmit(finalized?: string) {
     if (dictation.current) return finish('send');
-    const content = finalized ?? draft.current.trim();
+    const value = finalized ?? draft.current;
+    const serialized = serializeDraft(value, tokens.current, useAppStore.getState().bots ?? [], bot.bot_id);
+    const content = finalized === undefined ? serialized.text.trim() : serialized.text;
     if (!content.trim() && (finalized !== undefined || attachments.length === 0)) return;
     if (submitting.current || stopping || upload.current || (isRunning && (!activeTurnId || !content))) return;
 
@@ -398,7 +422,7 @@ export function Composer({
     setMentionOpen(false);
     try {
       if (isRunning && activeTurnId) {
-        await api.controlTurn(threadId, activeTurnId, {
+        await control(activeTurnId, {
           kind: 'STEER',
           text: content,
           expectedRevision: activeTurnRevision || undefined,
@@ -406,6 +430,10 @@ export function Composer({
       } else {
         const attachmentIds = attachments.map((a) => a.artifactId);
         const options: Record<string, unknown> = {};
+        if (serialized.mentions.length) {
+          const shift = serialized.text.indexOf(content);
+          options.mentions = serialized.mentions.map(m => ({ ...m, start: m.start - shift, end: m.end - shift }));
+        }
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
         const sentText = content || attachments.map((a) => `[${a.file.name}]`).join(' ');
@@ -430,6 +458,24 @@ export function Composer({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const el = e.currentTarget;
+    if (el.selectionStart === el.selectionEnd && !e.shiftKey && !e.ctrlKey && !e.metaKey &&
+        ['ArrowLeft', 'ArrowRight', 'Backspace', 'Delete'].includes(e.key)) {
+      const left = e.key === 'ArrowLeft' || e.key === 'Backspace';
+      const token = tokens.current.find(t => (left ? t.end : t.start) === el.selectionStart);
+      if (token) {
+        e.preventDefault();
+        setMentionOpen(false);
+        if (e.key.startsWith('Arrow')) {
+          const pos = left ? token.start : token.end;
+          el.setSelectionRange(pos, pos);
+        } else {
+          edit(text.slice(0, token.start) + text.slice(token.end), token.start, token);
+          restore.current = { start: token.start, end: token.start };
+        }
+        return;
+      }
+    }
     if (mentionOpen) {
       const opts = mentionOptionsRef.current;
       if (e.key === 'ArrowDown' && opts.length > 0) {
@@ -496,7 +542,8 @@ export function Composer({
         <div className="mt-2 flex flex-wrap gap-3 text-xs underline"><SpeechRecovery onSwitch={() => setDiagnostic('')} /></div>
       </div>}
       <MentionPopover
-        anchorEl={containerRef.current}
+        currentId={bot.bot_id}
+        anchorEl={anchor}
         query={mentionQuery}
         open={mentionOpen}
         activeIndex={mentionIndex}
@@ -561,15 +608,49 @@ export function Composer({
             }}><CircleDot size={15} className="text-red-400" />{zh ? '教助手执行任务' : 'Teach a task'}</button>
           </div>}
         </div>
+        <div className="relative min-w-0 flex-1 text-sm leading-6 pointer-coarse:text-base">
+          <div ref={mirror} aria-hidden className="draft-mirror pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap text-white [overflow-wrap:break-word]">
+            {(() => {
+              const nodes: React.ReactNode[] = [];
+              let offset = 0;
+              function plain(end: number) {
+                if (mentionOpen && mentionStart >= offset && mentionStart < end) {
+                  nodes.push(text.slice(offset, mentionStart), <span key="anchor" ref={setAnchor}>@</span>, text.slice(mentionStart + 1, end));
+                } else nodes.push(text.slice(offset, end));
+              }
+              for (const token of tokens.current) {
+                plain(token.start);
+                nodes.push(<span key={token.start} data-mention={token.bot.bot_id} style={tokenStyle(token.bot)}>
+                  <span className="relative inline-block w-[1em] align-middle [&_svg]:absolute [&_svg]:top-1/2 [&_svg]:-translate-y-1/2"><Blob bot={token.bot} /></span>{text.slice(token.start + 1, token.end)}
+                </span>);
+                offset = token.end;
+              }
+              plain(text.length);
+              return nodes;
+            })()}
+          </div>
         <textarea spellCheck={spellCheck}
+          onScroll={e => { if (mirror.current) mirror.current.scrollTop = e.currentTarget.scrollTop; }}
+          onSelect={e => {
+            if (composing.current) return;
+            const el = e.currentTarget;
+            let start = el.selectionStart, end = el.selectionEnd;
+            for (const token of tokens.current) {
+              if (start > token.start && start < token.end) start = start === end ? token.end : token.start;
+              if (end > token.start && end < token.end) end = token.end;
+            }
+            if (start !== el.selectionStart || end !== el.selectionEnd) el.setSelectionRange(start, end);
+            if (mentionOpen && start !== mentionStart + mentionQuery.length + 1) setMentionOpen(false);
+          }}
           ref={textareaRef}
           rows={1}
           value={text}
           onBeforeInput={() => { before.current = selection(); }}
-          onCompositionStart={() => { composing.current = true; }}
+          onCompositionStart={() => { composing.current = true; setMentionOpen(false); }}
           onCompositionEnd={e => {
             composing.current = false;
             if (draft.current !== e.currentTarget.value) edit(e.currentTarget.value, e.currentTarget.selectionStart);
+            updateMentionState(e.currentTarget.value, e.currentTarget.selectionStart);
             const run = dictation.current;
             if (run?.deferred) {
               run.deferred();
@@ -583,8 +664,9 @@ export function Composer({
           }}
           onKeyDown={handleKeyDown}
           placeholder={recording ? t.voiceSession.listening : formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
-          className="min-w-0 flex-1 resize-none bg-transparent text-sm pointer-coarse:text-base leading-6 text-white outline-none placeholder:text-[#898989]"
+          className="relative block w-full resize-none bg-transparent text-transparent caret-white outline-none placeholder:text-[#898989] [scrollbar-width:none]"
         />
+        </div>
         {recording ? <button type="button" title={t.chat.finishDictation} aria-label={t.chat.finishDictation}
           onMouseDown={e => e.preventDefault()} onClick={() => finish('keep')}
           className="flex h-[26px] pointer-coarse:h-11 shrink-0 items-center justify-center gap-1.5 rounded-full bg-white/10 px-2 text-sm text-white hover:bg-white/15">
