@@ -1,6 +1,7 @@
 import { uuidv7 } from './uuidv7';
 import type {
   APIErrorBody,
+  AccountUsage, Preferences, McpBinding, McpBindingUpdate,
   AccountSkill, McpServer, AudioRoute, BotBundles, BotBundleUpdate, CreateSpeechProvider, SpeechCatalog, SpeechModel, SpeechProvider,
   AuthLoginResp,
   AuthMethodsResp,
@@ -372,6 +373,22 @@ export class LyonClient {
   }
 
   // ---- Memories ----
+
+  getPreferences() {
+    return this.request<Preferences>('GET', '/v1/me/preferences');
+  }
+
+  updatePreferences(patch: Partial<Preferences>) {
+    return this.request<Preferences>('PUT', '/v1/me/preferences', { body: { ...patch, request_id: uuidv7() } });
+  }
+
+  getAccountUsage(days = 7) {
+    return this.request<AccountUsage>('GET', `/v1/me/usage?days=${days}`);
+  }
+
+  upsertBotMcpBinding(botId: string, serverId: string, body: McpBindingUpdate) {
+    return this.request<McpBinding>('PUT', `/v1/bots/${encodeURIComponent(botId)}/mcp/${encodeURIComponent(serverId)}`, { body });
+  }
 
   async listMemories(opts?: { scope?: string; botId?: string; q?: string }): Promise<UserMemory[]> {
     const qs = new URLSearchParams();

@@ -13,7 +13,7 @@ const services = [
   { protocol: 'volcengine_doubao', name: '火山豆包语音 · Volcengine Seed-ASR / TTS', url: 'https://openspeech.bytedance.com' },
 ] as const;
 
-export function VoiceSettings() {
+export function VoiceSettings({ addProvider = false } = {}) {
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
   const t = getMessages(locale);
@@ -25,10 +25,10 @@ export function VoiceSettings() {
   const localTts = useAppStore(s => s.localTts);
   const languagePref = useAppStore(s => s.speechLanguage);
   const configure = useAppStore(s => s.setVoiceConfig);
-  const [cloud, setCloud] = useState(!!speechProviderId && !localStt && !localTts);
+  const [cloud, setCloud] = useState(addProvider || (!!speechProviderId && !localStt && !localTts));
   const [catalog, setCatalog] = useState<SpeechCatalog>();
   const [providers, setProviders] = useState<SpeechProvider[]>();
-  const [setup, setSetup] = useState<SpeechProvider['protocol']>();
+  const [setup, setSetup] = useState<SpeechProvider['protocol'] | undefined>(addProvider ? services[0].protocol : undefined);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState(false);
   const [refresh, setRefresh] = useState(0);

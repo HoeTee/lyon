@@ -105,7 +105,52 @@ export interface AccountSkill {
   enabled?: boolean;
 }
 
+export interface Preferences {
+  timezone: string;
+  accent: string;
+  language: 'auto' | 'zh-CN' | 'en-US';
+  spell_check: boolean;
+}
+
+export interface UsageGroup {
+  source?: 'you' | 'routines' | 'bot';
+  bot_id?: string;
+  display_name?: string;
+  tokens: number;
+  turns: number;
+}
+
+export interface AccountUsage {
+  window_start: string;
+  window_end: string;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  turns: number;
+  by_source: UsageGroup[];
+  by_bot: UsageGroup[];
+  daily: Array<{ date: string; you_tokens: number; routines_tokens: number; bot_tokens: number; total_tokens: number }>;
+}
+
+export type ToolRule = 'ASK' | 'ALLOW' | 'DENY';
+export interface McpBindingUpdate {
+  enabled: boolean;
+  placement_override?: string;
+  disabled_tools?: string[];
+  tool_permissions: Record<string, ToolRule>;
+}
+export interface McpBinding extends Omit<McpBindingUpdate, 'tool_permissions'> {
+  bot_id: string;
+  server_id: string;
+  tool_permissions_json?: Record<string, ToolRule>;
+}
+
 export interface McpServer {
+  auth_hint?: string;
+  secret_hint?: string;
+  secret_ref?: string;
+  has_secret?: boolean;
+  tools?: Array<{ tool_name: string }>;
   server_id: string;
   name: string;
   display_name?: string;
@@ -512,6 +557,9 @@ export interface AudioRoute {
 }
 
 export interface BotBundleView {
+  placement_override?: string;
+  tool_permissions_json?: Record<string, ToolRule>;
+  tool_permissions?: Record<string, ToolRule>;
   id: string;
   kind: 'package' | 'skill' | 'mcp';
   display_name: string;

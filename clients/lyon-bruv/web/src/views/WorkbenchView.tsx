@@ -11,7 +11,7 @@ import { api } from '../api/client';
 import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { createEmptyThreadProjection, submitChatTurn, useAppStore } from '../state/store';
+import { createEmptyThreadProjection, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
 import { RafDeltaBatcher } from '../state/rafBatcher';
 import { applyUiScale, stepUiScale, getUiScale, resetUiScale, formatUiScalePercent } from '../utils/uiScale';
 import { botAppearance } from '../utils/botAppearance';
@@ -397,6 +397,12 @@ export function WorkbenchView() {
         case 'search': useAppStore.setState({ searchOpen: false }); break;
         case 'manage': store.setManageBotId(null); break;
         case 'settings': {
+          const nested = document.querySelector('.settings-pane dialog[open]');
+          if (nested) {
+            nested.dispatchEvent(new Event('cancel', { cancelable: true }));
+            if (event.type === 'popstate') history.pushState({ ...history.state, lyonOverlay: true }, '');
+            break;
+          }
           if (store.settingsDetail && window.innerWidth < 640) {
             useAppStore.setState({ settingsDetail: false });
             if (event.type === 'popstate') history.pushState({ ...history.state, lyonOverlay: true }, '');
@@ -458,6 +464,18 @@ export function WorkbenchView() {
 
   void flushStreamingDelta;
 
+  useEffect(() => {
+    const followSystem = () => {
+      if (useAppStore.getState().languagePref === 'auto') useAppStore.getState().setLocale(resolveLanguage('auto'));
+    };
+    window.addEventListener('languagechange', followSystem);
+    return () => window.removeEventListener('languagechange', followSystem);
+  }, []);
+  const userId = useAppStore(s => s.user?.user_id);
+  const accent = useAppStore(s => s.accentMode);
+  useEffect(() => {
+    if (userId) void useAppStore.getState().syncPreferences().catch(() => toast.error(getMessages(useAppStore.getState().locale).common.unknownError));
+  }, [userId]);
   if (bootstrapping) {
     return (
       <div className="flex h-full items-center justify-center bg-[var(--bg-chrome)] text-xs text-[var(--text-muted)]">
@@ -484,6 +502,7 @@ export function WorkbenchView() {
   };
 
   const appearance = botAppearance(activeBot);
+  const custom = accent !== 'bot_color';
   return (
     <div
       data-resizing={resizing}
@@ -492,9 +511,9 @@ export function WorkbenchView() {
         gridTemplateColumns: 'var(--sidebar-width) minmax(0, 1fr) var(--inspector-size, 0px)',
         '--drawer-width': `${drawerOpen && activeBot ? drawerWidth : 0}px`,
         '--sidebar-width': `${collapsed ? 88 : width < 1280 ? 280 : sidebarWidth}px`,
-        '--bot-accent': appearance.accent,
-        '--bot-accent-soft': appearance.accentSoft,
-        '--bot-bubble-bg': appearance.userBubbleBg,
+        '--bot-accent': custom ? accent : appearance.accent,
+        '--bot-accent-soft': custom ? `color-mix(in srgb, ${accent} 18%, transparent)` : appearance.accentSoft,
+        '--bot-bubble-bg': custom ? accent : appearance.userBubbleBg,
         '--bot-bubble-fg': '#ffffff',
       } as React.CSSProperties}
     >

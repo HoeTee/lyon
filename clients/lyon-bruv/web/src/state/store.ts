@@ -10,6 +10,7 @@ import type {
   InstalledPackage,
   MarketPreset,
   ModelInfo,
+  Preferences,
   Plane1Event,
   Plane2DeltaFrame,
   Plane2DurableFrame,
@@ -239,6 +240,7 @@ export interface AppState {
   // Server Projections
   bots: Bot[];
   workspaces: Workspace[];
+  workspacesLoaded: boolean;
   inboxItems: InboxItem[];
   inboxUnavailable: boolean;
   inboxFocus?: string;
@@ -278,7 +280,15 @@ export interface AppState {
   createAssistantOpen: boolean;
   settingsOpen: boolean;
   settingsDetail: boolean;
-  settingsInitialTab?: 'general' | 'models' | 'voice' | 'usage' | 'vault';
+  settingsInitialTab?: SettingsTab | 'notifications' | 'webhooks';
+  preferredMicrophoneId: string;
+  setPreferredMicrophoneId: (id: string) => void;
+  spellCheck: boolean;
+  accentMode: string;
+  languagePref: Preferences['language'];
+  timezone: string;
+  savingPreferences: boolean;
+  syncPreferences: (patch?: Partial<Preferences>) => Promise<void>;
   renameBot?: boolean;
   manageBotId: string | null;
   fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
@@ -402,15 +412,44 @@ const initialTheme: ThemeMode = (() => {
 })();
 
 const savedEngine = readStorage<string>('lyon-bruv:voiceEngine', 'auto');
+export type SettingsTab = 'general' | 'account' | 'voice' | 'models' | 'usage' | 'bot' | 'permissions' | 'vault';
+export function resolveLanguage(language: Preferences['language']): Locale {
+  if (language !== 'auto') return language;
+  return globalThis.navigator?.language?.startsWith('zh') ? 'zh-CN' : 'en-US';
+}
+export const accentPresets = { blue: '#3878ed', purple: '#8954dc', green: '#14865b', orange: '#db6919', pink: '#d64687' };
+const preferenceDefaults = { spellCheck: true, accentMode: 'bot_color', timezone: 'auto', languagePref: 'auto' as const, savingPreferences: false };
 const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') === 'en-US' ? 'en-US' : 'zh-CN';
 
-export const useAppStore = create<AppState>((set) => ({
+export const useAppStore = create<AppState>((set, get) => ({
+  ...preferenceDefaults,
+  preferredMicrophoneId: readStorage('lyon-bruv:micDeviceId', ''),
+  setPreferredMicrophoneId: (preferredMicrophoneId) => {
+    writeStorage('lyon-bruv:micDeviceId', preferredMicrophoneId);
+    set({ preferredMicrophoneId });
+  },
+  syncPreferences: async (patch) => {
+    const user = get().user;
+    if (!user || get().savingPreferences) return;
+    set({ savingPreferences: true });
+    try {
+      const prefs = await (patch ? api.updatePreferences(patch) : api.getPreferences());
+      if (get().user?.user_id !== user.user_id) return;
+      const locale = resolveLanguage(prefs.language);
+      writeStorage('lyon-bruv:locale', locale);
+      const accentMode = accentPresets[prefs.accent as keyof typeof accentPresets] ?? prefs.accent;
+      set({ locale, languagePref: prefs.language, timezone: prefs.timezone, accentMode, spellCheck: prefs.spell_check });
+    } finally {
+      if (get().user?.user_id === user.user_id) set({ savingPreferences: false });
+    }
+  },
   authChecked: false,
   user: null,
   capabilities: null,
   session: null,
 
   bots: [],
+  workspacesLoaded: false,
   workspaces: [],
   inboxItems: [],
   inboxUnavailable: false,
@@ -503,7 +542,7 @@ export const useAppStore = create<AppState>((set) => ({
       return botListState(state, next);
     }),
 
-  setWorkspaces: (workspaces) => set((state) => workspaceUpdate(state, workspaces)),
+  setWorkspaces: (workspaces) => set((state) => ({ ...workspaceUpdate(state, workspaces), workspacesLoaded: true })),
   setInboxItems: (inboxItems) => set({ inboxItems, inboxUnavailable: false }),
   removeInboxItem: (itemId) =>
     set((state) => ({ inboxItems: state.inboxItems.filter((i) => i.item_id !== itemId) })),
@@ -1105,9 +1144,11 @@ export const useAppStore = create<AppState>((set) => ({
 
   resetSessionState: () =>
     set({
+      ...preferenceDefaults,
       user: null,
       session: null,
       bots: [],
+      workspacesLoaded: false,
       workspaces: [],
       inboxItems: [], inboxUnavailable: false, inboxFocus: undefined,
       models: [],

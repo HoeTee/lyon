@@ -574,7 +574,8 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
     if (!prompt.trim()) return;
     setSaving(true);
     try {
-      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+      const { timezone } = useAppStore.getState();
+      const tz = timezone === 'auto' ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' : timezone;
       const created = await api.createSchedule(bot.bot_id, {
         cron_expr: cronExpr,
         timezone: tz,
