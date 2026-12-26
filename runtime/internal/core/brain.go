@@ -570,7 +570,15 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		StartedAt:  time.Now().UTC(),
 	})
 
-	runCtx, cancelRun := context.WithCancel(ctx)
+	if bot == nil && th.OwnerBotID != "" {
+		bot, _ = b.Repo.GetBot(ctx, lt.UserID, th.OwnerBotID)
+	}
+	bid := th.OwnerBotID
+	if bot != nil {
+		bid = bot.BotID
+	}
+	snapshot := b.newBundleSnapshot(ctx, lt.UserID, bid, bot)
+	runCtx, cancelRun := context.WithCancel(context.WithValue(ctx, bundleSnapshotKey{}, snapshot))
 	activeRun := &ActiveRun{
 		ThreadID:   lt.ThreadID,
 		TurnID:     turn.TurnID,

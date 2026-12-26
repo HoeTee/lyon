@@ -31,7 +31,8 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 	}
 
 	// M6: Load Effective MCP Servers + real mcp_tool_cache entries (normalized as mcp.<server>.<tool>).
-	for _, eff := range b.EffectiveMCPServers(ctx, userID, botID) {
+	snapshot := b.snapshot(ctx, userID, botID)
+	for _, eff := range snapshot.servers {
 		for _, t := range eff.Tools {
 			fullName := "mcp." + eff.Server.Name + "." + t.ToolName
 			if _, ok := seen[fullName]; ok {
@@ -51,6 +52,7 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 		}
 	}
 
+	legacyStart := len(entries)
 	if cr, ok := b.Cache.(toolCatalogReader); ok && cr != nil {
 		appendCatalogBlob := func(raw []byte) {
 			if len(raw) == 0 {
@@ -112,7 +114,23 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 			}
 		}
 	}
-	return entries
+	visible := entries[:0]
+	for i, e := range entries {
+		if snapshot.disabled[e.Name] {
+			continue
+		}
+		if i >= legacyStart {
+			server, name := parseMCPToolName(e.Name)
+			if e.Name == e.Server {
+				server = e.Server
+			}
+			if !snapshot.allowsLegacy(server) || (e.Server != "" && !snapshot.allowsLegacy(e.Server)) || snapshot.disabled[name] {
+				continue
+			}
+		}
+		visible = append(visible, e)
+	}
+	return visible
 }
 
 func (b *Brain) execToolsSearch(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {

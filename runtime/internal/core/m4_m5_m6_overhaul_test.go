@@ -191,6 +191,9 @@ func TestM5_ThreeLayerSkillsVisibilityAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertSkill global: %v", err)
 	}
+	if _, err := env.repo.UpsertBotSkillBinding(ctx, seams.BotSkillBinding{UserID: env.userID, BotID: "bot_sec", SkillID: gSkill.SkillID, Mode: "ATTACHED"}); err != nil {
+		t.Fatal(err)
+	}
 	// 2. Private skill bound ONLY to @security as PINNED_ALWAYS
 	secSkill, _, err := env.repo.UpsertSkill(ctx, seams.Skill{
 		OwnerUserID: env.userID, Name: "CVE Audit", Slug: "cve-audit",

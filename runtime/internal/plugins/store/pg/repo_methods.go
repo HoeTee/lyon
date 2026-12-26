@@ -577,7 +577,9 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 		}
 		return mapPGErr(tx.QueryRow(ctx, `
 UPDATE bots
-   SET profile_json  = COALESCE($3::jsonb, profile_json),
+   SET profile_json  = CASE WHEN $9 AND $3::jsonb IS NOT NULL THEN
+         ($3::jsonb - 'bundles') || CASE WHEN profile_json ? 'bundles' THEN jsonb_build_object('bundles',profile_json->'bundles') ELSE '{}'::jsonb END
+         ELSE COALESCE($3::jsonb, profile_json) END,
        progress_json = COALESCE($4::jsonb, progress_json),
        budget_micros = COALESCE($5, budget_micros),
        hidden = COALESCE($6, hidden), is_primary = COALESCE($7,is_primary),
@@ -585,7 +587,7 @@ UPDATE bots
  WHERE bot_id = $1 AND user_id = $2
 RETURNING bot_id, user_id, session_id, thread_id, slug, is_primary, lifecycle_status,
           profile_json, progress_json, budget_micros, created_at, hidden, COALESCE(main_thread_id,thread_id)`,
-			botID, userID, prof, prog, budgetMicros, patch.Hidden, patch.IsPrimary, nullStr(patch.LifecycleStatus)).Scan(
+			botID, userID, prof, prog, budgetMicros, patch.Hidden, patch.IsPrimary, nullStr(patch.LifecycleStatus), patch.PreserveBundles).Scan(
 			&b.BotID, &b.UserID, &b.SessionID, &b.ThreadID, &b.Slug, &b.IsPrimary,
 			&b.LifecycleStatus, &b.ProfileJSON, &b.ProgressJSON, &b.BudgetMicros, &b.CreatedAt, &b.Hidden, &b.MainThreadID,
 		))

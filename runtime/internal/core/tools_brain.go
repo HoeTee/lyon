@@ -85,14 +85,13 @@ func invalidBrainArgs(msg string) (*middleware.ToolResp, error) {
 
 func (b *Brain) execBrainTool(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
 	var a struct {
-		Key, Content, Query, Scope, Name, Prompt, Timezone string
-		Limit                                              int
-		Slug                                               string `json:"target_slug"`
-		BotID                                              string `json:"bot_id"`
-		ThreadID                                           string `json:"thread_id"`
-		SkillID                                            string `json:"skill_id"`
-		Cron                                               string `json:"cron_expr"`
-		Hint                                               string `json:"execution_hint"`
+		Key, Content, Query, Scope, Prompt, Timezone string
+		Limit                                        int
+		Slug                                         string `json:"target_slug"`
+		BotID                                        string `json:"bot_id"`
+		ThreadID                                     string `json:"thread_id"`
+		Cron                                         string `json:"cron_expr"`
+		Hint                                         string `json:"execution_hint"`
 	}
 	if json.Unmarshal(req.ArgsJSON, &a) != nil {
 		return invalidBrainArgs("expected JSON object")
@@ -127,27 +126,7 @@ func (b *Brain) execBrainTool(ctx context.Context, req *middleware.ToolReq) (*mi
 		}
 		return b.parkProposal(ctx, req, "ROUTINE_CREATE_PROPOSAL", "Create routine: "+a.Cron, map[string]any{"bot_id": botID, "cron_expr": a.Cron, "timezone": zone, "prompt": a.Prompt, "execution_hint": hint})
 	case "brain.load_skill":
-		skills, err := b.Repo.ListSkills(ctx, uid)
-		if err != nil {
-			return nil, err
-		}
-		for _, sk := range skills {
-			if !sk.Enabled || (sk.OwnerUserID != "" && sk.OwnerUserID != uid) || !(a.SkillID != "" && sk.SkillID == a.SkillID || a.SkillID == "" && a.Name != "" && sk.Name == a.Name) {
-				continue
-			}
-			content := sk.Summary
-			if reader, ok := b.Artifacts.(interface {
-				GetObject(context.Context, string, string) ([]byte, error)
-			}); ok && sk.ArtifactURI != "" {
-				raw, err := reader.GetObject(ctx, uid, sk.ArtifactURI)
-				if err != nil {
-					return nil, err
-				}
-				content = string(raw)
-			}
-			return brainResult(map[string]any{"skill": sk, "content": content}, nil)
-		}
-		return nil, seams.ErrNotFound
+		return b.execSkillLoad(ctx, req)
 	case "brain.bot_read_history":
 		tid := cmp.Or(a.ThreadID, req.ThreadID)
 		if a.BotID != "" || a.Slug != "" {

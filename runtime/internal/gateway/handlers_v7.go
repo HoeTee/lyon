@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/king-ly01/lyon-core/internal/core"
 	"github.com/king-ly01/lyon-core/internal/plugins/mcpclient"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
@@ -185,13 +186,21 @@ func (s *PublicServer) handleUpsertBotSkillBinding(w http.ResponseWriter, r *htt
 	if sk, err := s.repo.GetSkill(r.Context(), p.UserID, sid); err == nil && sk != nil {
 		sid = sk.SkillID
 	}
-	binding, err := s.repo.UpsertBotSkillBinding(r.Context(), seams.BotSkillBinding{
+	bot, err := s.repo.GetBot(r.Context(), p.UserID, bid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	binding := seams.BotSkillBinding{
 		UserID:    p.UserID,
 		BotID:     bid,
 		SkillID:   sid,
 		Mode:      mode,
 		PinnedRev: req.PinnedRev,
-	})
+	}
+	v := core.BotBundles{Explicit: core.ParseBotBundleBindings(bot.ProfileJSON)}.Binding("skill:"+sid, "")
+	v.Enabled, v.Mode = mode != "DISABLED", mode
+	err = s.saveBundle(r.Context(), bot, "skill:"+sid, v, &binding, nil)
 	if err != nil {
 		mapError(w, r, err)
 		return
@@ -560,7 +569,12 @@ func (s *PublicServer) handleUpsertBotMCPBinding(w http.ResponseWriter, r *http.
 		}
 		permsJSON, _ = json.Marshal(clean)
 	}
-	saved, err := s.repo.UpsertBotMCPBinding(r.Context(), seams.BotMCPBinding{
+	bot, err := s.repo.GetBot(r.Context(), p.UserID, bid)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	saved := seams.BotMCPBinding{
 		UserID:              p.UserID,
 		BotID:               bid,
 		ServerID:            sid,
@@ -568,7 +582,8 @@ func (s *PublicServer) handleUpsertBotMCPBinding(w http.ResponseWriter, r *http.
 		PlacementOverride:   strings.ToUpper(strings.TrimSpace(req.PlacementOverride)),
 		DisabledTools:       req.DisabledTools,
 		ToolPermissionsJSON: permsJSON,
-	})
+	}
+	err = s.saveBundle(r.Context(), bot, "mcp:"+sid, core.BundleBinding{Enabled: enabled, DisabledTools: req.DisabledTools}, nil, &saved)
 	if err != nil {
 		mapError(w, r, err)
 		return

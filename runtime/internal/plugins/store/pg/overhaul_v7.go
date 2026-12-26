@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -199,9 +200,46 @@ VALUES ($1,$2,'PERSON',$3,$4,$5,$6)`,
 	return &saved, nil
 }
 
+func (s *Store) SaveBotBundle(ctx context.Context, bot seams.Bot, profile json.RawMessage, skill *seams.BotSkillBinding, server *seams.BotMCPBinding) error {
+	if skill != nil && server != nil {
+		return seams.ErrConflict
+	}
+	return s.withUserPGX(ctx, bot.UserID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE bots SET profile_json=$3 WHERE user_id=$1 AND bot_id=$2 AND profile_json=$4::jsonb`, bot.UserID, bot.BotID, profile, bot.ProfileJSON)
+		if err != nil {
+			return mapPGErr(err)
+		}
+		if tag.RowsAffected() != 1 {
+			return seams.ErrConflict
+		}
+		within := func(_ context.Context, fn func(pgx.Tx) error) error { return fn(tx) }
+		if skill != nil {
+			skill.UserID, skill.BotID = bot.UserID, bot.BotID
+			saved, err := saveSkillBinding(ctx, within, *skill)
+			if err != nil {
+				return err
+			}
+			*skill = *saved
+		}
+		if server != nil {
+			server.UserID, server.BotID = bot.UserID, bot.BotID
+			saved, err := saveMCPBinding(ctx, within, *server)
+			if err != nil {
+				return err
+			}
+			*server = *saved
+		}
+		return err
+	})
+}
+
 func (s *Store) UpsertBotSkillBinding(ctx context.Context, b seams.BotSkillBinding) (*seams.BotSkillBinding, error) {
+	return saveSkillBinding(ctx, s.account(b.UserID), b)
+}
+
+func saveSkillBinding(ctx context.Context, within transaction, b seams.BotSkillBinding) (*seams.BotSkillBinding, error) {
 	b.Mode = cmp.Or(b.Mode, "ATTACHED")
-	return one[seams.BotSkillBinding](ctx, s.account(b.UserID), `
+	return one[seams.BotSkillBinding](ctx, within, `
 INSERT INTO bot_skill_bindings (user_id, bot_id, skill_id, mode, pinned_rev, updated_at)
 SELECT $1,$2,$3,$4,$5,now()
  WHERE EXISTS (SELECT 1 FROM bots WHERE bot_id = $2 AND user_id = $1)
@@ -291,11 +329,15 @@ func (s *Store) DeleteMCPServer(ctx context.Context, userID, serverID string) er
 }
 
 func (s *Store) UpsertBotMCPBinding(ctx context.Context, b seams.BotMCPBinding) (*seams.BotMCPBinding, error) {
+	return saveMCPBinding(ctx, s.account(b.UserID), b)
+}
+
+func saveMCPBinding(ctx context.Context, within transaction, b seams.BotMCPBinding) (*seams.BotMCPBinding, error) {
 	disabled := b.DisabledTools
 	if disabled == nil {
 		disabled = []string{}
 	}
-	return one[seams.BotMCPBinding](ctx, s.account(b.UserID), `
+	return one[seams.BotMCPBinding](ctx, within, `
 INSERT INTO bot_mcp_bindings (user_id, bot_id, server_id, enabled, placement_override, disabled_tools, tool_permissions_json, updated_at)
 SELECT $1,$2,$3,$4,$5,$6,$7,now()
  WHERE EXISTS (SELECT 1 FROM bots WHERE bot_id = $2 AND user_id = $1)

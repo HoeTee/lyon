@@ -38,7 +38,11 @@ func (b *Brain) execPluginInvoke(ctx context.Context, req *middleware.ToolReq) (
 		}, nil
 	}
 
-	invResp, err := b.PluginInvoker.Invoke(ctx, pluginv1.InvokeReq{
+	var scope pluginbus.Scope
+	if bid := getToolExecCtx(ctx).botID(); bid != "" {
+		scope = b.snapshot(ctx, req.UserID, bid).allowsPlugin
+	}
+	invResp, err := b.PluginInvoker.InvokeScoped(ctx, pluginv1.InvokeReq{
 		UserID:      req.UserID,
 		SessionID:   req.SessionID,
 		ThreadID:    req.ThreadID,
@@ -50,7 +54,7 @@ func (b *Brain) execPluginInvoke(ctx context.Context, req *middleware.ToolReq) (
 		PluginID:    a.PluginID,
 		ToolName:    a.ToolName,
 		Arguments:   a.Arguments,
-	})
+	}, scope)
 	if err != nil {
 		if !req.Idempotent && ambiguousHostFailure(ctx, err) {
 			return nil, fmt.Errorf("%w: %v", middleware.ErrStepOutcomeUnknown, err)
@@ -182,7 +186,8 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 	botID := getToolExecCtx(ctx).botID()
 
 	// M6: Resolve via three-dimensional EffectiveMCPServers (Scope x Placement x Per-Tool Permissions).
-	for _, eff := range b.EffectiveMCPServers(ctx, req.UserID, botID) {
+	snapshot := b.snapshot(ctx, req.UserID, botID)
+	for _, eff := range snapshot.servers {
 		if !strings.EqualFold(eff.Server.Name, serverName) {
 			continue
 		}
@@ -250,6 +255,9 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 		return &middleware.ToolResp{Output: out, Data: res.PayloadJSON, ArtifactID: res.ArtifactID}, nil
 	}
 
+	if !snapshot.allowsLegacy(serverName) || snapshot.disabled[req.ToolName] || snapshot.disabled[toolName] {
+		return &middleware.ToolResp{IsError: true, ErrorCode: "MCP_TOOL_DISABLED", Output: "MCP tool unavailable for this bot"}, nil
+	}
 	// Legacy fallback: workspace .mcp.json stdio server or session binding
 	if b.ExecHost == nil || req.WorkspaceID == "" {
 		return &middleware.ToolResp{

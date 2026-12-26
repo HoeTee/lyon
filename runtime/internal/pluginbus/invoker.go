@@ -72,6 +72,14 @@ func NewInvoker(cfg InvokerConfig) *Invoker {
 
 // Invoke executes a single plugin capability through the full validation, hook, and dispatch pipeline.
 func (inv *Invoker) Invoke(ctx context.Context, req pluginv1.InvokeReq) (pluginv1.InvokeResp, error) {
+	return inv.InvokeScoped(ctx, req, nil)
+}
+
+// Scope checks the resolved target before validation or hooks. For a hook, tool
+// is nil and pluginID identifies the plugin that registered it.
+type Scope func(pluginID string, tool *CompiledTool) bool
+
+func (inv *Invoker) InvokeScoped(ctx context.Context, req pluginv1.InvokeReq, allow Scope) (pluginv1.InvokeResp, error) {
 	start := time.Now()
 	if inv == nil || inv.registry == nil {
 		return pluginv1.InvokeResp{
@@ -119,6 +127,9 @@ func (inv *Invoker) Invoke(ctx context.Context, req pluginv1.InvokeReq) (pluginv
 		}, nil
 	}
 
+	if allow != nil && !allow(tool.PluginID, tool) {
+		return pluginv1.InvokeResp{IsError: true, ErrorCode: ErrCodeForbidden, Output: "Plugin tool unavailable for this bot"}, nil
+	}
 	// Guard against stale dynamic entries whose heartbeat TTL just expired before background eviction.
 	if tool.Dynamic && !tool.ExpiresAt.IsZero() && !inv.registry.nowUTC().Before(tool.ExpiresAt) {
 		inv.registry.EvictExpired(ctx)
@@ -153,7 +164,7 @@ func (inv *Invoker) Invoke(ctx context.Context, req pluginv1.InvokeReq) (pluginv
 	}
 
 	// 3. Out-of-process pre_tool HookSpec execution.
-	if preHooks := snap.Hooks("pre_tool"); len(preHooks) > 0 {
+	if preHooks := snap.hooks("pre_tool", req.UserID, allow); len(preHooks) > 0 {
 		for _, hook := range preHooks {
 			hresp, herr := inv.runHook(ctx, hook, "pre_tool", req, req.Arguments)
 			if herr != nil {
@@ -255,7 +266,7 @@ func (inv *Invoker) Invoke(ctx context.Context, req pluginv1.InvokeReq) (pluginv
 	}
 
 	// 6. Out-of-process post_tool HookSpec execution.
-	if postHooks := snap.Hooks("post_tool"); len(postHooks) > 0 {
+	if postHooks := snap.hooks("post_tool", req.UserID, allow); len(postHooks) > 0 {
 		hookPayload := resp.Data
 		if len(bytes.TrimSpace(hookPayload)) == 0 {
 			hookPayload, _ = json.Marshal(map[string]any{

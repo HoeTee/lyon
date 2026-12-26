@@ -63,7 +63,7 @@ type RegistrySnapshot struct {
 	Version       int64
 	BuiltAt       time.Time
 	ToolsByTarget map[string][]*CompiledTool
-	HooksByEvent  map[string][]pluginv1.HookSpec
+	hooksByEvent  map[string][]registeredHook
 	Packages      map[string]seams.UserPackage // "<userID>:<packageID>" -> UserPackage
 	DynamicIDs    map[string]bool
 }
@@ -101,18 +101,22 @@ func (s *RegistrySnapshot) Lookup(userID, pluginID, toolName string) (*CompiledT
 	return nil, sawOtherTenant
 }
 
-// Hooks returns a copy of all hooks registered for event (e.g. "pre_tool", "post_tool", "audit").
-func (s *RegistrySnapshot) Hooks(event string) []pluginv1.HookSpec {
-	if s == nil {
-		return nil
+type registeredHook struct {
+	spec            pluginv1.HookSpec
+	pluginID, owner string
+}
+
+func (s *RegistrySnapshot) hooks(event, userID string, allow Scope) []pluginv1.HookSpec {
+	var out []pluginv1.HookSpec
+	for _, h := range s.hooksByEvent[event] {
+		if h.owner != "" && h.owner != userID {
+			continue
+		}
+		if allow != nil && !allow(h.pluginID, nil) {
+			continue
+		}
+		out = append(out, h.spec)
 	}
-	ev := strings.ToLower(strings.TrimSpace(event))
-	hs := s.HooksByEvent[ev]
-	if len(hs) == 0 {
-		return nil
-	}
-	out := make([]pluginv1.HookSpec, len(hs))
-	copy(out, hs)
 	return out
 }
 
@@ -158,7 +162,7 @@ func NewRegistry(repo seams.Repository, cache seams.CacheAndSignal) *Registry {
 	r.snap.Store(&RegistrySnapshot{
 		BuiltAt:       time.Now().UTC(),
 		ToolsByTarget: make(map[string][]*CompiledTool),
-		HooksByEvent:  make(map[string][]pluginv1.HookSpec),
+		hooksByEvent:  make(map[string][]registeredHook),
 		Packages:      make(map[string]seams.UserPackage),
 		DynamicIDs:    make(map[string]bool),
 	})
@@ -579,7 +583,7 @@ func (r *Registry) bumpAndSwapLocked(ctx context.Context) int64 {
 func (r *Registry) rebuildAndSwapLocked() {
 	now := r.nowUTC()
 	toolsByTarget := make(map[string][]*CompiledTool)
-	hooksByEvent := make(map[string][]pluginv1.HookSpec)
+	hooksByEvent := make(map[string][]registeredHook)
 	packages := make(map[string]seams.UserPackage)
 	dynamicIDs := make(map[string]bool)
 
@@ -639,7 +643,11 @@ func (r *Registry) rebuildAndSwapLocked() {
 			if ev == "" {
 				continue
 			}
-			hooksByEvent[ev] = append(hooksByEvent[ev], h)
+			owner := strings.TrimSpace(ent.req.OwnerUserID)
+			if strings.EqualFold(strings.TrimSpace(ent.req.TenantScope), "GLOBAL") {
+				owner = ""
+			}
+			hooksByEvent[ev] = append(hooksByEvent[ev], registeredHook{h, pid, owner})
 		}
 	}
 
@@ -647,7 +655,7 @@ func (r *Registry) rebuildAndSwapLocked() {
 		Version:       r.version,
 		BuiltAt:       now,
 		ToolsByTarget: toolsByTarget,
-		HooksByEvent:  hooksByEvent,
+		hooksByEvent:  hooksByEvent,
 		Packages:      packages,
 		DynamicIDs:    dynamicIDs,
 	}

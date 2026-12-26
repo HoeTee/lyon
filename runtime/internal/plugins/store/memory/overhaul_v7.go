@@ -1,8 +1,10 @@
 package memory
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"regexp"
 	"slices"
 	"sort"
@@ -237,12 +239,52 @@ func (s *Store) RevertSkill(ctx context.Context, userID, skillID string, revisio
 	return &ret, nil
 }
 
+func (s *Store) SaveBotBundle(ctx context.Context, bot seams.Bot, profile json.RawMessage, skill *seams.BotSkillBinding, server *seams.BotMCPBinding) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.bots[bot.BotID]
+	if current == nil || current.UserID != bot.UserID {
+		return seams.ErrNotFound
+	}
+	if !bytes.Equal(current.ProfileJSON, bot.ProfileJSON) {
+		return seams.ErrConflict
+	}
+	if skill != nil && server != nil {
+		return seams.ErrConflict
+	}
+	if skill != nil {
+		skill.UserID, skill.BotID = bot.UserID, bot.BotID
+		saved, err := s.saveSkillBinding(*skill)
+		if err != nil {
+			return err
+		}
+		*skill = *saved
+	}
+	if server != nil {
+		server.UserID, server.BotID = bot.UserID, bot.BotID
+		saved, err := s.saveMCPBinding(*server)
+		if err != nil {
+			return err
+		}
+		*server = *saved
+	}
+	current.ProfileJSON = cloneBytes(profile)
+	return nil
+}
+
 func (s *Store) UpsertBotSkillBinding(ctx context.Context, b seams.BotSkillBinding) (*seams.BotSkillBinding, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.saveSkillBinding(b)
+}
+
+func (s *Store) saveSkillBinding(b seams.BotSkillBinding) (*seams.BotSkillBinding, error) {
 	if !s.ownsBot(b.UserID, b.BotID) {
 		return nil, seams.ErrNotFound
 	}
@@ -394,6 +436,10 @@ func (s *Store) UpsertBotMCPBinding(ctx context.Context, b seams.BotMCPBinding) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.saveMCPBinding(b)
+}
+
+func (s *Store) saveMCPBinding(b seams.BotMCPBinding) (*seams.BotMCPBinding, error) {
 	if !s.ownsBot(b.UserID, b.BotID) {
 		return nil, seams.ErrNotFound
 	}

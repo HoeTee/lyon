@@ -367,7 +367,7 @@ func (b *Brain) loadRuntimeContext(
 
 // loadEffectiveSkillsSummary computes EffectiveSkills(user, bot, env) for M5:
 // - PINNED_ALWAYS skills inline their instructions directly in <runtime_context>.
-// - ATTACHED / default_global skills (unless disable_model_invocation=true) render a concise slug + description index.
+// - ATTACHED skills (unless disable_model_invocation=true) render a concise slug + description index.
 func (b *Brain) loadEffectiveSkillsSummary(ctx context.Context, lt seams.LeasedThread, bot *seams.Bot, env string) []string {
 	if b.Repo == nil {
 		return nil
@@ -423,7 +423,8 @@ func (b *Brain) loadEffectiveMCPServersSummary(ctx context.Context, lt seams.Lea
 	}
 	var out []string
 	seen := map[string]bool{}
-	for _, eff := range b.EffectiveMCPServers(ctx, lt.UserID, botID) {
+	snapshot := b.snapshot(ctx, lt.UserID, botID)
+	for _, eff := range snapshot.servers {
 		name := SanitizeUntrustedText(strings.TrimSpace(eff.Server.Name))
 		if name == "" {
 			continue
@@ -441,7 +442,7 @@ func (b *Brain) loadEffectiveMCPServersSummary(ctx context.Context, lt seams.Lea
 	}
 	if bindings, err := b.Repo.ListMCPBindings(ctx, lt.UserID, sessionID); err == nil {
 		for _, mb := range bindings {
-			if !mb.Enabled {
+			if !mb.Enabled || !snapshot.allowsLegacy(mb.Name) {
 				continue
 			}
 			name := SanitizeUntrustedText(strings.TrimSpace(mb.Name))
@@ -555,7 +556,16 @@ func (b *Brain) buildContextAndCompactForTurn(
 	forceCompact bool,
 ) (*seams.ModelReq, bool, error) {
 	sysPrompt := BuildImmutableSystemPrompt(bot, thread)
-	fixedTools := FixedBuiltinToolDefs()
+	bid := ""
+	if bot != nil {
+		bid = bot.BotID
+	}
+	snapshot, _ := ctx.Value(bundleSnapshotKey{}).(*bundleSnapshot)
+	if snapshot == nil || snapshot.userID != lt.UserID || snapshot.botID != bid {
+		snapshot = b.newBundleSnapshot(ctx, lt.UserID, bid, bot)
+	}
+	ctx = context.WithValue(ctx, bundleSnapshotKey{}, snapshot)
+	fixedTools := snapshot.fixedTools()
 
 	modelName := "default"
 	reasoningEffort := ""

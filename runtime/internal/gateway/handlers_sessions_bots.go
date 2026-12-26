@@ -323,6 +323,10 @@ func (s *PublicServer) prepareBot(ctx context.Context, uid, sid string, req crea
 		return seams.Bot{}, seams.Thread{}, seams.ErrQuotaExceeded
 	}
 	profileJSON := mergeBotProfile(req.ProfileJSON, req.Model, req.ReasoningEffort, req.Instructions)
+	var profile map[string]json.RawMessage
+	if json.Unmarshal(profileJSON, &profile) == nil && profile["bundles"] != nil {
+		return seams.Bot{}, seams.Thread{}, invalid("Mount bundles through the bot bundles endpoint after creation")
+	}
 
 	now := time.Now().UTC()
 	botID := newID("bot")
@@ -417,6 +421,11 @@ func (s *PublicServer) handlePatchBot(w http.ResponseWriter, r *http.Request) {
 
 	var nextProfile json.RawMessage
 	if len(req.ProfileJSON) > 0 {
+		var profile map[string]json.RawMessage
+		if json.Unmarshal(req.ProfileJSON, &profile) != nil || profile == nil {
+			writeError(w, r, 400, "INVALID", "profile must be an object")
+			return
+		}
 		nextProfile = req.ProfileJSON
 	}
 	if req.Model != nil || req.ReasoningEffort != nil || req.Instructions != nil {
@@ -441,7 +450,7 @@ func (s *PublicServer) handlePatchBot(w http.ResponseWriter, r *http.Request) {
 		nextProfile, _ = json.Marshal(m)
 	}
 
-	updated, err := s.repo.UpdateBot(r.Context(), p.UserID, bid, nextProfile, req.ProgressJSON, req.BudgetMicros, seams.BotPatch{Hidden: req.Hidden})
+	updated, err := s.repo.UpdateBot(r.Context(), p.UserID, bid, nextProfile, req.ProgressJSON, req.BudgetMicros, seams.BotPatch{Hidden: req.Hidden, PreserveBundles: true})
 	if err != nil {
 		mapError(w, r, err)
 		return

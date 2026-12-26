@@ -370,6 +370,8 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("POST /v1/skills/publish", s.handlePublishSkill)
 	authed.HandleFunc("GET /v1/skills/{sid}/revisions", s.handleListSkillRevisions)
 	authed.HandleFunc("POST /v1/skills/{sid}/revert", s.handleRevertSkill)
+	authed.HandleFunc("GET /v1/bots/{bid}/bundles", s.handleListBotBundles)
+	authed.HandleFunc("PUT /v1/bots/{bid}/bundles/{bundle_id}", s.handlePutBotBundle)
 	authed.HandleFunc("PUT /v1/bots/{bid}/skills/{sid}", s.handleUpsertBotSkillBinding)
 	authed.HandleFunc("POST /v1/workspaces/{wid}/snapshots", s.handleCreateSnapshot)
 	authed.HandleFunc("GET /v1/models", s.handleListModels)

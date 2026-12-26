@@ -195,6 +195,7 @@ type NotificationItem struct {
 
 // BotPatch extends the legacy profile/budget update without clearing omitted flags.
 type BotPatch struct {
+	PreserveBundles bool
 	Hidden          *bool
 	IsPrimary       *bool
 	LifecycleStatus string
@@ -519,6 +520,8 @@ type LeaseGuard struct {
 // Repository is the typed persistence seam backed by PostgreSQL (pgx/v5 with dual roles)
 // or the in-memory store for deterministic unit/invariant testing.
 type Repository interface {
+	// SaveBotBundle commits a profile compare-and-swap and its optional legacy binding together.
+	SaveBotBundle(ctx context.Context, bot Bot, profile json.RawMessage, skill *BotSkillBinding, server *BotMCPBinding) error
 	ListBotsByUser(ctx context.Context, userID string, includeHidden bool) ([]Bot, error)
 	SetPrimaryBot(ctx context.Context, userID, botID string) error
 	GetOrCreateProjectThread(ctx context.Context, userID, sessionID, botID, bindingKey string) (*Thread, error)
