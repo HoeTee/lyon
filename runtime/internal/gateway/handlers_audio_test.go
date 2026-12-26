@@ -258,6 +258,7 @@ func TestDedicatedAudioRouting(t *testing.T) {
 				if payload.Model != "kokoro-zh" || payload.Language != "zh" {
 					t.Error("invalid local synthesis request")
 				}
+				w.Header().Set("Content-Type", "audio/mpeg")
 				io.WriteString(w, "local")
 				return
 			}
@@ -272,6 +273,7 @@ func TestDedicatedAudioRouting(t *testing.T) {
 			if relayAttempts.Load() != 1 {
 				t.Error("relay fallback order")
 			}
+			w.Header().Set("Content-Type", "audio/mpeg")
 			io.WriteString(w, "relay")
 		case "/v1/audio/transcriptions":
 			if r.FormValue("model") != "sensevoice-small" || r.FormValue("language") != "zh" || r.Header.Get("Authorization") != "" {
