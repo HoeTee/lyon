@@ -102,16 +102,19 @@ type CheckpointState struct {
 // ThreadEventPayload is the canonical JSON payload written into events.payload
 // for message/tool history reconstruction.
 type ThreadEventPayload struct {
-	Role            string                `json:"role,omitempty"`
-	Content         string                `json:"content,omitempty"`
-	Thinking        string                `json:"thinking,omitempty"`
-	ReasoningSource string                `json:"reasoning_source,omitempty"`
-	ToolCallID      string                `json:"tool_call_id,omitempty"`
-	Name            string                `json:"name,omitempty"`
-	IsError         bool                  `json:"is_error,omitempty"`
-	ErrorCode       string                `json:"error_code,omitempty"`
-	ToolCalls       []seams.ModelToolCall `json:"tool_calls,omitempty"`
-	HopCount        int                   `json:"hop_count,omitempty"`
+	ArtifactID            string                `json:"artifact_id,omitempty"`
+	RoutineID             string                `json:"routine_id,omitempty"`
+	AttachmentArtifactIDs []string              `json:"attachment_artifact_ids,omitempty"`
+	Role                  string                `json:"role,omitempty"`
+	Content               string                `json:"content,omitempty"`
+	Thinking              string                `json:"thinking,omitempty"`
+	ReasoningSource       string                `json:"reasoning_source,omitempty"`
+	ToolCallID            string                `json:"tool_call_id,omitempty"`
+	Name                  string                `json:"name,omitempty"`
+	IsError               bool                  `json:"is_error,omitempty"`
+	ErrorCode             string                `json:"error_code,omitempty"`
+	ToolCalls             []seams.ModelToolCall `json:"tool_calls,omitempty"`
+	HopCount              int                   `json:"hop_count,omitempty"`
 }
 
 // RuntimeContextData holds per-turn dynamic runtime context rendered into a single

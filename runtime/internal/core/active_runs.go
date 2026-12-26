@@ -97,19 +97,24 @@ func (r *ActiveRunRegistry) CancelThread(ctx context.Context, threadID string) (
 		return nil, false
 	}
 
-	if run.Cancel != nil {
-		run.Cancel()
-	}
-
+	// Cancelling the context unblocks tool calls, whose deferred cleanup
+	// removes their IDs before the remote cancellation can be sent.
+	steps := make(map[string]string)
 	if execHost != nil {
 		run.InFlight.Range(func(key, val any) bool {
 			stepID, _ := key.(string)
 			workspaceID, _ := val.(string)
 			if workspaceID != "" {
-				_ = execHost.Cancel(ctx, workspaceID, threadID, stepID)
+				steps[stepID] = workspaceID
 			}
 			return true
 		})
+	}
+	if run.Cancel != nil {
+		run.Cancel()
+	}
+	for stepID, workspaceID := range steps {
+		_ = execHost.Cancel(ctx, workspaceID, threadID, stepID)
 	}
 
 	return run, true

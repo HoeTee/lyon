@@ -1,0 +1,256 @@
+package gateway
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/king-ly01/lyon-core/internal/plugins/store/memory"
+	"github.com/king-ly01/lyon-core/internal/seams"
+)
+
+func waveFixture(t *testing.T) (*speechFixture, func(string, string, string, time.Time)) {
+	t.Helper()
+	f := newSpeechFixture(t)
+	repo := memory.New()
+	f.server.repo = repo
+	if err := repo.CreateSessionWithPrimaryBot(t.Context(), f.user, seams.Session{SessionID: "s"}, seams.Bot{BotID: "b", Slug: "helper", ProfileJSON: json.RawMessage(`{"display_name":"Helper"}`)}, seams.Thread{ThreadID: "t"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	return f, func(turn, kind, payload string, at time.Time) {
+		t.Helper()
+		if _, err := repo.AppendThreadEvent(t.Context(), nil, seams.ThreadEvent{ThreadID: "t", TurnID: turn, Kind: kind, Payload: json.RawMessage(payload), CreatedAt: at, Status: "COMMITTED"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func waveDecode[T any](t *testing.T, data []byte) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestWave4Artifacts(t *testing.T) {
+	f, appendEvent := waveFixture(t)
+	at := time.Now().UTC().Truncate(time.Second)
+	if err := f.server.repo.CreateArtifact(t.Context(), seams.Artifact{UserID: f.user, ArtifactID: "upload", Filename: "notes.md", MimeType: "text/markdown", SizeBytes: 12}); err != nil {
+		t.Fatal(err)
+	}
+	appendEvent("one", "user.message", `{"attachment_artifact_ids":["upload"]}`, at)
+	appendEvent("one", "assistant.message", `{"content":"old","artifact_id":"a","filename":"clip.MP4"}`, at)
+	appendEvent("two", "assistant.message", `{"content":"watch","artifacts":[{"artifact_id":"a","filename":"clip.MP4"},{"artifact_id":"b","filename":"clip.MP4"}]}`, at)
+	appendEvent("two", "tool_result", `{"role":"tool","content":"{\"artifact_id\":\"c\",\"filename\":\"sound\",\"mime_type\":\"audio/flac\"}"}`, at)
+	if _, err := f.server.repo.AppendThreadEvent(t.Context(), nil, seams.ThreadEvent{ThreadID: "t", Kind: "tool.result", Status: "ABORTED", Payload: json.RawMessage(`{"artifact_id":"failed"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/v1/threads/t/artifacts"
+	type page struct {
+		Items []threadArtifactItem
+		More  bool  `json:"has_more"`
+		Next  int64 `json:"next_before_seq"`
+	}
+	get := func(query string) page { return waveDecode[page](t, f.request("GET", path+query, "", 200)) }
+	all := get("")
+	if len(all.Items) != 4 || all.Items[0].Origin != "tool" || all.Items[0].Kind != "media" || all.Items[0].TurnID != "two" || !all.Items[0].CreatedAt.Equal(at) {
+		t.Fatal(all)
+	}
+	clips := get("?kind=media&q=CLip&limit=1")
+	if len(clips.Items) != 2 || clips.Items[0].ID == clips.Items[1].ID || clips.More {
+		t.Fatal(clips)
+	}
+	files := get("?kind=files")
+	if len(files.Items) != 1 || files.Items[0].Filename != "notes.md" || files.Items[0].Size != 12 {
+		t.Fatal(files)
+	}
+	first := get("?limit=2")
+	if !first.More || first.Next != 3 || len(first.Items) != 3 {
+		t.Fatal(first)
+	}
+	if last := get("?before_seq=3"); len(last.Items) != 1 || last.Items[0].ID != "upload" || last.More {
+		t.Fatal(last)
+	}
+	for _, url := range []string{"/v1/threads/t/history", "/v1/bots/b/history"} {
+		history := waveDecode[struct{ Items []historyMessage }](t, f.request("GET", url, "", 200)).Items
+		if len(history) != 4 || history[2].CreatedAt == nil || !history[2].CreatedAt.Equal(at) || len(history[2].Artifacts) != 2 || history[3].Content != "" || len(history[3].Artifacts) != 1 {
+			t.Fatal(history)
+		}
+	}
+	f.request("GET", path+"?kind=invalid", "", 400)
+	f.user = rand.Text()
+	f.request("GET", path, "", 404)
+}
+
+func TestWave4Usage(t *testing.T) {
+	f, appendEvent := waveFixture(t)
+	now := time.Now().UTC()
+	appendEvent("old", "turn.usage", `{"total_tokens":1000}`, now.AddDate(0, 0, -7))
+	appendEvent("one", "user_message", `{"content":"hello"}`, now)
+	appendEvent("one", "turn.usage", `{"usage":{"tokens_in":2,"tokens_out":1,"total_tokens":3}}`, now)
+	appendEvent("one", "turn.usage", `{"usage":{"tokens_in":5,"tokens_out":4,"total_tokens":9}}`, now)
+	appendEvent("two", "user_message", `{"routine_id":"rt_1"}`, now)
+	appendEvent("two", "turn.usage", `{"input_tokens":2,"output_tokens":3}`, now)
+	appendEvent("three", "bot_message", `{"content":"report"}`, now)
+	appendEvent("three", "turn.usage", `{"tokens_in":3,"tokens_out":1}`, now)
+	get := func(q string) accountUsage {
+		return waveDecode[accountUsage](t, f.request("GET", "/v1/me/usage"+q, "", 200))
+	}
+	u := get("")
+	if u.Total != 18 || u.Turns != 3 || u.Input != 10 || u.Output != 8 || len(u.Daily) != 7 || u.Daily[0].Total != 0 || u.Daily[6].Total != 18 || u.Daily[6].Routines != 5 || u.Daily[6].Bot != 4 || u.Daily[6].You != 9 {
+		t.Fatal(u)
+	}
+	if len(u.ByBot) != 1 || u.ByBot[0].DisplayName != "Helper" || u.ByBot[0].Tokens != 18 || u.ByBot[0].Turns != 3 || len(u.BySource) != 3 {
+		t.Fatal(u)
+	}
+	for _, g := range u.BySource {
+		if g.Turns != 1 || g.Tokens != map[string]int64{"you": 9, "routines": 5, "bot": 4}[g.Source] {
+			t.Fatal(g)
+		}
+	}
+	if len(get("?days=0").Daily) != 1 || len(get("?days=31").Daily) != 30 {
+		t.Fatal("days not clamped")
+	}
+	f.user = rand.Text()
+	if get("").Total != 0 {
+		t.Fatal("usage crossed users")
+	}
+}
+
+func TestWave4Preferences(t *testing.T) {
+	f := newSpeechFixture(t)
+	const path = "/v1/me/preferences"
+	get := func() userPreferences { return waveDecode[userPreferences](t, f.request("GET", path, "", 200)) }
+	defaults := get()
+	if defaults.Timezone != "auto" || defaults.Language != "auto" || defaults.Accent != "bot_color" || !defaults.SpellCheck {
+		t.Fatal(defaults)
+	}
+	body := `{"request_id":"` + uuid.Must(uuid.NewV7()).String() + `","timezone":"Asia/Shanghai","accent":"#ABC123","language":"zh-CN","spell_check":false}`
+	saved := waveDecode[userPreferences](t, f.request("PUT", path, body, 200))
+	if _, err := time.Parse(time.RFC3339, saved.UpdatedAt); err != nil || saved.Timezone != "Asia/Shanghai" || saved.SpellCheck || saved.Accent != "#ABC123" || saved.Language != "zh-CN" {
+		t.Fatal(saved)
+	}
+	f.request("PUT", path, `{"timezone":"Mars/City"}`, 400)
+	f.request("PUT", path, `{"accent":"url(bad)"}`, 400)
+	f.request("PUT", path, `{"language":"invalid"}`, 400)
+	f.request("PUT", path, strings.Replace(body, "false", "true", 1), 409)
+	f.server = NewPublicServer(PublicConfig{Auth: speechTestAuth{}})
+	f.handler = f.server.Handler()
+	if get() != saved {
+		t.Fatal("preferences lost on restart")
+	}
+	f.request("PUT", path, `{"timezone":"UTC"}`, 200)
+	if waveDecode[userPreferences](t, f.request("PUT", path, body, 200)) != saved || get().Timezone != "UTC" {
+		t.Fatal("replay overwrote newer preferences")
+	}
+	f.user = rand.Text()
+	if get() != defaults {
+		t.Fatal("preferences crossed users")
+	}
+}
+
+func TestWave4Readiness(t *testing.T) {
+	f := newSpeechFixture(t)
+	var calls atomic.Int32
+	var status atomic.Int32
+	status.Store(200)
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "GET" {
+			t.Error("unexpected probe method")
+		}
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(int(status.Load()))
+		case "/v1/models":
+			w.WriteHeader(200)
+		default:
+			t.Error("unexpected probe path")
+			w.WriteHeader(500)
+		}
+	}))
+	defer host.Close()
+	check := func(ready bool, reason string) {
+		t.Helper()
+		v := waveDecode[struct {
+			Ready  bool   `json:"local_endpoint_ready"`
+			Error  string `json:"local_endpoint_error"`
+			Models []speechModel
+		}](t, f.request("GET", speechModelsPath, "", 200))
+		if v.Ready != ready || v.Error != reason || v.Models[0].LocalReady != ready {
+			t.Fatal("wrong probe result")
+		}
+	}
+	check(false, "not_configured")
+	t.Setenv("LYON_LOCAL_SPEECH_URL", host.URL+"/v1")
+	check(true, "")
+	status.Store(500)
+	check(true, "")
+	if calls.Load() != 1 {
+		t.Fatal("probe not cached")
+	}
+	reset := func() { m := f.server.speech; m.probeMu.Lock(); m.probeExpiry = time.Time{}; m.probeMu.Unlock() }
+	reset()
+	check(false, "unreachable")
+	status.Store(404)
+	reset()
+	check(true, "")
+	if calls.Load() != 4 {
+		t.Fatal("expected 404 fallback only")
+	}
+}
+
+func TestWave4AudioErrors(t *testing.T) {
+	f := newSpeechFixture(t)
+	check := func(status int, code string) {
+		t.Helper()
+		data := f.request("POST", "/v1/audio/speech", `{"input":"hello","mode":"local"}`, status)
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("mode", "local")
+		part, err := mw.CreateFormFile("file", "test.wav")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("audio"))
+		_ = mw.Close()
+		r := httptest.NewRequest("POST", "/v1/audio/transcriptions", &buf)
+		r.Header.Set("Authorization", "Bearer "+f.user)
+		r.Header.Set("Content-Type", mw.FormDataContentType())
+		w := httptest.NewRecorder()
+		f.handler.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatal(w.Code)
+		}
+		for _, body := range [][]byte{data, w.Body.Bytes()} {
+			if waveDecode[struct{ Code string }](t, body).Code != code {
+				t.Fatalf("expected %s", code)
+			}
+		}
+	}
+	check(503, "LOCAL_SIDECAR_UNCONFIGURED")
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer host.Close()
+	t.Setenv("LYON_LOCAL_SPEECH_URL", host.URL)
+	check(503, "LOCAL_MODEL_NOT_ACTIVE")
+	for _, model := range []speechModel{speechCatalog[0], speechCatalog[3]} {
+		if err := os.WriteFile(f.server.speech.path(model), []byte("weights"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f.request("PUT", speechModelsPath+"/"+model.ID+"/activate", "", 200)
+	}
+	check(502, "LOCAL_SIDECAR_UNREACHABLE")
+	host.Close()
+	check(502, "LOCAL_SIDECAR_UNREACHABLE")
+}

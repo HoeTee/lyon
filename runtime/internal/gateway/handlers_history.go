@@ -2,41 +2,129 @@ package gateway
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
 
 type historyMessage struct {
-	Seq     int64  `json:"seq"`
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	CreatedAt *time.Time     `json:"created_at,omitempty"`
+	Artifacts []artifactCard `json:"artifacts,omitempty"`
+	Seq       int64          `json:"seq"`
+	Role      string         `json:"role"`
+	Content   string         `json:"content"`
 }
 
-func transcriptMessage(e seams.ThreadEvent) (historyMessage, bool) {
-	var m struct{ Role, Text, Content string }
-	if json.Unmarshal(e.Payload, &m) != nil {
-		return historyMessage{}, false
+type artifactCard struct {
+	ID       string `json:"artifact_id"`
+	Filename string `json:"filename"`
+	MIME     string `json:"mime_type"`
+	Size     int64  `json:"size_bytes"`
+	Kind     string `json:"kind"`
+}
+
+type threadArtifactItem struct {
+	artifactCard
+	Origin    string    `json:"origin"`
+	TurnID    string    `json:"turn_id"`
+	Seq       int64     `json:"seq"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (a artifactCard) classify() string {
+	switch strings.SplitN(strings.ToLower(a.MIME), "/", 2)[0] {
+	case "image", "video", "audio":
+		return "media"
 	}
-	role := strings.TrimSuffix(strings.ReplaceAll(e.Kind, ".", "_"), "_message")
-	switch e.Kind {
-	case "user_message", "user.message", "assistant_message", "assistant.message", "bot_message", "bot.message":
+	switch strings.ToLower(path.Ext(a.Filename)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg", ".m4a":
+		return "media"
+	}
+	return "files"
+}
+
+type artifactPayload struct {
+	artifactCard
+	Artifacts   []artifactCard `json:"artifacts"`
+	Attachments []string       `json:"attachment_artifact_ids"`
+}
+
+func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seams.ThreadEvent) (historyMessage, bool) {
+	kind := strings.ReplaceAll(e.Kind, ".", "_")
+	role := strings.TrimSuffix(kind, "_message")
+	switch kind {
+	case "user_message", "assistant_message", "bot_message":
+	case "tool_result", "tool_completed", "tool_finished":
+		role = "tool"
 	default:
 		return historyMessage{}, false
 	}
-	if m.Role != "" && m.Role != "user" && m.Role != "assistant" && m.Role != "bot" {
+	var m struct {
+		Role, Text              string
+		Content, Result, Output json.RawMessage
+		artifactPayload
+	}
+	if json.Unmarshal(e.Payload, &m) != nil || (role != "tool" && m.Role != "" && m.Role != "user" && m.Role != "assistant" && m.Role != "bot") {
 		return historyMessage{}, false
 	}
-	text := cmp.Or(m.Content, m.Text)
-	if text == "" {
-		return historyMessage{}, false
+	msg := historyMessage{Seq: e.Seq, Role: role}
+	if !e.CreatedAt.IsZero() {
+		msg.CreatedAt = &e.CreatedAt
 	}
-	return historyMessage{Seq: e.Seq, Role: role, Content: redact.Text(text)}, true
+	if role != "tool" {
+		var content string
+		_ = json.Unmarshal(m.Content, &content)
+		msg.Content = redact.Text(cmp.Or(content, m.Text))
+	}
+	seen := map[string]bool{}
+	add := func(a artifactCard) {
+		if a.ID == "" || seen[a.ID] {
+			return
+		}
+		seen[a.ID] = true
+		if a.Filename == "" || a.MIME == "" || a.Size == 0 {
+			if stored, err := s.repo.GetArtifact(ctx, uid, a.ID); err == nil && stored != nil {
+				a.Filename = cmp.Or(a.Filename, stored.Filename)
+				a.MIME = cmp.Or(a.MIME, stored.MimeType)
+				a.Size = cmp.Or(a.Size, stored.SizeBytes)
+			}
+		}
+		a.Filename = redact.Text(a.Filename)
+		a.Kind = a.classify()
+		msg.Artifacts = append(msg.Artifacts, a)
+	}
+	collect := func(p artifactPayload) {
+		for _, a := range p.Artifacts {
+			add(a)
+		}
+		add(p.artifactCard)
+		for _, id := range p.Attachments {
+			add(artifactCard{ID: id})
+		}
+	}
+	collect(m.artifactPayload)
+	if role == "tool" {
+		// Tool results commonly contain a JSON object encoded as a content string.
+		for _, raw := range []json.RawMessage{m.Content, m.Result, m.Output} {
+			var text string
+			if json.Unmarshal(raw, &text) == nil {
+				raw = []byte(text)
+			}
+			var p artifactPayload
+			if json.Unmarshal(raw, &p) == nil {
+				collect(p)
+			}
+		}
+	}
+	return msg, msg.Content != "" || len(msg.Artifacts) != 0
 }
 
 func (s *PublicServer) handleHistory(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +144,30 @@ func (s *PublicServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 		mapError(w, r, err)
 		return
 	}
+	s.historyPage(w, r, th, false)
+}
+
+func (s *PublicServer) handleThreadArtifacts(w http.ResponseWriter, r *http.Request) {
+	p, _ := principalFromContext(r.Context())
+	th, err := s.repo.GetThread(r.Context(), r.PathValue("tid"))
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if th.UserID != p.UserID {
+		mapError(w, r, seams.ErrNotFound)
+		return
+	}
+	s.historyPage(w, r, th, true)
+}
+
+func (s *PublicServer) historyPage(w http.ResponseWriter, r *http.Request, th *seams.Thread, library bool) {
 	q := r.URL.Query()
+	kind, search := cmp.Or(q.Get("kind"), "all"), strings.ToLower(q.Get("q"))
+	if library && kind != "all" && kind != "media" && kind != "files" {
+		writeError(w, r, 400, "INVALID", "invalid artifact kind")
+		return
+	}
 	limit, err := strconv.Atoi(cmp.Or(q.Get("limit"), "50"))
 	before, bErr := strconv.ParseInt(cmp.Or(q.Get("before_seq"), "0"), 10, 64)
 	if err != nil || bErr != nil || limit < 1 || before < 0 {
@@ -65,30 +176,50 @@ func (s *PublicServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	limit = min(limit, 200)
 	end := th.LastEventSeq
-	if before > 0 {
+	// Library pages scan newer IDs too, so an older reference never reappears.
+	if before > 0 && !library {
 		end = min(end, before-1)
 	}
 	items := make([]historyMessage, 0, limit+1)
-	// Repository reads forward; walk disjoint sequence windows from the requested end.
-	for end > 0 && len(items) <= limit {
-		start := max(0, end-256)
-		events, err := s.repo.ListThreadEvents(ctx, tid, start, true, int(end-start))
-		if err != nil {
-			mapError(w, r, err)
-			return
+	cards := []threadArtifactItem{}
+	seen := map[string]bool{}
+	more := false
+	err = s.reverseEvents(r.Context(), th.ThreadID, end, func(e seams.ThreadEvent) bool {
+		m, ok := s.transcriptMessage(r.Context(), th.UserID, e)
+		if !ok {
+			return true
 		}
-		for _, e := range slices.Backward(events) {
-			if e.Seq > end {
+		if !library {
+			items = append(items, m)
+			return len(items) <= limit
+		}
+		for _, a := range m.Artifacts {
+			if seen[a.ID] {
 				continue
 			}
-			if m, ok := transcriptMessage(e); ok {
-				items = append(items, m)
-				if len(items) > limit {
-					break
-				}
+			seen[a.ID] = true
+			if before > 0 && e.Seq >= before || kind != "all" && a.Kind != kind || !strings.Contains(strings.ToLower(a.Filename), search) {
+				continue
 			}
+			if len(cards) >= limit && cards[len(cards)-1].Seq != e.Seq {
+				more = true
+				return false
+			}
+			cards = append(cards, threadArtifactItem{a, m.Role, e.TurnID, e.Seq, e.CreatedAt})
 		}
-		end = start
+		return true
+	})
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
+	if library {
+		page := map[string]any{"thread_id": th.ThreadID, "items": cards, "has_more": more}
+		if more {
+			page["next_before_seq"] = cards[len(cards)-1].Seq
+		}
+		writeJSON(w, 200, page)
+		return
 	}
 	var next int64
 	if len(items) > limit {
@@ -96,5 +227,23 @@ func (s *PublicServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 		next = items[limit-1].Seq
 	}
 	slices.Reverse(items)
-	writeJSON(w, 200, map[string]any{"thread_id": tid, "items": items, "next_before_seq": next})
+	writeJSON(w, 200, map[string]any{"thread_id": th.ThreadID, "items": items, "next_before_seq": next})
+}
+
+// Repository reads forward; walk disjoint sequence windows from the requested end.
+func (s *PublicServer) reverseEvents(ctx context.Context, tid string, end int64, visit func(seams.ThreadEvent) bool) error {
+	for end > 0 {
+		start := max(0, end-256)
+		events, err := s.repo.ListThreadEvents(ctx, tid, start, true, int(end-start))
+		if err != nil {
+			return err
+		}
+		for _, e := range slices.Backward(events) {
+			if e.Seq <= end && !visit(e) {
+				return nil
+			}
+		}
+		end = start
+	}
+	return nil
 }

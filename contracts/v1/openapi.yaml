@@ -26,6 +26,37 @@ components:
   parameters:
     SpeechID: { name: id, in: path, required: true, schema: { type: string } }
   responses:
+    HistoryPage:
+      description: Committed transcript in sequence order
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [thread_id, items, next_before_seq]
+            properties:
+              thread_id: { type: string }
+              next_before_seq: { type: integer, format: int64 }
+              items:
+                type: array
+                items:
+                  type: object
+                  required: [seq, role, content]
+                  properties:
+                    seq: { type: integer, format: int64 }
+                    role: { type: string }
+                    content: { type: string }
+                    created_at: { type: string, format: date-time }
+                    artifacts: { type: array, items: { $ref: '#/components/schemas/ArtifactCard' } }
+    Preferences:
+      description: Account preferences
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Preferences' }
+    AudioFailure:
+      description: LOCAL_SIDECAR_UNREACHABLE or UPSTREAM_ERROR
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
     SpeechModel:
       description: Current model state
       content:
@@ -37,6 +68,73 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/APIError' }
   schemas:
+    ArtifactCard:
+      type: object
+      required: [artifact_id, filename, mime_type, size_bytes, kind]
+      properties:
+        artifact_id: { type: string }
+        filename: { type: string }
+        mime_type: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        kind: { type: string, enum: [media, files] }
+    ThreadArtifactItem:
+      allOf:
+        - $ref: '#/components/schemas/ArtifactCard'
+        - type: object
+          required: [origin, turn_id, seq, created_at]
+          properties:
+            origin: { type: string, enum: [user, assistant, bot, tool] }
+            turn_id: { type: string }
+            seq: { type: integer, format: int64 }
+            created_at: { type: string, format: date-time }
+    Preferences:
+      type: object
+      properties:
+        timezone: { type: string, description: Empty or auto for automatic selection or an IANA timezone }
+        accent: { type: string, pattern: '^(bot_color|blue|purple|green|orange|pink|red|#[0-9a-fA-F]{6})$' }
+        language: { type: string, enum: [auto, zh-CN, en-US] }
+        spell_check: { type: boolean }
+        updated_at: { type: string, format: date-time, readOnly: true }
+    AccountUsage:
+      type: object
+      required: [window_start, window_end, total_tokens, input_tokens, output_tokens, turns, by_source, by_bot, daily]
+      properties:
+        window_start: { type: string, format: date }
+        window_end: { type: string, format: date }
+        total_tokens: { type: integer, format: int64 }
+        input_tokens: { type: integer, format: int64 }
+        output_tokens: { type: integer, format: int64 }
+        turns: { type: integer }
+        by_source:
+          type: array
+          items:
+            type: object
+            required: [source, tokens, turns]
+            properties:
+              source: { type: string, enum: [you, routines, bot] }
+              tokens: { type: integer, format: int64 }
+              turns: { type: integer }
+        by_bot:
+          type: array
+          items:
+            type: object
+            required: [bot_id, display_name, tokens, turns]
+            properties:
+              bot_id: { type: string }
+              display_name: { type: string }
+              tokens: { type: integer, format: int64 }
+              turns: { type: integer }
+        daily:
+          type: array
+          items:
+            type: object
+            required: [date, you_tokens, routines_tokens, bot_tokens, total_tokens]
+            properties:
+              date: { type: string, format: date }
+              you_tokens: { type: integer, format: int64 }
+              routines_tokens: { type: integer, format: int64 }
+              bot_tokens: { type: integer, format: int64 }
+              total_tokens: { type: integer, format: int64 }
     BotBundleView:
       type: object
       required: [id, kind, display_name, description, version, isolated, enabled, mode, tools_count]
@@ -76,7 +174,7 @@ components:
         progress: { type: integer, minimum: 0, maximum: 100 }
         downloaded_bytes: { type: integer, format: int64 }
         active: { type: boolean }
-        local_endpoint_ready: { type: boolean, description: Local inference URL is configured }
+        local_endpoint_ready: { type: boolean, description: Local inference endpoint passed its health probe }
         error: { type: string }
     SpeechProviderConfig:
       type: object
@@ -414,7 +512,7 @@ paths:
         - { name: before_seq, in: query, schema: { type: integer } }
         - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
       responses:
-        "200": { description: Bounded transcript page }
+        "200": { $ref: '#/components/responses/HistoryPage' }
 
   /v1/bots/{bid}/threads/project:
     post:
@@ -496,11 +594,68 @@ paths:
         - { name: before_seq, in: query, schema: { type: integer } }
         - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
       responses:
-        "200": { description: Bounded history page }
+        "200": { $ref: '#/components/responses/HistoryPage' }
+
+  /v1/threads/{tid}/artifacts:
+    get:
+      summary: List committed artifacts newest first without waking the workspace
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string, enum: [all, media, files], default: all } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: limit, in: query, description: Soft limit to keep a sequence together, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: before_seq, in: query, schema: { type: integer, format: int64, minimum: 0 } }
+      responses:
+        "200":
+          description: Distinct artifact IDs ordered by descending sequence
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [thread_id, items, has_more]
+                properties:
+                  thread_id: { type: string }
+                  items: { type: array, items: { $ref: '#/components/schemas/ThreadArtifactItem' } }
+                  has_more: { type: boolean }
+                  next_before_seq: { type: integer, format: int64 }
+        "404": { description: Thread not found }
+  /v1/me/usage:
+    get:
+      summary: Latest cumulative sample per turn over inclusive UTC calendar days
+      parameters:
+        - { name: days, in: query, description: Clamped to 1 through 30, schema: { type: integer, default: 7 } }
+      responses:
+        "200":
+          description: Account usage
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountUsage' }
+  /v1/me/preferences:
+    get:
+      summary: Read account preferences or defaults
+      responses:
+        "200": { $ref: '#/components/responses/Preferences' }
+    put:
+      summary: Update account preferences (HUMAN_ORIGIN)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Preferences'
+                - type: object
+                  properties:
+                    request_id: { type: string, format: uuid }
+      responses:
+        "200": { $ref: '#/components/responses/Preferences' }
+        "400": { description: Invalid preferences }
+        "409": { description: Conflicting request ID }
 
   /v1/threads/{tid}/events:
     get:
       summary: Plane-2 high-frequency Thread SSE stream (durable + delta w/ delta_id + resync)
+      description: Committed user_message payloads may include routine_id (string) and attachment_artifact_ids (string array). Tool results may include artifact_id (string).
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
         - { name: cursor, in: query, schema: { type: integer } }
@@ -1231,6 +1386,7 @@ paths:
                   active_tts_id: { type: string }
                   language: { type: string, default: auto }
                   local_endpoint_ready: { type: boolean }
+                  local_endpoint_error: { type: string, enum: [not_configured, unreachable] }
   /v1/speech/models/{id}/download:
     post:
       summary: Start or inspect a background model download
@@ -1334,8 +1490,9 @@ paths:
                   text: { type: string }
                   model: { type: string }
                   provider: { type: string }
+        "502": { $ref: '#/components/responses/AudioFailure' }
         "503":
-          description: Requested speech provider or local runner unavailable
+          description: UNAVAILABLE, LOCAL_SIDECAR_UNCONFIGURED or LOCAL_MODEL_NOT_ACTIVE
           content:
             application/json:
               schema: { $ref: "#/components/schemas/APIError" }
@@ -1365,8 +1522,9 @@ paths:
           content:
             audio/mpeg:
               schema: { type: string, format: binary }
+        "502": { $ref: '#/components/responses/AudioFailure' }
         "503":
-          description: Requested speech provider or local runner unavailable
+          description: UNAVAILABLE, LOCAL_SIDECAR_UNCONFIGURED or LOCAL_MODEL_NOT_ACTIVE
           content:
             application/json:
               schema: { $ref: "#/components/schemas/APIError" }
