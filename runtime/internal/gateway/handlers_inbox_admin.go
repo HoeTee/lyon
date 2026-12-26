@@ -20,8 +20,9 @@ func (s *PublicServer) handleGetInbox(w http.ResponseWriter, r *http.Request) {
 		mapError(w, r, err)
 		return
 	}
-	out := item.DisplayFields()
-	out["payload_json"], out["lineage_json"], out["created_at"] = item.PayloadJSON, item.LineageJSON, item.CreatedAt
+	visible := publicInboxItem(*item)
+	out := visible.DisplayFields()
+	out["payload_json"], out["lineage_json"], out["created_at"] = visible.PayloadJSON, item.LineageJSON, item.CreatedAt
 	out["resolved_by"], out["resolved_at"], out["dedup_key"] = item.ResolvedBy, item.ResolvedAt, item.DedupKey
 	writeJSON(w, 200, out)
 }
@@ -64,6 +65,9 @@ func (s *PublicServer) handleListInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if items == nil {
 		items = []seams.UserInboxItem{}
+	}
+	for i := range items {
+		items[i] = publicInboxItem(items[i])
 	}
 	resp := map[string]any{"items": items}
 	if nextCursor != nil {
@@ -162,6 +166,18 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	trust := item.Kind == "MCP_TRUST" && decision == "TRUST"
+	if trust {
+		if itemPayload.WorkspaceID == "" && item.SessionID != "" {
+			if sess, err := s.repo.GetSession(ctx, p.UserID, item.SessionID); err == nil && sess != nil {
+				itemPayload.WorkspaceID = sess.DefaultWorkspaceID
+			}
+		}
+		if !s.confirmMCPTrust(ctx, itemPayload.WorkspaceID, itemPayload.ConfigSHA256) {
+			writeError(w, r, http.StatusServiceUnavailable, "UNAVAILABLE", "Workspace daemon did not confirm this MCP configuration; refresh and retry")
+			return
+		}
+	}
 	if err := s.commitResolution(ctx, resolution); err != nil {
 		mapError(w, r, err)
 		return
@@ -197,29 +213,8 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// For MCP_TRUST approval, forward TrustMcpReq to ws-daemon if connected.
-	if item.Kind == "MCP_TRUST" && strings.EqualFold(strings.TrimSpace(req.Decision), "TRUST") {
-		cfgSHA := itemPayload.ConfigSHA256
-		wsID := itemPayload.WorkspaceID
-		if wsID == "" && item.SessionID != "" {
-			if sess, sErr := s.repo.GetSession(ctx, p.UserID, item.SessionID); sErr == nil {
-				wsID = sess.DefaultWorkspaceID
-			}
-		}
-		if wsID != "" && cfgSHA != "" {
-			s.markMcpCatalogTrusted(wsID, cfgSHA)
-			if s.execHost != nil {
-				callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, _ = s.execHost.Call(callCtx, wsID, &handsv1.HostFrame{
-					Priority:    handsv1.PriorityNormal,
-					WorkspaceID: wsID,
-					TrustMcp: &handsv1.TrustMcpReq{
-						ConfigSHA256: cfgSHA,
-					},
-				})
-				cancel()
-			}
-		}
+	if trust {
+		s.markMcpCatalogTrusted(itemPayload.WorkspaceID, itemPayload.ConfigSHA256)
 	}
 
 	s.publishWake(ctx, seams.WakeInboxChannel(item.UserID))
@@ -228,6 +223,29 @@ func (s *PublicServer) handleResolveInbox(w http.ResponseWriter, r *http.Request
 		s.wakeThread(ctx, item.UserID, item.SessionID, item.ThreadID, itemPayload.TurnID, "APPROVAL_RESOLVED", 0, traceIDFromContext(ctx))
 	}
 	writeJSON(w, 200, map[string]any{"item_id": item.ItemID, "kind": item.Kind, "status": "RESOLVED", "resolved_by": p.UserID})
+}
+
+func (s *PublicServer) confirmMCPTrust(ctx context.Context, workspaceID, sha string) bool {
+	if workspaceID == "" || s.execHost == nil {
+		return false
+	}
+	if current, ok := s.getMcpCatalog(workspaceID); ok && current.ConfigSHA256 != sha {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	result, err := s.execHost.Call(ctx, workspaceID, &handsv1.HostFrame{
+		Priority: handsv1.PriorityNormal, WorkspaceID: workspaceID,
+		TrustMcp: &handsv1.TrustMcpReq{ConfigSHA256: sha},
+	})
+	if err != nil || ctx.Err() != nil || result == nil || result.Status != "COMPLETED" || result.ErrorCode != "" || result.ExitCode != 0 {
+		return false
+	}
+	var ack struct {
+		Trusted      bool   `json:"trusted"`
+		ConfigSHA256 string `json:"config_sha256"`
+	}
+	return json.Unmarshal(result.PayloadJSON, &ack) == nil && ack.Trusted && ack.ConfigSHA256 == sha
 }
 
 type reconcileReq struct {

@@ -1206,15 +1206,26 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 		return &cp, false, nil
 	}
 
-	if item.Kind == "CANCEL" {
-		turn := s.turns[item.TurnID]
-		if turn == nil || turn.ThreadID != item.ThreadID || turn.UserID != item.UserID {
+	if item.Kind == "CANCEL" || item.Kind == "STEER" || item.Kind == "PAUSE" || item.Kind == "RESUME" {
+		if item.TurnID == "" && item.Kind == "STEER" {
+			for _, active := range s.turns {
+				if active.ThreadID == item.ThreadID && isActiveTurnStatus(active.Status) {
+					item.TurnID = active.TurnID
+					break
+				}
+			}
+		}
+		turn := s.turnOrPendingLocked(item.UserID, item.ThreadID, item.TurnID)
+		if turn == nil {
 			return nil, false, seams.ErrNotFound
 		}
 		if turn.Terminal() || (item.ExpectedRevision != nil && turn.Revision != *item.ExpectedRevision) {
 			return nil, false, seams.ErrConflict
 		}
-		s.cancelTurnLocked(turn)
+		if item.Kind == "CANCEL" {
+			s.turns[turn.TurnID] = turn
+			s.cancelTurnLocked(turn)
+		}
 	}
 	s.nextInboxID++
 	cp := cloneInboxItem(item)
@@ -1431,6 +1442,38 @@ func (s *Store) GetTurn(ctx context.Context, turnID string) (*seams.Turn, error)
 	return &cp, nil
 }
 
+func (s *Store) turnOrPendingLocked(userID, threadID, turnID string) *seams.Turn {
+	if turnID == "" {
+		return nil
+	}
+	if t := s.turns[turnID]; t != nil {
+		if t.ThreadID == threadID && t.UserID == userID {
+			return t
+		}
+		return nil
+	}
+	for _, it := range s.inbox {
+		if it.Kind == "SUBMIT" && it.Status == "PENDING" && it.UserID == userID && it.ThreadID == threadID && it.TurnID == turnID {
+			return &seams.Turn{UserID: userID, ThreadID: threadID, TurnID: turnID, Status: "QUEUED", Revision: 1, MaxRetries: 3, CreatedAt: it.CreatedAt, UpdatedAt: it.CreatedAt}
+		}
+	}
+	return nil
+}
+
+func (s *Store) GetTurnOrPending(ctx context.Context, userID, threadID, turnID string) (*seams.Turn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	t := s.turnOrPendingLocked(userID, threadID, turnID)
+	if t == nil {
+		return nil, seams.ErrNotFound
+	}
+	cp := cloneTurn(*t)
+	return &cp, nil
+}
+
 func (s *Store) GetActiveTurn(ctx context.Context, threadID string) (*seams.Turn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1494,6 +1537,10 @@ func (s *Store) UpdateTurn(ctx context.Context, guard *seams.LeaseGuard, turn se
 	cp.CreatedAt = ex.CreatedAt
 	cp.UpdatedAt = s.currentTime()
 	s.turns[turn.TurnID] = &cp
+	if cp.Terminal() {
+		s.notifyLocked(seams.TurnNotification(cp))
+		s.retireTurnControlsLocked(&cp)
+	}
 	return nil
 }
 
@@ -1542,8 +1589,16 @@ func (s *Store) cancelTurnLocked(t *seams.Turn) {
 			item.ResolvedAt = &n
 		}
 	}
+	s.retireTurnControlsLocked(t)
+}
+
+func (s *Store) retireTurnControlsLocked(t *seams.Turn) {
 	for _, it := range s.inbox {
-		if it.ThreadID == threadID && it.TurnID == t.TurnID && it.Kind == "SUBMIT" && it.Status == "PENDING" {
+		if it.ThreadID != t.ThreadID || it.TurnID != t.TurnID || it.Status != "PENDING" {
+			continue
+		}
+		switch it.Kind {
+		case "SUBMIT", "STEER", "PAUSE", "RESUME", "RESPOND":
 			it.Status = "CONSUMED"
 		}
 	}
@@ -2006,6 +2061,7 @@ func (s *Store) CreateInteraction(ctx context.Context, guard *seams.LeaseGuard, 
 		cp.CreatedAt = s.currentTime()
 	}
 	s.interactions[cp.InteractionID] = &cp
+	s.notifyLocked(seams.InteractionNotification(cp))
 	return nil
 }
 

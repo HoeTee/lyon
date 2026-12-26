@@ -1368,24 +1368,12 @@ func validateLocalhostMCPURL(rawURL string) (*url.URL, error) {
 	return nil, newHandsError(CodeEACCES, fmt.Sprintf("ws-daemon only proxies localhost HTTP MCP servers, rejected host %q", host), nil)
 }
 
-func sanitizeCatalogURL(rawURL string) string {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return ""
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
-}
-
 func buildBaseCatalogMap(servers map[string]McpServerConfig) map[string]map[string]any {
 	catalog := make(map[string]map[string]any, len(servers))
 	for name, srv := range servers {
 		if srv.isHTTP() {
 			catalog[name] = map[string]any{
 				"transport": "http",
-				"url":       sanitizeCatalogURL(srv.URL),
 			}
 		} else {
 			catalog[name] = map[string]any{
@@ -1900,7 +1888,7 @@ func (m *McpManager) DiscoverTools(ctx context.Context) ([]McpDiscoveredTool, er
 	for i, name := range names {
 		res := results[i]
 		if res.err != nil {
-			errMsg := res.err.Error()
+			const errMsg = "discovery_failed"
 			catalog[name]["error"] = errMsg
 			discovered = append(discovered, McpDiscoveredTool{
 				Server: name,

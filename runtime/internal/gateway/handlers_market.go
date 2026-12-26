@@ -324,12 +324,19 @@ func mapMarketError(w http.ResponseWriter, r *http.Request, err error) {
 		if code == "" {
 			code = "INVALID"
 		}
-		writeError(w, r, status, code, me.Message)
+		message := me.Message
+		switch code {
+		case market.ErrCodeSSRFBlocked:
+			message = "Endpoint blocked by network policy"
+		case market.ErrCodeUnsupportedSource:
+			message = "Unsupported source. " + market.SupportedSourcesHint
+		}
+		writeError(w, r, status, code, message)
 		return
 	}
 	switch {
 	case errors.Is(err, netguard.ErrSSRFBlocked):
-		writeError(w, r, http.StatusBadRequest, market.ErrCodeSSRFBlocked, err.Error())
+		writeError(w, r, http.StatusBadRequest, market.ErrCodeSSRFBlocked, "Endpoint blocked by network policy")
 	case errors.Is(err, seams.ErrForbidden):
 		writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
 	case errors.Is(err, seams.ErrNotFound):

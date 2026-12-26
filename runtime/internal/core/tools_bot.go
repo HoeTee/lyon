@@ -39,6 +39,29 @@ func (b *Brain) resolveBot(ctx context.Context, req *middleware.ToolReq, ref str
 	if err != nil {
 		return nil, err
 	}
+	// Picker identities are scoped to this turn. A stale or conflicting pick
+	// must never silently resolve to a different bot with the same slug.
+	selected := ""
+	if tc := getToolExecCtx(ctx); !slugOnly && tc != nil && tc.turn != nil && len(tc.turn.OptionsJSON) != 0 {
+		var opts struct {
+			Mentions []struct {
+				BotID string `json:"bot_id"`
+				Slug  string `json:"slug"`
+			} `json:"mentions"`
+		}
+		if err := json.Unmarshal(tc.turn.OptionsJSON, &opts); err != nil {
+			return nil, fmt.Errorf("invalid mention options")
+		}
+		for _, m := range opts.Mentions {
+			if !strings.EqualFold(m.Slug, ref) {
+				continue
+			}
+			if m.BotID == "" || selected != "" && selected != m.BotID {
+				return nil, fmt.Errorf("ambiguous bot mention; use a bot ID")
+			}
+			selected = m.BotID
+		}
+	}
 	var match *seams.Bot
 	best, count := 0, 0
 	for i := range bots {
@@ -48,11 +71,16 @@ func (b *Brain) resolveBot(ctx context.Context, req *middleware.ToolReq, ref str
 		}
 		rank := 0
 		switch {
+		case selected != "":
+			if bt.BotID != selected || !strings.EqualFold(bt.Slug, ref) {
+				continue
+			}
+			rank = 4
 		case !slugOnly && bt.BotID == ref:
 			rank = 4
 		case strings.EqualFold(bt.Slug, ref):
 			rank = 2
-			if bt.SessionID == req.SessionID {
+			if slugOnly && bt.SessionID == req.SessionID {
 				rank = 3
 			}
 		case !slugOnly && (strings.EqualFold(botLabel(*bt), ref) || strings.EqualFold(strings.TrimSpace(ParseBotProfile(bt.ProfileJSON).Name), ref)):

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/king-ly01/lyon-core/internal/plugins/store/mcpconfig"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -377,22 +378,19 @@ func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seam
 	srv.ScopeDefault = cmp.Or(srv.ScopeDefault, "GLOBAL")
 	srv.TenantScope = strings.ToUpper(cmp.Or(srv.TenantScope, "USER"))
 	srv.Placement = cmp.Or(srv.Placement, "AUTO")
+	if prior := s.mcpServers[srv.ServerID]; prior != nil && (prior.UserID != srv.UserID || prior.Name != srv.Name) {
+		return nil, seams.ErrConflict
+	}
 	for _, existing := range s.mcpServers {
 		if existing.UserID == srv.UserID && existing.Name == srv.Name {
-			srv.ServerID = existing.ServerID
+			moved, err := mcpconfig.Merge(*existing, &srv)
+			if err != nil {
+				return nil, err
+			}
+			if moved {
+				delete(s.mcpToolCache, existing.ServerID)
+			}
 			srv.CreatedAt = existing.CreatedAt
-			if srv.SecretRef == "" {
-				srv.SecretRef = existing.SecretRef
-			}
-			if srv.AuthEnc == "" {
-				srv.AuthEnc = existing.AuthEnc
-			}
-			if srv.AuthHint == "" {
-				srv.AuthHint = existing.AuthHint
-			}
-			if srv.OAuthEnc == "" {
-				srv.OAuthEnc = existing.OAuthEnc
-			}
 			break
 		}
 	}
@@ -488,6 +486,9 @@ func (s *Store) ReplaceMCPToolCache(ctx context.Context, userID, serverID string
 	srv, ok := s.mcpServers[serverID]
 	if !ok || srv.UserID != userID {
 		return seams.ErrNotFound
+	}
+	if mcpconfig.StaleProbe(ctx, srv.UpdatedAt) {
+		return seams.ErrConflict
 	}
 	now := s.currentTime()
 	cp := make([]seams.MCPToolCacheEntry, 0, len(tools))

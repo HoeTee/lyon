@@ -206,12 +206,7 @@ func TestSlice1_SessionPreviewAndOwnerReconcileAndMarketErrors(t *testing.T) {
 	t.Setenv("ALLOW_PRIVATE_MCP_ENDPOINTS", "true")
 	checkMarketErr(map[string]any{"source_url": "https://mcp.broken.example/mcp"}, http.StatusBadGateway, market.ErrCodeMCPUnreachable)
 
-	// Valid stdio mcp_servers_json succeeds with 201
-	resp, raw = doJSON(t, "POST", marketSrv.URL+"/v1/market/install", e.humanToken, map[string]any{
-		"request_id":       uuid.Must(uuid.NewV7()).String(),
+	checkMarketErr(map[string]any{
 		"mcp_servers_json": `{"mcpServers":{"git-helper":{"command":"uvx","args":["mcp-server-git"]}}}`,
-	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 for valid mcp_servers_json, got %d: %s", resp.StatusCode, raw)
-	}
+	}, http.StatusBadRequest, "UNSUPPORTED_TRANSPORT")
 }

@@ -414,6 +414,11 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 
 	start := time.Now()
 	srv, err := s.repo.GetMCPServer(r.Context(), req.UserID, req.ServerID)
+	// The repository also accepts display names. A stale ID must not be
+	// rebound to an unrelated server that happens to have that name.
+	if err == nil && srv.ServerID != req.ServerID {
+		err = seams.ErrNotFound
+	}
 	if err != nil {
 		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
 			"server_id":  req.ServerID,
@@ -449,12 +454,11 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 	}
 
 	headers := resolveMCPHeaders(s.secretBox, srv.HeadersJSON)
-	bearer, secretErr := resolveMCPSecret(s.secretBox, cmp.Or(srv.AuthEnc, srv.SecretRef))
+	bearer, secretErr := resolveMCPSecret(s.secretBox, cmp.Or(srv.SecretRef, srv.AuthEnc))
 	if secretErr != nil {
 		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
 			"server_id":  req.ServerID,
 			"tool_name":  req.ToolName,
-			"endpoint":   redact.Text(srv.EndpointURL),
 			"latency_ms": time.Since(start).Milliseconds(),
 			"error_code": "FORBIDDEN",
 			"error":      redact.Text(secretErr.Error()),
@@ -487,22 +491,19 @@ func (s *InternalAIServer) handleMCPCall(w http.ResponseWriter, r *http.Request)
 		s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
 			"server_id":  req.ServerID,
 			"tool_name":  req.ToolName,
-			"endpoint":   redact.Text(srv.EndpointURL),
 			"latency_ms": latencyMS,
 			"error_code": errCode,
-			"error":      redact.Text(err.Error()),
 		})
 		if errors.Is(err, seams.ErrForbidden) {
-			writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
+			writeError(w, r, http.StatusForbidden, "FORBIDDEN", "MCP call blocked")
 			return
 		}
-		writeError(w, r, http.StatusBadGateway, "MCP_CALL_ERROR", err.Error())
+		writeError(w, r, http.StatusBadGateway, "MCP_CALL_ERROR", "MCP call failed")
 		return
 	}
 	s.writeInternalAudit(r.Context(), req.UserID, "mcp.call", map[string]any{
 		"server_id":  req.ServerID,
 		"tool_name":  req.ToolName,
-		"endpoint":   redact.Text(srv.EndpointURL),
 		"is_error":   isErr,
 		"latency_ms": latencyMS,
 		"error_code": "",

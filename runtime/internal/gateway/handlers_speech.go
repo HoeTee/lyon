@@ -311,7 +311,7 @@ func (m *SpeechModelManager) path(model speechModel) string {
 	return filepath.Join(m.dir, filepath.Base(model.DownloadURL))
 }
 
-// Call under mu. Only published, nonempty files count as available to the runner.
+// Call under mu. Download jobs only track archives owned by this gateway.
 func (m *SpeechModelManager) snapshot(model speechModel, state speechSelection) speechModel {
 	model.SizeMB = (model.SizeBytes + 500000) / 1000000
 	model.Status = "not_downloaded"
@@ -325,13 +325,26 @@ func (m *SpeechModelManager) snapshot(model speechModel, state speechSelection) 
 		model.Downloaded = job.bytes
 		model.Progress = int(min(99, job.bytes*100/job.total))
 	} else if file, err := os.Lstat(m.path(model)); err == nil && file.Mode().IsRegular() && file.Size() > 0 {
-		model.Status = "ready"
-		model.Progress = 100
 		model.Downloaded = file.Size()
-		model.Active = model.Kind == "stt" && model.ID == state.STT || model.Kind == "tts" && model.ID == state.TTS
-		if model.Active {
-			model.Status = "in_use"
-		}
+		model.markReady(state)
+	}
+	return model
+}
+
+func (model *speechModel) markReady(state speechSelection) {
+	model.Status, model.Progress, model.Error = "ready", 100, ""
+	model.Active = model.Kind == "stt" && model.ID == state.STT || model.Kind == "tts" && model.ID == state.TTS
+	if model.Active {
+		model.Status = "in_use"
+	}
+}
+
+// A sidecar can load an extracted model without a gateway-owned archive.
+func (m *SpeechModelManager) availableModel(item speechModel, state speechSelection, h sidecarHealth) speechModel {
+	model := m.snapshot(item, state)
+	model.LocalReady = h.legacy || h.ready(item.ID)
+	if h.ready(item.ID) && model.Progress != 100 {
+		model.markReady(state)
 	}
 	return model
 }
@@ -389,9 +402,7 @@ func (s *PublicServer) handleSpeechModels(w http.ResponseWriter, r *http.Request
 	state := m.stateFor(p.UserID)
 	var models []speechModel
 	for _, item := range speechCatalog {
-		model := m.snapshot(item, state)
-		model.LocalReady = h.legacy || h.ready(item.ID)
-		models = append(models, model)
+		models = append(models, m.availableModel(item, state, h))
 	}
 	m.mu.Unlock()
 	out := map[string]any{"local_sidecar": h, "stt": s.speechLeg(r.Context(), p, "stt", state, h), "tts": s.speechLeg(r.Context(), p, "tts", state, h)}
@@ -560,10 +571,11 @@ func (s *PublicServer) handleActivateSpeechModel(w http.ResponseWriter, r *http.
 	}
 	p, _ := principalFromContext(r.Context())
 	m := s.speech
+	h := m.probeSpeech(r.Context())
 	m.mu.Lock()
 	state := m.stateFor(p.UserID)
 	if req.Mode == "" || req.Mode == "local" {
-		if m.snapshot(model, state).Progress != 100 {
+		if !h.ready(model.ID) && m.snapshot(model, state).Progress != 100 {
 			m.mu.Unlock()
 			writeError(w, r, 409, "CONFLICT", "download the model before activation")
 			return
@@ -587,13 +599,12 @@ func (s *PublicServer) handleActivateSpeechModel(w http.ResponseWriter, r *http.
 	}
 	users[p.UserID] = state
 	err := m.save(m.selection, users)
-	current := m.snapshot(model, state)
+	current := m.availableModel(model, state, h)
 	m.mu.Unlock()
 	if err != nil {
 		writeError(w, r, 500, "INTERNAL", "cannot persist speech selection")
 		return
 	}
-	current.LocalReady = s.speech.probeSpeech(r.Context()).ready(model.ID)
 	writeJSON(w, 200, current)
 }
 

@@ -202,13 +202,9 @@ func (s *PublicServer) handleControlTurn(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	turn, err := s.repo.GetTurn(r.Context(), turnID)
+	turn, err := s.repo.GetTurnOrPending(r.Context(), th.UserID, tid, turnID)
 	if err != nil {
 		mapError(w, r, err)
-		return
-	}
-	if turn.ThreadID != tid {
-		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "turn does not belong to thread")
 		return
 	}
 	receipt := func(t *seams.Turn) {

@@ -326,6 +326,10 @@ func (s *PublicServer) handlePutBotBundle(w http.ResponseWriter, r *http.Request
 }
 
 func (s *PublicServer) saveBundle(ctx context.Context, bot *seams.Bot, id string, v core.BundleBinding, skill *seams.BotSkillBinding, server *seams.BotMCPBinding, aliases ...string) error {
+	principal, _ := principalFromContext(ctx)
+	if err := s.requireHumanOrigin(principal); err != nil {
+		return err
+	}
 	var profile, entries map[string]json.RawMessage
 	if json.Unmarshal(bot.ProfileJSON, &profile) != nil || profile == nil {
 		return seams.ErrConflict

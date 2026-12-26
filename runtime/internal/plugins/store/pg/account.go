@@ -205,7 +205,8 @@ func (s *Store) UpdateBotDispatch(ctx context.Context, d seams.BotDispatch, mark
 				return err
 			}
 		}
-		tag, err := tx.Exec(ctx, `UPDATE bot_dispatches SET target_turn_id=$3,status=$4,result_summary=$5,report_artifact_id=COALESCE($6,report_artifact_id),shared_path=CASE WHEN $7<>'' THEN $7 ELSE shared_path END,deadline_at=COALESCE($8,deadline_at),outcome_code=CASE WHEN $9<>'' THEN $9 ELSE outcome_code END,updated_at=now() WHERE user_id=$1 AND dispatch_id=$2 AND status IN ('QUEUED','RUNNING')`,
+		tag, err := tx.Exec(ctx, `UPDATE bot_dispatches SET target_turn_id=$3,status=$4,result_summary=$5,report_artifact_id=COALESCE($6,report_artifact_id),shared_path=CASE WHEN $7<>'' THEN $7 ELSE shared_path END,deadline_at=COALESCE($8,deadline_at),outcome_code=CASE WHEN $9<>'' THEN $9 ELSE outcome_code END,updated_at=now() WHERE user_id=$1 AND dispatch_id=$2 AND status IN ('QUEUED','RUNNING')
+			AND ($4 <> 'RUNNING' OR ((deadline_at IS NULL OR deadline_at > clock_timestamp()) AND (target_turn_id IS NULL OR target_turn_id=$3)))`,
 			d.UserID, d.DispatchID, nullStr(d.TargetTurnID), d.Status, nullStr(d.ResultSummary), nullStr(d.ReportArtifactID), d.SharedPath, d.DeadlineAt, d.OutcomeCode)
 		if err != nil {
 			return mapPGErr(err)
@@ -319,11 +320,39 @@ func (s *Store) EnqueueNotification(ctx context.Context, n seams.NotificationIte
 	if !n.NextTryAt.IsZero() {
 		next = &n.NextTryAt
 	}
-	return execOne(ctx, s.account(n.UserID), `INSERT INTO notification_outbox(notif_id,user_id,event_kind,payload,attempts,next_try_at) VALUES($1,$2,$3,$4,$5,COALESCE($6,now()))`, n.NotifID, n.UserID, n.EventKind, jsonOrEmptyObj(n.Payload), n.Attempts, next)
+	return s.withUserPGX(ctx, n.UserID, func(tx pgx.Tx) error {
+		return insertNotifications(ctx, tx, n, next, true)
+	})
+}
+
+func notifyTx(ctx context.Context, tx pgx.Tx, n seams.NotificationItem) error {
+	if n.NotifID == "" {
+		return nil
+	}
+	return insertNotifications(ctx, tx, n, nil, false)
+}
+
+func insertNotifications(ctx context.Context, tx pgx.Tx, n seams.NotificationItem, next *time.Time, manual bool) error {
+	_, err := tx.Exec(ctx, `INSERT INTO notification_outbox(notif_id,user_id,event_kind,payload,attempts,next_try_at,webhook_id)
+ SELECT CASE WHEN $7 AND row_number() OVER (ORDER BY h.webhook_id)=1 THEN $1::text ELSE $1::text || ':' || h.webhook_id END,
+        $2,$3,$4,$5,COALESCE($6,now()),COALESCE(h.webhook_id,'')
+ FROM (VALUES (1)) AS seed(x) LEFT JOIN user_webhooks h ON h.user_id=$2 AND h.enabled
+ WHERE $7 OR h.webhook_id IS NOT NULL ON CONFLICT (notif_id) DO NOTHING`, n.NotifID, n.UserID, n.EventKind, jsonOrEmptyObj(n.Payload), n.Attempts, next, manual)
+	return mapPGErr(err)
+}
+
+func (s *Store) ClaimNotification(ctx context.Context, id string, attempts int, now, retryAt time.Time) (bool, error) {
+	var claimed bool
+	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE notification_outbox SET attempts=attempts+1,next_try_at=$4 WHERE notif_id=$1 AND attempts=$2 AND delivered_at IS NULL AND next_try_at<=$3`, id, attempts, now, retryAt)
+		claimed = tag.RowsAffected() == 1
+		return mapPGErr(err)
+	})
+	return claimed, err
 }
 
 func (s *Store) ListPendingNotifications(ctx context.Context, now time.Time, limit int) ([]seams.NotificationItem, error) {
-	return list[seams.NotificationItem](ctx, s.withWorkerPGX, `SELECT notif_id,user_id,event_kind,payload,attempts,next_try_at,delivered_at,created_at FROM notification_outbox WHERE delivered_at IS NULL AND next_try_at<=$1 ORDER BY next_try_at,notif_id LIMIT $2`, now, rowLimit(limit))
+	return list[seams.NotificationItem](ctx, s.withWorkerPGX, `SELECT notif_id,user_id,event_kind,payload,attempts,next_try_at,delivered_at,created_at,webhook_id FROM notification_outbox WHERE delivered_at IS NULL AND next_try_at<=$1 ORDER BY next_try_at,notif_id LIMIT $2`, now, rowLimit(limit))
 }
 
 func (s *Store) MarkNotificationDelivered(ctx context.Context, id string, at time.Time) error {

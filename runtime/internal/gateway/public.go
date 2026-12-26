@@ -40,7 +40,7 @@ const (
 	defaultPresignTTL           = 15 * time.Minute
 	defaultUploadMaxBytes       = 100 << 20 // 100 MiB
 	sessionCookieName           = "lyon_session"
-	spaIndexCSP                 = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+	spaIndexCSP                 = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 )
 
 type ctxKey string
@@ -1070,16 +1070,8 @@ func (s *PublicServer) getTrackedWorkspace(workspaceID string) (tunnel.Connected
 	return ws, ok
 }
 
-func (s *PublicServer) setMcpCatalog(workspaceID string, evt *handsv1.McpCatalogEvt) {
-	if evt == nil {
-		return
-	}
-	servers := json.RawMessage(`[]`)
-	if len(evt.ServersJSON) > 0 && json.Valid(evt.ServersJSON) {
-		cp := make([]byte, len(evt.ServersJSON))
-		copy(cp, evt.ServersJSON)
-		servers = cp
-	}
+func (s *PublicServer) setMcpCatalog(workspaceID string, evt *handsv1.McpCatalogEvt) json.RawMessage {
+	servers := publicCatalogServers(evt.ServersJSON)
 	s.mu.Lock()
 	s.mcpCatalogs[workspaceID] = mcpCatalogState{
 		ConfigSHA256: evt.ConfigSHA256,
@@ -1088,6 +1080,7 @@ func (s *PublicServer) setMcpCatalog(workspaceID string, evt *handsv1.McpCatalog
 		UpdatedAt:    time.Now().UTC(),
 	}
 	s.mu.Unlock()
+	return servers
 }
 
 func (s *PublicServer) markMcpCatalogTrusted(workspaceID, configSHA string) {
@@ -1275,7 +1268,7 @@ func (s *PublicServer) onDaemonMcpCatalog(workspaceID string, evt *handsv1.McpCa
 	if evt == nil {
 		return
 	}
-	s.setMcpCatalog(workspaceID, evt)
+	servers := s.setMcpCatalog(workspaceID, evt)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1339,14 +1332,8 @@ func (s *PublicServer) onDaemonMcpCatalog(workspaceID string, evt *handsv1.McpCa
 			botID = bots[0].BotID
 		}
 	}
-	servers := json.RawMessage(`[]`)
-	if len(evt.ServersJSON) > 0 && json.Valid(evt.ServersJSON) {
-		servers = evt.ServersJSON
-	}
-	payloadBytes, _ := json.Marshal(map[string]any{
-		"workspace_id":  workspaceID,
-		"config_sha256": evt.ConfigSHA256,
-		"servers":       servers,
+	payloadBytes, _ := json.Marshal(mcpTrustPayload{
+		WorkspaceID: workspaceID, ConfigSHA256: evt.ConfigSHA256, Servers: servers,
 	})
 	item, err := s.repo.OpenUserInboxItem(ctx, seams.UserInboxItem{
 		ItemID:      newID("inb"),

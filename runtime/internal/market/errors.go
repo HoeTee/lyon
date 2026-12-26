@@ -6,10 +6,11 @@ import (
 )
 
 const (
-	ErrCodeUnsupportedSource = "UNSUPPORTED_SOURCE"
-	ErrCodeSSRFBlocked       = "SSRF_BLOCKED"
-	ErrCodeInvalidPackage    = "INVALID_PACKAGE"
-	ErrCodeMCPUnreachable    = "MCP_UNREACHABLE"
+	ErrCodeUnsupportedSource    = "UNSUPPORTED_SOURCE"
+	ErrCodeUnsupportedTransport = "UNSUPPORTED_TRANSPORT"
+	ErrCodeSSRFBlocked          = "SSRF_BLOCKED"
+	ErrCodeInvalidPackage       = "INVALID_PACKAGE"
+	ErrCodeMCPUnreachable       = "MCP_UNREACHABLE"
 )
 
 const SupportedSourcesHint = "Supported formats: github:owner/repo[@ref], https://github.com/owner/repo[/tree/<ref>/<subpath>|/blob/<ref>/<subpath>/SKILL.md], https://skills.sh/<owner>/<repo>[/<skill>], <owner>/<repo>[@<skill>], direct https://.../SKILL.md, remote MCP URL (https://.../mcp or /sse), or mcp_servers_json ({\"mcpServers\": {...}})."

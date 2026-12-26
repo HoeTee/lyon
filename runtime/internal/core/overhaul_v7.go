@@ -429,7 +429,53 @@ func (b *Brain) snapshotServers(ctx context.Context, s *bundleSnapshot) []Effect
 	return out
 }
 
-// parseMCPToolName parses "mcp.<server>.<tool>" or legacy "<server>.<tool>".
+// Resolve the same server/tool pair discovery advertised. Both names may
+// contain dots. An ambiguous full name must never inherit either policy.
+func (s *bundleSnapshot) resolveMCP(name string) (*EffectiveMCPServer, string, bool) {
+	trimmed := strings.TrimPrefix(name, "mcp.")
+	var match, fallback *EffectiveMCPServer
+	ambiguous := false
+	var tool, suffix string
+	for i := range s.servers {
+		eff := &s.servers[i]
+		prefix := eff.Server.Name + "."
+		if len(trimmed) <= len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			continue
+		}
+		candidate := trimmed[len(prefix):]
+		if fallback == nil || len(candidate) < len(suffix) {
+			fallback, suffix = eff, candidate
+			ambiguous = false
+		} else if len(candidate) == len(suffix) {
+			ambiguous = true
+		}
+		for _, t := range eff.Tools {
+			if t.ToolName != candidate {
+				continue
+			}
+			if match != nil {
+				return nil, "", false
+			}
+			match, tool = eff, candidate
+		}
+	}
+	if match != nil {
+		return match, tool, true
+	}
+	// Compatibility for servers without a populated tool cache.
+	if fallback != nil {
+		return fallback, suffix, !ambiguous && (len(fallback.Tools) == 0 || fallback.DisabledTools[suffix])
+	}
+	server, legacy := parseMCPToolName(name)
+	for i := range s.servers {
+		if strings.EqualFold(s.servers[i].Server.Name, server) {
+			return &s.servers[i], legacy, true
+		}
+	}
+	return nil, legacy, s.allowsLegacy(server)
+}
+
+// parseMCPToolName parses legacy workspace names without a server inventory.
 func parseMCPToolName(name string) (serverName, toolName string) {
 	trimmed := strings.TrimPrefix(name, "mcp.")
 	if idx := strings.IndexAny(trimmed, ".:/"); idx > 0 {

@@ -59,6 +59,18 @@ func TestPackageHeadersStayInGateway(t *testing.T) {
 	if value, err := box.Decrypt(headers["X-Custom"]); err != nil || value != "fixture-marker" {
 		t.Fatal("missing encrypted header")
 	}
+	bundle.PackageID = "unrelated"
+	if _, err := svc.commitBundle(t.Context(), "u1", true, "GLOBAL", bundle); !errors.Is(err, seams.ErrConflict) {
+		t.Fatalf("same-name bundle takeover: %v", err)
+	}
+	t.Setenv("ALLOW_PRIVATE_MCP_ENDPOINTS", "true")
+	svc.MCPProber = func(context.Context, mcpclient.ServerConfig) ([]mcpclient.ToolSpec, error) {
+		t.Fatal("probed colliding server")
+		return nil, nil
+	}
+	if _, err := svc.Install(t.Context(), "u1", true, InstallRequest{MCPURL: "https://example.org/mcp", MCPName: "docs", Scope: "GLOBAL"}); !errors.Is(err, seams.ErrConflict) {
+		t.Fatalf("remote takeover: %v", err)
+	}
 }
 
 func TestSkillMDUploadsAreIndependent(t *testing.T) {

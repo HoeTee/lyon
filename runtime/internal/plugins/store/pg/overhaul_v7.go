@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/king-ly01/lyon-core/internal/plugins/store/mcpconfig"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -284,9 +285,6 @@ SELECT `+mcpServerColumns+` FROM mcp_servers
 }
 
 func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seams.MCPServer, error) {
-	if srv.ServerID == "" {
-		srv.ServerID = "mcp_" + uuid.NewString()[:12]
-	}
 	srv.ScopeDefault = cmp.Or(srv.ScopeDefault, "GLOBAL")
 	srv.TenantScope = strings.ToUpper(cmp.Or(srv.TenantScope, "USER"))
 	srv.Placement = cmp.Or(srv.Placement, "AUTO")
@@ -294,7 +292,29 @@ func (s *Store) UpsertMCPServer(ctx context.Context, srv seams.MCPServer) (*seam
 	if srv.TenantScope == "GLOBAL" {
 		txFn = s.withWorkerPGX
 	}
-	return one[seams.MCPServer](ctx, txFn, `
+	var saved *seams.MCPServer
+	err := txFn(ctx, func(tx pgx.Tx) error {
+		within := func(_ context.Context, fn func(pgx.Tx) error) error { return fn(tx) }
+		old, err := one[seams.MCPServer](ctx, within, `SELECT `+mcpServerColumns+` FROM mcp_servers WHERE user_id=$1 AND name=$2 FOR UPDATE`, srv.UserID, srv.Name)
+		switch err {
+		case nil:
+			moved, err := mcpconfig.Merge(*old, &srv)
+			if err != nil {
+				return err
+			}
+			if moved {
+				if _, err := tx.Exec(ctx, `DELETE FROM mcp_tool_cache WHERE server_id=$1`, old.ServerID); err != nil {
+					return mapPGErr(err)
+				}
+			}
+		case seams.ErrNotFound:
+			if srv.ServerID == "" {
+				srv.ServerID = "mcp_" + uuid.NewString()[:12]
+			}
+		default:
+			return err
+		}
+		saved, err = one[seams.MCPServer](ctx, within, `
 INSERT INTO mcp_servers (
   server_id, user_id, name, scope_default, tenant_scope, package_id, transport, placement,
   endpoint_url, command_json, headers_json, secret_ref, auth_enc, auth_hint, oauth_enc,
@@ -309,19 +329,29 @@ ON CONFLICT (user_id, name) DO UPDATE SET
   endpoint_url = EXCLUDED.endpoint_url,
   command_json = EXCLUDED.command_json,
   headers_json = EXCLUDED.headers_json,
-  secret_ref = CASE WHEN EXCLUDED.secret_ref <> '' THEN EXCLUDED.secret_ref ELSE mcp_servers.secret_ref END,
-  auth_enc = CASE WHEN EXCLUDED.auth_enc <> '' THEN EXCLUDED.auth_enc ELSE mcp_servers.auth_enc END,
-  auth_hint = CASE WHEN EXCLUDED.auth_hint <> '' THEN EXCLUDED.auth_hint ELSE mcp_servers.auth_hint END,
-  oauth_enc = CASE WHEN EXCLUDED.oauth_enc <> '' THEN EXCLUDED.oauth_enc ELSE mcp_servers.oauth_enc END,
+  secret_ref = EXCLUDED.secret_ref,
+  auth_enc = EXCLUDED.auth_enc,
+  auth_hint = EXCLUDED.auth_hint,
+  oauth_enc = EXCLUDED.oauth_enc,
   custom_instructions = EXCLUDED.custom_instructions,
   config_sha256 = EXCLUDED.config_sha256,
   enabled = EXCLUDED.enabled,
   updated_at = now()
+WHERE $19 AND mcp_servers.server_id = EXCLUDED.server_id
 RETURNING `+mcpServerColumns,
-		srv.ServerID, srv.UserID, srv.Name, srv.ScopeDefault, srv.TenantScope, srv.PackageID,
-		srv.Transport, srv.Placement, srv.EndpointURL, jsonOrEmptyObj(srv.CommandJSON),
-		jsonOrEmptyObj(srv.HeadersJSON), srv.SecretRef, srv.AuthEnc, srv.AuthHint, srv.OAuthEnc,
-		srv.CustomInstructions, srv.ConfigSHA256, srv.Enabled)
+			srv.ServerID, srv.UserID, srv.Name, srv.ScopeDefault, srv.TenantScope, srv.PackageID,
+			srv.Transport, srv.Placement, srv.EndpointURL, jsonOrEmptyObj(srv.CommandJSON),
+			jsonOrEmptyObj(srv.HeadersJSON), srv.SecretRef, srv.AuthEnc, srv.AuthHint, srv.OAuthEnc,
+			srv.CustomInstructions, srv.ConfigSHA256, srv.Enabled, old != nil)
+		if err == seams.ErrNotFound {
+			return seams.ErrConflict
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return saved, nil
 }
 
 func (s *Store) DeleteMCPServer(ctx context.Context, userID, serverID string) error {
@@ -375,6 +405,13 @@ SELECT user_id, COALESCE(tenant_scope, 'USER')
 	}
 
 	replaceFn := func(tx pgx.Tx) error {
+		var updatedAt time.Time
+		if err := tx.QueryRow(ctx, `SELECT updated_at FROM mcp_servers WHERE server_id=$1 AND user_id=$2 FOR UPDATE`, serverID, userID).Scan(&updatedAt); err != nil {
+			return mapPGErr(err)
+		}
+		if mcpconfig.StaleProbe(ctx, updatedAt) {
+			return seams.ErrConflict
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM mcp_tool_cache WHERE server_id = $1`, serverID); err != nil {
 			return mapPGErr(err)
 		}

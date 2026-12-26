@@ -122,50 +122,58 @@ func (b WebhookDelivery) deliverNotifications(ctx context.Context, client *http.
 		if ctx.Err() != nil {
 			return
 		}
+		// Reserve this attempt before I/O, so a crash or a second worker cannot
+		// immediately repeat the same delivery. The key survives retries.
+		delay := 10 * time.Second << min(max(item.Attempts, 0), 8)
+		attemptAt := time.Now().UTC()
+		if now.After(attemptAt) {
+			attemptAt = now
+		}
+		claimed, err := b.Repo.ClaimNotification(ctx, item.NotifID, item.Attempts, attemptAt, attemptAt.Add(delay))
+		if err != nil || !claimed {
+			continue
+		}
 		hooks, err := b.Repo.ListUserWebhooks(ctx, item.UserID)
 		if err != nil {
 			continue
 		}
-		delivered := false
-		for _, hook := range hooks {
-			if !hook.Enabled {
-				continue
-			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook.URL, bytes.NewReader(item.Payload))
-			if err != nil || req.URL.User != nil {
-				delivered = false
-				break
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Idempotency-Key", item.NotifID)
-			req.Header.Set("X-Lyon-Event", item.EventKind)
-			if hook.SecretRef != "" {
-				if b.Decrypt == nil {
-					delivered = false
-					break
-				}
-				secret, err := b.Decrypt(hook.SecretRef)
-				if err != nil || secret == "" {
-					delivered = false
-					break
-				}
-				mac := hmac.New(sha256.New, []byte(secret))
-				mac.Write(item.Payload)
-				req.Header.Set("X-Lyon-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-			}
-			res, err := client.Do(req)
-			if err != nil {
-				delivered = false
-				break
-			}
-			res.Body.Close()
-			delivered = res.StatusCode >= 200 && res.StatusCode < 300
-			if !delivered {
+		var hook seams.UserWebhook
+		for _, candidate := range hooks {
+			if candidate.WebhookID == item.WebhookID {
+				hook = candidate
 				break
 			}
 		}
-		if delivered {
-			_ = b.Repo.MarkNotificationDelivered(ctx, item.NotifID, time.Now().UTC())
+		if !hook.Enabled {
+			_ = b.Repo.MarkNotificationDelivered(ctx, item.NotifID, now)
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook.URL, bytes.NewReader(item.Payload))
+		if err != nil || req.URL.User != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", item.NotifID)
+		req.Header.Set("X-Lyon-Event", item.EventKind)
+		if hook.SecretRef != "" {
+			if b.Decrypt == nil {
+				continue
+			}
+			secret, err := b.Decrypt(hook.SecretRef)
+			if err != nil || secret == "" {
+				continue
+			}
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write(item.Payload)
+			req.Header.Set("X-Lyon-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		res.Body.Close()
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			_ = b.Repo.MarkNotificationDelivered(ctx, item.NotifID, now)
 		}
 	}
 }

@@ -983,7 +983,7 @@ func TestCancelInboxResolveCloudWakeAndSkills(t *testing.T) {
 				_ = stream.Send(&handsv1.DaemonFrame{ReqID: hf.ReqID, Result: &handsv1.ResultFrame{Status: "CANCELLED"}})
 			} else if hf.TrustMcp != nil {
 				trustReceived <- hf.TrustMcp
-				_ = stream.Send(&handsv1.DaemonFrame{ReqID: hf.ReqID, Result: &handsv1.ResultFrame{Status: "COMPLETED"}})
+				_ = stream.Send(&handsv1.DaemonFrame{ReqID: hf.ReqID, Result: &handsv1.ResultFrame{Status: "COMPLETED", PayloadJSON: []byte(`{"trusted":true,"config_sha256":"sha_trust_999"}`)}})
 			} else if hf.Ping != nil {
 				_ = stream.Send(&handsv1.DaemonFrame{Pong: &handsv1.Pong{UnixMs: hf.Ping.UnixMs}})
 			}

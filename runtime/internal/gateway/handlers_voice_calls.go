@@ -185,13 +185,9 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 				writeError(w, r, 409, "CONFLICT", "invalid or repeated call turn")
 				return
 			}
-			turn, err := s.repo.GetTurn(r.Context(), id)
+			_, err := s.repo.GetTurnOrPending(r.Context(), p.UserID, thread.ThreadID, id)
 			if err != nil {
 				mapError(w, r, err)
-				return
-			}
-			if turn.ThreadID != thread.ThreadID || turn.UserID != p.UserID {
-				mapError(w, r, seams.ErrNotFound)
 				return
 			}
 			seen[id] = true

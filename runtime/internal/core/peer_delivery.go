@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/king-ly01/lyon-core/internal/middleware"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
@@ -143,7 +144,38 @@ func (b *Brain) appendPeerMarker(ctx context.Context, guard *seams.LeaseGuard, u
 	return err
 }
 
+var errStalePeerTask = errors.New("stale peer task")
+
+func (b *Brain) claimIdlePeer(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, th *seams.Thread, it seams.ControlInboxItem) (*resumePlan, error) {
+	// Reserve a stable ID so a retry after binding the dispatch but before
+	// creating the turn can finish the same claim.
+	id := it.TurnID
+	if id == "" {
+		id = "trn_" + uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("peer:%s:%d", lt.ThreadID, it.ID))).String()
+	}
+	var turn *seams.Turn
+	err := b.consumePeerWithClaim(ctx, guard, lt, id, it, func() error {
+		var err error
+		turn, err = b.createOrClaimTurn(ctx, guard, lt, th, id, it.Payload)
+		return err
+	})
+	if err != nil && !errors.Is(err, errStalePeerTask) {
+		return nil, err
+	}
+	if err := b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil); err != nil {
+		return nil, err
+	}
+	if turn == nil {
+		return nil, nil
+	}
+	return &resumePlan{turn: turn, hopCount: it.HopCount}, nil
+}
+
 func (b *Brain) consumePeer(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turn string, it seams.ControlInboxItem) error {
+	return b.consumePeerWithClaim(ctx, guard, lt, turn, it, nil)
+}
+
+func (b *Brain) consumePeerWithClaim(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turn string, it seams.ControlInboxItem, claim func() error) error {
 	var env peerEnvelope
 	if err := json.Unmarshal(it.Payload, &env); err != nil {
 		return err
@@ -170,7 +202,12 @@ func (b *Brain) consumePeer(ctx context.Context, guard *seams.LeaseGuard, lt sea
 	}
 	origin := PeerOrigin{FromBotID: it.SenderID, ToBotID: target.BotID, RequestID: it.RequestID, Origin: "INFORMATION_ONLY", Subtype: "task"}
 	slug, what := "dispatch", "bot_batch_report"
-	if it.SenderID == "dispatch" && it.RequestID == "botbatch:"+env.SourceTurnID {
+	if env.Subtype != "task" && it.SenderID == "dispatch" && it.RequestID == "botbatch:"+env.SourceTurnID {
+		if claim != nil {
+			if err := claim(); err != nil {
+				return err
+			}
+		}
 		origin.Subtype, origin.SourceTurnID = "batch", env.SourceTurnID
 		ds, err := b.Repo.ListBotDispatchesBySourceTurn(ctx, lt.UserID, env.SourceTurnID)
 		if err != nil {
@@ -192,33 +229,65 @@ func (b *Brain) consumePeer(ctx context.Context, guard *seams.LeaseGuard, lt sea
 			}
 		}
 	} else {
-		sender, err := b.Repo.GetBot(ctx, lt.UserID, it.SenderID)
-		if err != nil {
-			return err
-		}
-		slug, what = sender.Slug, "bot_message"
-		origin.FromThreadID = sender.ThreadID
+		modern := env.Subtype == "task"
 		ds, err := b.Repo.ListBotDispatchesByTarget(ctx, lt.UserID, target.BotID)
 		if err != nil {
 			return err
 		}
 		for _, d := range ds {
-			if d.RequestID != it.RequestID || d.SenderBotID != sender.BotID {
+			if d.RequestID != it.RequestID || d.SenderBotID != it.SenderID {
 				continue
 			}
-			if d.TargetTurnID != "" && d.TargetTurnID != turn {
-				return seams.ErrConflict
+			if modern && (env.SourceTurnID != d.SourceTurnID || env.RequestID != d.RequestID || env.FromBotID != d.SenderBotID || env.ToBotID != target.BotID) {
+				return errStalePeerTask
+			}
+			if (d.TargetTurnID != "" && d.TargetTurnID != turn) || (d.DeadlineAt != nil && !time.Now().Before(*d.DeadlineAt)) {
+				return errStalePeerTask
 			}
 			source, err := b.Repo.GetTurn(ctx, d.SourceTurnID)
 			if err != nil {
 				return err
 			}
+			if modern && source.ThreadID != env.FromThreadID {
+				return errStalePeerTask
+			}
+			// Idle claims bind before the guarded turn write, so check the
+			// lease here as well before mutating the dispatch.
+			if claim != nil && guard != nil {
+				if err := b.Repo.ExtendLease(ctx, *guard); err != nil {
+					return err
+				}
+			}
+			if d.DeadlineAt != nil && !time.Now().Before(*d.DeadlineAt) {
+				return errStalePeerTask
+			}
 			origin.SourceTurnID, origin.FromThreadID = d.SourceTurnID, source.ThreadID
 			d.TargetTurnID, d.Status = turn, "RUNNING"
 			if err = b.Repo.UpdateBotDispatch(ctx, d); err != nil {
+				if errors.Is(err, seams.ErrConflict) {
+					return errStalePeerTask
+				}
 				return err
 			}
 			break
+		}
+		// Only legacy messages may lack a dispatch. Terminal rows disappear
+		// from the active target lookup even while delivery is still pending.
+		if modern && origin.SourceTurnID == "" {
+			return errStalePeerTask
+		}
+		sender, err := b.Repo.GetBot(ctx, lt.UserID, it.SenderID)
+		if err != nil {
+			return err
+		}
+		slug, what = sender.Slug, "bot_message"
+		if origin.FromThreadID == "" {
+			origin.FromThreadID = sender.ThreadID
+		}
+		if claim != nil {
+			if err := claim(); err != nil {
+				return err
+			}
 		}
 	}
 	body := extractInboxPayloadText(it.Payload)

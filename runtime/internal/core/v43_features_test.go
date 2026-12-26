@@ -259,6 +259,7 @@ func TestV43RoutineAndOutbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	WebhookDelivery{Repo: e.repo}.deliverNotifications(ctx, server.Client(), now)
+	now = now.Add(time.Minute)
 	if items, err := e.repo.ListPendingNotifications(ctx, now, 10); err != nil || len(items) != 1 {
 		t.Fatal("signed notification must remain pending without a key", err)
 	}

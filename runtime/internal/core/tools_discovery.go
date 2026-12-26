@@ -108,7 +108,7 @@ func (b *Brain) loadDynamicToolCatalog(ctx context.Context, userID, sessionID st
 				entries = append(entries, dynamicToolEntry{
 					Name:        bind.Name,
 					Server:      bind.Name,
-					Description: fmt.Sprintf("MCP binding (%s) at %s", bind.Transport, bind.EndpointURL),
+					Description: fmt.Sprintf("MCP binding (%s)", bind.Transport),
 					Parameters:  json.RawMessage(`{"type":"object"}`),
 				})
 			}
