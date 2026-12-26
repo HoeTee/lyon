@@ -3,7 +3,7 @@ import { Check, Square, Trash2, Volume2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api/client';
 import type { SpeechModel, SpeechCatalog, SpeechProvider } from '../api/types';
-import { speakVoice } from '../components/chat/VoiceSession';
+import { speakVoice, SpeechRecovery, voiceError } from '../components/chat/VoiceSession';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
 
@@ -95,10 +95,12 @@ export function VoiceSettings() {
   }
 
   const preview = useRef<AbortController | null>(null);
+  const [previewError, setPreviewError] = useState('');
   const [playing, setPlaying] = useState(false);
 
   useEffect(() => {
     setPlaying(false);
+    setPreviewError('');
     return () => {
       preview.current?.abort();
       preview.current = null;
@@ -115,10 +117,11 @@ export function VoiceSettings() {
     const controller = new AbortController();
     preview.current = controller;
     setPlaying(true);
+    setPreviewError('');
     try {
       await speakVoice(locale === 'zh-CN' ? '你好，这是一段语音试听。' : 'Hello, this is a voice preview.', controller.signal);
-    } catch {
-      if (!controller.signal.aborted) toast.error(locale === 'zh-CN' ? '试听失败，请检查语音设置。' : 'Playback failed. Check your voice settings.');
+    } catch (error) {
+      if (!controller.signal.aborted) setPreviewError(t.voiceSession[voiceError(error, 'audio')]);
     } finally {
       if (preview.current === controller) {
         preview.current = null;
@@ -140,9 +143,20 @@ export function VoiceSettings() {
       </div>
     </div>
     {failure && <p role="alert">{t.common.unknownError} <button onClick={() => setRefresh(n => n + 1)}>{zh ? '重试' : 'Retry'}</button></p>}
-    {!cloud && catalog?.local_endpoint_ready === false && <p className="rounded-xl bg-sky-500/10 p-3 text-xs leading-relaxed text-[var(--text-secondary)]">
-      {zh ? '可下载和管理磁盘上的模型。实时本地推理需要启用 LYON_LOCAL_SPEECH_URL 指向的语音服务。' : 'You can download and manage weights on disk. For live local inference, enable the sidecar at LYON_LOCAL_SPEECH_URL.'}
-    </p>}
+    {!cloud && catalog && <div className="space-y-2 text-xs">
+      <div className="flex items-center gap-2">
+        <span className={`rounded-full px-3 py-1 ${catalog.local_endpoint_ready ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'}`}>
+          {catalog.local_endpoint_ready ? (zh ? '本地引擎在线' : 'Local engine online') : (zh ? '本地引擎未连接' : 'Local engine disconnected')}
+        </span>
+        <button onClick={() => setRefresh(n => n + 1)}>{zh ? '刷新' : 'Refresh'}</button>
+      </div>
+      {!catalog.local_endpoint_ready && <>
+        <p>{catalog.local_endpoint_error === 'not_configured'
+          ? (zh ? '请设置 LYON_LOCAL_SPEECH_URL 以启用本地语音服务。' : 'Configure LYON_LOCAL_SPEECH_URL to enable local inference.')
+          : catalog.local_endpoint_error === 'unreachable' ? t.voiceSession.unreachable : catalog.local_endpoint_error}</p>
+        {!browser && (localStt || localTts) && <SpeechRecovery onSwitch={() => setPreviewError('')} />}
+      </>}
+    </div>}
     <fieldset disabled={busy} className="settings-card" aria-busy={busy}>
       <div className={`speech-row text-xs text-[var(--text-secondary)] ${cloud ? 'cloud' : ''}`}>
         <span>{zh ? '模型' : 'Model'}</span><span className="metric">{quality}</span>
@@ -261,6 +275,10 @@ export function VoiceSettings() {
           {playing ? (zh ? '停止试听' : 'Stop preview') : (zh ? '试听测试' : 'Test voice')}
         </button>
       </div>
+      {previewError && <div role="alert" className="p-3 text-xs">
+        <p>{t.voiceSession.playback} · {previewError}</p>
+        <SpeechRecovery onSwitch={() => setPreviewError('')} />
+      </div>}
     </section>
   </div>;
 }

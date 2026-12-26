@@ -39,7 +39,7 @@ export interface ToolStepView {
   durationMs?: number;
   args?: Record<string, unknown>;
   summary?: string;
-  artifact?: ChatArtifactRef;
+  artifacts?: ChatArtifactRef[];
 }
 
 export interface ChatMessage {
@@ -164,7 +164,7 @@ function extractArtifact(payload: Record<string, unknown> | undefined): ChatArti
     filename:
       (typeof payload.filename === 'string' && payload.filename) ||
       (typeof payload.file_name === 'string' && payload.file_name) ||
-      `${id}.txt`,
+      id,
     mimeType: typeof payload.mime_type === 'string' ? payload.mime_type : undefined,
     sizeBytes: typeof payload.size_bytes === 'number' ? payload.size_bytes : undefined,
   };
@@ -181,11 +181,23 @@ export function isBotWorking(bot: Bot, thread?: ThreadProjection) {
 
 function artifactsFor(payload: Record<string, unknown>, tools: ToolStepView[] = []) {
   const files = new Map<string, ChatArtifactRef>();
-  for (const tool of tools) if (tool.artifact) files.set(tool.artifact.artifactId, tool.artifact);
+  for (const tool of tools) for (const a of tool.artifacts ?? []) files.set(a.artifactId, a);
   for (const raw of [payload, ...(Array.isArray(payload.artifacts) ? payload.artifacts : [])]) {
     if (!raw || typeof raw !== 'object') continue;
     const file = extractArtifact(raw);
     if (file && !files.has(file.artifactId)) files.set(file.artifactId, file);
+  }
+  return files.size ? [...files.values()] : undefined;
+}
+
+function toolArtifacts(payload: Record<string, unknown>) {
+  const files = new Map<string, ChatArtifactRef>();
+  for (let raw of [payload, payload.content, payload.result, payload.output]) {
+    if (typeof raw === 'string' && raw.trimStart().startsWith('{')) {
+      try { raw = JSON.parse(raw); } catch { continue; }
+    }
+    if (!raw || typeof raw !== 'object') continue;
+    for (const a of artifactsFor(raw as Record<string, unknown>) ?? []) files.set(a.artifactId, a);
   }
   return files.size ? [...files.values()] : undefined;
 }
@@ -613,7 +625,11 @@ export const useAppStore = create<AppState>((set) => ({
         } else {
           const prior = bySeq.get(msg.seq);
           bySeq.set(msg.seq, prior ? {
-            ...msg, artifacts: msg.artifacts ?? prior.artifacts, createdAt: msg.createdAt ?? prior.createdAt,
+            ...msg,
+            artifacts: prior.artifacts && msg.artifacts
+              ? [...new Map([...msg.artifacts, ...prior.artifacts].map(a => [a.artifactId, a])).values()]
+              : msg.artifacts ?? prior.artifacts,
+            createdAt: prior.createdAt ?? msg.createdAt,
             failed: msg.failed || prior.failed, botId: msg.botId ?? prior.botId, turnId: msg.turnId ?? prior.turnId,
           } : msg);
         }
@@ -820,7 +836,7 @@ export const useAppStore = create<AppState>((set) => ({
               ? payload.execution_kind : undefined,
           },
         ];
-      } else if (kind === 'tool.completed' || kind === 'tool_result' || kind === 'tool.failed') {
+      } else if (kind === 'tool.completed' || kind === 'tool_result' || kind === 'tool.result' || kind === 'tool.finished' || kind === 'tool.failed') {
         const stepId = frame.step_id || String(payload.step_id || '');
         const failed = kind === 'tool.failed' || payload.status === 'FAILED' || Boolean(payload.error);
         const summary =
@@ -829,7 +845,7 @@ export const useAppStore = create<AppState>((set) => ({
             : typeof payload.result_summary === 'string'
               ? payload.result_summary
               : undefined;
-        const artifact = extractArtifact(payload);
+        const artifacts = toolArtifacts(payload);
         const matched = activeTools.some((t) => t.stepId === stepId);
         if (matched) {
           activeTools = activeTools.map((t) =>
@@ -839,7 +855,7 @@ export const useAppStore = create<AppState>((set) => ({
                   status: failed ? 'failed' : 'completed',
                   durationMs: t.startedAt ? Math.max(1, Date.now() - t.startedAt) : undefined,
                   summary,
-                  artifact: artifact ?? t.artifact,
+                  artifacts: artifacts ?? t.artifacts,
                 }
               : t,
           );
@@ -851,7 +867,7 @@ export const useAppStore = create<AppState>((set) => ({
               toolName: String(payload.tool_name || payload.tool || 'generic'),
               status: failed ? 'failed' : 'completed',
               summary,
-              artifact,
+              artifacts,
             },
           ];
         }

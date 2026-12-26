@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Eye, MousePointer2, X } from 'lucide-react';
+import { Eye, MessageSquare, Minimize2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Bot } from '../../api/types';
 import { submitChatTurn, useAppStore } from '../../state/store';
@@ -52,7 +52,7 @@ export default function ComputerWatchModal({ bot, workspaceId, onClose }: Props)
         <h2 className="truncate font-medium">{title}</h2>
         <p className="truncate text-xs text-white/60">{status} · {workspace?.workspace_id} {workspace?.local_root_hint}</p>
       </div>
-      <button autoFocus onClick={onClose} className="flex items-center gap-2 rounded-full bg-white/10 px-3 py-2"><X size={16} />{t.common.close} (Esc)</button>
+      <button autoFocus title={`${t.common.close} (Esc)`} onClick={onClose} className="flex items-center gap-2 rounded-full bg-white/10 px-3 py-2"><Minimize2 size={16} />Esc</button>
     </header>
     <div className="grid min-h-0 flex-1 content-start gap-5 overflow-auto rounded-2xl border border-white/10 bg-[#181818] p-4 md:grid-cols-[minmax(0,1fr)_minmax(16rem,32%)] md:p-6">
       <section className="min-w-0">
@@ -79,10 +79,10 @@ export default function ComputerWatchModal({ bot, workspaceId, onClose }: Props)
       <button disabled={sending || !awake || !text.trim()} className="rounded-full bg-white px-4 py-2 text-black disabled:opacity-40">{zh ? '发送' : 'Send'}</button>
     </form>}
     <div className="mx-auto flex items-center gap-3 rounded-full border border-white/10 bg-white/10 p-1.5 pl-4 shadow-xl backdrop-blur-xl">
-      {control ? <MousePointer2 size={16} className="text-emerald-300" /> : <Eye size={16} />}
-      {control ? (zh ? '控制中' : 'Controlling') : (zh ? '观看中' : 'Watching')}
+      {control ? <MessageSquare size={16} className="text-emerald-300" /> : <Eye size={16} />}
+      {control ? (zh ? '发送指令' : 'Send instruction') : (zh ? '查看命令与文件' : 'Watching commands & files')}
       <button className="rounded-full bg-white px-3 py-1.5 text-black" onClick={() => setControl(!control)}>
-        {control ? (zh ? '释放控制' : 'Release control') : (zh ? '接管控制' : 'Take control')}
+        {control ? (zh ? '取消' : 'Cancel') : (zh ? '发送指令' : 'Send instruction')}
       </button>
     </div>
   </div>;

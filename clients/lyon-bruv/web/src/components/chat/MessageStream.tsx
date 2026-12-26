@@ -12,7 +12,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { speakVoice } from './VoiceSession';
+import { speakVoice, voiceError } from './VoiceSession';
 import type { Bot, InboxItem } from '../../api/types';
 import { useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
@@ -70,7 +70,7 @@ function SpeakButton({ text, labeled }: { text: string; labeled?: boolean }) {
       await speakVoice(text.slice(0, 4000), run.signal, () => setState('playing'));
     } catch (error) {
       if (!run.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
-        toast.error(t.voiceSession.failed);
+        toast.error(t.voiceSession[voiceError(error, 'audio')]);
       }
     } finally {
       if (!run.signal.aborted) {

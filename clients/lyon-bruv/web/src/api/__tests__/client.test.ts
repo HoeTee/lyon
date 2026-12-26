@@ -141,3 +141,30 @@ describe('speech and per-Bot bundle contracts', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 });
+
+
+it('lists a filtered artifact page with an encoded thread id and cursor', async () => {
+  const page = { thread_id: 'a/b', has_more: true, next_before_seq: 15, items: [
+    { artifact_id: 'one', filename: 'demo #1.mp4', kind: 'media', seq: 15, origin: 'tool', created_at: '2026-12-26T02:00:00Z' },
+  ] };
+  const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json(page));
+  vi.stubGlobal('fetch', fetchMock);
+  try {
+    const client = new LyonClient({ baseUrl: 'https://example.com' });
+    expect(await client.listThreadArtifacts('a/b', { kind: 'media', q: 'demo #1', limit: 1, beforeSeq: 24 })).toEqual(page);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(init.method).toBe('GET');
+    expect(new URL(url).pathname).toBe('/v1/threads/a%2Fb/artifacts');
+    expect(Object.fromEntries(new URL(url).searchParams)).toEqual({ kind: 'media', q: 'demo #1', limit: '1', before_seq: '24' });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('preserves structured gateway errors for transcription and synthesis', async () => {
+  const body = { code: 'LOCAL_SIDECAR_UNREACHABLE', message: 'Local engine offline' };
+  vi.stubGlobal('fetch', async () => Response.json(body, { status: 502 }));
+  try {
+    const client = new LyonClient({ baseUrl: 'https://example.com' });
+    await expect(client.transcribeAudio(new Blob(['speech']))).rejects.toMatchObject(body);
+    await expect(client.synthesizeSpeech({ text: 'hello' })).rejects.toMatchObject(body);
+  } finally { vi.unstubAllGlobals(); }
+});
