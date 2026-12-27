@@ -1,7 +1,7 @@
 # Lyon 系统架构设计与项目修改计划（DESIGN.md）
 
 > **状态**：定稿权威真源（取代原 `docs/` 下全部 v1–v6 历史规划文档）  
-> **架构决策记录**：见 [adr/README.md](./adr/README.md)（ADR-0001 ~ ADR-0009）  
+> **架构决策记录**：见 [adr/README.md](./adr/README.md)（ADR-0001 ~ ADR-0010）  
 > **对外唯一协议契约**：[contracts/v1/openapi.yaml](./contracts/v1/openapi.yaml)  
 > **基准代码**：`feat/grok-bot-runtime` · CLI/基础工具基线 `king-ly01/lyon-business@53ce674`（v0.23.0）
 
@@ -166,3 +166,7 @@ Lyon 是**完整产品（非 MVP）**，严格划分为互不越界的三端：
 3. **跨 Bot 协作与通话持久化（[ADR-0009](./adr/0009-cross-bot-collaboration-and-voice-call-projection.md)）**：
    - 后端支持 `bot_id` / `slug` / `display_name` 解析与受信任 peer 元数据透传；公开时间线以居中 `message_to_bot`（`Messaged`）/`message_from_bot`（`Message from`）隔离私密委派正文；
    - 语音通话通过 `/v1/threads/{tid}/voice-calls` 持久化 `call_id` 与成员 `turn_ids`，支持折叠 `Voice chat · mm:ss ⌄` 回溯与打断续聊。
+4. **Go 核心 + Cordis 插件控制面 + 云端独占扩展与实时语音双模（[ADR-0010](./adr/0010-go-core-cordis-plugin-control-cloud-only-extensions.md)）**：
+   - **分工定调**：Go `runtime/` 永久承担主控与核心业务模块（不再向 TS 全量重写）；TS Cordis（`platform/`）专职云端插件热插拔控制模块（依赖图、零停服热升级、Fiber 回收），以双层隔离托管官方 Go 插件与独立无特权沙箱容器中的用户任意语言 JSON-RPC 插件；
+   - **云端/本机硬边界**：所有 MCP、Skills、Cordis 插件 100% 仅在云端安装与执行（严禁市场 `fanoutInstall` 推送到本机 `ws-daemon`）；本机仅作为默认关闭、显式授权的纯净工作区/外设机械臂；
+   - **Wave 6 / Wave 7 演进**：Wave 6 落地云端边界止血、SPA Gzip + 按语种懒加载、LLM 流式首句即播 + 开口打断与 `/v1/audio/realtime`（阿里百炼/智谱/OpenAI Realtime）；Wave 7 将 Cordis 插件控制面与双层沙箱容器正式接通线上 Go `runtime/` 并按需补齐云电脑 `Xvfb + noVNC`。
