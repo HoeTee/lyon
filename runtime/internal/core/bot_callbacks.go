@@ -238,6 +238,9 @@ func (b *Brain) sweepExpiredBotDispatches(ctx context.Context, now time.Time) {
 		d.OutcomeCode = "TIMED_OUT"
 		d.ResultSummary = partial
 		if err := b.Repo.UpdateBotDispatch(ctx, d); err == nil && d.SourceTurnID != "" {
+			if d.TargetTurnID == "" && fromThreadID != "" {
+				b.progress(ctx, &seams.Turn{ThreadID: fromThreadID, UserID: d.UserID, TurnID: "trn_" + d.DispatchID}, "FAILED", "Delegated task timed out")
+			}
 			if fromThreadID == "" {
 				if st, tErr := b.Repo.GetTurn(ctx, d.SourceTurnID); tErr == nil && st != nil {
 					fromThreadID = st.ThreadID

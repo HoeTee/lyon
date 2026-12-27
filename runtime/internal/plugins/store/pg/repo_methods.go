@@ -576,6 +576,15 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 	var b seams.Bot
 	err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
 		var prof, prog any
+		if patch.ExpectedProgress != nil {
+			var matches bool
+			if err := tx.QueryRow(ctx, `SELECT progress_json=$3::jsonb FROM bots WHERE user_id=$1 AND bot_id=$2 FOR UPDATE`, userID, botID, patch.ExpectedProgress).Scan(&matches); err != nil {
+				return mapPGErr(err)
+			}
+			if !matches {
+				return seams.ErrConflict
+			}
+		}
 		if patch.ExpectedProfile != nil {
 			var matches bool
 			if err := tx.QueryRow(ctx, `SELECT profile_json=$3::jsonb FROM bots WHERE user_id=$1 AND bot_id=$2 FOR UPDATE`, userID, botID, patch.ExpectedProfile).Scan(&matches); err != nil {
@@ -1240,6 +1249,37 @@ SELECT thread_id, seq, user_id, state_json, created_at
 		return nil, err
 	}
 	return &cp, nil
+}
+
+func (s *Store) ToggleReaction(ctx context.Context, tid, requestID string, r seams.Reaction) (seams.Reaction, error) {
+	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
+		// Serialize the read/flip/append with the same row that allocates event sequences.
+		var seq int64
+		if err := tx.QueryRow(ctx, `SELECT last_event_seq FROM threads WHERE thread_id=$1 AND user_id=$2 FOR UPDATE`, tid, r.UserID).Scan(&seq); err != nil {
+			return mapPGErr(err)
+		}
+		var replay, active, same bool
+		err := tx.QueryRow(ctx, `SELECT COALESCE(step_id=$5 AND $5<>'',false), (payload->>'active')::boolean,
+   payload->>'message_id'=$3 AND payload->>'emoji'=$4 FROM events
+   WHERE thread_id=$1 AND user_id=$2 AND kind='message.reaction' AND status='COMMITTED'
+   AND ((payload->>'message_id'=$3 AND payload->>'emoji'=$4) OR ($5<>'' AND step_id=$5))
+   ORDER BY COALESCE(step_id=$5 AND $5<>'',false) DESC, seq DESC LIMIT 1`, tid, r.UserID, r.MessageID, r.Emoji, requestID).Scan(&replay, &active, &same)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return mapPGErr(err)
+		}
+		if replay {
+			if !same {
+				return seams.ErrConflict
+			}
+			r.Active = active
+			return nil
+		}
+		r.Active = !active
+		payload, _ := json.Marshal(r)
+		_, err = appendThreadEventTx(ctx, tx, seams.ThreadEvent{ThreadID: tid, UserID: r.UserID, Kind: "message.reaction", Status: "COMMITTED", StepID: requestID, Payload: payload})
+		return err
+	})
+	return r, err
 }
 
 func (s *Store) AppendThreadEvent(ctx context.Context, guard *seams.LeaseGuard, evt seams.ThreadEvent) (int64, error) {

@@ -93,7 +93,7 @@ func TestRealtimeBridge(t *testing.T) {
 		{websocket.TextMessage, `{"type":"response.create"}`, `{"type":"response.done"}`},
 	}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+key || r.URL.RawQuery != "model=gpt-realtime" || r.Header.Get("OpenAI-Beta") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Sec-WebSocket-Protocol") != "" {
+		if r.Header.Get("Authorization") != "Bearer "+key || r.URL.RawQuery != "model=qwen3.8-omni-flash-realtime" || r.Header.Get("OpenAI-Beta") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Sec-WebSocket-Protocol") != "" {
 			t.Error("incorrect upstream authentication or model")
 		}
 		var upgrader websocket.Upgrader
@@ -120,6 +120,7 @@ func TestRealtimeBridge(t *testing.T) {
 	}))
 	defer up.Close()
 	id := f.addRealtime("ws"+strings.TrimPrefix(up.URL, "http")+"?model=stale", key, false, true, 201)
+	f.request("PATCH", speechProvidersPath+"/"+id, `{"preset":"custom","realtime_model":"qwen3.8-omni-flash-realtime","api_key":""}`, 200)
 	finished := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.handler.ServeHTTP(w, r)
@@ -128,7 +129,7 @@ func TestRealtimeBridge(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	endpoint := "ws" + strings.TrimPrefix(srv.URL, "http") + realtimePath + "?provider_id=" + id + "&model=gpt-realtime"
+	endpoint := "ws" + strings.TrimPrefix(srv.URL, "http") + realtimePath + "?provider_id=" + id
 	for status, h := range map[int]http.Header{401: {}, 403: {"Authorization": {"Bearer " + f.user}, "Origin": {"https://other.invalid"}}, 503: {"Authorization": {"Bearer " + rand.Text()}}} {
 		c, resp, err := websocket.DefaultDialer.Dial(endpoint, h)
 		if err == nil {
@@ -240,4 +241,36 @@ func TestRealtimeUpstreamFailure(t *testing.T) {
 	if bytes.Contains(raw, []byte(key)) {
 		t.Fatal("upstream error leaked")
 	}
+}
+
+func TestPatchCustomRealtime(t *testing.T) {
+	f := newSpeechFixture(t)
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
+	key := rand.Text()
+	f.addRealtime("wss://example.org/one", key, true, true, 201)
+	id := f.addRealtime("wss://example.org/two", key, false, true, 201)
+	path := speechProvidersPath + "/" + id
+	before, _ := f.server.speechProviders(f.user)
+	const base = "wss://llm-dz86nh60blqtpysi.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
+	const model = "qwen3.8-omni-flash-realtime"
+	raw := f.request("PATCH", path, fmt.Sprintf(`{"name":"MaaS","base_url":%q,"preset":"custom","realtime_model":%q,"voice":"test","api_key":"","is_default":true}`, base, model), 200)
+	after, _ := f.server.speechProviders(f.user)
+	if after[0].Default || !after[1].Default || after[1].SecretEnc != before[1].SecretEnc || !after[1].CreatedAt.Equal(before[1].CreatedAt) || bytes.Contains(raw, []byte(key)) || bytes.Contains(raw, []byte("secret_enc")) {
+		t.Fatal("invalid provider update")
+	}
+	rt, u, got := f.server.resolveRealtime(t.Context(), f.user, nil)
+	if !rt.Ready || rt.ProviderID != id || rt.ProviderName != "MaaS" || rt.Voice != "test" || u.String() != base+"?model="+model || got != key {
+		t.Fatal("incorrect custom realtime selection")
+	}
+	rotated := rand.Text()
+	raw = f.request("PATCH", path, fmt.Sprintf(`{"preset":"","api_key":%q}`, rotated), 200)
+	_, _, got = f.server.resolveRealtime(t.Context(), f.user, nil)
+	if got != rotated || bytes.Contains(raw, []byte(rotated)) {
+		t.Fatal("rotation failed")
+	}
+	for _, bad := range []string{`{"base_url":"https://example.org"}`, `{"protocol":"openai_compatible"}`, `{"base_url":"wss://example.org?other=1"}`, `{"realtime_model":"bad\nvalue"}`, `{"preset":"unknown"}`} {
+		f.request("PATCH", path, bad, 400)
+	}
+	f.user = rand.Text()
+	f.request("PATCH", path, `{"name":"other"}`, 404)
 }

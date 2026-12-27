@@ -63,6 +63,9 @@ func realtimeEndpoint(ctx context.Context, c speechConfig) (*url.URL, bool) {
 	if err != nil || len(q) > 0 && (len(q) != 1 || len(q["model"]) != 1) {
 		return nil, false
 	}
+	if !validRealtimeModel(c.RealtimeModel) || !validRealtimeModel(q.Get("model")) {
+		return nil, false
+	}
 	if !private {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -136,9 +139,22 @@ func (s *PublicServer) handleSpeechProviders(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http.Request) {
+	s.writeSpeechProvider(w, r, "")
+}
+func (s *PublicServer) handlePatchSpeechProvider(w http.ResponseWriter, r *http.Request) {
+	s.writeSpeechProvider(w, r, r.PathValue("id"))
+}
+
+func (s *PublicServer) writeSpeechProvider(w http.ResponseWriter, r *http.Request, id string) {
 	p, _ := principalFromContext(r.Context())
 	if err := s.requireHumanOrigin(p); err != nil {
 		mapError(w, r, err)
+		return
+	}
+	defer s.lockAccount(p.UserID)()
+	providers, err := s.speechProviders(p.UserID)
+	if err != nil {
+		writeError(w, r, 500, "INTERNAL", "cannot read speech providers")
 		return
 	}
 	var req struct {
@@ -146,7 +162,39 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 		APIKey      string `json:"api_key"`
 		AccessToken string `json:"access_token"`
 	}
-	if decodeStrictJSON(r, &req, false) != nil {
+	index := len(providers)
+	stored := storedSpeechProvider{speechProvider: speechProvider{ID: uuid.NewString(), CreatedAt: time.Now().UTC(), HasSecret: true}}
+	if id != "" {
+		index = slices.IndexFunc(providers, func(item storedSpeechProvider) bool { return item.ID == id })
+		if index < 0 {
+			writeError(w, r, 404, "NOT_FOUND", "unknown speech provider")
+			return
+		}
+		stored = providers[index]
+		req.speechConfig = stored.speechConfig
+		var fields map[string]json.RawMessage
+		if decodeStrictJSON(r, &fields, false) != nil || len(fields) == 0 {
+			writeError(w, r, 400, "INVALID", "invalid speech provider patch")
+			return
+		}
+		for key, value := range fields {
+			if string(value) == "null" {
+				writeError(w, r, 400, "INVALID", "null speech provider field")
+				return
+			}
+			switch key {
+			case "name", "base_url", "preset", "realtime_model", "stt_model", "tts_model", "voice", "app_id", "asr_resource_id", "tts_resource_id", "is_default", "api_key", "access_token":
+			default:
+				writeError(w, r, 400, "INVALID", "unknown speech provider field")
+				return
+			}
+		}
+		data, _ := json.Marshal(fields)
+		if json.Unmarshal(data, &req) != nil {
+			writeError(w, r, 400, "INVALID", "invalid speech provider patch")
+			return
+		}
+	} else if decodeStrictJSON(r, &req, false) != nil {
 		writeError(w, r, 400, "INVALID", "invalid speech provider")
 		return
 	}
@@ -159,7 +207,7 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 	switch req.Protocol {
 	case realtimeWS:
 		preset, ok := realtimePresets[req.Preset]
-		if req.Preset != "" && !ok {
+		if req.Preset != "" && req.Preset != "custom" && !ok {
 			writeError(w, r, 400, "INVALID", "unknown realtime preset")
 			return
 		}
@@ -174,7 +222,7 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 		return
 	}
 	u, err := url.Parse(req.BaseURL)
-	if req.Name == "" || secret == "" || err != nil || u.Host == "" || u.User != nil || (req.Protocol != realtimeWS && u.RawQuery != "") || u.Fragment != "" {
+	if req.Name == "" || (secret == "" && stored.SecretEnc == "") || err != nil || u.Host == "" || u.User != nil || (req.Protocol != realtimeWS && u.RawQuery != "") || u.Fragment != "" {
 		writeError(w, r, 400, "INVALID", "name, credential and base URL without credentials are required")
 		return
 	}
@@ -187,25 +235,27 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 		mapError(w, r, err)
 		return
 	}
-	if s.secretBox == nil {
-		writeError(w, r, 503, "UNAVAILABLE", "credential encryption unavailable")
+	if id != "" && ((req.Protocol == doubao && strings.TrimSpace(req.APIKey) != "") || (req.Protocol != doubao && strings.TrimSpace(req.AccessToken) != "")) {
+		writeError(w, r, 400, "INVALID", "wrong credential for protocol")
 		return
 	}
-	enc, err := s.secretBox.Encrypt(secret)
-	if err != nil {
-		writeError(w, r, 500, "INTERNAL", "credential encryption failed")
-		return
+	if secret != "" {
+		if s.secretBox == nil {
+			writeError(w, r, 503, "UNAVAILABLE", "credential encryption unavailable")
+			return
+		}
+		stored.SecretEnc, err = s.secretBox.Encrypt(secret)
+		if err != nil {
+			writeError(w, r, 500, "INTERNAL", "credential encryption failed")
+			return
+		}
+		stored.Hint = secretbox.MaskSecret(secret)
+		if req.Protocol == realtimeWS {
+			stored.Hint = "****"
+		}
 	}
-	provider := speechProvider{speechConfig: req.speechConfig, ID: uuid.NewString(), HasSecret: true, Hint: secretbox.MaskSecret(secret), CreatedAt: time.Now().UTC()}
-	if provider.Protocol == realtimeWS {
-		provider.Hint = "****"
-	}
-	defer s.lockAccount(p.UserID)()
-	providers, err := s.speechProviders(p.UserID)
-	if err != nil {
-		writeError(w, r, 500, "INTERNAL", "cannot read speech providers")
-		return
-	}
+	stored.speechConfig = req.speechConfig
+	provider := stored.speechProvider
 	if provider.Default {
 		for i := range providers {
 			if (provider.Protocol == realtimeWS) == (providers[i].Protocol == realtimeWS) {
@@ -213,12 +263,18 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 			}
 		}
 	}
-	providers = append(providers, storedSpeechProvider{provider, enc})
+	status := http.StatusOK
+	if id == "" {
+		providers = append(providers, stored)
+		status = http.StatusCreated
+	} else {
+		providers[index] = stored
+	}
 	if saveSpeechJSON(s.speechProviderPath(p.UserID), providers) != nil {
 		writeError(w, r, 500, "INTERNAL", "cannot save speech provider")
 		return
 	}
-	writeJSON(w, 201, provider)
+	writeJSON(w, status, provider)
 }
 
 func (s *PublicServer) handleDeleteSpeechProvider(w http.ResponseWriter, r *http.Request) {

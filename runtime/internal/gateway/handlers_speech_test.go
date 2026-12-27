@@ -246,6 +246,20 @@ func TestSpeechProviderCRUD(t *testing.T) {
 				}
 			}
 			path := speechProvidersPath + "/" + provider.ID
+			field := "api_key"
+			if protocol == doubao {
+				field = "access_token"
+			}
+			rotated := rand.Text()
+			patch, _ := json.Marshal(map[string]any{field: rotated, "name": "edited", "voice": "voice", "stt_model": "in", "tts_model": "out", "app_id": "app", "asr_resource_id": "asr", "tts_resource_id": "tts", "is_default": false})
+			raw := f.request("PATCH", path, string(patch), 200)
+			updated, _ := f.server.speechProviders(f.user)
+			if len(updated) != 1 || updated[0].STTModel != "in" || updated[0].TTSModel != "out" || updated[0].ASRResourceID != "asr" || updated[0].TTSResourceID != "tts" || updated[0].AppID != "app" || updated[0].Default || bytes.Contains(raw, []byte(rotated)) {
+				t.Fatal("patch failed")
+			}
+			if v, err := f.server.secretBox.Decrypt(updated[0].SecretEnc); err != nil || v != rotated {
+				t.Fatal("rotation failed")
+			}
 			owner := f.user
 			f.user = rand.Text()
 			if bytes.Contains(f.request("GET", speechProvidersPath, "", 200), []byte(provider.ID)) {

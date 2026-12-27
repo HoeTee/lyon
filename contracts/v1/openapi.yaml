@@ -43,6 +43,9 @@ components:
                   required: [seq, role, content]
                   properties:
                     seq: { type: integer, format: int64 }
+                    message_id: { type: string, description: Decimal event seq within this thread }
+                    reply_to: { $ref: '#/components/schemas/ReplyTo' }
+                    reactions: { type: array, items: { $ref: '#/components/schemas/Reaction' } }
                     role: { type: string }
                     content: { type: string }
                     created_at: { type: string, format: date-time }
@@ -135,6 +138,28 @@ components:
               routines_tokens: { type: integer, format: int64 }
               bot_tokens: { type: integer, format: int64 }
               total_tokens: { type: integer, format: int64 }
+    BotProgress:
+      type: object
+      properties:
+        turn_id: { type: string }
+        status: { type: string }
+        summary: { type: string, maxLength: 200 }
+        updated_at: { type: string, format: date-time }
+        current_action: { enum: [thinking, searching, dispatching_peers, waiting_peers, writing_file, synthesizing] }
+    ReplyTo:
+      type: object
+      required: [message_id, excerpt]
+      properties:
+        message_id: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+        excerpt: { type: string, minLength: 1, maxLength: 500, description: Redacted single-line preview }
+    Reaction:
+      type: object
+      required: [message_id, emoji, user_id, active]
+      properties:
+        message_id: { type: string }
+        emoji: { type: string }
+        user_id: { type: string }
+        active: { type: boolean }
     PeerMarker:
       type: object
       required: [kind, peer_bot_id, peer_slug, peer_display_name, delivery_id]
@@ -265,8 +290,8 @@ components:
         name: { type: string }
         protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay, realtime_ws] }
         enabled: { type: boolean, default: true }
-        realtime_model: { type: string, description: Upstream model unless already specified in the WSS URL }
-        preset: { enum: [qwen_realtime, glm_realtime, openai_realtime], description: Supplies realtime_ws endpoint and model defaults }
+        realtime_model: { type: string, maxLength: 256, description: Overrides the model in the WSS URL when set }
+        preset: { enum: ['', custom, qwen_realtime, glm_realtime, openai_realtime], description: Supplies realtime_ws endpoint and model defaults }
         base_url: { type: string, format: uri, description: Required except for Doubao or realtime presets. For realtime_ws use a WSS endpoint with only an optional model query. }
         app_id: { type: string }
         resource_id: { type: string, deprecated: true, description: Legacy fallback for matching resource family }
@@ -315,6 +340,9 @@ components:
           properties:
             dedicated_speech: { type: boolean, description: Speech management and audio routing options supported }
             realtime_ws: { type: boolean }
+            reply_to: { type: boolean }
+            message_reactions: { type: boolean }
+            speech_provider_patch: { type: boolean }
             voice_mode: { type: boolean }
             per_bot_bundles: { type: boolean, description: Independent bot bundle mounts supported }
             cookie_auth:
@@ -591,11 +619,19 @@ paths:
 
   /v1/bots/{bid}/progress:
     get:
+      description: Plane-1 bot.progress and progress_json include status, turn_id, monotonic updated_at, public summary and optional current_action (thinking, searching, dispatching_peers, waiting_peers, writing_file, synthesizing). WAITING requires input or retry; terminal states clear the action.
       summary: Cold-read structured Bot progress_json without waking sleeping workspace
       parameters:
         - { name: bid, in: path, required: true, schema: { type: string } }
       responses:
-        "200": { description: Structured progress }
+        "200":
+          description: Structured progress
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  progress: { $ref: '#/components/schemas/BotProgress' }
 
   /v1/bots/{bid}/history:
     get:
@@ -616,6 +652,32 @@ paths:
       responses:
         "200": { description: Bound Project Thread }
 
+  /v1/threads/{tid}/messages/{message_id}/reactions/toggle:
+    post:
+      summary: Toggle one emoji on an owned public user or assistant message (HUMAN_ORIGIN)
+      parameters:
+        - { name: tid, in: path, required: true, schema: { type: string } }
+        - { name: message_id, in: path, required: true, schema: { type: string, description: Decimal event seq } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [emoji]
+              properties:
+                emoji: { type: string, minLength: 1, maxLength: 32, description: One emoji up to 32 UTF-8 bytes }
+                request_id: { type: string, format: uuid, description: Optional replay key scoped to thread }
+      responses:
+        '200':
+          description: Committed message.reaction payload
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reaction' }
+        '400': { description: Invalid emoji or request ID }
+        '403': { description: Human origin required }
+        '404': { description: Unknown thread or public message }
+        '409': { description: Replay key reused with changed payload }
   /v1/threads/{tid}/turns:
     post:
       summary: Submit a Turn (idempotent by request_id; accepts target_workspace_id, execution_hint, attachment_artifact_ids, options)
@@ -625,6 +687,7 @@ paths:
             schema:
               type: object
               properties:
+                reply_to: { $ref: '#/components/schemas/ReplyTo' }
                 options:
                   type: object
                   properties:
@@ -688,7 +751,7 @@ paths:
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
       responses:
-        "200": { description: Projection snapshot }
+        "200": { description: Projection snapshot with a separate recent messages array using HistoryPage item shape including reply_to and reactions }
 
   /v1/threads/{tid}/history:
     get:
@@ -760,7 +823,7 @@ paths:
   /v1/threads/{tid}/events:
     get:
       summary: Plane-2 high-frequency Thread SSE stream (durable + delta w/ delta_id + resync)
-      description: Committed user_message payloads may include routine_id (string) and attachment_artifact_ids (string array). Tool results may include artifact_id (string). message_to_bot and message_from_bot carry PeerMarker metadata only.
+      description: Committed message.reaction frames carry Reaction. Public user and assistant payloads include message_id (decimal seq). Assistant messages may include delta_cursor (last streamed delta ID). Committed user_message payloads may include reply_to (ReplyTo), routine_id (string) and attachment_artifact_ids (string array). Tool results may include artifact_id (string). message_to_bot and message_from_bot carry PeerMarker metadata only.
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
         - { name: cursor, in: query, schema: { type: integer } }
@@ -1717,6 +1780,38 @@ paths:
               schema: { $ref: '#/components/schemas/SpeechProvider' }
         '400': { $ref: '#/components/responses/SpeechError' }
   /v1/speech/providers/{id}:
+    patch:
+      summary: Edit an owned provider (HUMAN_ORIGIN); omitted fields and empty credentials are preserved
+      parameters: [{ $ref: '#/components/parameters/SpeechID' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                base_url: { type: string, format: uri }
+                preset: { enum: ['', custom, qwen_realtime, glm_realtime, openai_realtime] }
+                realtime_model: { type: string }
+                stt_model: { type: string }
+                tts_model: { type: string }
+                voice: { type: string }
+                app_id: { type: string }
+                asr_resource_id: { type: string }
+                tts_resource_id: { type: string }
+                is_default: { type: boolean }
+                api_key: { type: string, writeOnly: true }
+                access_token: { type: string, writeOnly: true }
+      responses:
+        '200':
+          description: Updated provider with masked credential
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpeechProvider' }
+        '400': { $ref: '#/components/responses/SpeechError' }
+        '404': { $ref: '#/components/responses/SpeechError' }
     delete:
       summary: Remove a speech provider owned by the current user
       parameters: [{ $ref: '#/components/parameters/SpeechID' }]

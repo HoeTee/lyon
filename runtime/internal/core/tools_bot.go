@@ -328,6 +328,7 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 				})
 				_, _ = b.Repo.AppendSessionFeed(ctx, req.UserID, req.SessionID, "bot.created", evPayload)
 				_, _ = b.Repo.AppendUserFeed(ctx, req.UserID, "bot.created", evPayload)
+				b.publishWake(ctx, seams.WakeFeedChannel(req.UserID))
 			}
 
 			taskText := strings.TrimSpace(sp.Task)

@@ -104,6 +104,8 @@ type CheckpointState struct {
 // ThreadEventPayload is the canonical JSON payload written into events.payload
 // for message/tool history reconstruction.
 type ThreadEventPayload struct {
+	DeltaCursor string         `json:"delta_cursor,omitempty"`
+	ReplyTo     *seams.ReplyTo `json:"reply_to,omitempty"`
 	PeerOrigin
 	Private               bool                  `json:"private,omitempty"`
 	ModelContent          string                `json:"model_content,omitempty"`

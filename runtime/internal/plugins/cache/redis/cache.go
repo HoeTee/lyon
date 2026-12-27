@@ -471,7 +471,8 @@ func (m *MemoryCache) AppendDeltaStream(ctx context.Context, threadID string, pa
 	return id, nil
 }
 
-func compareStreamID(a, b string) int {
+// CompareStreamID orders Redis millisecond-sequence cursors numerically.
+func CompareStreamID(a, b string) int {
 	aMs, aSeq := parseStreamID(a)
 	bMs, bSeq := parseStreamID(b)
 	if aMs < bMs {
@@ -526,7 +527,7 @@ func (m *MemoryCache) ReadDeltaStream(ctx context.Context, threadID, lastID stri
 		}
 		var out []DeltaStreamEntry
 		for _, e := range st.entries {
-			if compareStreamID(e.ID, anchor) > 0 {
+			if CompareStreamID(e.ID, anchor) > 0 {
 				cp := make([]byte, len(e.Payload))
 				copy(cp, e.Payload)
 				out = append(out, DeltaStreamEntry{ID: e.ID, Payload: cp})
