@@ -3,19 +3,19 @@ import { botAppearance } from '../../utils/botAppearance';
 
 const sizes = { mention: 15, xs: 20, sm: 24, md: 38, lg: 58, xl: 64, preview: 72 };
 const silhouettes = {
-  circle: <circle cx="32" cy="32" r="30" />,
-  'hex-flower': <path d="M21 12C22 -2 42 -2 43 12C56 6 66 23 54 32C66 41 56 58 43 52C42 66 22 66 21 52C8 58 -2 41 10 32C-2 23 8 6 21 12Z" />,
-  'six-star': <path d="M27 5Q32 -4 37 5L42 14L53 13Q64 12 58 23L52 32L58 41Q64 52 53 51L42 50L37 59Q32 68 27 59L22 50L11 51Q0 52 6 41L12 32L6 23Q0 12 11 13L22 14Z" />,
-  diamond: <rect x="9" y="9" width="46" height="46" rx="9" transform="rotate(45 32 32)" />,
-  shield: <path d="M5 14Q5 9 10 8L29 2Q32 1 35 2L54 8Q59 9 59 14V28Q59 50 32 63Q5 50 5 28Z" />,
-  cloud: <path d="M16 54A15 15 0 0 1 13 24A19 19 0 0 1 51 24A15 15 0 0 1 48 54Z" />,
-  pentagon: <path d="M27 4Q32 0 37 4L59 20Q63 23 61 28L53 55Q52 60 46 60H18Q12 60 11 55L3 28Q1 23 5 20Z" />,
-  capsule: <rect y="11" width="64" height="42" rx="21" />,
-  'tilted-oval': <rect y="9" width="64" height="46" rx="23" />,
-  hexagon: <path d="M22 3Q26 1 30 3L51 13Q55 15 56 19L61 40Q62 45 58 48L42 60Q38 63 33 61L12 51Q8 49 7 45L3 24Q2 20 6 17Z" />,
-  squircle: <rect x="6" y="6" width="52" height="52" rx="11" />,
-  'quad-clover': <path d="M32 9C49 -3 68 16 56 32C68 49 49 67 32 55C15 67 -4 48 8 32C-4 15 15 -3 32 9Z" />,
-  blob: <path d="M8 19C15 -3 31 1 44 9S67 35 58 48S27 66 13 56S3 34 8 19Z" />,
+  circle: <path d="M31 2C49 1 62 15 62 32S49 62 32 62S2 50 2 33S14 3 31 2Z" />,
+  'hex-flower': <path d="M20 10C24 -2 41 -1 44 11C57 6 66 21 56 32C66 44 56 58 44 53C40 66 23 65 20 53C6 58 -2 42 8 32C-2 21 7 6 20 10Z" />,
+  'six-star': <path d="M24 10C29 -2 36 -1 41 10Q43 15 50 13C62 10 65 17 57 27Q53 32 57 38C65 49 59 54 48 51Q42 49 39 55C34 66 27 65 23 54Q21 49 14 51C2 54 0 46 7 37Q11 32 7 26C0 16 5 10 17 13Q22 15 24 10Z" />,
+  diamond: <path d="M18 9Q32 -5 46 9L55 18Q69 32 55 46L46 55Q32 69 18 55L9 46Q-5 32 9 18Z" />,
+  shield: <path d="M4 22C3 11 12 7 26 4Q32 2 40 5C56 9 62 12 60 27C58 47 41 62 32 62S5 47 4 22Z" />,
+  cloud: <path d="M18 55C-2 56 -4 30 11 24C16 -2 49 -2 53 25C69 32 63 56 46 55Z" />,
+  pentagon: <path d="M21 7Q31 -1 43 7L54 15Q64 21 60 34L55 50Q52 61 40 61H23Q11 61 8 49L4 33Q0 21 11 14Z" />,
+  capsule: <path d="M23 10C-5 10 -6 54 23 54H41C70 54 69 10 41 10Z" />,
+  'tilted-oval': <path d="M27 8C-7 8 -6 56 26 56H38C71 56 70 8 39 8Z" />,
+  hexagon: <path d="M17 7Q25 0 36 4L48 10Q56 13 58 23L61 36Q63 46 54 52L44 59Q36 65 25 60L14 55Q5 51 4 41L3 28Q1 18 9 13Z" />,
+  squircle: <path d="M32 4C54 4 60 10 60 32S54 60 32 60S4 54 4 32S10 4 32 4Z" />,
+  'quad-clover': <path d="M28 8Q32 11 36 8C52 -4 69 14 57 29Q55 32 57 35C68 51 51 68 35 56Q32 54 28 57C12 68 -4 51 7 35Q9 32 7 29C-4 13 12 -3 28 8Z" />,
+  blob: <path d="M44 3C54 5 62 23 60 39C58 56 43 64 26 61C8 58 -1 43 6 28C10 19 33 1 44 3Z" />,
 };
 
 export function botDisplayName(bot: Pick<Bot, 'is_primary' | 'slug' | 'profile_json'>): string {
@@ -31,13 +31,13 @@ export function AssistantAvatar({ bot, size = 'md', working = false, switchKey }
   working?: boolean;
   switchKey?: string;
 }) {
-  const { avatarFill, shape, tiltDeg } = botAppearance(bot);
+  const { avatarFill, shape, tiltDeg, blinkDelay } = botAppearance(bot);
   return (
     <svg key={switchKey} aria-hidden="true" viewBox="0 0 64 64" width={sizes[size]} height={sizes[size]}
       className={`shrink-0 ${working ? 'bot-working' : ''} ${switchKey ? 'bot-switch' : ''}`} fill={avatarFill}>
-      <g transform={`rotate(${tiltDeg} 32 32)`}>
+      <g className="bot-body" style={{ '--bot-tilt': `${tiltDeg}deg`, '--blink-delay': `${blinkDelay}ms` } as React.CSSProperties}>
         {silhouettes[shape]}
-        <g fill="#090909">
+        <g className="bot-gaze" fill="#090909">
           <g className="bot-eyes">
             <rect x="19" y="24" width="7" height="16" rx="3.5" />
             <rect x="37" y="24" width="7" height="16" rx="3.5" />

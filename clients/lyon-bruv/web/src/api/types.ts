@@ -174,6 +174,7 @@ export interface BotProfile {
 }
 
 export interface BotProgress {
+  turn_id?: string;
   status?: string;
   summary?: string;
   current_action?: string;

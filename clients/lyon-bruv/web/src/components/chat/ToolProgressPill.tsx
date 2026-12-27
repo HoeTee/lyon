@@ -13,6 +13,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { Bot } from '../../api/types';
+import { botAppearance } from '../../utils/botAppearance';
 import { AssistantAvatar } from '../common/Avatar';
 import type { ToolStepView } from '../../state/store';
 import { useAppStore } from '../../state/store';
@@ -48,12 +49,22 @@ function formatDuration(ms?: number): string | null {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+type Indicator = 'dots' | 'avatar' | 'static';
+
+export function BotIndicator({ bot, indicator, size = 'md' }: { bot: Bot; indicator: Indicator; size?: 'sm' | 'md' | 'lg' }) {
+  if (indicator !== 'dots') return <AssistantAvatar bot={bot} size={size} working={indicator === 'avatar'} />;
+  return <span aria-hidden="true" style={{ '--bot-accent': botAppearance(bot).accent } as React.CSSProperties}
+    className={`flex shrink-0 items-center justify-center gap-[5px] ${size === 'lg' ? 'size-14' : size === 'md' ? 'size-[38px]' : 'size-8'}`}>
+    <i className="grok-dot" /><i className="grok-dot" /><i className="grok-dot" />
+  </span>;
+}
+
 export function ToolProgressPill({
   tools,
   live,
 }: {
   tools: ToolStepView[];
-  live?: { bot: Bot; label: string; working: boolean; badge?: string };
+  live?: { bot: Bot; label: string; indicator: Indicator; badge?: string };
 }) {
   const [expanded, setExpanded] = useState(false);
   const locale = useAppStore((s) => s.locale);
@@ -81,9 +92,7 @@ export function ToolProgressPill({
       >
         {live ? (
           <span aria-hidden="true" className="flex size-8 shrink-0 items-center justify-center gap-[5px] [&>svg]:size-7">
-            {live.working ? <AssistantAvatar bot={live.bot} size="sm" working /> : (
-              <><i className="grok-dot" /><i className="grok-dot" /><i className="grok-dot" /></>
-            )}
+            <BotIndicator bot={live.bot} indicator={live.indicator} size="sm" />
           </span>
         ) : hasFailure ? (
           <AlertTriangle size={14} />
@@ -91,7 +100,7 @@ export function ToolProgressPill({
           <Check size={14} />
         )}
         <span aria-live={live ? 'polite' : undefined} className="min-w-0 truncate">
-          <span key={headline} className={live ? 'grok-live-status' : undefined}>{headline}</span>
+          <span key={headline} className={live && live.indicator !== 'static' ? 'grok-live-status' : undefined}>{headline}</span>
         </span>
         {live?.badge && <span className="grok-cloud-badge">{live.badge}</span>}
         {!live && totalLabel && <span className="text-[11px]">{totalLabel}</span>}

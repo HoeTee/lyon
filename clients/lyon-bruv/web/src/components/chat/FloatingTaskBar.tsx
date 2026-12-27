@@ -1,5 +1,5 @@
 import type { Bot } from '../../api/types';
-import { useAppStore, type ThreadProjection } from '../../state/store';
+import { botActivity, useAppStore, type ThreadProjection } from '../../state/store';
 import { getMessages, type Locale } from '../../i18n';
 import { isCloudWorkspaceTool } from '../../utils/cloudIntent';
 import { ToolProgressPill } from './ToolProgressPill';
@@ -27,11 +27,55 @@ export function resolveProgress(thread: ThreadProjection, locale: Locale) {
   return { label, badge, working: true };
 }
 
+function plainPreview(text = '') {
+  return text.slice(0, 1024).replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/^\s*(?:#{1,6}|>|[-*+])\s+/gm, '')
+    .replace(/(\*\*|__|~~|`+|\*)(.+?)\1/g, '$2').replace(/\s+/g, ' ').trim();
+}
+
+export function botView(bot: Bot, thread: ThreadProjection | undefined, locale: Locale) {
+  const { chat, sidebar } = getMessages(locale);
+  const zh = locale === 'zh-CN';
+  const { status, action, thread: current } = botActivity(bot, thread);
+  const active = status === 'RUNNING' || status === 'QUEUED';
+  const progress = bot.progress_json;
+  const operation = current && resolveProgress(current, locale);
+  const phase = !active ? status.toLowerCase() : operation?.working ? 'tool' : operation?.badge ? 'cloud' : action || 'thinking';
+  let indicator: 'dots' | 'avatar' | 'static' = active ? 'dots' : 'static';
+  let label: string = chat.workingNow;
+  switch (phase) {
+    case 'tool': case 'cloud': indicator = 'avatar'; label = operation?.label ?? chat.progress.working; break;
+    case 'writing_file': indicator = 'avatar'; label = zh ? '正在保存文件…' : 'Saving the file'; break;
+    case 'searching': indicator = 'avatar'; label = chat.progress.search; break;
+    case 'dispatching_peers': indicator = 'avatar'; label = zh ? '正在分派任务…' : 'Delegating tasks'; break;
+    case 'waiting_peers': label = zh ? '正在等待其他助手…' : 'Waiting for other bots'; break;
+    case 'synthesis': case 'synthesizing': label = zh ? '正在汇总结果…' : 'Putting it together'; break;
+    case 'waiting': label = chat.waitingYou; break;
+    case 'paused': label = chat.taskPaused; break;
+    case 'failed': label = sidebar.statusError; break;
+    default: if (!active) label = sidebar.statusIdle;
+  }
+  const messages = thread?.messages;
+  let body = '', messageAt = 0;
+  for (let i = (messages?.length ?? 0) - 1; messages && i >= 0; i--) {
+    const m = messages[i];
+    if (m.peer || m.toolOutput || m.role === 'system' || m.failed) continue;
+    body = plainPreview(m.content);
+    if (body) { messageAt = Date.parse(m.createdAt || '') || 0; break; }
+  }
+  const summary = plainPreview(progress?.summary);
+  const updated = Date.parse(progress?.updated_at || '') || 0;
+  const preview = bot.lifecycle_status === 'QUARANTINED_UNKNOWN'
+    ? `${zh ? '已隔离' : 'Quarantined'} · ${bot.unresolved_count ?? '—'}`
+    : status === 'FAILED' ? sidebar.statusError
+    : summary && (!body || updated > messageAt) ? summary : body || label;
+  return { phase, indicator, label, preview, activityAt: Math.max(updated, messageAt), badge: active ? operation?.badge : undefined };
+}
+
 export function FloatingTaskBar({ bot, thread }: { bot: Bot; thread: ThreadProjection }) {
   const locale = useAppStore((s) => s.locale);
   return (
     <div className="pt-2">
-      <ToolProgressPill tools={thread.activeTools} live={{ bot, ...resolveProgress(thread, locale) }} />
+      <ToolProgressPill tools={thread.activeTools} live={{ bot, ...botView(bot, thread, locale) }} />
     </div>
   );
 }

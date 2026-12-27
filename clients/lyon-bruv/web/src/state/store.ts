@@ -4,6 +4,7 @@ import { stripEnvelopeHeader } from '../utils/messageText';
 import { create } from 'zustand';
 import type {
   Bot,
+  BotProgress,
   CapabilitiesResp,
   HistoryMessage,
   InboxItem,
@@ -104,12 +105,14 @@ export interface ThreadProjection {
   appliedSeq: number;
   deltaCursor: string;
   deltaTurnId?: string;
+  retiredTurns?: string[];
   messages: ChatMessage[];
   streamingText: string;
   streamingThinking: string;
   activeTurnId: string | null;
   activeTurnRevision: number;
   finishedAt?: number;
+  turnStartedAt?: number;
   lastFinishedTurn?: { id: string; reply: string | null };
   finishedTurns?: { id: string; reply: string | null }[];
   voiceCalls?: VoiceCall[];
@@ -207,13 +210,60 @@ function extractArtifact(payload: Record<string, unknown> | undefined): ChatArti
   };
 }
 
+function retired(thread: ThreadProjection, id: string) {
+  return thread.retiredTurns?.includes(id) || thread.finishedTurns?.some(t => t.id === id) || thread.lastFinishedTurn?.id === id;
+}
+
+function retire(ids: string[] = [], id?: string | null) {
+  return id ? [id, ...ids.slice(0, 31)] : ids;
+}
+
+export function botActivity(bot: Bot, thread?: ThreadProjection) {
+  const feed = bot.progress_json;
+  const turn = feed?.turn_id;
+  const updated = Date.parse(feed?.updated_at || '') || 0;
+  const local = thread?.activeTurnStatus ?? 'IDLE';
+  const background = { status: feed?.status || local, action: feed?.current_action, thread: undefined };
+  if (!thread) return background;
+  const different = turn && thread.activeTurnId && turn !== thread.activeTurnId;
+  const stale = (turn && retired(thread, turn)) || (thread.finishedAt && updated <= thread.finishedAt);
+  const runningTool = thread.activeTools.some(step => step.status === 'running');
+  const foreground = { status: local === 'IDLE' && runningTool ? 'RUNNING' : local, thread, action: undefined };
+  if (stale && turn !== thread.activeTurnId) return foreground;
+  // A background thread can retain the last selected turn until its next snapshot.
+  if (different) return updated > (thread.turnStartedAt ?? Infinity) ? background : foreground;
+  const current = turn ? turn === thread.activeTurnId : updated > (thread.turnStartedAt ?? Infinity);
+  if (current && feed?.status && !['QUEUED', 'RUNNING'].includes(feed.status)) return background;
+  if ((local === 'IDLE' && !runningTool) || local === 'FAILED') return background;
+  if (local === 'QUEUED' && !current) return foreground;
+  return { ...foreground, action: feed?.current_action };
+}
+
 export function isBotWorking(bot: Bot, thread?: ThreadProjection) {
-  const status = thread?.activeTurnStatus;
-  if (status && status !== 'IDLE') return status === 'RUNNING' || status === 'QUEUED';
-  if (thread?.activeTools.some(step => step.status === 'running')) return true;
-  const progress = bot.progress_json;
-  if (thread?.finishedAt && !(Date.parse(progress?.updated_at || '') > thread.finishedAt)) return false;
-  return ['RUNNING', 'QUEUED'].includes(progress?.status ?? '');
+  return ['RUNNING', 'QUEUED'].includes(botActivity(bot, thread).status);
+}
+
+interface ProgressEntry { value: BotProgress; retired: string[]; feedSeq: number }
+
+function mergeProgress(previous: ProgressEntry | undefined, incoming: BotProgress, feedSeq?: number): ProgressEntry {
+  const snapshot = feedSeq === undefined;
+  const old = previous?.value;
+  const turn = incoming.turn_id || old?.turn_id;
+  const changed = !!turn && turn !== old?.turn_id;
+  const before = Date.parse(old?.updated_at || '') || 0;
+  const at = Date.parse(incoming.updated_at || '') || 0;
+  if (previous && (at < before || (snapshot && at === before && before > 0) ||
+    (at === before && feedSeq && feedSeq <= previous.feedSeq) || (turn && previous.retired.includes(turn)))) return previous;
+  const status = incoming.status ?? (changed ? undefined : old?.status);
+  const active = status === 'RUNNING' || status === 'QUEUED';
+  if (previous && turn && !changed && active && ['IDLE', 'SUCCEEDED', 'COMPLETED', 'CANCELLED', 'CANCELED', 'FAILED'].includes(old?.status ?? '')) return previous;
+  const action = incoming.current_action ?? (changed || snapshot ? undefined : old?.current_action);
+  return {
+    feedSeq: feedSeq || previous?.feedSeq || 0,
+    retired: retire(previous?.retired, changed ? old?.turn_id : null),
+    value: { ...old, ...incoming, status, turn_id: turn, current_action: active && action ? action : undefined,
+      summary: incoming.summary?.trim() || old?.summary },
+  };
 }
 
 function artifactsFor(payload: Record<string, unknown>, tools: ToolStepView[] = []) {
@@ -266,7 +316,18 @@ function flushTurn(thread: ThreadProjection, seq: number, failed: boolean, turnI
   }];
 }
 
+type SidebarSection = { id: string; name: string; botIds: string[] };
+
+function loadSections(userId = ''): SidebarSection[] {
+  const saved = readStorage<unknown>(`lyon-bruv:sidebarSections:${userId}`, []);
+  return Array.isArray(saved) ? saved.filter(item => typeof item?.id === 'string' && typeof item.name === 'string' &&
+    Array.isArray(item.botIds) && item.botIds.every((id: unknown) => typeof id === 'string')) : [];
+}
+
 export interface AppState {
+  progressByBot: Record<string, ProgressEntry>;
+  sidebarSections: SidebarSection[];
+  setSidebarSections: (sections: SidebarSection[]) => void;
   // Auth & Capabilities
   sessionEpoch: number;
   authChecked: boolean;
@@ -484,11 +545,18 @@ export function partitionBots(bots: Bot[]) {
   return { visible: bots.filter(b => !b.hidden), hidden: bots.filter(b => b.hidden) };
 }
 
-function botListState(state: AppState, bots: Bot[]) {
+function botListState(state: AppState, incoming: Bot[]) {
+  const progressByBot = { ...state.progressByBot };
+  const bots = incoming.map(bot => {
+    const id = bot.bot_id;
+    if (bot.progress_json) progressByBot[id] = mergeProgress(progressByBot[id], bot.progress_json);
+    const progress = progressByBot[id]?.value;
+    return progress && progress !== bot.progress_json ? { ...bot, progress_json: progress } : bot;
+  });
   const { visible } = partitionBots(bots);
   const selectedBotId = visible.some(b => b.bot_id === state.selectedBotId) ? state.selectedBotId : visible[0]?.bot_id ?? null;
   return {
-    bots, selectedBotId, pinnedBotIds: pinsFor(state, visible),
+    bots, progressByBot, selectedBotId, pinnedBotIds: pinsFor(state, visible),
     manageBotId: visible.some(b => b.bot_id === state.manageBotId) ? state.manageBotId : null,
     delegation: selectedBotId === state.selectedBotId ? state.delegation : null,
   };
@@ -578,6 +646,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   selectedBotId: null,
   delegation: null,
+  progressByBot: {},
+  sidebarSections: loadSections(),
+  setSidebarSections: (sidebarSections) => {
+    writeStorage(`lyon-bruv:sidebarSections:${get().user?.user_id ?? ''}`, sidebarSections);
+    set({ sidebarSections });
+  },
   sidebarWidth: clampWidth(readStorage('lyon-bruv:sidebarWidth', 340)),
   sidebarCollapsed: readStorage('lyon-bruv:sidebarCollapsed', false),
   pinsCustomized: Array.isArray(savedPins),
@@ -595,7 +669,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   togglePinBot: (id) => set((state) => {
     const pins = state.pinsCustomized ? state.pinPreferences : pinsFor(state, state.bots);
-    const pinnedBotIds = pins.includes(id) ? pins.filter((p) => p !== id) : [id, ...pins].slice(0, 8);
+    const pinnedBotIds = pins.includes(id) ? pins.filter((p) => p !== id) : [...pins, id].slice(-8);
     writeStorage('lyon-bruv:pinnedBotIds', pinnedBotIds);
     return { pinPreferences: pinnedBotIds, pinnedBotIds: pinnedBotIds.filter(id => state.bots.some(b => b.bot_id === id && !b.hidden)), pinsCustomized: true };
   }),
@@ -649,7 +723,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       writeStorage('lyon-bruv:speechAccount', user.user_id);
     }
     if (get().user && get().user?.user_id !== user?.user_id) get().resetSessionState();
-    set({ user, authChecked: checked,
+    set({ user, authChecked: checked, sidebarSections: loadSections(user?.user_id),
       onboardingDismissed: !!user && readStorage(`lyon-bruv:onboardingDone:${user.user_id}`, false),
       starterPrompts: user ? readStorage<string[]>(`lyon-bruv:starters:${user.user_id}`, []) : [],
     });
@@ -913,7 +987,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...existing,
             messages: [...existing.messages, msg],
             activeTurnId: turnId ?? existing.activeTurnId,
-            activeTurnStatus: 'QUEUED',
+            activeTurnStatus: 'QUEUED', turnStartedAt: Date.now(),
             activeTurnRevision: 0,
             deltaTurnId: turnId, deltaCursor: '0-0',
             cloudWaking: false,
@@ -968,12 +1042,15 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...existing,
             // Rule 5: unconditionally replace cursor with applied_seq (even downward!)
             appliedSeq: nextSeq,
+            retiredTurns: terminal ? retire(existing.retiredTurns, turnId)
+              : retire(existing.retiredTurns, sameTurn ? null : existing.activeTurnId).filter(id => id !== snap.turn_id),
             deltaTurnId: terminal ? undefined : snap.turn_id,
             deltaCursor: !terminal && resume ? existing.deltaCursor : snap.delta_cursor || '0-0',
             ...(!terminal && !sameTurn && { streamingText: '', streamingThinking: '', activeTools: [] }),
             activeTurnId: terminal ? null : snap.turn_id || existing.activeTurnId,
             activeTurnRevision: snap.revision ?? (sameTurn ? existing.activeTurnRevision : 0),
             activeTurnStatus: mappedStatus,
+            turnStartedAt: terminal ? undefined : sameTurn ? existing.turnStartedAt : Date.now(),
             ...(terminal && {
               cloudWaking: false, livePhase: undefined, activeTools: [], swarmWorkers: [], swarmRunId: undefined,
               streamingText: '', streamingThinking: '',
@@ -1003,9 +1080,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           turnId: frame.turn_id, peer, createdAt: frame.occurred_at };
         return { threads: { ...state.threads, [tid]: { ...existing, appliedSeq: nextSeq, messages: [...existing.messages, row] } } };
       }
-      if (frame.turn_id && existing.finishedTurns?.some(t => t.id === frame.turn_id) && !/^(assistant|user)[._]message$/.test(kind)) return advance;
+      if (frame.turn_id && retired(existing, frame.turn_id) && !/^(assistant|user)[._]message$/.test(kind)) return advance;
       const foreign = frame.turn_id && existing.activeTurnId && frame.turn_id !== existing.activeTurnId;
-      if (foreign && !/^(assistant|user)[._]message$/.test(kind)) return advance;
+      const startsTurn = (kind === 'turn.started' || kind === 'turn_started') && frame.seq > existing.appliedSeq;
+      if (foreign && !startsTurn && !/^(assistant|user)[._]message$/.test(kind)) return advance;
       let inboxItems = state.inboxItems;
       let messages = existing.messages;
       let streamingText = existing.streamingText;
@@ -1020,7 +1098,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       let usage = existing.usage;
 
       if (kind === 'user.message' || kind === 'user_message') {
-        if (!foreign && frame.turn_id && frame.seq > existing.appliedSeq && !existing.finishedTurns?.some(t => t.id === frame.turn_id)) {
+        if (!foreign && frame.turn_id && frame.seq > existing.appliedSeq && !retired(existing, frame.turn_id)) {
           activeTurnId = frame.turn_id;
           if (typeof payload.revision === 'number') activeTurnRevision = Math.max(activeTurnRevision, payload.revision);
           if (['IDLE', 'QUEUED', 'FAILED'].includes(activeTurnStatus)) activeTurnStatus = 'RUNNING';
@@ -1141,7 +1219,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             },
           ];
         }
-      } else if (kind === 'turn.started') {
+      } else if (startsTurn) {
+        if (foreign) {
+          streamingText = streamingThinking = '';
+          activeTools = [];
+          activeTurnRevision = 0;
+        }
         resetSwarm = !!existing.activeTurnId && frame.turn_id !== existing.activeTurnId;
         activeTurnId = frame.turn_id || activeTurnId;
         activeTurnStatus = 'RUNNING';
@@ -1204,6 +1287,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           [tid]: {
             ...existing,
             appliedSeq: nextSeq,
+            ...(activeTurnId && activeTurnId !== existing.activeTurnId && { turnStartedAt: Date.parse(frame.occurred_at || '') || Date.now() }),
+            ...(foreign && startsTurn && { retiredTurns: retire(existing.retiredTurns, existing.activeTurnId),
+              deltaTurnId: frame.turn_id, deltaCursor: '0-0', cloudWaking: false, livePhase: undefined }),
             messages,
             streamingText,
             streamingThinking,
@@ -1227,11 +1313,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyPlane2Delta: (threadId, delta) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
-      if (delta.turn_id && (existing.activeTurnId && delta.turn_id !== existing.activeTurnId ||
-        existing.finishedTurns?.some(t => t.id === delta.turn_id) || existing.lastFinishedTurn?.id === delta.turn_id)) return state;
-      const nextDeltaCursor = delta.delta_id || existing.deltaCursor;
-      if ((!delta.turn_id || existing.deltaTurnId === delta.turn_id) && delta.delta_id && compareCursor(delta.delta_id, existing.deltaCursor) <= 0) return state;
       const token = delta.kind === 'assistant.text.delta' || delta.kind === 'assistant.thinking.delta';
+      const turn = delta.turn_id || existing.activeTurnId || undefined;
+      const switched = !!turn && !!existing.activeTurnId && turn !== existing.activeTurnId;
+      if ((turn && retired(existing, turn)) || (switched && !token)) return state;
+      const cursor = turn === existing.deltaTurnId ? existing.deltaCursor : '0-0';
+      if (delta.delta_id && compareCursor(delta.delta_id, cursor) <= 0) return state;
       let usage = existing.usage;
       if (delta.kind === 'turn.usage') {
         const u = (delta.usage || delta.payload) as UsageSnapshot | undefined;
@@ -1242,8 +1329,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...state.threads,
           [threadId]: {
             ...existing,
-            deltaCursor: nextDeltaCursor,
-            deltaTurnId: delta.turn_id || existing.activeTurnId || undefined,
+            deltaCursor: delta.delta_id || cursor,
+            deltaTurnId: turn,
+            ...(token && turn !== existing.activeTurnId && { turnStartedAt: Date.now() }),
+            ...(switched && { retiredTurns: retire(existing.retiredTurns, existing.activeTurnId),
+              streamingText: '', streamingThinking: '', activeTools: [], activeTurnRevision: 0,
+              cloudWaking: false, livePhase: undefined, swarmWorkers: [], swarmRunId: undefined }),
             ...(token && { activeTurnId: delta.turn_id || existing.activeTurnId, activeTurnStatus: 'RUNNING' as const }),
             ...(delta.kind === 'draft.reset' && { streamingText: '', streamingThinking: '' }),
             usage,
@@ -1258,22 +1349,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       const p = event.payload || {};
 
       if (kind === 'bot.progress' && typeof p.bot_id === 'string') {
-        const bots = state.bots.map((b) =>
-          b.bot_id === p.bot_id
-            ? {
-                ...b,
-                progress_json: {
-                  ...(b.progress_json || {}),
-                  updated_at: event.occurred_at || event.created_at || new Date().toISOString(),
-                  status: typeof p.status === 'string' ? p.status : b.progress_json?.status,
-                  summary: typeof p.summary === 'string' ? p.summary : b.progress_json?.summary,
-                  current_action:
-                    typeof p.current_action === 'string' ? p.current_action : b.progress_json?.current_action,
-                },
-              }
-            : b,
-        );
-        return { bots };
+        const id = p.bot_id;
+        const previous = state.progressByBot[id];
+        const entry = mergeProgress(previous, {
+          updated_at: typeof p.updated_at === 'string' && Number.isFinite(Date.parse(p.updated_at))
+            ? p.updated_at : event.occurred_at || event.created_at || new Date().toISOString(),
+          turn_id: typeof p.turn_id === 'string' ? p.turn_id : undefined,
+          status: typeof p.status === 'string' ? p.status : undefined,
+          summary: typeof p.summary === 'string' ? p.summary : undefined,
+          current_action: typeof p.current_action === 'string' ? p.current_action : undefined,
+        }, event.feed_seq);
+        if (entry === previous) return state;
+        return { progressByBot: { ...state.progressByBot, [id]: entry },
+          bots: state.bots.map(bot => bot.bot_id === id ? { ...bot, progress_json: entry.value } : bot) };
       }
 
       if (kind === 'bot.quarantined') {
@@ -1286,7 +1374,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         const pinPreferences = state.pinPreferences.filter(id => id !== p.bot_id);
         if (state.pinsCustomized) writeStorage('lyon-bruv:pinnedBotIds', pinPreferences);
         const bots = state.bots.filter((b) => b.bot_id !== p.bot_id);
-        return { ...botListState(state, bots), pinPreferences, unreadByBot: updateUnread(state, p.bot_id, false) };
+        const progressByBot = { ...state.progressByBot };
+        delete progressByBot[p.bot_id];
+        return { ...botListState(state, bots), progressByBot, pinPreferences, unreadByBot: updateUnread(state, p.bot_id, false) };
       }
 
       if (kind === 'workspace.status' && typeof p.workspace_id === 'string') {
@@ -1425,7 +1515,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       settingsOpen: false, createAssistantOpen: false, onboardingDismissed: false, starterPrompts: [],
       user: null,
       session: null,
-      bots: [],
+      bots: [], progressByBot: {}, sidebarSections: [],
       workspacesLoaded: false,
       workspaces: [],
       inboxItems: [], inboxCursor: undefined, inboxUnavailable: false, inboxFocus: undefined,

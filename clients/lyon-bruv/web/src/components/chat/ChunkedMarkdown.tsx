@@ -15,7 +15,7 @@ marked.setOptions({
 });
 
 interface ContentSegment {
-  type: 'markdown' | 'html' | 'code';
+  type: 'markdown' | 'code';
   content: string;
   lang?: string;
 }
@@ -118,11 +118,10 @@ function decorateText(root: DocumentFragment, streaming: boolean, bots: Bot[]) {
   }
 }
 
-const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ text, streaming, parsed }: { text: string; streaming: boolean; parsed: boolean }) {
+const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ raw, streaming }: { raw: string; streaming: boolean }) {
   const bots = useAppStore(s => s.bots);
   const select = React.useContext(NavigatePeer);
   const html = useMemo(() => {
-    const raw = parsed ? text : marked.parse(text, { async: false }) as string;
     const fragment = DOMPurify.sanitize(raw, {
       RETURN_DOM_FRAGMENT: true,
       USE_PROFILES: { html: true },
@@ -135,11 +134,11 @@ const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ text, stre
     const container = document.createElement('div');
     container.append(fragment);
     return container.innerHTML;
-  }, [text, streaming, bots, parsed]);
+  }, [raw, streaming, bots]);
 
   return (
     <div
-      className="bruv-md overflow-x-auto [&>:first-child]:mt-0! [&>:last-child]:mb-0! [&_td]:p-[7px]! [&_th]:p-[7px]!"
+      className="bruv-md overflow-x-auto [&>:first-child]:mt-0! [&>:last-child]:mb-0!"
       onClick={e => {
         const id = (e.target as Element).closest<HTMLElement>('button[data-lyon-peer]')?.dataset.lyonPeer;
         const bot = bots.find(b => b.bot_id === id && !b.hidden);
@@ -150,16 +149,17 @@ const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({ text, stre
   );
 });
 
-const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+function CopyButton({ text, table = false }: { text: string; table?: boolean }) {
   const [copied, setCopied] = useState(false);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
 
-  const highlighted = useMemo(() => highlightCode(code, lang), [code, lang]);
+  const label = table ? (locale === 'zh-CN' ? '复制表格' : 'Copy table') : t.chat.copyCode;
+  const title = copied ? t.common.copied : label;
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(code);
+      await navigator.clipboard.writeText(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -168,23 +168,76 @@ const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; 
   };
 
   return (
+    <button
+      type="button"
+      onClick={handleCopy}
+      title={title}
+      aria-label={title}
+      className="sand-transition inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+    >
+      {copied ? <Check size={table ? 15 : 12} className="text-emerald-400" /> : <Copy size={table ? 15 : 12} />}
+      {!table && <span>{copied ? t.chat.codeCopied : label}</span>}
+    </button>
+  );
+}
+
+const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+  const highlighted = useMemo(() => highlightCode(code, lang), [code, lang]);
+  return (
     <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--code-bg)] text-[var(--code-text)]">
       <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--code-header)] p-[7px] text-[0.6875rem] text-[var(--text-muted)]">
         <span className="font-mono lowercase">{lang || 'text'}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="sand-transition inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-          <span>{copied ? t.chat.codeCopied : t.chat.copyCode}</span>
-        </button>
+        <CopyButton text={code} />
       </div>
       <pre className="overflow-x-auto p-[7px] font-mono text-[0.875rem] leading-[1.3125rem]">
         <code dangerouslySetInnerHTML={{ __html: highlighted }} />
       </pre>
     </div>
   );
+});
+
+// Only inspect the unfinished tail. Once Marked recognizes the table, even
+// a single pipe on the next line belongs to its body and can render normally.
+function pendingHeader(text: string) {
+  const last = text.lastIndexOf('\n') + 1;
+  const tail = text.slice(last);
+  const start = last && /^[|:\t -]*$/.test(tail) ? text.lastIndexOf('\n', last - 2) + 1 : last;
+  const header = text.slice(start, start === last ? undefined : last - 1);
+  return /(^|[^\\])\|/.test(header) ? start : -1;
+}
+
+// Draft chunks are memoized separately. The final answer is lexed as one
+// document so reference definitions, lists and indented code stay intact.
+const MarkdownBlocks = React.memo(function MarkdownBlocks({ text, streaming }: { text: string; streaming: boolean }) {
+  let tokens = marked.lexer(text);
+  if (streaming && tokens.at(-1)?.type !== 'table') {
+    const pending = pendingHeader(text);
+    if (pending >= 0) tokens = marked.lexer(text.slice(0, pending));
+  }
+  const blocks: React.ReactNode[] = [];
+  let start = 0;
+  function flush(end: number) {
+    if (start < end) blocks.push(
+      <FrozenMarkdownBlock key={start} raw={marked.parser(tokens.slice(start, end))} streaming={streaming && end === tokens.length} />,
+    );
+  }
+  tokens.forEach((token, i) => {
+    if (token.type !== 'code' && token.type !== 'table') return;
+    flush(i);
+    if (token.type === 'table') {
+      blocks.push(
+        <div key={i} className="bruv-table-card">
+          <div className="bruv-table-toolbar"><CopyButton table text={token.raw.trimEnd()} /></div>
+          <FrozenMarkdownBlock raw={marked.parser([token])} streaming={streaming && i === tokens.length - 1} />
+        </div>,
+      );
+    } else if (token.type === 'code') {
+      blocks.push(<CodeBlock key={i} code={token.text} lang={token.lang?.split(/\s+/)[0]} />);
+    }
+    start = i + 1;
+  });
+  flush(tokens.length);
+  return <>{blocks}</>;
 });
 
 export const ChunkedMarkdown = React.memo(function ChunkedMarkdown({
@@ -194,25 +247,8 @@ export const ChunkedMarkdown = React.memo(function ChunkedMarkdown({
   content: string;
   streaming?: boolean;
 }) {
-  const segments = useMemo(() => {
-    if (streaming) return splitFrozenChunks(content);
-    // Lex the complete document before splitting out code cards: reference
-    // definitions, lists and indented blocks depend on earlier/later lines.
-    const parts: ContentSegment[] = [];
-    const tokens = marked.lexer(content);
-    let start = 0;
-    function flush(end: number) {
-      if (start < end) parts.push({ type: 'html', content: marked.parser(tokens.slice(start, end)) });
-    }
-    tokens.forEach((token, i) => {
-      if (token.type !== 'code') return;
-      flush(i);
-      parts.push({ type: 'code', content: token.text, lang: token.lang?.split(/\s+/)[0] });
-      start = i + 1;
-    });
-    flush(tokens.length);
-    return parts;
-  }, [content, streaming]);
+  const segments = useMemo<ContentSegment[]>(() => streaming ? splitFrozenChunks(content) : [{ type: 'markdown', content }], [content, streaming]);
+  const openTail = streaming && !/\n[ \t]*\r?\n$/.test(content);
 
   return (
     <div className="relative space-y-1.5">
@@ -220,7 +256,7 @@ export const ChunkedMarkdown = React.memo(function ChunkedMarkdown({
         seg.type === 'code' ? (
           <CodeBlock key={`c-${idx}-${seg.lang || ''}`} code={seg.content} lang={seg.lang} />
         ) : (
-          <FrozenMarkdownBlock parsed={seg.type === 'html'} key={`m-${idx}`} text={seg.content} streaming={streaming && idx === segments.length - 1} />
+          <MarkdownBlocks key={`m-${idx}`} text={seg.content} streaming={openTail && idx === segments.length - 1} />
         ),
       )}
       {streaming && (

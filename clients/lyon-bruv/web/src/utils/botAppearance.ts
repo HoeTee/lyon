@@ -43,6 +43,6 @@ export function botAppearance(bot?: Identity) {
   const shape = BOT_SHAPES.find((s) => s === (profile?.shape === 'clover' ? 'quad-clover' : profile?.shape))
     ?? (peer ? BOT_SHAPES[hash % BOT_SHAPES.length] : 'capsule');
   const [userBubbleBg, avatarFill] = BOT_HUES[hueId];
-  const tiltDeg = shape === 'tilted-oval' ? -24 : 0;
-  return { hueId, avatarFill, userBubbleBg, accent: avatarFill, accentSoft: `${avatarFill}26`, shape, tiltDeg };
+  const tiltDeg = shape === 'tilted-oval' ? -22 : shape === 'capsule' ? -9 : (hash % 13) - 6;
+  return { hueId, avatarFill, userBubbleBg, accent: avatarFill, accentSoft: `${avatarFill}26`, shape, tiltDeg, blinkDelay: -(hash % 5300) };
 }
