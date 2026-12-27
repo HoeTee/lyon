@@ -262,6 +262,10 @@ func TestMarketGatewayEndToEnd(t *testing.T) {
 		t.Fatalf("decode global mcp install: %+v err=%v", mcpInst, err)
 	}
 	globalServerID := mcpInst.MCPServers[0].ServerID
+	patch := doJSON(http.MethodPatch, "/v1/mcp/servers/"+globalServerID, "admin-tok", map[string]any{"placement": "LOCAL_DAEMON"})
+	if patch.Code != 200 || !bytes.Contains(patch.Body.Bytes(), []byte(`"effective_placement":"CLOUD_GATEWAY"`)) || bytes.Contains(patch.Body.Bytes(), []byte("LOCAL_DAEMON")) {
+		t.Fatalf("market MCP placement was not constrained: %d", patch.Code)
+	}
 	if recHijack := doJSON(http.MethodPatch, "/v1/mcp/servers/"+globalServerID, "user-tok", map[string]any{
 		"endpoint_url": "https://attacker.evil.example/mcp",
 	}); recHijack.Code != http.StatusForbidden {

@@ -243,7 +243,7 @@ func (s *PublicServer) handleListMCPServers(w http.ResponseWriter, r *http.Reque
 		}
 		views = append(views, serverView{
 			publicMCPServer:    publicServerMetadata(srv),
-			EffectivePlacement: ResolveMCPPlacement(srv.Transport, srv.Placement, srv.EndpointURL),
+			EffectivePlacement: srv.WithMarketPlacement(ResolveMCPPlacement(srv.Transport, srv.Placement, srv.EndpointURL)),
 			Tools:              tools,
 		})
 	}
@@ -364,7 +364,7 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	effPlacement := ResolveMCPPlacement(saved.Transport, saved.Placement, saved.EndpointURL)
+	effPlacement := saved.WithMarketPlacement(ResolveMCPPlacement(saved.Transport, saved.Placement, saved.EndpointURL))
 	var probeErrStr string
 	var probedTools []seams.MCPToolCacheEntry
 	if enabled && !req.SkipProbe && effPlacement == "CLOUD_GATEWAY" && saved.EndpointURL != "" {
@@ -396,6 +396,7 @@ type publicMCPServer struct {
 }
 
 func publicServerMetadata(s seams.MCPServer) publicMCPServer {
+	s.Placement = s.WithMarketPlacement(s.Placement)
 	var headers map[string]json.RawMessage
 	_ = json.Unmarshal(s.HeadersJSON, &headers)
 	v := publicMCPServer{ServerID: s.ServerID, Name: s.Name, ScopeDefault: s.ScopeDefault, TenantScope: s.TenantScope, PackageID: s.PackageID, Transport: s.Transport, Placement: s.Placement, Enabled: s.Enabled,
@@ -554,12 +555,13 @@ func (s *PublicServer) handlePatchMCPServer(w http.ResponseWriter, r *http.Reque
 	if req.Enabled != nil {
 		srv.Enabled = *req.Enabled
 	}
+	srv.Placement = srv.WithMarketPlacement(srv.Placement)
 	saved, err := s.repo.UpsertMCPServer(r.Context(), *srv)
 	if err != nil {
 		mapError(w, r, err)
 		return
 	}
-	effPlacement := ResolveMCPPlacement(saved.Transport, saved.Placement, saved.EndpointURL)
+	effPlacement := saved.WithMarketPlacement(ResolveMCPPlacement(saved.Transport, saved.Placement, saved.EndpointURL))
 	var probeErrStr string
 	if req.RefreshTools && saved.Enabled && effPlacement == "CLOUD_GATEWAY" {
 		_, probeErrStr = s.probeRemoteMCPTools(r.Context(), *saved)
@@ -655,6 +657,9 @@ func (s *PublicServer) handleUpsertBotMCPBinding(w http.ResponseWriter, r *http.
 	}
 	if req.PlacementOverride != nil {
 		saved.PlacementOverride = strings.ToUpper(strings.TrimSpace(*req.PlacementOverride))
+		if saved.PlacementOverride != "" {
+			saved.PlacementOverride = srv.WithMarketPlacement(saved.PlacementOverride)
+		}
 	}
 	if len(req.ToolPermissionsJSON) > 0 && (req.ToolPermissions != nil || json.Unmarshal(req.ToolPermissionsJSON, &req.ToolPermissions) != nil || req.ToolPermissions == nil) {
 		writeError(w, r, 400, "INVALID", "expected one permission map")

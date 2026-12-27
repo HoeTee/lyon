@@ -1398,9 +1398,10 @@ type trustedMCPFile struct {
 // AND isolated workspace-package managed MCP servers (in managed_mcp.json), persistent session pooling,
 // and real tools/list discovery.
 type McpManager struct {
-	rootDir  string
-	stateDir string
-	pool     *McpSessionPool
+	allowManaged bool
+	rootDir      string
+	stateDir     string
+	pool         *McpSessionPool
 
 	trustNotifyCh   chan string
 	managedNotifyCh chan struct{}
@@ -1417,6 +1418,10 @@ type McpManager struct {
 }
 
 func NewMcpManager(rootDir string, stateDir ...string) *McpManager {
+	return newMcpManager(rootDir, true, stateDir...)
+}
+
+func newMcpManager(rootDir string, allowManaged bool, stateDir ...string) *McpManager {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		absRoot = rootDir
@@ -1430,6 +1435,7 @@ func NewMcpManager(rootDir string, stateDir ...string) *McpManager {
 		_ = os.MkdirAll(dir, 0o700)
 	}
 	mgr := &McpManager{
+		allowManaged:    allowManaged,
 		rootDir:         absRoot,
 		stateDir:        dir,
 		pool:            NewMcpSessionPool(defaultMcpIdleTTL),
@@ -1628,7 +1634,7 @@ func (m *McpManager) ScanRoot() (*handsv1.McpCatalogEvt, error) {
 // Managed MCP servers are written solely by ws-daemon on human-approved package installation,
 // so they maintain their own SHA & server map without clobbering trusted_mcp.json or repo .mcp.json.
 func (m *McpManager) ScanManaged() (bool, error) {
-	if m.stateDir == "" {
+	if !m.allowManaged || m.stateDir == "" {
 		return false, nil
 	}
 	raw, err := os.ReadFile(filepath.Join(m.stateDir, managedMCPFileName))

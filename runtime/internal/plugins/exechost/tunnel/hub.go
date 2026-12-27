@@ -188,6 +188,10 @@ func (d *connectedDaemon) nextFrame(ctx context.Context) (*handsv1.HostFrame, er
 }
 
 func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
+	// Check the actual connection even if a daemon reconnected after enumeration.
+	if frame.WorkspacePkg != nil && d.info.Mode != "CLOUD" {
+		return nil, seams.ErrForbidden
+	}
 	cp := *frame
 	cp.ReqID = reqID
 	respCh := make(chan *handsv1.DaemonFrame, 1)

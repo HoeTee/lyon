@@ -1,0 +1,235 @@
+package gateway
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func (f *speechFixture) addRealtime(endpoint, key string, def, enabled bool, status int) string {
+	f.t.Helper()
+	body := fmt.Sprintf(`{"name":"phone","protocol":"realtime_ws","base_url":%q,"api_key":%q,"realtime_model":"voice-live","voice":"nova","is_default":%t,"enabled":%t}`, endpoint, key, def, enabled)
+	raw := f.request("POST", speechProvidersPath, body, status)
+	if bytes.Contains(raw, []byte(key)) {
+		f.t.Fatal("provider secret exposed")
+	}
+	if status != 201 {
+		return ""
+	}
+	var p speechProvider
+	if json.Unmarshal(raw, &p) != nil || !p.HasSecret || p.ID == "" {
+		f.t.Fatal("invalid provider metadata")
+	}
+	return p.ID
+}
+
+func TestRealtimeProviderSelection(t *testing.T) {
+	f := newSpeechFixture(t)
+	key := rand.Text()
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "false")
+	f.addRealtime("wss://127.0.0.1/", key, false, true, 400)
+	f.addRealtime("ws://127.0.0.1/", key, false, true, 400)
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
+	f.addRealtime("ws://127.0.0.1/?token=invalid", key, false, true, 400)
+	first := f.addRealtime("ws://127.0.0.1/?model=existing", key, false, true, 201)
+	def := f.addRealtime("ws://127.0.0.1/", key, true, true, 201)
+	disabled := f.addRealtime("ws://127.0.0.1/", key, false, false, 201)
+	for _, path := range []string{speechModelsPath, "/v1/speech/capabilities"} {
+		for query, want := range map[string]string{"": def, first: first, disabled: "", "missing": ""} {
+			var out struct{ Realtime realtimeCapability }
+			raw := f.request("GET", path+"?provider_id="+query, "", 200)
+			if json.Unmarshal(raw, &out) != nil || bytes.Contains(raw, []byte(key)) {
+				t.Fatal("invalid capabilities")
+			}
+			rt := out.Realtime
+			if rt.Ready != (want != "") || rt.ProviderID != want || rt.WSPath != realtimePath || (rt.Ready && (rt.Voice != "nova" || rt.ProviderName != "phone")) || (want == first && rt.Model != "existing") || (want == def && rt.Model != "voice-live") {
+				t.Fatalf("wrong capability: %+v", rt)
+			}
+		}
+	}
+	for preset, config := range realtimePresets {
+		raw := f.request("POST", speechProvidersPath, fmt.Sprintf(`{"name":"test","preset":%q,"protocol":"realtime_ws","api_key":%q}`, preset, key), 201)
+		var p speechProvider
+		if json.Unmarshal(raw, &p) != nil || p.BaseURL != config.url || p.RealtimeModel != config.model {
+			t.Fatal(preset)
+		}
+	}
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "false")
+	if rt, _, _ := f.server.resolveRealtime(t.Context(), f.user, first); rt.Ready {
+		t.Fatal("private endpoint not rechecked")
+	}
+}
+
+func TestRealtimeBridge(t *testing.T) {
+	f := newSpeechFixture(t)
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
+	t.Setenv("PUBLIC_BASE_URL", "")
+	key := rand.Text()
+	closed := make(chan error, 1)
+	frames := []struct {
+		kind    int
+		in, out string
+	}{
+		{websocket.TextMessage, `{"type":"session.update"}`, `{"type":"session.updated"}`},
+		{websocket.TextMessage, `{"type":"input_audio_buffer.append","audio":"AA=="}`, `{"type":"response.audio.delta","delta":"AQ=="}`},
+		{websocket.BinaryMessage, "\x00\x01", "\xff\x00"},
+		{websocket.TextMessage, `{"type":"response.create"}`, `{"type":"response.done"}`},
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+key || r.URL.RawQuery != "model=voice-live" || r.Header.Get("Cookie") != "" || r.Header.Get("Sec-WebSocket-Protocol") != "" {
+			t.Error("incorrect upstream authentication or model")
+		}
+		var upgrader websocket.Upgrader
+		c, err := upgrader.Upgrade(w, r, http.Header{"X-Private": {key}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for _, frame := range frames {
+			kind, data, err := c.ReadMessage()
+			if err != nil || kind != frame.kind || string(data) != frame.in {
+				t.Error("invalid client frame")
+				return
+			}
+			if err := c.WriteMessage(kind, []byte(frame.out)); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		_, _, err = c.ReadMessage()
+		closed <- err
+	}))
+	defer up.Close()
+	id := f.addRealtime("ws"+strings.TrimPrefix(up.URL, "http"), key, false, true, 201)
+	finished := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.handler.ServeHTTP(w, r)
+		if r.Header.Get("Origin") == "" && r.Header.Get("Cookie") != "" {
+			finished <- struct{}{}
+		}
+	}))
+	defer srv.Close()
+	endpoint := "ws" + strings.TrimPrefix(srv.URL, "http") + realtimePath + "?provider_id=" + id
+	for status, h := range map[int]http.Header{401: {}, 403: {"Authorization": {"Bearer " + f.user}, "Origin": {"https://other.invalid"}}, 503: {"Authorization": {"Bearer " + rand.Text()}}} {
+		c, resp, err := websocket.DefaultDialer.Dial(endpoint, h)
+		if err == nil {
+			c.Close()
+			t.Fatal("unexpected upgrade")
+		}
+		if resp == nil || resp.StatusCode != status {
+			t.Fatalf("expected %d: %v", status, err)
+		}
+		resp.Body.Close()
+	}
+	for _, headers := range []http.Header{{"Authorization": {"Bearer " + f.user}, "Origin": {srv.URL}}, {"Sec-Websocket-Protocol": {"bearer, " + f.user}}, {"Cookie": {sessionCookieName + "=" + f.user}}} {
+		c, resp, err := websocket.DefaultDialer.Dial(endpoint, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(fmt.Sprint(resp.Header), key) || strings.Contains(fmt.Sprint(resp.Header), f.user) {
+			t.Fatal("credentials in upgrade")
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for _, frame := range frames {
+			if err := c.WriteMessage(frame.kind, []byte(frame.in)); err != nil {
+				t.Fatal(err)
+			}
+			kind, data, err := c.ReadMessage()
+			if err != nil || kind != frame.kind || string(data) != frame.out {
+				t.Fatal("incorrect upstream frame", err)
+			}
+		}
+		if err := c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-closed:
+			if !websocket.IsCloseError(err, 1000) {
+				t.Fatal(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("upstream still connected")
+		}
+		c.Close()
+	}
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay did not return")
+	}
+}
+
+func TestRealtimeUpstreamCloseAndLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+	}{{"close", 4001}, {"oversize", 1009}, {"reflected credential", 1001}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSpeechFixture(t)
+			t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
+			key := rand.Text()
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var upgrader websocket.Upgrader
+				c, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.Close()
+				switch tc.name {
+				case "close":
+					_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(tc.code, key), time.Now().Add(time.Second))
+				case "oversize":
+					_ = c.WriteMessage(websocket.BinaryMessage, make([]byte, (2<<20)+1))
+				default:
+					_ = c.WriteJSON(map[string]string{"error": key})
+				}
+			}))
+			defer up.Close()
+			f.addRealtime("ws"+strings.TrimPrefix(up.URL, "http"), key, true, true, 201)
+			srv := httptest.NewServer(f.handler)
+			defer srv.Close()
+			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+realtimePath, http.Header{"Authorization": {"Bearer " + f.user}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, _, err = c.ReadMessage()
+			if !websocket.IsCloseError(err, tc.code) || strings.Contains(err.Error(), key) {
+				t.Fatal("unexpected close or credential disclosure")
+			}
+		})
+	}
+}
+
+func TestRealtimeUpstreamFailure(t *testing.T) {
+	f := newSpeechFixture(t)
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
+	key := rand.Text()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, key, 401) }))
+	defer up.Close()
+	f.addRealtime("ws"+strings.TrimPrefix(up.URL, "http"), key, true, true, 201)
+	srv := httptest.NewServer(f.handler)
+	defer srv.Close()
+	_, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+realtimePath, http.Header{"Authorization": {"Bearer " + f.user}})
+	if err == nil || resp == nil || resp.StatusCode != 502 {
+		t.Fatal("expected gateway error")
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if bytes.Contains(raw, []byte(key)) {
+		t.Fatal("upstream error leaked")
+	}
+}

@@ -464,7 +464,7 @@ func (r *Registry) SyncUserFromRepo(ctx context.Context, userID string) (*Regist
 				TenantScope: tenantScope,
 				OwnerUserID: srv.UserID,
 				Transport:   strings.ToUpper(strings.TrimSpace(srv.Transport)),
-				Placement:   placement,
+				Placement:   srv.WithMarketPlacement(placement),
 				EndpointURL: srv.EndpointURL,
 				Contract: pluginv1.ToolContract{
 					Name:            tc.ToolName,

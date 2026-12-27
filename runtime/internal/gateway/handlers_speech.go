@@ -406,6 +406,8 @@ func (s *PublicServer) handleSpeechModels(w http.ResponseWriter, r *http.Request
 	}
 	m.mu.Unlock()
 	out := map[string]any{"local_sidecar": h, "stt": s.speechLeg(r.Context(), p, "stt", state, h), "tts": s.speechLeg(r.Context(), p, "tts", state, h)}
+	rt, _, _ := s.resolveRealtime(r.Context(), p.UserID, r.URL.Query().Get("provider_id"))
+	out["realtime"] = rt
 	if r.URL.Path == "/v1/speech/models" {
 		out["models"] = models
 		out["language"] = state.Language

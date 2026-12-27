@@ -391,7 +391,7 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		}
 		_ = os.MkdirAll(stateDir, 0o700)
 	}
-	mcpMgr := NewMcpManager(absRoot, stateDir)
+	mcpMgr := newMcpManager(absRoot, mode == ModeCloud, stateDir)
 	mcpMgr.SetSandboxPolicy(mode, cfg.SandboxCmd)
 	return &Daemon{
 		cfg:           cfg,
@@ -537,9 +537,9 @@ func (d *Daemon) requestAndAwaitUploadGrant(
 }
 
 func (d *Daemon) helloFrame() *handsv1.DaemonFrame {
-	caps := []string{"kept_pty", "git_worktree", "mcp_watch", "retire_approval", "withdraw_presence", "workspace_pkg"}
+	caps := []string{"kept_pty", "git_worktree", "mcp_watch", "retire_approval", "withdraw_presence"}
 	if d.mode == ModeCloud {
-		caps = append(caps, "oss_snapshot")
+		caps = append(caps, "oss_snapshot", "workspace_pkg")
 	}
 	return &handsv1.DaemonFrame{
 		Hello: &handsv1.Hello{

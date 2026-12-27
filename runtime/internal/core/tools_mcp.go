@@ -110,14 +110,12 @@ func (b *Brain) dispatchPluginBusTool(ctx context.Context, tool *pluginbus.Compi
 	// Workspace-hosted plugins route through gRPC tunnel McpProxyReq to ws-daemon.
 	wsID := req.WorkspaceID
 	targetHint := strings.ToUpper(strings.TrimSpace(req.Workspace))
-	if targetHint == "" {
-		if strings.EqualFold(tool.Placement, "CLOUD_WORKSPACE") {
-			targetHint = "CLOUD"
-		} else {
-			targetHint = "LOCAL"
-		}
+	if strings.EqualFold(tool.Placement, "CLOUD_WORKSPACE") {
+		targetHint, wsID = "CLOUD", ""
+	} else if targetHint == "" {
+		targetHint = "LOCAL"
 	}
-	if ws, wErr := b.resolveWorkspaceForArgs(ctx, req.UserID, req.SessionID, json.RawMessage(fmt.Sprintf(`{"workspace":%q}`, targetHint))); wErr == nil && ws != nil {
+	if ws, wErr := b.resolveWorkspaceForArgs(ctx, req.UserID, req.SessionID, json.RawMessage(fmt.Sprintf(`{"workspace":%q}`, targetHint))); wErr == nil && ws != nil && (targetHint != "CLOUD" || ws.ExecutionKind == "CLOUD") {
 		wsID = ws.WorkspaceID
 	}
 	if b.ExecHost == nil || wsID == "" {
@@ -203,11 +201,11 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 		}
 		// Route to LOCAL_DAEMON or CLOUD_WORKSPACE via ws-daemon persistent McpSessionPool.
 		targetHint := "LOCAL"
-		if eff.EffectivePlacement == "CLOUD_WORKSPACE" {
-			targetHint = "CLOUD"
-		}
 		wsID := req.WorkspaceID
-		if ws, wErr := b.resolveWorkspaceForArgs(ctx, req.UserID, req.SessionID, json.RawMessage(fmt.Sprintf(`{"workspace":%q}`, targetHint))); wErr == nil && ws != nil {
+		if eff.EffectivePlacement == "CLOUD_WORKSPACE" {
+			targetHint, wsID = "CLOUD", ""
+		}
+		if ws, wErr := b.resolveWorkspaceForArgs(ctx, req.UserID, req.SessionID, json.RawMessage(fmt.Sprintf(`{"workspace":%q}`, targetHint))); wErr == nil && ws != nil && ws.ExecutionKind == targetHint {
 			wsID = ws.WorkspaceID
 		}
 		if b.ExecHost == nil || wsID == "" {

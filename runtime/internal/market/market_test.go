@@ -104,6 +104,7 @@ type fakeDispatcher struct {
 	mu       sync.Mutex
 	online   map[string][]string
 	sentReqs []*handsv1.WorkspacePkgReq
+	targets  []string
 	events   []string
 }
 
@@ -117,6 +118,7 @@ func (f *fakeDispatcher) SendWorkspacePkg(ctx context.Context, workspaceID strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sentReqs = append(f.sentReqs, req)
+	f.targets = append(f.targets, workspaceID)
 	return &handsv1.ResultFrame{Status: "COMPLETED"}, nil
 }
 
@@ -160,10 +162,11 @@ func TestMarketInstallPresetGitHubUploadAutoSyncAndUninstall(t *testing.T) {
 	repo := memory.New()
 	arts := s3.NewMemoryArtifactStore("test-bucket")
 	box, _ := secretbox.New("test-master-secret-key-32-bytes!!")
-	disp := &fakeDispatcher{online: map[string][]string{"u1": {"ws_1"}}}
+	disp := &fakeDispatcher{online: map[string][]string{"u1": {"ws_1", "local"}}}
 
 	_ = repo.CreateWorkspace(ctx, seams.Workspace{WorkspaceID: "ws_1", UserID: "u1", ExecutionKind: "CLOUD", Status: "RUNNING"})
-	_ = repo.CreateWorkspace(ctx, seams.Workspace{WorkspaceID: "ws_2", UserID: "u1", ExecutionKind: "LOCAL", Status: "RUNNING"})
+	_ = repo.CreateWorkspace(ctx, seams.Workspace{WorkspaceID: "local", UserID: "u1", ExecutionKind: "LOCAL", Status: "RUNNING"})
+	_ = repo.CreateWorkspace(ctx, seams.Workspace{WorkspaceID: "ws_2", UserID: "u1", ExecutionKind: "CLOUD", Status: "RUNNING"})
 
 	// Build a local httptest GitHub tarball server serving a multi-skill repo!
 	var tarBuf bytes.Buffer
@@ -236,6 +239,7 @@ func TestMarketInstallPresetGitHubUploadAutoSyncAndUninstall(t *testing.T) {
 	}
 
 	// 4. Auto-Sync when a brand-new workspace ws_2 connects via Daemon.Hello!
+	svc.SyncWorkspaceOnHello(ctx, "u1", "local")
 	svc.SyncWorkspaceOnHello(ctx, "u1", "ws_2")
 	syncs, err := repo.ListWorkspacePackageSyncs(ctx, "u1", "ws_2")
 	if err != nil || len(syncs) != 3 {
@@ -245,6 +249,9 @@ func TestMarketInstallPresetGitHubUploadAutoSyncAndUninstall(t *testing.T) {
 	// 5. Uninstall "browser" removes package, skills, syncs, and dispatches UNINSTALL
 	if err := svc.Uninstall(ctx, "u1", false, "browser"); err != nil {
 		t.Fatalf("uninstall browser: %v", err)
+	}
+	if strings.Join(disp.targets, ",") != "ws_1,ws_1,ws_1,ws_2,ws_2,ws_2,ws_1" || disp.sentReqs[0].Op != handsv1.WorkspacePkgOpInstall || disp.sentReqs[6].Op != handsv1.WorkspacePkgOpUninstall {
+		t.Fatalf("unexpected package distribution: %v", disp.targets)
 	}
 	presetsAfter, _ := svc.ListPresets(ctx, "u1")
 	if presetsAfter[0].Installed {
@@ -330,6 +337,7 @@ hooks:
 	ctx := context.Background()
 	repo := memory.New()
 	disp := &fakeDispatcher{online: map[string][]string{"u1": {"ws_1"}}}
+	_ = repo.CreateWorkspace(ctx, seams.Workspace{WorkspaceID: "ws_1", UserID: "u1", ExecutionKind: "CLOUD", Status: "RUNNING"})
 	svc := &Service{Repo: repo, Dispatcher: disp}
 	if _, err := svc.Upload(ctx, "u1", false, UploadRequest{
 		Filename: "crm-toolkit.tar.gz",

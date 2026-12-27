@@ -251,6 +251,9 @@ func (s *PublicServer) resolveSpeechRoute(ctx context.Context, p seams.Principal
 			return resolvedAudioProvider{}, fmt.Errorf("speech provider store unavailable")
 		}
 		for _, provider := range providers {
+			if provider.Protocol == realtimeWS || provider.Enabled != nil && !*provider.Enabled {
+				continue
+			}
 			if provider.ID != id && !(id == "" && provider.Default) {
 				continue
 			}

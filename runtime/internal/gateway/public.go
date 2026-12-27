@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -16,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +42,7 @@ const (
 	defaultPresignTTL           = 15 * time.Minute
 	defaultUploadMaxBytes       = 100 << 20 // 100 MiB
 	sessionCookieName           = "lyon_session"
-	spaIndexCSP                 = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+	spaIndexCSP                 = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' https: http: ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 )
 
 type ctxKey string
@@ -394,6 +396,7 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("POST /v1/threads/{tid}/voice-calls", s.handleVoiceCalls)
 	authed.HandleFunc("PATCH /v1/threads/{tid}/voice-calls/{cid}", s.handleVoiceCalls)
 	authed.HandleFunc("GET /v1/audio/voices", s.handleAudioVoices)
+	authed.HandleFunc("GET /v1/audio/realtime", s.handleRealtime)
 	authed.HandleFunc("GET /v1/speech/capabilities", s.handleSpeechModels)
 	authed.HandleFunc("GET /v1/speech/models", s.handleSpeechModels)
 	authed.HandleFunc("POST /v1/speech/models/{id}/download", s.handleDownloadSpeechModel)
@@ -627,6 +630,67 @@ func openSafeFileInDir(baseDir, candidate string) (*os.File, os.FileInfo, bool) 
 	return f, info, true
 }
 
+func acceptsGzip(h http.Header) bool {
+	for _, line := range h.Values("Accept-Encoding") {
+		for _, item := range strings.Split(line, ",") {
+			coding, param, weighted := strings.Cut(item, ";")
+			if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+				continue
+			}
+			if !weighted {
+				return true
+			}
+			key, value, _ := strings.Cut(param, "=")
+			q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			return strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && q > 0 && q <= 1
+		}
+	}
+	return false
+}
+
+type spaGzipWriter struct {
+	http.ResponseWriter
+	z    *gzip.Writer
+	head bool
+}
+
+func (w *spaGzipWriter) WriteHeader(status int) {
+	if status == http.StatusOK {
+		w.Header().Del("Content-Length")
+		w.Header().Del("Accept-Ranges")
+		w.Header().Set("Content-Encoding", "gzip")
+		if !w.head {
+			w.z, _ = gzip.NewWriterLevel(w.ResponseWriter, gzip.BestSpeed)
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *spaGzipWriter) Write(p []byte) (int, error) {
+	if w.z != nil {
+		return w.z.Write(p)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func serveSPAFile(w http.ResponseWriter, r *http.Request, name string, info os.FileInfo, f *os.File) {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".js", ".mjs", ".css", ".html", ".svg", ".json", ".txt", ".map":
+		if info.Size() >= 512 {
+			w.Header().Add("Vary", "Accept-Encoding")
+			if r.Header.Get("Range") == "" && acceptsGzip(r.Header) {
+				gz := &spaGzipWriter{ResponseWriter: w, head: r.Method == http.MethodHead}
+				http.ServeContent(gz, r, name, info.ModTime(), f)
+				if gz.z != nil {
+					_ = gz.z.Close()
+				}
+				return
+			}
+		}
+	}
+	http.ServeContent(w, r, name, info.ModTime(), f)
+}
+
 func (s *PublicServer) spaHandler() http.Handler {
 	baseDir := s.webDir
 	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
@@ -667,7 +731,7 @@ func (s *PublicServer) spaHandler() http.Handler {
 			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 			w.Header().Set("Content-Security-Policy", spaIndexCSP)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			http.ServeContent(w, r, "index.html", info.ModTime(), f)
+			serveSPAFile(w, r, "index.html", info, f)
 		}
 
 		if cleanURLPath == "/" || cleanURLPath == "/index.html" {
@@ -690,7 +754,7 @@ func (s *PublicServer) spaHandler() http.Handler {
 			} else {
 				w.Header().Set("Cache-Control", "public, max-age=3600")
 			}
-			http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+			serveSPAFile(w, r, info.Name(), info, f)
 			return
 		}
 
@@ -765,6 +829,9 @@ func (s *PublicServer) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+		if authHeader == "" && r.URL.Path == realtimePath {
+			authHeader = realtimeBearer(r)
+		}
 		viaCookie := false
 		if authHeader != "" {
 			if !strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
@@ -1119,8 +1186,7 @@ func (s *PublicServer) onDaemonHello(ws tunnel.ConnectedWorkspace) {
 		}
 	}
 
-	// Auto-sync user/global capability packages onto workspaces advertising "workspace_pkg".
-	if ws.UserID != "" && hasWorkspaceCap(ws.Caps, "workspace_pkg") {
+	if ws.Mode == "CLOUD" && ws.UserID != "" && hasWorkspaceCap(ws.Caps, "workspace_pkg") {
 		svc := s.marketService()
 		go func(userID, wsID string) {
 			syncCtx, syncCancel := context.WithTimeout(context.Background(), 3*time.Minute)
