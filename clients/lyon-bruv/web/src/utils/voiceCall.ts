@@ -49,13 +49,14 @@ export function createVoiceCall(threadId: string) {
   const call_id = uuidv7();
   const started_at = new Date().toISOString();
   const turns = new Set<string>();
+  let summary = '';
   let ended_at: string | undefined;
   let pending = Promise.resolve();
 
   // A closing keepalive must start synchronously, even during a pending membership POST.
   function persist(closeNow = false) {
-    if (!turns.size) return pending;
-    const body = { call_id, started_at, ended_at, turn_ids: [...turns] };
+    if (!turns.size && !summary) return pending;
+    const body = { call_id, started_at, ended_at, turn_ids: [...turns], ...(summary && { summary }) };
     async function save() {
       if (body.ended_at !== ended_at || account !== useAppStore.getState().user?.user_id) return;
       const call = await api.saveVoiceCall(threadId, body);
@@ -69,6 +70,11 @@ export function createVoiceCall(threadId: string) {
   }
 
   return {
+    summarize(text: string) {
+      // The gateway caps summary at 32 KiB, including multibyte scripts.
+      const bytes = new TextEncoder().encode(text);
+      summary = bytes.length <= 32768 ? text : new TextDecoder().decode(bytes.subarray(0, 32760)) + '…';
+    },
     member(turn: string) {
       if (turns.has(turn)) return pending;
       turns.add(turn);

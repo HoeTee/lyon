@@ -285,7 +285,7 @@ function VoiceCallRow({ row, expanded, toggle, saving, rate, onQuote, onLongPres
       </div>
       {expanded && <div className="pb-2">
         {call.summary.trim() && <p className="mt-2 text-sm whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{call.summary}</p>}
-        {!transcript.length && <p className="mt-2 text-center text-xs text-[var(--text-muted)]">{zh ? '暂无文字记录' : 'No transcript available'}</p>}
+        {!transcript.length && !call.summary && <p className="mt-2 text-center text-xs text-[var(--text-muted)]">{zh ? '暂无文字记录' : 'No transcript available'}</p>}
         {transcript.map((message, index) => <MessageBubble key={message.id} message={message}
           group={groups[index]} streaming={message.id === 'stream'} entering={false}
           onQuote={onQuote} onLongPress={onLongPress} />)}

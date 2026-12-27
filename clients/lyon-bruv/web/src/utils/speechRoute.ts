@@ -16,7 +16,10 @@ export async function resolveSpeech(kind: 'stt' | 'tts', signal?: AbortSignal): 
 }> {
   signal?.throwIfAborted();
   const state = useAppStore.getState();
-  const { voiceEngine, speechProviderId, voiceProviderId, browserVoice } = state;
+  const { voiceEngine, voiceProviderId, browserVoice } = state;
+  // A native call provider has no REST dictation, read-aloud or preview legs.
+  const realtime = !!state.speechProviderId && state.speechProviderId === state.realtimeProviderId;
+  const speechProviderId = realtime ? '' : state.speechProviderId;
   const native = { browser: true, scope: 'browser', params: {}, model: '', voice: browserVoice };
   if (voiceEngine === 'browser' || (kind === 'stt' ? state.browserStt : state.browserTts)) return native;
   let params: AudioRoute;
@@ -32,7 +35,7 @@ export async function resolveSpeech(kind: 'stt' | 'tts', signal?: AbortSignal): 
     params = { providerId: voiceProviderId };
     model = kind === 'stt' ? state.voiceSttModel : state.voiceTtsModel;
     if (model === 'gpt-4o-mini-tts' || model === 'gpt-4o-mini-transcribe') model = '';
-  } else if (voiceEngine === 'cloud' && !state.localStt && !state.localTts) {
+  } else if (!realtime && voiceEngine === 'cloud' && !state.localStt && !state.localTts) {
     params = { mode: 'cloud' };
   } else {
     const leg = await api.getSpeechCapabilities(deadline(signal, 15000)).then(caps => caps[kind], error => {

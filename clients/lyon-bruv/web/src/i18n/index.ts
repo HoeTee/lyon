@@ -1,10 +1,19 @@
-import { zhCN, type Messages } from './zh-CN';
-import { enUS } from './en-US';
+import type { Messages } from './zh-CN';
 
 export type Locale = 'zh-CN' | 'en-US';
 
+const loaded: Partial<Record<Locale, Messages>> = {};
+
+export async function loadLocale(locale: Locale) {
+  loaded[locale] ??= locale === 'en-US'
+    ? (await import('./en-US')).enUS as Messages
+    : (await import('./zh-CN')).zhCN;
+}
+
 export function getMessages(locale: Locale): Messages {
-  return (locale === 'en-US' ? enUS : zhCN) as Messages;
+  const messages = loaded[locale];
+  if (!messages) throw new Error(`Locale not loaded: ${locale}`);
+  return messages;
 }
 
 export function formatMsg(template: string, vars: Record<string, string | number>): string {
@@ -13,5 +22,4 @@ export function formatMsg(template: string, vars: Record<string, string | number
   );
 }
 
-export { zhCN, enUS };
 export type { Messages };

@@ -9,6 +9,9 @@ import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
 
 const services = [
+  { protocol: 'realtime_ws', name: '阿里云百炼 Qwen-Omni-Realtime', url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime', model: 'qwen-omni-turbo-realtime', voice: 'Cherry' },
+  { protocol: 'realtime_ws', name: '智谱 GLM-Realtime', url: 'wss://open.bigmodel.cn/api/paas/v4/realtime', model: 'glm-realtime', voice: 'tongtong' },
+  { protocol: 'realtime_ws', name: 'OpenAI Realtime', url: 'wss://api.openai.com/v1/realtime', model: 'gpt-realtime', voice: 'alloy' },
   { protocol: 'openai_compatible', name: 'OpenAI / GPT Transcribe & TTS', url: 'https://api.openai.com/v1' },
   { protocol: 'cliproxy_relay', name: 'OpenAI-compatible / CLIProxyAPI', url: '' },
   { protocol: 'volcengine_doubao', name: '火山豆包语音 · Volcengine Seed-ASR / TTS', url: 'https://openspeech.bytedance.com' },
@@ -30,7 +33,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
   const [cloud, setCloud] = useState(addProvider || (!!speechProviderId && !localStt && !localTts));
   const [catalog, setCatalog] = useState<SpeechCatalog>();
   const [providers, setProviders] = useState<SpeechProvider[]>();
-  const [setup, setSetup] = useState<SpeechProvider['protocol'] | undefined>(addProvider ? services[0].protocol : undefined);
+  const [setup, setSetup] = useState<string | undefined>(addProvider ? services.find(s => s.protocol === 'openai_compatible')?.name : undefined);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -87,7 +90,9 @@ export function VoiceSettings({ addProvider = false } = {}) {
   }
 
   function selectProvider(provider: SpeechProvider) {
-    configure({ voiceEngine: 'cloud', speechProviderId: provider.id, voiceProviderId: '', localStt: false, localTts: false, browserStt: false, browserTts: false });
+    configure({ voiceEngine: 'cloud', speechProviderId: provider.id, voiceProviderId: '',
+      realtimeProviderId: provider.protocol === 'realtime_ws' ? provider.id : '',
+      localStt: false, localTts: false, browserStt: false, browserTts: false });
   }
 
   function modelAction(model: SpeechModel) {
@@ -147,6 +152,8 @@ export function VoiceSettings({ addProvider = false } = {}) {
     </div>
     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
       <div aria-live="polite" className="min-w-0 space-y-1">
+        {!browser && providers?.filter(p => p.id === speechProviderId && p.protocol === 'realtime_ws' && !browserStt && !browserTts && !localStt && !localTts)
+          .map(p => <p key={p.id}>Realtime · {p.name} · {p.realtime_model} · {p.voice}</p>)}
         <p>{zh ? '语音识别' : 'Recognition'} · {destination(recognition, 'stt')}</p>
         {recognition?.browser && <p>{zh ? '浏览器使用系统管理的麦克风和界面默认语言。' : 'Browser recognition uses the system microphone and defaults to the app language.'}</p>}
         <p>{zh ? '语音合成' : 'Synthesis'} · {destination(choices.route, 'tts')}</p>
@@ -198,17 +205,19 @@ export function VoiceSettings({ addProvider = false } = {}) {
           })}
         </section>;
       })}
-      {cloud && services.map(({ protocol, name, url }) => {
+      {cloud && services.map(service => {
+        const { protocol, name, url } = service;
+        const realtime = protocol === 'realtime_ws';
         const doubao = protocol === 'volcengine_doubao';
         const secret = doubao ? 'access_token' : 'api_key';
-        return <section key={protocol}>
+        return <section key={name}>
           <div className="speech-row cloud">
             <span>{name}</span><span className="metric text-xs text-[var(--text-muted)]">{zh ? '未测量' : 'Not measured'}</span>
-            <button className="justify-self-end" aria-expanded={setup === protocol} onClick={() => setSetup(setup === protocol ? undefined : protocol)}>
+            <button className="justify-self-end" aria-expanded={setup === name} onClick={() => setSetup(setup === name ? undefined : name)}>
               {protocol === 'openai_compatible' ? (zh ? '添加密钥' : 'Add API key') : (zh ? '设置' : 'Set up')}
             </button>
           </div>
-          {setup === protocol && <form autoComplete="off" className="grid min-w-0 gap-3 bg-black/5 p-4 text-xs sm:grid-cols-2" onSubmit={event => {
+          {setup === name && <form autoComplete="off" className="grid min-w-0 gap-3 bg-black/5 p-4 text-xs sm:grid-cols-2" onSubmit={event => {
             event.preventDefault();
             const form = event.currentTarget;
             const data = new FormData(form);
@@ -217,7 +226,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
             void run(async () => {
               const provider = await api.createSpeechProvider({ protocol, name: field('name'), base_url: field('base_url'),
                 [secret]: field(secret), is_default: data.has('is_default'), voice: field('voice'),
-                ...(doubao ? { app_id: field('app_id'), asr_resource_id: field('asr_resource_id') || undefined,
+                ...(realtime ? { realtime_model: field('realtime_model') } : doubao ? { app_id: field('app_id'), asr_resource_id: field('asr_resource_id') || undefined,
                   tts_resource_id: field('tts_resource_id') || undefined } : { stt_model: field('stt_model'), tts_model: field('tts_model') }) });
               selectProvider(provider);
               setSetup(undefined);
@@ -231,11 +240,12 @@ export function VoiceSettings({ addProvider = false } = {}) {
               <label>TTS Resource ID ({zh ? '可选' : 'optional'})<input className="block w-full" name="tts_resource_id" /></label>
             </>}
             <label>{doubao ? 'Access Token' : 'API key'}<input className="block w-full" type="password" name={secret} autoComplete="new-password" required /></label>
-            {!doubao && <>
+            {realtime && <label>Realtime model<input className="block w-full" name="realtime_model" defaultValue={service.model} required /></label>}
+            {!doubao && !realtime && <>
               <label>STT<input className="block w-full" name="stt_model" /></label>
               <label>TTS<input className="block w-full" name="tts_model" /></label>
             </>}
-            <label>{t.settings.voiceTimbreLabel}<input className="block w-full" name="voice" /></label>
+            <label>{t.settings.voiceTimbreLabel}<input className="block w-full" name="voice" defaultValue={realtime ? service.voice : ''} /></label>
             <label className="flex items-center gap-2"><input name="is_default" type="checkbox" />{zh ? '设为默认' : 'Make default'}</label>
             <button type="submit" className="bg-[var(--bg-active)]">{t.common.save}</button>
           </form>}

@@ -21,6 +21,8 @@ export interface CapabilitiesResp {
     schedules?: boolean;
     history?: boolean;
     turn_options?: boolean;
+    voice_mode?: boolean;
+    realtime_ws?: boolean;
     [key: string]: boolean | undefined;
   };
   routing?: {
@@ -544,7 +546,8 @@ export interface SpeechCatalog {
 
 interface SpeechConfig {
   name: string;
-  protocol: 'openai_compatible' | 'volcengine_doubao' | 'cliproxy_relay';
+  protocol: 'openai_compatible' | 'volcengine_doubao' | 'cliproxy_relay' | 'realtime_ws';
+  realtime_model?: string;
   app_id?: string;
   resource_id?: string;
   asr_resource_id?: string;
@@ -597,6 +600,7 @@ export interface SpeechLeg {
 }
 
 export interface SpeechCapabilities {
+  realtime?: { ready: boolean; provider_id: string; provider_name: string; model: string; voice: string; ws_path: string };
   stt: SpeechLeg;
   tts: SpeechLeg & { voices: AudioVoice[]; default_voice: string };
   local_sidecar: {

@@ -72,6 +72,83 @@ it.each(['pagehide', 'code', 'hangup', 'deadline'])('handles voice session %s wi
   } finally { await act(async () => root.unmount()); }
 });
 
+it.each(['complete', 'barge'])('starts speech before the terminal event and handles %s', async scenario => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US', selectedModelOverride: 'voice-model', reasoningEffort: 'high' });
+  const start = vi.fn();
+  vi.stubGlobal('SpeechRecognition', class {
+    onresult = vi.fn();
+    onend = vi.fn();
+    start = start;
+    abort() {}
+    stop() {
+      this.onresult({ results: [Object.assign([{ transcript: 'question' }], { isFinal: true })] });
+      this.onend();
+    }
+  });
+  vi.stubGlobal('SpeechSynthesisUtterance', class { constructor(public text: string) {} });
+  const cancel = vi.fn();
+  const speak = vi.fn(u => u.onstart());
+  vi.stubGlobal('speechSynthesis', { getVoices: () => [{ lang: 'en-US' }], speak, cancel });
+  let tick: FrameRequestCallback;
+  let rms = .2;
+  vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { tick = fn; return 1; });
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  vi.stubGlobal('AudioContext', class {
+    close() {}
+    createAnalyser() { return { getFloatTimeDomainData: (data: Float32Array) => data.fill(rms) }; }
+    createMediaStreamSource() { return { connect: vi.fn() }; }
+  });
+  const mic = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: mic } });
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'mine', status: 'RUNNING', cursor: 0 });
+  const control = vi.spyOn(api, 'controlTurn').mockResolvedValue({ thread_id: 't', turn_id: 'mine', kind: 'CANCEL', status: 'CANCELLING', revision: 1, serial: 1 });
+  vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id } as VoiceCall));
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const state = useAppStore.getState;
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-wave')!.click());
+    expect(submit.mock.calls[0][1].options).toEqual({ voice_mode: true, model: 'voice-model', reasoning_effort: 'high' });
+    await act(async () => {
+      state().appendOptimisticUserMessage('t', 'other', 'other');
+      state().flushStreamingDelta('t', 'unrelated!', '');
+      state().appendOptimisticUserMessage('t', 'question', 'mine');
+      state().flushStreamingDelta('t', 'First', 'thinking!');
+    });
+    expect(speak).not.toHaveBeenCalled();
+    await act(async () => state().flushStreamingDelta('t', '! Last', ''));
+    expect(speak.mock.calls[0][0].text).toBe('First!');
+    expect(state().threads.t.lastFinishedTurn).toBeFalsy();
+    expect(mic).toHaveBeenLastCalledWith({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (scenario === 'barge') {
+      await act(async () => {
+        tick(1); tick(61); tick(121);
+        rms = .002;
+        tick(181);
+        rms = .2;
+        tick(241); tick(301); tick(361);
+      });
+      expect(cancel).not.toHaveBeenCalled();
+      await act(async () => tick(421));
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(control).toHaveBeenCalledWith('t', 'mine', { kind: 'CANCEL' });
+      expect(mic).toHaveBeenCalledTimes(2);
+    } else {
+      await act(async () => {
+        state().applyPlane2Durable({ thread_id: 't', turn_id: 'mine', seq: 1, kind: 'assistant.message', payload: { text: 'First! Last' } });
+        state().applyPlane2Durable({ thread_id: 't', turn_id: 'mine', seq: 2, kind: 'turn.completed', payload: {} });
+        speak.mock.calls[0][0].onend();
+      });
+      expect(speak.mock.calls.map(([u]) => u.text)).toEqual(['First!', 'Last']);
+      await act(async () => speak.mock.calls[1][0].onend());
+      expect(control).not.toHaveBeenCalled();
+    }
+    expect(start).toHaveBeenCalledTimes(2);
+  } finally { await act(async () => root.unmount()); }
+});
+
 it('pauses recognition for the preview only and resumes without submitting its audio', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US' });
