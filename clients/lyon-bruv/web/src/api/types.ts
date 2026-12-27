@@ -10,6 +10,9 @@ export interface CapabilitiesResp {
   contract_version: string;
   runtime_version?: string;
   features: {
+    reply_to?: boolean;
+    message_reactions?: boolean;
+    speech_provider_patch?: boolean;
     cookie_auth?: boolean;
     session_delete?: boolean;
     peer_bots?: boolean;
@@ -249,7 +252,13 @@ export interface PeerMarker {
   delivery_id?: string;
 }
 
+export interface ReplyTo { message_id: string; excerpt: string }
+export interface Reaction { message_id: string; emoji: string; user_id: string; active: boolean }
+
 export interface HistoryMessage extends Partial<PeerMarker> {
+  message_id?: string;
+  reply_to?: ReplyTo;
+  reactions?: Reaction[];
   private?: boolean;
   subtype?: string;
   seq: number;
@@ -546,6 +555,7 @@ export interface SpeechCatalog {
 }
 
 interface SpeechConfig {
+  preset?: '' | 'custom' | 'qwen_realtime' | 'glm_realtime' | 'openai_realtime';
   name: string;
   protocol: 'openai_compatible' | 'volcengine_doubao' | 'cliproxy_relay' | 'realtime_ws';
   realtime_model?: string;
@@ -574,6 +584,8 @@ export interface CreateSpeechProvider extends SpeechConfig {
   api_key?: string;
   access_token?: string;
 }
+
+export type SpeechProviderPatch = Partial<Omit<CreateSpeechProvider, 'protocol' | 'resource_id' | 'cluster'>>;
 
 export interface AudioRoute {
   providerId?: string;

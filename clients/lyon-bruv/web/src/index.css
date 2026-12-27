@@ -523,7 +523,7 @@
   width: var(--name-width, max-content); max-width: 46%; height: 40px; border-radius: 999px;
   color: white; background: #1c1c1c; border: 1px solid rgb(255 255 255 / 10%);
 }
-.island-name { padding-left: 40px; margin-left: -40px; height: 100%; }
+.island-name { padding-left: 48px; padding-right: 12px; margin-inline: -48px -12px; height: 100%; }
 .voice-island[data-active="true"] {
   z-index: 1; width: 293px; max-width: calc(100% - 12px); height: 50px; padding: 0 9px 0 12px;
   box-shadow: 0 8px 24px #0004, inset 0 1px #ffffff06;
@@ -536,7 +536,22 @@
 }
 .voice-bubble { white-space: pre-wrap; max-width: 88%; padding: 7px 11px; border-radius: 15px; align-self: flex-start; background: #252525; }
 .voice-bubble[data-role="user"] { align-self: flex-end; background: #393939; }
-.voice-island[data-active="true"] .island-name { display: none; }
+.voice-island[data-active="true"] .island-name { position: absolute; left: 48px; opacity: 0; pointer-events: none; max-width: 70%; }
+.voice-island[data-active="false"]:is(:hover,:focus-within) { background: #303030; }
+.voice-island[data-active="false"]:active { background: #414141; }
+.island-name::after { content: '›'; display: inline-block; width: 0; opacity: 0; color: #fffb; }
+.island-name:is(:hover,:focus-visible)::after { width: 16px; opacity: 1; text-align: right; }
+@media (prefers-reduced-motion: no-preference) {
+  .island-name, .island-name::after { transition: opacity 160ms, width 200ms; }
+  .voice-island[data-active="false"] .island-name { transition-delay: 70ms; }
+  @media (width < 64rem) {
+    .inspector-clip { transition: background-color 220ms; }
+    .inspector-clip[data-open="false"] { background-color: transparent; }
+    .inspector-clip[data-open="false"] .inspector-panel { transform: translateX(100%); }
+    .grok-workspace[data-resizing="false"] .inspector-panel { transition: transform 220ms var(--panel-ease-out); }
+    @starting-style { .inspector-clip[data-open="true"] .inspector-panel { transform: translateX(100%); } }
+  }
+}
 .voice-actions { display: flex; gap: 2px; }
 .voice-actions button {
   width: 32px; height: 32px; display: grid; place-items: center;
@@ -544,20 +559,20 @@
   border: 2px solid transparent; background-clip: padding-box !important;
 }
 .voice-actions button:is(:hover,[aria-expanded="true"],[aria-pressed="true"]) { background: #ffffff20; color: white; }
-.voice-actions button:last-child, .voice-actions button[aria-pressed="true"] { background: #E5484D; color: white; }
+.voice-actions button:last-child { background: #E5484D; color: white; }
 .voice-actions button:last-child:hover { filter: brightness(1.12); }
 .voice-actions svg { width: 16px; height: 16px; }
 .voice-wave { flex: 1; min-width: 0; height: 36px; display: flex; align-items: center; justify-content: space-evenly; }
 .voice-wave span { width: 90%; height: 3px; border-radius: 4px; overflow: hidden; background: #ffffff1a; }
 .voice-wave .sliding::after { content: ''; display: block; width: 30%; height: 100%; border-radius: inherit; background: var(--bot-accent); }
-.voice-wave i { width: 3px; border-radius: 4px; background: var(--bot-accent); transform: scaleY(.1); height: 26px; }
+.voice-wave i { opacity: .32; width: 3px; border-radius: 4px; background: var(--bot-accent); transform: scaleY(.1); height: 26px; }
 @media (prefers-reduced-motion: no-preference) {
   dialog[open]::backdrop, .grok-backdrop { animation: grok-backdrop-in 160ms ease-out; }
   dialog[open], .grok-dialog { animation: grok-dialog-in 200ms var(--panel-ease-out); }
-  .voice-island, .voice-island > svg { transition: width 220ms var(--panel-ease-out), max-width 220ms var(--panel-ease-out), height 220ms var(--panel-ease-out), box-shadow 220ms var(--panel-ease-out); }
+  .voice-island, .voice-island > svg { transition: background-color 160ms, width 240ms var(--panel-ease-out), max-width 240ms var(--panel-ease-out), height 240ms var(--panel-ease-out), box-shadow 220ms var(--panel-ease-out); }
   .voice-actions, .voice-wave { animation: grok-backdrop-in 140ms 70ms ease-out backwards; }
   .voice-wave .sliding::after { animation: voice-slide 1.25s ease-in-out infinite; }
-  .voice-wave i { transition: transform 85ms linear; }
+  .voice-wave i { transition: transform 85ms linear, opacity 85ms linear; }
   .voice-actions button, .grok-dialog button { transition: background-color 140ms, color 140ms, filter 140ms; }
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -679,3 +694,5 @@
 }
 .bruv-table-card :is(th, td)[align="center"] { text-align: center; }
 .bruv-table-card :is(th, td)[align="right"] { text-align: right; }
+
+.message-hover-actions[data-open="true"] { opacity: 1; pointer-events: auto; }

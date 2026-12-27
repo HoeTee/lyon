@@ -36,7 +36,16 @@ class Source {
   start = vi.fn();
   stop = vi.fn();
 }
+const notes: Array<{ frequency: { value: number }; stop: ReturnType<typeof vi.fn> }> = [];
 class Context {
+  createOscillator() {
+    const node = { frequency: { value: 0 }, connect: vi.fn(), start: vi.fn(), stop: vi.fn(), disconnect: vi.fn() };
+    notes.push(node);
+    return node;
+  }
+  createGain() {
+    return { connect: vi.fn(), disconnect: vi.fn(), gain: { setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() } };
+  }
   decodeAudioData = async () => this.createBuffer(1, 2400, 24000);
   currentTime = 3;
   sampleRate = 48000;
@@ -65,6 +74,7 @@ afterEach(() => {
   api.setBearerToken(null);
   useAppStore.setState(initial);
   sources.length = 0;
+  notes.length = 0;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -221,7 +231,10 @@ it('routes a default native call, keeps playback and conversation alive on mute 
   try {
     await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
     expect(socket.protocols).toEqual([]);
+    expect(notes).toHaveLength(0);
     await act(async () => { socket.onopen(); socket.receive('session.updated'); });
+    expect(notes.map(n => n.frequency.value)).toEqual([660, 988]);
+    expect(notes[1].stop).toHaveBeenCalledWith(3.25);
     await click(1);
     await act(async () => {
       socket.receive('conversation.item.input_audio_transcription.completed', { transcript: 'Question' });
@@ -248,11 +261,33 @@ it('routes a default native call, keeps playback and conversation alive on mute 
     frame();
     expect(socket.sent[1].type).toBe('input_audio_buffer.append');
     expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    expect(notes).toHaveLength(2);
     await click(3);
+    expect(notes.map(n => n.frequency.value)).toEqual([660, 988, 988, 660]);
+    expect(notes[3].stop.mock.calls[0][0]).toBeCloseTo(3.18);
+    expect(notes[0].stop).toHaveBeenCalledTimes(2);
     expect(stop).toHaveBeenCalledOnce();
     expect(socket.close).toHaveBeenCalledOnce();
     expect(sources[0].stop).toHaveBeenCalledOnce();
     expect(save).toHaveBeenCalledWith('t', expect.objectContaining({ ended_at: expect.any(String), turn_ids: [], summary: 'user: Question\nassistant: Final answer' }));
     expect(voiceTimeline(useAppStore.getState().threads.t).rows).toHaveLength(1);
   } finally { await act(async () => root.unmount()); }
+});
+
+it('supports 24 kHz Qwen MaaS PCM without input transcription', async () => {
+  const run = new AbortController();
+  const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
+  const done = realtimeVoice({ ...route, model: 'qwen3.8-omni-flash-realtime' }, stream, run.signal, call);
+  socket.onopen();
+  socket.receive('session.updated', { session: { input_audio_sample_rate: 24000 } });
+  await Promise.resolve();
+  expect(socket.sent[0].session).not.toHaveProperty('input_audio_transcription');
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+  expect(socket.sent[1].audio).toBe(btoa('\0'.repeat(960)));
+  socket.receive('response.audio.delta', audio);
+  socket.receive('response.done');
+  expect(sources[0].buffer.duration).toBeCloseTo(.01);
+  expect(call.transcript).not.toHaveBeenCalled();
+  run.abort();
+  await expect(done).rejects.toMatchObject({ name: 'AbortError' });
 });

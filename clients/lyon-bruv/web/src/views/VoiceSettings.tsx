@@ -10,6 +10,8 @@ import { getMessages } from '../i18n';
 import { realtimeRoute, type Route } from '../utils/realtimeVoice';
 
 const services = [
+  { protocol: 'realtime_ws', name: '自定义 Realtime 实时语音 / Custom Realtime WS', url: '', model: '', voice: '' },
+  { protocol: 'realtime_ws', name: '阿里云 MaaS Qwen3.8-Omni-Flash-Realtime', url: 'wss://llm-dz86nh60blqtpysi.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime', model: 'qwen3.8-omni-flash-realtime', voice: '' },
   { protocol: 'realtime_ws', name: '阿里云百炼 Qwen-Omni-Realtime', url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime', model: 'qwen-omni-turbo-realtime', voice: 'Cherry' },
   { protocol: 'realtime_ws', name: '智谱 GLM-Realtime', url: 'wss://open.bigmodel.cn/api/paas/v4/realtime', model: 'glm-realtime', voice: 'tongtong' },
   { protocol: 'realtime_ws', name: 'OpenAI Realtime', url: 'wss://api.openai.com/v1/realtime', model: 'gpt-realtime', voice: 'alloy' },
@@ -22,6 +24,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
   const t = getMessages(locale);
+  const canEdit = useAppStore(s => !s.capabilities || !!s.capabilities.features.speech_provider_patch);
   const voiceEngine = useAppStore(s => s.voiceEngine);
   const legacy = useAppStore(s => s.voiceProviderId);
   const speechProviderId = useAppStore(s => s.speechProviderId);
@@ -217,65 +220,68 @@ export function VoiceSettings({ addProvider = false } = {}) {
           })}
         </section>;
       })}
-      {cloud && services.map(service => {
-        const { protocol, name, url } = service;
+      {cloud && [...services, ...(providers ?? [])].map(service => {
+        const { protocol, name } = service;
+        const provider = 'id' in service ? service : undefined;
+        const key = provider?.id ?? name;
+        const url = 'url' in service ? service.url : service.base_url;
         const realtime = protocol === 'realtime_ws';
         const doubao = protocol === 'volcengine_doubao';
         const secret = doubao ? 'access_token' : 'api_key';
-        return <section key={name}>
+        const selected = provider && !browser && speechProviderId === provider.id && !localStt && !localTts && !browserStt && !browserTts;
+        return <section key={key}>{provider ? <div className="settings-line flex-wrap" key={provider.id}>
+          <div className="min-w-0 flex-1 basis-36">{provider.name} {provider.is_default && <small>· {zh ? '默认' : 'Default'}</small>}
+            <p className="text-xs text-[var(--text-secondary)]"><span className="rounded bg-[var(--bg-hover)] px-1">{provider.protocol}</span> {provider.secret_hint}</p>
+            <p className="text-xs text-[var(--text-muted)]">{[provider.realtime_model || provider.stt_model, provider.tts_model, provider.base_url].filter(Boolean).join(' · ')}</p>
+          </div>
+          <button disabled={selected} onClick={() => selectProvider(provider)}>{selected ? (zh ? '✓ 使用中' : '✓ In use') : useLabel}</button>
+          {canEdit && <button aria-expanded={setup === key} onClick={() => setSetup(setup === key ? undefined : key)}>{zh ? '编辑' : 'Edit'}</button>}
+          <button aria-label={t.common.delete} onClick={() => run(async () => {
+            await api.deleteSpeechProvider(provider.id);
+            if (speechProviderId === provider.id) configure({ speechProviderId: '', voiceProviderId: '', voiceEngine: browser ? 'browser' : 'auto' });
+          })}><Trash2 size={14} /></button>
+        </div> :
           <div className="speech-row cloud">
             <span>{name}</span><span className="metric text-xs text-[var(--text-muted)]">{zh ? '未测量' : 'Not measured'}</span>
             <button className="justify-self-end" aria-expanded={setup === name} onClick={() => setSetup(setup === name ? undefined : name)}>
               {protocol === 'openai_compatible' ? (zh ? '添加密钥' : 'Add API key') : (zh ? '设置' : 'Set up')}
             </button>
-          </div>
-          {setup === name && <form autoComplete="off" className="grid min-w-0 gap-3 bg-black/5 p-4 text-xs sm:grid-cols-2" onSubmit={event => {
+          </div>}
+          {setup === key && <form autoComplete="off" className="grid min-w-0 gap-3 bg-black/5 p-4 text-xs sm:grid-cols-2" onSubmit={event => {
             event.preventDefault();
             const form = event.currentTarget;
             const data = new FormData(form);
             const field = (key: string) => String(data.get(key) || '').trim();
             form.querySelector<HTMLInputElement>('input[type=password]')!.value = '';
             void run(async () => {
-              const provider = await api.createSpeechProvider({ protocol, name: field('name'), base_url: field('base_url'),
-                [secret]: field(secret), is_default: data.has('is_default'), voice: field('voice'),
+              const fields = { name: field('name'), base_url: field('base_url'),
+                ...(field(secret) && { [secret]: field(secret) }), is_default: data.has('is_default'), voice: field('voice'),
                 ...(realtime ? { realtime_model: field('realtime_model') } : doubao ? { app_id: field('app_id'), asr_resource_id: field('asr_resource_id') || undefined,
-                  tts_resource_id: field('tts_resource_id') || undefined } : { stt_model: field('stt_model'), tts_model: field('tts_model') }) });
-              selectProvider(provider);
+                  tts_resource_id: field('tts_resource_id') || undefined } : { stt_model: field('stt_model'), tts_model: field('tts_model') }) };
+              if (provider) await api.patchSpeechProvider(provider.id, fields);
+              else selectProvider(await api.createSpeechProvider({ protocol, ...fields }));
               setSetup(undefined);
             });
           }}>
             <label>{zh ? '名称' : 'Name'}<input className="block w-full" name="name" defaultValue={name} required /></label>
-            <label>Base URL<input className="block w-full" name="base_url" type="url" placeholder="https://…/v1" defaultValue={url} required /></label>
+            <label>Base URL<input className="block w-full" name="base_url" type="url" placeholder={realtime ? "wss://…/realtime" : "https://…/v1"} defaultValue={url} required={!doubao} /></label>
             {doubao && <>
-              <label>App ID<input className="block w-full" name="app_id" /></label>
-              <label>ASR Resource ID ({zh ? '可选' : 'optional'})<input className="block w-full" name="asr_resource_id" /></label>
-              <label>TTS Resource ID ({zh ? '可选' : 'optional'})<input className="block w-full" name="tts_resource_id" /></label>
+              <label>App ID<input className="block w-full" name="app_id" defaultValue={provider?.app_id} /></label>
+              <label>ASR Resource ID ({zh ? '可选' : 'optional'})<input className="block w-full" name="asr_resource_id" defaultValue={provider?.asr_resource_id} /></label>
+              <label>TTS Resource ID ({zh ? '可选' : 'optional'})<input className="block w-full" name="tts_resource_id" defaultValue={provider?.tts_resource_id} /></label>
             </>}
-            <label>{doubao ? 'Access Token' : 'API key'}<input className="block w-full" type="password" name={secret} autoComplete="new-password" required /></label>
-            {realtime && <label>Realtime model<input className="block w-full" name="realtime_model" defaultValue={service.model} required /></label>}
+            <label>{doubao ? 'Access Token' : 'API key'}<input className="block w-full" type="password" name={secret} autoComplete="new-password" required={!provider} placeholder={provider ? (zh ? "留空保留原密钥" : "Leave blank to keep current") : ""} /></label>
+            {realtime && <label>Realtime model<input className="block w-full" name="realtime_model" defaultValue={'model' in service ? service.model : provider?.realtime_model} required /></label>}
             {!doubao && !realtime && <>
-              <label>STT<input className="block w-full" name="stt_model" /></label>
-              <label>TTS<input className="block w-full" name="tts_model" /></label>
+              <label>STT<input className="block w-full" name="stt_model" defaultValue={provider?.stt_model} /></label>
+              <label>TTS<input className="block w-full" name="tts_model" defaultValue={provider?.tts_model} /></label>
             </>}
-            <label>{t.settings.voiceTimbreLabel}<input className="block w-full" name="voice" defaultValue={realtime ? service.voice : ''} /></label>
-            <label className="flex items-center gap-2"><input name="is_default" type="checkbox" />{zh ? '设为默认' : 'Make default'}</label>
+            <label>{t.settings.voiceTimbreLabel}<input className="block w-full" name="voice" defaultValue={provider?.voice ?? (realtime ? service.voice : '')} /></label>
+            <label className="flex items-center gap-2"><input name="is_default" type="checkbox" defaultChecked={provider?.is_default} />{zh ? '设为默认' : 'Make default'}</label>
+            {provider && <button type="button" onClick={() => setSetup(undefined)}>{t.common.cancel}</button>}
             <button type="submit" className="bg-[var(--bg-active)]">{t.common.save}</button>
           </form>}
         </section>;
-      })}
-      {cloud && providers?.map(provider => {
-        const selected = !browser && speechProviderId === provider.id && !localStt && !localTts && !browserStt && !browserTts;
-        return <div className="settings-line flex-wrap" key={provider.id}>
-          <div className="min-w-0 flex-1 basis-36">{provider.name} {provider.is_default && <small>· {zh ? '默认' : 'Default'}</small>}
-            <p className="text-xs text-[var(--text-secondary)]"><span className="rounded bg-[var(--bg-hover)] px-1">{provider.protocol}</span> {provider.secret_hint}</p>
-            <p className="text-xs text-[var(--text-muted)]">{provider.base_url}</p>
-          </div>
-          <button disabled={selected} onClick={() => selectProvider(provider)}>{selected ? (zh ? '✓ 使用中' : '✓ In use') : useLabel}</button>
-          <button aria-label={t.common.delete} onClick={() => run(async () => {
-            await api.deleteSpeechProvider(provider.id);
-            if (speechProviderId === provider.id) configure({ speechProviderId: '', voiceProviderId: '', voiceEngine: browser ? 'browser' : 'auto' });
-          })}><Trash2 size={14} /></button>
-        </div>;
       })}
     </fieldset>
     <section className="settings-card">

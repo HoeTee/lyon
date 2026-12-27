@@ -6,7 +6,7 @@ import type {
   Bot,
   BotProgress,
   CapabilitiesResp,
-  HistoryMessage,
+  HistoryMessage, Reaction, ReplyTo,
   InboxItem,
   InstalledPackage,
   MarketPreset,
@@ -73,7 +73,14 @@ export interface ToolStepView {
   artifacts?: ChatArtifactRef[];
 }
 
+export interface ReplyTarget { threadId: string; messageId: string; excerpt: string }
+
 export interface ChatMessage {
+  message_id?: string;
+  reply_to?: ReplyTo;
+  reactions?: Reaction[];
+  pendingReactions?: Record<string, Reaction>;
+  reactionSeq?: number;
   toolOutput?: boolean;
   peer?: PeerMarker;
   failure?: string;
@@ -107,6 +114,7 @@ export interface ThreadProjection {
   deltaTurnId?: string;
   retiredTurns?: string[];
   messages: ChatMessage[];
+  replyTarget?: ReplyTarget;
   streamingText: string;
   streamingThinking: string;
   activeTurnId: string | null;
@@ -462,8 +470,8 @@ export interface AppState {
   }) => void;
 
   // Thread projection actions
-  hydrateThreadHistory: (threadId: string, items: HistoryMessage[], nextBeforeSeq: number, prepend?: boolean) => void;
-  appendOptimisticUserMessage: (threadId: string, content: string, turnId?: string, artifacts?: ChatArtifactRef[]) => void;
+  hydrateThreadHistory: (threadId: string, items: HistoryMessage[], nextBeforeSeq: number, prepend?: boolean, requestedAtSeq?: number) => void;
+  appendOptimisticUserMessage: (threadId: string, content: string, turnId?: string, artifacts?: ChatArtifactRef[], reply?: ReplyTo) => void;
   flushStreamingDelta: (threadId: string, textDelta: string, thinkingDelta: string) => void;
   applyThreadSnapshot: (threadId: string, snap: ThreadSnapshotResp) => void;
   applyPlane2Durable: (frame: Plane2DurableFrame) => void;
@@ -868,7 +876,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return next;
     }),
 
-  hydrateThreadHistory: (threadId, items, nextBeforeSeq, prepend) =>
+  hydrateThreadHistory: (threadId, items, nextBeforeSeq, prepend, requestedAtSeq) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       const mapped: ChatMessage[] = items.filter(m => !m.private && m.subtype !== 'batch' && !(m.role === 'bot' && m.subtype)).map((m) => {
@@ -876,6 +884,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (peer) return { id: `seq-${m.seq}`, seq: m.seq, turnId: m.turn_id, createdAt: m.created_at,
           role: 'system', content: '', peer };
         return {
+          message_id: m.message_id ?? (m.role === 'tool' ? undefined : String(m.seq)),
+          reply_to: m.reply_to, reactions: m.reactions ?? [],
           toolOutput: m.role === 'tool',
           id: `seq-${m.seq}`,
           seq: m.seq,
@@ -898,6 +908,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           const prior = bySeq.get(msg.seq);
           bySeq.set(msg.seq, prior ? {
             ...msg,
+            message_id: prior.message_id ?? msg.message_id,
+            reply_to: prior.reply_to ?? msg.reply_to,
+            reactions: msg.reactionSeq && requestedAtSeq !== undefined && msg.reactionSeq > requestedAtSeq
+              ? msg.reactions : prior.reactions ?? msg.reactions,
             artifacts: prior.artifacts && msg.artifacts
               ? [...new Map([...msg.artifacts, ...prior.artifacts].map(a => [a.artifactId, a])).values()]
               : msg.artifacts ?? prior.artifacts,
@@ -939,11 +953,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         return m.toolOutput && !artifacts.length ? [] : [{ ...m, artifacts }];
       });
-      const durable = new Map(deduped.filter(m => m.role === 'user').map(m => [m.content.trim(), m]));
+      // Legacy echoes may lack a turn ID. Never pair them across reply targets.
+      const echoKey = (m: ChatMessage) => JSON.stringify([m.reply_to?.message_id, m.content.trim()]);
+      const durable = new Map(deduped.filter(m => m.role === 'user').map(m => [echoKey(m), m]));
       const pending = optimistic.filter(m => {
-        const match = durable.get(m.content.trim());
+        const match = durable.get(echoKey(m));
         if (!match || m.role !== 'user' || (m.turnId && match.turnId !== m.turnId)) return true;
-        durable.delete(m.content.trim());
+        durable.delete(echoKey(m));
         if (m.artifacts && !match.artifacts) {
           const index = deduped.indexOf(match);
           deduped[index] = { ...match, artifacts: m.artifacts };
@@ -966,7 +982,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     }),
 
-  appendOptimisticUserMessage: (threadId, content, turnId, artifacts) =>
+  appendOptimisticUserMessage: (threadId, content, turnId, artifacts, reply_to) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       const msg: ChatMessage = {
@@ -976,6 +992,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         role: 'user',
         content,
         artifacts,
+        reply_to,
         optimistic: true,
         liveAppend: true,
         createdAt: new Date().toISOString(),
@@ -1071,6 +1088,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       const kind = frame.kind;
 
       const advance = { threads: { ...state.threads, [tid]: { ...existing, appliedSeq: nextSeq } } };
+      if (kind === 'message.reaction') {
+        const { message_id, user_id, emoji, active } = payload;
+        if (typeof message_id !== 'string' || typeof user_id !== 'string' || typeof emoji !== 'string' || typeof active !== 'boolean') return advance;
+        advance.threads[tid].messages = existing.messages.map(m => m.message_id === message_id && (m.reactionSeq ?? 0) < frame.seq
+          ? { ...commitReaction(m, { message_id, user_id, emoji, active }), reactionSeq: frame.seq } : m);
+        return advance;
+      }
       const legacyRelay = kind === 'bot_message' || (kind === 'bot.message' && /INFORMATION_ONLY|botbatch:|From bot:dispatch/.test(extractText(payload)));
       const peer = legacyRelay ? marker('message_from_bot', {}) : marker(kind, payload);
       if (payload.private || payload.subtype === 'batch' || (payload.subtype && kind.startsWith('bot')) || payload.name === 'bot_dispatch') return advance;
@@ -1104,7 +1128,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           if (['IDLE', 'QUEUED', 'FAILED'].includes(activeTurnStatus)) activeTurnStatus = 'RUNNING';
         }
         const text = stripEnvelopeHeader(extractText(payload));
-        const pending = messages.find(m => m.optimistic && (!m.turnId || !frame.turn_id || m.turnId === frame.turn_id) && m.role === 'user' && m.content.trim() === text.trim());
+        const reply_to = payload.reply_to as ReplyTo | undefined;
+        const pending = messages.find(m => m.optimistic && m.role === 'user' &&
+          (m.turnId && frame.turn_id ? m.turnId === frame.turn_id :
+            m.reply_to?.message_id === reply_to?.message_id && m.content.trim() === text.trim()));
         const ids = Array.isArray(payload.attachment_artifact_ids) ? payload.attachment_artifact_ids : [];
         const attachments = artifactsFor(payload) ?? pending?.artifacts ?? (ids.length ? ids.filter(id => typeof id === 'string')
           .map(artifactId => ({ artifactId, filename: artifactId })) : undefined);
@@ -1119,6 +1146,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             id: `seq-${frame.seq}`,
             seq: frame.seq,
             role: 'user',
+            message_id: String(payload.message_id ?? frame.seq),
+            reply_to,
             turnId: frame.turn_id || pending?.turnId,
             artifacts: attachments,
             liveAppend: priorCount === messages.length && frame.seq > existing.appliedSeq,
@@ -1151,6 +1180,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               id: `seq-${frame.seq}`,
               seq: frame.seq,
               role: 'assistant',
+              message_id: String(payload.message_id ?? frame.seq),
               turnId: frame.turn_id || activeTurnId || undefined,
               content: text,
               liveAppend: !streamingText && !streamingThinking && frame.seq > existing.appliedSeq,
@@ -1565,7 +1595,7 @@ function workspaceUpdate(state: AppState, workspaces: Workspace[]) {
 export async function submitChatTurn(threadId: string, input: Parameters<typeof api.submitTurn>[1], attachments?: ChatArtifactRef[]) {
   const { session, workspaces, threads, appendOptimisticUserMessage } = useAppStore.getState();
   if (threads[threadId] && !['IDLE', 'FAILED'].includes(threads[threadId].activeTurnStatus)) throw new Error('Turn already active');
-  appendOptimisticUserMessage(threadId, input.text, undefined, attachments);
+  appendOptimisticUserMessage(threadId, input.text, undefined, attachments, input.reply_to);
   const pending = useAppStore.getState().threads[threadId].messages.at(-1);
   const cloud = workspaces.find((w) => w.execution_kind === 'CLOUD' && w.status !== 'DELETED' &&
     inSession(w, session));
@@ -1612,6 +1642,56 @@ export async function submitChatTurn(threadId: string, input: Parameters<typeof 
         ...thread, messages: thread.messages.filter(m => m !== pending),
         ...(current && { activeTurnStatus: 'FAILED' as const, cloudWaking: false, livePhase: undefined }),
       } } };
+    });
+    throw error;
+  }
+}
+
+export function setReplyTarget(threadId: string, replyTarget?: ReplyTarget) {
+  useAppStore.setState(({ threads }) => {
+    const thread = threads[threadId];
+    if (!thread || (replyTarget && replyTarget.threadId !== threadId)) return {};
+    return { threads: { ...threads, [threadId]: { ...thread, replyTarget } } };
+  });
+}
+
+function commitReaction(message: ChatMessage, reaction: Reaction): ChatMessage {
+  const reactions = (message.reactions ?? []).filter(r => r.user_id !== reaction.user_id || r.emoji !== reaction.emoji);
+  if (reaction.active) reactions.push(reaction);
+  const pendingReactions = { ...message.pendingReactions };
+  if (pendingReactions[reaction.emoji]?.user_id === reaction.user_id) delete pendingReactions[reaction.emoji];
+  return { ...message, reactions, pendingReactions };
+}
+
+export function visibleReactions(message: ChatMessage) {
+  return Object.values(message.pendingReactions ?? {}).reduce(commitReaction, message).reactions?.filter(r => r.active) ?? [];
+}
+
+export async function toggleReaction(tid: string, message_id: string, emoji: string) {
+  const state = useAppStore.getState();
+  const user_id = state.user?.user_id;
+  const message = state.threads[tid]?.messages.find(m => m.message_id === message_id);
+  if (!user_id || !message || message.pendingReactions?.[emoji]) return;
+  const pending = { message_id, emoji, user_id, active: !message.reactions?.some(r => r.active && r.emoji === emoji && r.user_id === user_id) };
+  function update(change: (m: ChatMessage) => ChatMessage) {
+    useAppStore.setState(({ threads, sessionEpoch }) => {
+      const thread = threads[tid];
+      if (!thread || sessionEpoch !== state.sessionEpoch) return {};
+      const messages = thread.messages.map(m => m.message_id === message_id ? change(m) : m);
+      return { threads: { ...threads, [tid]: { ...thread, messages } } };
+    });
+  }
+  update(m => ({ ...m, pendingReactions: { ...m.pendingReactions, [emoji]: pending } }));
+  try {
+    const result = await api.toggleMessageReaction(tid, message_id, emoji);
+    if (result.message_id !== message_id || result.user_id !== user_id || result.emoji !== emoji) throw new Error('Invalid reaction');
+    update(m => m.pendingReactions?.[emoji] === pending ? commitReaction(m, result) : m);
+  } catch (error) {
+    update(m => {
+      if (m.pendingReactions?.[emoji] !== pending) return m;
+      const pendingReactions = { ...m.pendingReactions };
+      delete pendingReactions[emoji];
+      return { ...m, pendingReactions };
     });
     throw error;
   }

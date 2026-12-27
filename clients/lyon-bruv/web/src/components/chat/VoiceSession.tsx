@@ -1,3 +1,4 @@
+import { voiceChimes } from '../../utils/voiceChimes';
 import { useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { Mic, MicOff, Phone, Settings, MessageSquareText } from 'lucide-react';
 import { api, APIError } from '../../api/client';
@@ -187,6 +188,7 @@ function monitor(input: MediaStream, level: Meter, stop?: () => void, barge?: ()
 }
 
 type Capture = {
+  mediaReady?: () => void;
   listening: (stop: () => void) => void;
   recorded: () => void;
   text?: (text: string, final?: boolean, stable?: string) => void;
@@ -228,6 +230,7 @@ async function record(signal: AbortSignal, capture: Capture) {
         signal.removeEventListener('abort', abort);
         resolve();
       };
+      mic.onstart = () => capture.mediaReady?.();
       mic.start();
       timer = setTimeout(stop, capture.dictation ? 540000 : 90000);
       capture.listening(stop);
@@ -269,7 +272,7 @@ export async function captureVoice(signal: AbortSignal, capture: Capture) {
       toast.info(getMessages(locale).voiceSession.repeat);
     }
   }
-  const mic = startBrowserDictation(speechLocale(locale, speechLanguage), signal, capture.text, capture.dictation ?? !capture.meter);
+  const mic = startBrowserDictation(speechLocale(locale, speechLanguage), signal, capture.text, capture.dictation ?? !capture.meter, capture.mediaReady);
   capture.listening(mic.stop);
   // Recognition owns its input; tap a separate stream only for the live meter.
   let done = false;
@@ -331,6 +334,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   const follow = useRef(true);
   const playback = useRef<AbortController | null>(null);
   const output = useSyncExternalStore(subscribeOutput, outputActive, () => false);
+  const [chimes] = useState(voiceChimes);
   const wave = useRef<HTMLButtonElement>(null);
   const stop = useRef<() => void>(undefined);
   const current = useRef<AbortController | null>(null);
@@ -352,6 +356,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
     levels.current.shift();
     levels.current.push(level);
     wave.current?.querySelectorAll('i').forEach((bar, i) => {
+      bar.style.opacity = String(.32 + .68 * Math.min(1, levels.current[i] * 6));
       bar.style.transform = `scaleY(${.1 + .9 * levels.current[i]})`;
     });
   };
@@ -452,6 +457,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
           await realtimeVoice(route, stream, signal, {
             meter,
             connected(interrupt, mute) {
+              chimes.ready(signal);
               native.current = { interrupt, mute };
               if (!prior) call.summarize(labels.title);
               dispatch('nativeListening');
@@ -471,6 +477,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         const input = await captureVoice(signal, {
           meter,
           text: value => { if (!signal.aborted) setText(value); },
+          mediaReady: () => chimes.ready(signal),
           listening: (finish) => {
             stop.current = finish;
             dispatch(operation === 'audio' ? 'retry' : 'start');
@@ -569,7 +576,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
           else dispatch('cancel');
         }}
       >
-        {listening || speaking ? (
+        {listening || speaking || muted ? (
           Array.from({ length: 14 }, (_, i) => <i key={i} />)
         ) : (
           <span className={muted || state.error ? '' : 'sliding'} />
@@ -597,7 +604,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         >
           {muted ? <MicOff /> : <Mic />}
         </button>
-        <button title={labels.hangup} onClick={() => { current.current?.abort(); void call.finish(); onClose(); }}>
+        <button title={labels.hangup} onClick={() => { current.current?.abort(); chimes.hangup(); void call.finish(); onClose(); }}>
           <Phone className="rotate-[135deg] fill-current" />
         </button>
       </div>

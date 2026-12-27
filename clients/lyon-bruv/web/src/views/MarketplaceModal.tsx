@@ -53,10 +53,11 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
     const preset = item.preset;
     if (!item.installed && preset) return <button disabled={busy} onClick={() => handleInstall(preset.id)}>{t.marketplace.install}</button>;
     if (!targetBotId) return <span>{zh ? '已在账号库' : 'In library'}</span>;
-    if (data?.mounted.has(item.id)) return <span>✓ {zh ? '已挂载' : 'Mounted'}</span>;
-    if (!target || !data?.bundles.has(item.id)) return <span>{zh ? '暂不可用' : 'Unavailable'}</span>;
+    const binding = item.parent ?? item.id;
+    if (data?.mounted.has(binding)) return <span>✓ {zh ? '已挂载' : 'Mounted'}</span>;
+    if (!target || !data?.bundles.has(binding)) return <span>{zh ? '暂不可用' : 'Unavailable'}</span>;
     return <button disabled={busy} onClick={async () => {
-      try { await knowledge.update(item.id, attach); }
+      try { await knowledge.update(binding, attach); }
       catch { toast.error(t.common.unknownError); }
     }}>{zh ? '挂载到' : 'Mount to'} {botDisplayName(target)}</button>;
   }

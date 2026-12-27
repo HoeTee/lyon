@@ -1,3 +1,5 @@
+import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/react-dom';
+import { createPortal } from 'react-dom';
 import { InlineMentions, RelayRow } from './mentions';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { hasSpeech } from '../../utils/markdownToSpeech';
@@ -5,7 +7,7 @@ import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import {
   ArrowDown,
   Copy,
-  Reply,
+  Reply, Smile, Ellipsis,
   ChevronDown,
   ChevronRight,
   ArrowUpRight,
@@ -19,7 +21,7 @@ import {
 import { toast } from 'sonner';
 import { speakVoice, voiceError } from './VoiceSession';
 import type { Bot, InboxItem, VoiceCall } from '../../api/types';
-import { botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
+import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { unlockAudio } from '../../utils/audioOutput';
 import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
@@ -122,12 +124,15 @@ function SpeakButton({ text, labeled, incomplete }: { text: string; labeled?: bo
   );
 }
 
-export function MessageActions({ text, onQuote, onClose, incomplete }: {
+export interface SheetActions {
   text: string;
   incomplete?: boolean;
-  onQuote: (text: string) => void;
-  onClose: () => void;
-}) {
+  user: boolean;
+  reply?: () => void;
+  react?: (emoji: string) => void;
+}
+
+export function MessageActions({ text, reply, react, onClose, incomplete, user }: SheetActions & { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const t = getMessages(useAppStore((s) => s.locale));
   useLayoutEffect(() => {
@@ -145,10 +150,11 @@ export function MessageActions({ text, onQuote, onClose, incomplete }: {
         <button type="button" onClick={() => { void copyMessage(text, t); onClose(); }}>
           <Copy size={16} />{t.common.copy}
         </button>
-        <SpeakButton text={text} labeled incomplete={incomplete} />
-        <button type="button" onClick={() => { dialog.current?.close(); onClose(); onQuote(text); }}>
-          <Reply size={16} />{t.chat.quote}
-        </button>
+        {!user && <SpeakButton text={text} labeled incomplete={incomplete} />}
+        {reply && <button type="button" onClick={() => { dialog.current?.close(); onClose(); reply(); }}>
+          <Reply size={16} className={user ? '-scale-x-100' : ''} />{t.chat.quote}
+        </button>}
+        {react && <div className="grid grid-cols-4 text-lg">{emojis.map(emoji => <button className="p-2" key={emoji} onClick={() => { react(emoji); onClose(); }}>{emoji}</button>)}</div>}
       </div>
     </dialog>
   );
@@ -163,7 +169,10 @@ async function copyMessage(text: string, t: ReturnType<typeof getMessages>) {
   }
 }
 
-function MessageBubble({
+const emojis = ['👍', '❤️', '😂', '😮', '🎉', '🔥', '👀', '🙏'];
+
+export function MessageBubble({
+  threadId,
   message,
   group,
   streaming,
@@ -171,25 +180,64 @@ function MessageBubble({
   onQuote,
   onLongPress,
 }: {
+  threadId: string;
   message: ChatMessage;
   group: ReturnType<typeof messageGrouping>[number];
   streaming: boolean;
   entering: boolean;
-  onQuote: (text: string) => void;
-  onLongPress: (text: string) => void;
+  onQuote: (target: ReplyTarget) => void;
+  onLongPress: (actions: SheetActions) => void;
 }) {
   // Latch only at mount: a later delta must neither cancel nor restart the entrance.
   const [animate] = useState(entering);
-  const [partialSelection, setPartialSelection] = useState('');
   const incomplete = streaming || message.failed;
   const user = message.role === 'user';
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
+  const zh = locale === 'zh-CN';
+  const me = useAppStore(s => s.user?.user_id);
+  const caps = useAppStore(s => s.capabilities?.features);
+  const canReact = !!message.message_id && (!caps || !!caps.message_reactions);
+  const canReply = !!message.message_id && (!caps || !!caps.reply_to);
+  const id = message.message_id;
+  const [menu, setMenu] = useState<'emoji' | 'more' | null>(null);
+  const { refs, floatingStyles } = useFloating<HTMLDivElement>({ placement: 'top', strategy: 'fixed', whileElementsMounted: autoUpdate,
+    middleware: [offset(6), flip(), shift({ padding: 8, crossAxis: true })] });
+  useEffect(() => {
+    if (!menu) return;
+    function outside(e: PointerEvent) {
+      if (!refs.floating.current?.contains(e.target as Node) && !refs.reference.current?.contains(e.target as Node)) setMenu(null);
+    }
+    function escape(e: KeyboardEvent) { if (e.key === 'Escape') setMenu(null); }
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [menu, refs]);
+  function reply() {
+    setMenu(null);
+    if (!id || !canReply) return;
+    const excerpt = Array.from(message.content.trim().replace(/\s+/g, ' ')).slice(0, 500).join('');
+    if (excerpt) onQuote({ threadId, messageId: id, excerpt });
+  }
+  function react(emoji: string) {
+    setMenu(null);
+    if (threadId && id) void toggleReaction(threadId, id, emoji).catch(() => toast.error(t.common.unknownError));
+  }
+  const reactions = visibleReactions(message);
+  const more = <button title={zh ? '更多' : 'More'} aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis size={14} /></button>;
   const press = useRef<AbortController | null>(null);
   const cancelPress = () => press.current?.abort();
   useEffect(() => () => press.current?.abort(), []);
   return (
-    <div className={`flex ${user ? 'justify-end' : ''} ${group.gapClass}`}>
+    <div className={`flex flex-col ${user ? 'items-end' : 'items-start'} ${group.gapClass}`}>
+      {message.reply_to && <div className="mb-1 max-w-[80%] truncate rounded-lg border border-current/15 px-2 py-1 text-xs text-[var(--text-muted)]">{message.reply_to.excerpt}</div>}
+      {!!reactions.length && <div className="relative z-[1] -mb-2 flex max-w-[80%] flex-wrap gap-1 px-1">
+        {[...new Set(reactions.map(r => r.emoji))].map(emoji => <button key={emoji} className="rounded-full border border-white/10 bg-[#252525] px-2 py-0.5 text-sm"
+          disabled={!canReact || !reactions.some(r => r.user_id === me && r.emoji === emoji)} onClick={() => react(emoji)}>{emoji}</button>)}
+      </div>}
       <div
         style={group.corners}
         onTouchStart={(event) => {
@@ -202,8 +250,9 @@ function MessageBubble({
           const timer = window.setTimeout(() => {
             // Suppress the synthetic tap on the newly opened sheet at finger lift.
             bubble.addEventListener('touchend', (end) => end.preventDefault(), { signal, passive: false });
-            if (incomplete) setPartialSelection(message.content);
-            else onLongPress(message.content);
+            onLongPress({ text: message.content, user, incomplete,
+              reply: canReply ? reply : undefined,
+              react: !user && canReact ? react : undefined });
           }, 450);
           signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
         }}
@@ -231,28 +280,27 @@ function MessageBubble({
         {message.artifacts?.map(art => <ArtifactCard key={art.artifactId} artifact={art} />)}
         {message.failed && <p role="status" className="mt-2 text-xs text-rose-500">{locale === 'zh-CN' ? '回复已中断' : 'Reply interrupted'}</p>}
         {message.content && (
-          <div
-            className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)] ${
-              user ? 'right-full pr-1.5' : 'left-full pl-1.5'
-            }`}
-          >
-            <button type="button" title={t.common.copy} onClick={() => void copyMessage(message.content, t)}>
-              <Copy size={14} />
-            </button>
-            <SpeakButton text={message.content} incomplete={incomplete} />
-            <button type="button" title={t.chat.quote} onClick={() => onQuote(message.content)}>
-              <Reply size={14} />
-            </button>
+          <div ref={refs.setReference} data-open={!!menu}
+            className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button:hover]:text-[var(--text-primary)] ${user ? 'right-full pr-1.5' : 'left-full pl-1.5'}`}>
+            {user ? more : canReact && <button title={zh ? '回应' : 'React'} aria-expanded={menu === 'emoji'} onClick={() => setMenu(menu === 'emoji' ? null : 'emoji')}><Smile size={14} /></button>}
+            <button title={zh ? '回复' : 'Reply'} disabled={!canReply} onClick={reply}><Reply size={14} className={user ? '-scale-x-100' : ''} /></button>
+            {!user && more}
+            {menu && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
+              className={`z-[100] grid max-h-[90dvh] max-w-[95vw] overflow-auto rounded-xl border border-current/10 bg-[var(--bg-surface)] p-1 text-sm text-[var(--text-primary)] shadow-xl [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-[var(--bg-hover)] ${menu === 'emoji' ? 'grid-cols-4 text-lg' : ''}`}>
+              {menu === 'emoji' ? emojis.map(emoji => <button key={emoji} onClick={() => react(emoji)}>{emoji}</button>) : <>
+                <button onClick={() => { void copyMessage(message.content, t); setMenu(null); }}><Copy size={14} />{t.common.copy}</button>
+                {!user && <SpeakButton text={message.content} incomplete={incomplete} labeled />}
+              </>}
+            </div>, document.body)}
           </div>
         )}
       </div>
-      {partialSelection && <MessageActions text={partialSelection} incomplete onQuote={onQuote}
-        onClose={() => setPartialSelection('')} />}
     </div>
   );
 }
 
-function VoiceCallRow({ row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
+function VoiceCallRow({ threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
+  threadId: string;
   row: CallRow;
   expanded: boolean;
   toggle: () => void;
@@ -286,7 +334,7 @@ function VoiceCallRow({ row, expanded, toggle, saving, rate, onQuote, onLongPres
       {expanded && <div className="pb-2">
         {call.summary.trim() && <p className="mt-2 text-sm whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{call.summary}</p>}
         {!transcript.length && !call.summary && <p className="mt-2 text-center text-xs text-[var(--text-muted)]">{zh ? '暂无文字记录' : 'No transcript available'}</p>}
-        {transcript.map((message, index) => <MessageBubble key={message.id} message={message}
+        {transcript.map((message, index) => <MessageBubble threadId={threadId} key={message.id} message={message}
           group={groups[index]} streaming={message.id === 'stream'} entering={false}
           onQuote={onQuote} onLongPress={onLongPress} />)}
       </div>}
@@ -300,8 +348,8 @@ interface StreamProps {
   threadInboxItems: InboxItem[];
   onLoadOlder: () => void;
   onStarterClick: (prompt: string) => void;
-  onQuote: (text: string) => void;
-  onLongPress: (text: string) => void;
+  onQuote: (target: ReplyTarget) => void;
+  onLongPress: (actions: SheetActions) => void;
 }
 
 type Position = { offset: number; measurements: VirtualItem[]; unreadAfter?: string };
@@ -513,7 +561,7 @@ function ThreadStream({
                         <span className="h-px flex-1 bg-current opacity-25" />
                       </div>
                     )}
-                    {'call' in message ? <VoiceCallRow row={message} expanded={expanded.has(message.id)}
+                    {'call' in message ? <VoiceCallRow threadId={thread.threadId} row={message} expanded={expanded.has(message.id)}
                       toggle={() => setExpanded(ids => {
                         const next = new Set(ids);
                         if (!next.delete(message.id)) next.add(message.id);
@@ -529,6 +577,7 @@ function ThreadStream({
                           }}>{t.common.retry}</button>
                         </div>
                       ) : <MessageBubble
+                      threadId={thread.threadId}
                       message={message}
                       group={groups[index]}
                       streaming={message.id === 'stream'}

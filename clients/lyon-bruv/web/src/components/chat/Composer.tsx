@@ -1,6 +1,6 @@
 import { Blob, mentionQueryAt, tokenStyle, type Mention } from './mentions';
 import { rebaseTokens, serializeDraft, shiftTokens } from './mentionDraft';
-import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUp, Plus, X, Paperclip, CircleDot, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
 import { stopOutput, unlockAudio } from '../../utils/audioOutput';
 import { isDictating, setDictating } from '../../utils/localDictation';
@@ -8,7 +8,7 @@ import { DictationDraft, type Selection } from '../../utils/dictationDraft';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
-import { submitChatTurn, useAppStore } from '../../state/store';
+import { setReplyTarget, submitChatTurn, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
 import { usePopover } from '../common/usePopover';
@@ -47,7 +47,6 @@ export function Composer({
   activeTurnId,
   activeTurnRevision,
   activeTurnStatus,
-  quoteRef,
   onOpenVoiceSession,
   voiceSessionOpen,
   onSent,
@@ -57,7 +56,6 @@ export function Composer({
   activeTurnId: string | null;
   activeTurnRevision: number;
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
-  quoteRef?: React.Ref<(text: string) => void>;
   onOpenVoiceSession: () => void;
   voiceSessionOpen: boolean;
   onSent?: () => void;
@@ -102,6 +100,8 @@ export function Composer({
   const spellCheck = useAppStore(s => s.spellCheck);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
+  const reply = useAppStore(s => s.threads?.[threadId]?.replyTarget);
+  useEffect(() => { if (reply) textareaRef.current?.focus({ preventScroll: true }); }, [reply]);
   const zh = locale === 'zh-CN';
 
   function selection(): Selection {
@@ -173,16 +173,6 @@ export function Composer({
     const timer = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
     return () => clearInterval(timer);
   }, [recording]);
-
-  useImperativeHandle(
-    quoteRef,
-    () => (content: string) => {
-      edit(`${content.replace(/^/gm, '> ')}\n\n${draft.current}`, 0, { start: 0, end: 0 });
-      setMentionOpen(false);
-      textareaRef.current?.focus();
-    },
-    [],
-  );
 
   const isRunning =
     activeTurnStatus === 'RUNNING' ||
@@ -430,6 +420,10 @@ export function Composer({
     setSending(true);
     setMentionOpen(false);
     try {
+      if (isRunning && reply) {
+        toast.info(zh ? '请等待当前回复完成后再发送引用。' : 'Wait for this turn to finish before replying.');
+        return;
+      }
       if (isRunning && activeTurnId) {
         await control(activeTurnId, {
           kind: 'STEER',
@@ -448,11 +442,13 @@ export function Composer({
         const sentText = content || attachments.map((a) => `[${a.file.name}]`).join(' ');
         await submitChatTurn(threadId, {
           text: sentText,
+          ...(reply && { reply_to: { message_id: reply.messageId, excerpt: reply.excerpt } }),
           attachmentArtifactIds: attachmentIds,
           options,
         }, attachments.map(({ artifactId, file }) => ({
           artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size,
         })));
+        if (reply && useAppStore.getState().threads[threadId]?.replyTarget === reply) setReplyTarget(threadId);
         setAttachments(files => files.filter(file => !attachmentIds.includes(file.artifactId)));
       }
       if (version.current === submitted) edit('');
@@ -586,6 +582,10 @@ export function Composer({
         </div>
       )}
 
+      {reply && <div className="mx-auto mb-1 flex max-w-[720px] items-center gap-2 rounded-xl border border-current/10 px-3 py-1 text-xs text-[var(--text-muted)]">
+        <span className="flex-1 truncate">{reply.excerpt}</span>
+        <button aria-label={zh ? '取消回复' : 'Cancel reply'} onClick={() => setReplyTarget(threadId)}><X size={16} /></button>
+      </div>}
       <div className="mx-auto flex min-h-[42px] max-w-[720px] items-center gap-2 rounded-[21px] bg-[#202020] p-2 text-[#a0a0a0] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]">
         <input
           ref={fileInputRef}

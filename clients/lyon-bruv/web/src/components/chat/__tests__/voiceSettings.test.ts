@@ -157,3 +157,31 @@ it('sends separate optional Doubao resource IDs without a cluster or shared reso
   expect(payload).not.toHaveProperty('resource_id');
   expect(payload).not.toHaveProperty('cluster');
 });
+
+it('edits a saved realtime route without submitting a blank credential or deleting it', async () => {
+  const saved = { ...provider, protocol: 'realtime_ws' as const, realtime_model: 'original', base_url: 'wss://example.org/ws', voice: 'Luna' };
+  vi.mocked(api.listSpeechProviders).mockResolvedValue({ providers: [saved] });
+  const patch = vi.spyOn(api, 'patchSpeechProvider').mockResolvedValue(saved);
+  await click('On this server');
+  await click('Cloud');
+  await click('Edit');
+  const form = document.querySelector('form')!;
+  form.querySelector<HTMLInputElement>('[name=realtime_model]')!.value = 'updated';
+  form.querySelector<HTMLInputElement>('[name=is_default]')!.checked = true;
+  await act(async () => form.requestSubmit());
+  expect(patch).toHaveBeenCalledWith('p', { name: saved.name, base_url: saved.base_url, realtime_model: 'updated', voice: 'Luna', is_default: true });
+});
+
+it('offers empty custom WS and prefilled MaaS forms, both without credentials', async () => {
+  for (const [label, url, model] of [
+    ['Custom Realtime WS', '', ''],
+    ['阿里云 MaaS', 'wss://llm-dz86nh60blqtpysi.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime', 'qwen3.8-omni-flash-realtime'],
+  ]) {
+    const row = [...document.querySelectorAll('.speech-row')].find(el => el.textContent?.includes(label))!;
+    await act(async () => row.querySelector('button')!.click());
+    const data = new FormData(document.querySelector('form')!);
+    expect(data.get('api_key')).toBe('');
+    expect(data.get('base_url')).toBe(url);
+    expect(data.get('realtime_model')).toBe(model);
+  }
+});

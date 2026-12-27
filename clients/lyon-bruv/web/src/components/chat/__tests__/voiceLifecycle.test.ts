@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
+import * as output from '../../../utils/audioOutput';
 import { api } from '../../../api/client';
 import type { VoiceCall } from '../../../api/types';
 import { useAppStore } from '../../../state/store';
@@ -273,4 +274,39 @@ it('interrupts only playback, resumes listening unless muted and persists both t
     if (host.firstChild) await act(async () => root.unmount());
     host.remove();
   }
+});
+
+it('waits for actual browser audio capture and never replays the chime on unmute', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const notes: number[] = [];
+  vi.spyOn(output, 'audioContext').mockReturnValue(new class {
+    state = 'running';
+    currentTime = 0;
+    createOscillator() {
+      const frequency = { value: 0 };
+      return { frequency, connect: vi.fn(), start: () => notes.push(frequency.value), stop: vi.fn() };
+    }
+    createGain() { return { connect: vi.fn(), gain: { setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() } }; }
+  } as unknown as AudioContext);
+  let ready!: () => void;
+  vi.stubGlobal('SpeechRecognition', class {
+    onaudiostart!: () => void;
+    start() { ready = this.onaudiostart; }
+    abort() {}
+  });
+  useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US' });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 'test', onClose: vi.fn() })));
+    expect(notes).toEqual([]);
+    ready();
+    expect(notes).toEqual([660, 988]);
+    const mute = host.querySelector<HTMLButtonElement>('.voice-actions button[aria-pressed]')!;
+    await act(async () => mute.click());
+    expect(mute.querySelector('.lucide-mic-off')).toBeTruthy();
+    await act(async () => mute.click());
+    ready();
+    expect(notes).toEqual([660, 988]);
+  } finally { await act(async () => root.unmount()); }
 });

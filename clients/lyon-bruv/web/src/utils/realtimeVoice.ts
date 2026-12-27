@@ -39,7 +39,7 @@ function sessionConfig(route: Route, ga: boolean, qwen: boolean) {
   return {
     modalities: ['text', 'audio'], voice, instructions, turn_detection,
     input_audio_format: 'pcm16', output_audio_format: 'pcm16',
-    ...(!/^glm/i.test(route.model) && { input_audio_transcription: { model: qwen ? 'gummy-realtime-v1' : 'whisper-1' } }),
+    ...(!/^(glm|qwen3\.8-omni-flash-realtime)/i.test(route.model) && { input_audio_transcription: { model: qwen ? 'gummy-realtime-v1' : 'whisper-1' } }),
   };
 }
 
@@ -149,7 +149,8 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       const fail = () => reject(new Error('Realtime voice disconnected'));
       timer = setTimeout(fail, 15000);
       ws.onerror = ws.onclose = fail;
-      const encoder = () => pcmEncoder(ctx.sampleRate, qwen ? 16000 : 24000, audio => {
+      let inputRate = qwen ? 16000 : 24000;
+      const encoder = () => pcmEncoder(ctx.sampleRate, inputRate, audio => {
         if (muted) return;
         if (ws.bufferedAmount >= 64 * 1024) return fail();
         send('input_audio_buffer.append', { audio });
@@ -180,7 +181,15 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         if (signal.aborted) return;
         try {
           const msg = JSON.parse(event.data);
-          if (msg.type === 'session.updated') return start();
+          if (msg.type === 'session.updated' || msg.type === 'session.created') {
+            const rate = msg.session?.input_audio_sample_rate ?? msg.session?.audio?.input?.format?.rate;
+            if (qwen && (rate === 16000 || rate === 24000) && rate !== inputRate) {
+              inputRate = rate;
+              encode = encoder();
+            }
+            if (msg.type === 'session.updated') start();
+            return;
+          }
           const id = msg.response_id || msg.response?.id;
           if (id && cancelled.has(id)) return;
           if (msg.type === 'error') {
@@ -213,8 +222,9 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
           if (msg.type === 'response.audio.delta' || msg.type === 'response.output_audio.delta') {
             if (!playback.playing) call.speaking(true);
             playback.play(decode(ctx, msg.delta));
-          } else if (/^response\.(output_)?audio_transcript\.(delta|done)$/.test(msg.type)) {
-            assistant = msg.transcript ?? assistant + (msg.delta ?? '');
+          } else if (/^response\.(output_)?(audio_transcript|text)\.(delta|done)$/.test(msg.type)) {
+            assistant = msg.transcript ?? msg.text ?? assistant + (msg.delta ?? '');
+            if (!assistant) return;
             call.transcript({ role: 'assistant', id: msg.item_id || response || `answer-${serial}`, text: assistant });
           }
         } catch { fail(); }
