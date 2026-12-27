@@ -12,7 +12,7 @@ import { api } from '../api/client';
 import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { createEmptyThreadProjection, refreshBots, refreshInbox, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
 import { stopOutput, unlockAudio } from '../utils/audioOutput';
 import { isDictating } from '../utils/localDictation';
 import { recoverHistoryTurns } from '../utils/voiceCall';
@@ -26,7 +26,7 @@ import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
 import { useKnowledge } from '../state/botKnowledge';
 import { SidebarSearch } from '../components/sidebar/SidebarSearch';
 import { LeftSidebar } from '../components/sidebar/LeftSidebar';
-import { MessageActions, MessageStream } from '../components/chat/MessageStream';
+import { MessageActions, MessageStream, type SheetActions } from '../components/chat/MessageStream';
 import { VoiceSession } from '../components/chat/VoiceSession';
 import { Composer } from '../components/chat/Composer';
 import { OnboardingModal } from './OnboardingModal';
@@ -34,9 +34,9 @@ import { NeedsYouModal } from './NeedsYouModal';
 import { CreateAssistantModal } from './CreateAssistantModal';
 
 const ComputerWatchModal = React.lazy(() => import('../components/drawer/ComputerWatchModal'));
-const DetailsDrawer = React.lazy(() =>
-  import('../components/drawer/DetailsDrawer').then((m) => ({ default: m.DetailsDrawer })),
-);
+const loadDrawer = () => import('../components/drawer/DetailsDrawer').then(m => ({ default: m.DetailsDrawer }));
+const preloadDrawer = () => { void loadDrawer().catch(() => {}); };
+const DetailsDrawer = React.lazy(loadDrawer);
 const MarketplaceModal = React.lazy(() =>
   import('./MarketplaceModal').then((m) => ({ default: m.MarketplaceModal })),
 );
@@ -175,7 +175,6 @@ export function WorkbenchView() {
   const t = getMessages(locale);
   const share = usePopover();
 
-  const quoteRef = useRef<((text: string) => void) | null>(null);
   const epoch = useAppStore(s => s.sessionEpoch);
   const batcherRef = useRef<RafDeltaBatcher | null>(null);
   if (!batcherRef.current) {
@@ -402,7 +401,7 @@ export function WorkbenchView() {
           applyThreadSnapshot(activeThreadId, snap);
           void api
             .getThreadHistory(activeThreadId, { limit: 60 })
-            .then((h) => !disposed && hydrateThreadHistory(activeThreadId, h.items || [], h.next_before_seq || 0))
+            .then((h) => !disposed && hydrateThreadHistory(activeThreadId, h.items || [], h.next_before_seq || 0, false, snap.applied_seq))
             .catch(() => {});
         },
         onEvent: (msg) => {
@@ -455,7 +454,7 @@ export function WorkbenchView() {
         limit: 50,
       });
       if (epoch !== useAppStore.getState().sessionEpoch || useAppStore.getState().threads[activeThreadId]?.nextBeforeSeq !== activeThread.nextBeforeSeq) return;
-      hydrateThreadHistory(activeThreadId, res.items || [], res.next_before_seq || 0, true);
+      hydrateThreadHistory(activeThreadId, res.items || [], res.next_before_seq || 0, true, activeThread.appliedSeq);
     } catch {
       // Non-fatal
     }
@@ -480,8 +479,8 @@ export function WorkbenchView() {
     Boolean(activeThread?.historyLoaded) &&
     (activeThread?.messages.length ?? 0) === 0;
 
-  const [actionText, setActionText] = useState('');
-  useEffect(() => setActionText(''), [activeThreadId]);
+  const [actions, setActions] = useState<SheetActions>();
+  useEffect(() => setActions(undefined), [activeThreadId]);
   const managed = useAppStore(s => s.bots.find(bot => bot.bot_id === s.manageBotId));
   const marketplaceTarget = useAppStore(s => s.marketplaceTarget);
   const marketOpen = useAppStore(s => s.marketplaceOpen);
@@ -494,7 +493,7 @@ export function WorkbenchView() {
     s.settingsOpen ? 'settings' :
     s.marketplaceOpen ? 'marketplace' : s.manageBotId ? 'manage' : null,
   );
-  const overlay = actionText ? 'actions' : modal ?? (
+  const overlay = actions ? 'actions' : modal ?? (
     showOnboarding ? 'onboarding' : watch ? 'watch' : voiceThread ? 'voice' :
     drawerOpen ? 'inspector' : mobileSidebarOpen ? 'sidebar' : null
   );
@@ -510,7 +509,7 @@ export function WorkbenchView() {
       event.stopPropagation();
       const store = useAppStore.getState();
       switch (overlay) {
-        case 'actions': setActionText(''); break;
+        case 'actions': setActions(undefined); break;
         case 'create': store.setCreateAssistantOpen(false); break;
         case 'inbox': store.setNeedsYouOpen(false); break;
         case 'viewer': store.setFullscreenFile(null); break;
@@ -599,6 +598,15 @@ export function WorkbenchView() {
   useEffect(() => {
     if (userId) void useAppStore.getState().syncPreferences().catch(() => toast.error(getMessages(useAppStore.getState().locale).common.unknownError));
   }, [userId]);
+  const [retainDrawer, setRetainDrawer] = useState(drawerOpen);
+  const animateDrawer = !resizing && dragWidth === undefined && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  useEffect(() => {
+    if (drawerOpen || !animateDrawer) return setRetainDrawer(drawerOpen);
+    // No transitionend if interrupted before the first paint.
+    const fallback = window.setTimeout(() => setRetainDrawer(false), 280);
+    return () => clearTimeout(fallback);
+  }, [drawerOpen, animateDrawer]);
+  const region = `${activeBot?.bot_id}:${activeThreadId}`;
   if (bootstrapping) {
     return (
       <div className="flex h-full items-center justify-center bg-[var(--bg-chrome)] text-xs text-[var(--text-muted)]">
@@ -628,6 +636,9 @@ export function WorkbenchView() {
   const custom = accent !== 'bot_color';
   return (
     <div
+      onTransitionEnd={event => {
+        if (!drawerOpen && event.target === event.currentTarget && event.propertyName === 'grid-template-columns') setRetainDrawer(false);
+      }}
       data-resizing={resizing || dragWidth !== undefined}
       className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] md:grid lg:[--inspector-size:var(--drawer-width)]"
       style={{
@@ -662,7 +673,7 @@ export function WorkbenchView() {
         </div>
       )}
 
-      <main inert={!!watch || !!managed} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
+      <main inert={!!watch || !!managed || marketOpen} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
         {/* Grok Bot Floating Header Island (NO full-width border-b bar!) */}
         <div className="pointer-events-none absolute inset-x-0 top-[calc(10px+env(safe-area-inset-top))] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
           {/* Left mobile menu / back button */}
@@ -697,7 +708,7 @@ export function WorkbenchView() {
               }}>
               <AssistantAvatar bot={activeBot} size="sm" switchKey={activeBot.bot_id} />
               <button type="button" aria-expanded={drawerOpen} aria-hidden={voiceActive} tabIndex={voiceActive ? -1 : 0}
-                onClick={() => setDrawerOpen(!drawerOpen)} title={t.chat.openDetails}
+                onPointerEnter={preloadDrawer} onFocus={preloadDrawer} onClick={() => setDrawerOpen(!drawerOpen)} title={t.chat.openDetails}
                 className="island-name truncate text-[0.9375rem] font-medium">
                 {(activeThread?.cloudWaking || activeThread?.activeTools.some(tool => tool.executionKind === 'CLOUD' && tool.status === 'running')) &&
                   <span title={activeThread.cloudWaking ? t.inspector.waking : t.inspector.awake} className="mr-2 inline-block size-2 animate-pulse rounded-full bg-cyan-400" />}
@@ -724,12 +735,12 @@ export function WorkbenchView() {
         </div>
 
         {/* Chat Stream + Floating Pill Composer */}
-        <ErrorBoundary regionName="chat">
+        <ErrorBoundary regionName={`chat:${region}`}>
           {activeBot && activeThread ? (
             <div className="flex min-h-0 flex-1 flex-col">
               <VoiceCallHistory key={activeThread.threadId} threadId={activeThread.threadId} />
               <div className="relative min-h-0 flex-1">
-                <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-16 bg-linear-to-b from-[var(--bg-pane)] to-transparent" />
+                <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-linear-to-b from-[var(--bg-pane)] via-[var(--bg-pane)] to-transparent" />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />
                 <NavigatePeer.Provider value={handleSelectAssistant}>
                 <MessageStream
@@ -738,8 +749,8 @@ export function WorkbenchView() {
                   threadInboxItems={threadInboxItems}
                   onLoadOlder={handleLoadOlder}
                   onStarterClick={handleStarterClick}
-                  onLongPress={setActionText}
-                  onQuote={(text) => quoteRef.current?.(text)}
+                  onLongPress={setActions}
+                  onQuote={target => setReplyTarget(activeThreadId, target)}
                 />
                 </NavigatePeer.Provider>
               </div>
@@ -747,7 +758,6 @@ export function WorkbenchView() {
                 key={activeThreadId}
                 voiceSessionOpen={voiceThread === activeThreadId}
                 onOpenVoiceSession={openVoice}
-                quoteRef={quoteRef}
                 bot={activeBot}
                 threadId={activeThreadId}
                 activeTurnId={activeThread.activeTurnId}
@@ -763,10 +773,12 @@ export function WorkbenchView() {
         </ErrorBoundary>
       </main>
 
-      {drawerOpen && activeBot && (
-        <div hidden={!!managed} inert={!!watch || !!managed} className="fixed inset-0 z-40 flex justify-end bg-black/45 lg:relative lg:z-auto lg:min-w-0 lg:bg-transparent"
+      {(drawerOpen || (retainDrawer && animateDrawer)) && activeBot && (
+        <div data-open={drawerOpen} inert={!drawerOpen || !!watch || !!managed || marketOpen} className="inspector-clip fixed inset-0 z-40 flex overflow-hidden justify-end lg:justify-start bg-black/45 lg:relative lg:z-auto lg:min-w-0 lg:bg-transparent"
           onClick={() => setDrawerOpen(false)}>
-          <div className="relative h-full w-full md:w-[320px] lg:w-full" onClick={(e) => e.stopPropagation()}>
+          <div style={{ '--final-width': `${drawerWidth}px` } as React.CSSProperties}
+            onTransitionEnd={e => { if (!drawerOpen && e.target === e.currentTarget && e.propertyName === 'transform') setRetainDrawer(false); }}
+            className="inspector-panel relative h-full w-full shrink-0 md:w-[320px] lg:w-[var(--final-width)]" onClick={(e) => e.stopPropagation()}>
             <div role="separator" aria-orientation="vertical" aria-label={t.drawer.title}
               aria-valuemin={300} aria-valuemax={560} aria-valuenow={drawerWidth} tabIndex={0}
               className="absolute inset-y-0 -left-1 z-30 hidden w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)] lg:block"
@@ -782,8 +794,8 @@ export function WorkbenchView() {
                 if (e.key === 'ArrowLeft') setDrawerWidth(Math.min(560, drawerWidth + 10));
                 if (e.key === 'ArrowRight') setDrawerWidth(Math.max(300, drawerWidth - 10));
               }} />
-            <ErrorBoundary regionName="drawer">
-              <Suspense fallback={null}>
+            <ErrorBoundary key={`drawer:${region}`} regionName="drawer" onDismiss={() => setDrawerOpen(false)}>
+              <Suspense fallback={<button className="float-right p-4" onClick={() => setDrawerOpen(false)}>{t.common.close}</button>}>
                 <DetailsDrawer key={activeBot.bot_id} bot={activeBot} onVoice={openVoice}
                   onWatch={workspaceId => setWatch({ threadId: activeThreadId, workspaceId })} />
               </Suspense>
@@ -791,17 +803,22 @@ export function WorkbenchView() {
           </div>
         </div>
       )}
-      {actionText && (
-        <MessageActions text={actionText} onClose={() => setActionText('')}
-          onQuote={(text) => quoteRef.current?.(text)} />
-      )}
+      {actions && <MessageActions {...actions} onClose={() => setActions(undefined)} />}
       {/* Modals & Viewers */}
       {showOnboarding && <OnboardingModal onCompleted={() => {}} />}
+      {activeBot && watch?.threadId === activeThreadId &&
+        <ErrorBoundary modal regionName="watch" key={`watch:${region}`} onDismiss={() => setWatch(undefined)}>
+          <Suspense fallback={null}><ComputerWatchModal bot={activeBot} workspaceId={watch.workspaceId} onClose={() => setWatch(undefined)} /></Suspense>
+        </ErrorBoundary>}
+      {managed && <div hidden={marketOpen} inert={marketOpen} className={marketOpen ? 'hidden' : 'contents'}>
+        <ErrorBoundary modal regionName="manage" key={`manage:${managed.bot_id}:${region}`} onDismiss={() => useAppStore.getState().setManageBotId(null)}>
+          <Suspense fallback={null}><BotManageModal bot={managed} knowledge={knowledge} /></Suspense>
+        </ErrorBoundary>
+      </div>}
+      {marketOpen && <ErrorBoundary modal regionName="marketplace" key={`market:${marketplaceTarget}:${region}`} onDismiss={() => useAppStore.getState().setMarketplaceOpen(false)}>
+        <Suspense fallback={null}><MarketplaceModal knowledge={knowledge} targetBotId={marketplaceTarget} /></Suspense>
+      </ErrorBoundary>}
       <Suspense fallback={null}>
-        {activeBot && watch?.threadId === activeThreadId && <ComputerWatchModal bot={activeBot}
-          workspaceId={watch.workspaceId} onClose={() => setWatch(undefined)} />}
-        {managed && <BotManageModal key={managed.bot_id} bot={managed} knowledge={knowledge} />}
-        {marketOpen && <MarketplaceModal knowledge={knowledge} targetBotId={marketplaceTarget} />}
         <SettingsModal />
 
         <ErrorBoundary regionName="viewer"><FullscreenFileViewer /></ErrorBoundary>

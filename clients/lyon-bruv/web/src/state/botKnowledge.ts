@@ -48,11 +48,13 @@ export function classifyKnowledge(pool: AccountPool, owner: string, bindings?: B
       parent: server.package_id ? `pkg:${server.package_id}` : undefined, source: 'connector', installed: true });
   }
   const catalog = [...resources.values()];
-  const roots = catalog.filter(item => !item.parent);
-  return { mounted, bundles, catalog, resources,
-    personal: roots.filter(item => item.source === 'personal'),
-    builtin: roots.filter(item => item.source === 'builtin'),
-    plugins: roots.filter(item => item.source === 'plugin' && item.installed),
+  const skills = catalog.filter(item => item.id.startsWith('skill:') && (!item.parent || resources.get(item.parent)?.installed));
+  const own = new Set(skills.filter(item => mounted.has(item.parent ?? item.id)).map(item => item.id));
+  for (const bundle of mounted.values()) if (bundle.kind === 'skill') own.add(bundle.id);
+  return { mounted, bundles, catalog, resources, own,
+    personal: skills.filter(item => item.source === 'personal'),
+    builtin: skills.filter(item => item.source === 'builtin'),
+    plugins: skills.filter(item => item.source === 'plugin' && item.installed),
   };
 }
 

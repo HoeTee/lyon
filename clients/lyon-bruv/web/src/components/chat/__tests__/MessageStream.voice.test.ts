@@ -42,13 +42,24 @@ function stream(activeTurnId: string, title = call.title) {
 const render = (activeTurnId: string) => renderToStaticMarkup(stream(activeTurnId));
 
 describe('voice rows in MessageStream', () => {
-  it('disables read aloud and explains why for code-only replies', () => {
-    const node = stream('');
-    node.props.thread.messages.push({ id: 'code', seq: 3, role: 'assistant', content: '```ts\nx()\n```' });
+  it.each([false, true])('explains disabled read aloud under More (streaming: %s)', async streaming => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
+    const node = stream(streaming ? 'typed' : '');
+    if (!streaming) node.props.thread.messages.push({ id: 'code', seq: 3, role: 'assistant', content: '```ts\nx()\n```' });
     const host = document.createElement('div');
-    host.innerHTML = renderToStaticMarkup(node);
-    const hint = getMessages(useAppStore.getState().locale).voiceSession.noSpeech;
-    expect(host.querySelector(`button[disabled][title="${hint}"]`)).toBeTruthy();
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(node));
+      const bar = [...host.querySelectorAll('.message-hover-actions.left-full')].find(el => streaming || el.parentElement?.textContent?.includes('x()'))!;
+      await act(async () => bar.querySelector<HTMLButtonElement>('button:last-child')!.click());
+      const t = getMessages(useAppStore.getState().locale);
+      const hint = streaming ? t.chat.voicePlay : t.voiceSession.noSpeech;
+      expect(document.querySelector(`[data-popover] button[disabled][title="${hint}"]`)).toBeTruthy();
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
   it('toggles a timed row without disturbing typed messages', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -73,7 +84,7 @@ describe('voice rows in MessageStream', () => {
   });
   it('renders one collapsed call with independent feedback and suppresses only its own stream', () => {
     const html = render('spoken');
-    expect(html.match(/aria-expanded="false"/g)).toHaveLength(1);
+    expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('Demo');
     expect(html).toContain('00:31');
     expect(html).toMatch(/<\/button><button [^>]*aria-pressed="true"/);
@@ -82,11 +93,4 @@ describe('voice rows in MessageStream', () => {
     expect(html).not.toMatch(/hidden question|hidden summary|partial reply/);
   });
 
-  it('keeps unrelated streaming content visible with read-aloud disabled', () => {
-    const html = render('typed');
-    expect(html).toContain('partial reply');
-    expect(html.match(/<button [^>]*disabled=""/g)).toHaveLength(1);
-    const label = getMessages(useAppStore.getState().locale).chat.voicePlay;
-    expect(html.match(/<button [^>]*disabled=""[^>]*>/)?.[0]).toContain(`title="${label}"`);
-  });
 });

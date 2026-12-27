@@ -65,6 +65,11 @@ function ArtifactRow({ item }: { item: Item }) {
 }
 
 export function Library({ tid }: { tid: string }) {
+  const epoch = useAppStore(s => s.sessionEpoch);
+  return <ThreadLibrary key={`${epoch}:${tid}`} tid={tid} />;
+}
+
+function ThreadLibrary({ tid }: { tid: string }) {
   useEffect(() => () => { previewVersion++; }, [tid]);
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
@@ -73,7 +78,12 @@ export function Library({ tid }: { tid: string }) {
   const tools = useAppStore(s => s.threads[tid]?.activeTools);
   const [hasOutputs, setHasOutputs] = useState(false);
   const [query, setQuery] = useState('');
-  const q = query.trim();
+  const [q, setQ] = useState('');
+  useEffect(() => {
+    if (!query.trim()) return setQ('');
+    const timer = setTimeout(() => setQ(query.trim()), 220);
+    return () => clearTimeout(timer);
+  }, [query]);
   const [kind, setKind] = useState<ArtifactKind>('all');
   const [oldest, setOldest] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -85,26 +95,29 @@ export function Library({ tid }: { tid: string }) {
     let active = true;
     setStatus('loading');
     if (!before) setItems([]);
-    const timer = setTimeout(async () => {
+    if (query.trim() !== q) return;
+    void (async () => {
       try {
+        let found = false;
         let next = before;
         do {
           const page = await api.listThreadArtifacts(tid, { kind, q, limit: 100, beforeSeq: next });
           if (!active) return;
           const rows = page.items.filter(a => a.origin !== 'user');
-          if (rows.length) setHasOutputs(true);
+          if (rows.length) { found = true; setHasOutputs(true); }
           setItems(prev => prev.concat(rows));
           const cursor = page.has_more ? page.next_before_seq : undefined;
           if (cursor && next && cursor >= next) throw new Error('Invalid cursor');
           next = cursor;
           if (!oldest && rows.length) break;
         } while (next);
+        if (!before && !q && kind === 'all' && !found) setHasOutputs(false);
         setCursor(next);
         setStatus('ready');
       } catch { if (active) setStatus('error'); }
-    }, before ? 0 : 220);
-    return () => { active = false; clearTimeout(timer); };
-  }, [tid, kind, q, before, retry, oldest]);
+    })();
+    return () => { active = false; };
+  }, [tid, kind, query, q, before, retry, oldest]);
 
   const files = new Map<string, Item>();
   for (const m of messages ?? []) {
@@ -129,7 +142,8 @@ export function Library({ tid }: { tid: string }) {
   const labels = zh ? { all: '全部', media: '媒体', files: '文件', week: '本周', earlier: '更早', undated: '日期未知' }
     : { all: 'All', media: 'Media', files: 'Files', week: 'This week', earlier: 'Earlier', undated: 'Unknown date' };
   const search = zh ? '搜索' : 'Search';
-  if (!hasOutputs && !groups.size && !query && kind === 'all' && status === 'ready' && !cursor) {
+  if (!hasOutputs && !files.size) {
+    if (status === 'error') return <button className="mx-auto block text-xs opacity-70" onClick={() => setRetry(n => n + 1)}>{t.common.unknownError} · {t.common.retry}</button>;
     return <p role="status" className="mx-auto grid min-h-[calc(100dvh-16rem)] max-w-56 place-items-center text-center text-[13px] text-[var(--text-secondary)]">
       {zh ? '助手生成的页面、文件和应用会显示在这里' : 'Pages, files, and apps this Bot makes show up here'}
     </p>;

@@ -2,6 +2,7 @@ interface Recognition {
   lang: string;
   interimResults: boolean;
   continuous: boolean;
+  onaudiostart?: (() => void) | null;
   onresult: ((event: { results: SpeechRecognitionResultList }) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
@@ -37,6 +38,7 @@ export function startBrowserDictation(
   signal: AbortSignal,
   onText?: (text: string, final?: boolean, stable?: string) => void,
   continuous = false,
+  mediaReady?: () => void,
 ) {
   signal.throwIfAborted();
   const Speech = recognition();
@@ -54,6 +56,7 @@ export function startBrowserDictation(
     const clear = () => {
       stopped = true;
       clearTimeout(timer);
+      mic.onaudiostart = null;
       mic.onresult = mic.onerror = mic.onend = null;
       signal.removeEventListener('abort', abort);
     };
@@ -65,7 +68,10 @@ export function startBrowserDictation(
     const abort = () => fail(signal.reason);
     timer = setTimeout(() => fail(new DOMException('Recognition timed out', 'TimeoutError')), continuous ? 600000 : 90000);
     signal.addEventListener('abort', abort);
+    mic.onaudiostart = mediaReady;
     mic.onresult = ({ results }) => {
+      // Some engines omit audiostart. A recognition result also proves capture.
+      mediaReady?.();
       const parts = Array.from(results);
       text = parts.map(r => r[0].transcript).join('').trim();
       const interim = parts.findIndex(result => result.isFinal === false);

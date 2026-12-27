@@ -14,7 +14,7 @@ import type {
   CreateTurnResp,
   FSReadResp,
   FSTreeEntry,
-  HistoryResp,
+  HistoryResp, Reaction, ReplyTo, SpeechProviderPatch,
   ArtifactKind,
   ThreadArtifactsPage,
   InboxItem,
@@ -320,10 +320,17 @@ export class LyonClient {
     return this.request<ThreadSnapshotResp>('GET', `/v1/threads/${encodeURIComponent(threadId)}/snapshot`);
   }
 
+  toggleMessageReaction(threadId: string, messageId: string, emoji: string) {
+    return this.request<Reaction>('POST', `/v1/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/reactions/toggle`, {
+      body: { emoji, request_id: uuidv7() },
+    });
+  }
+
   async submitTurn(
     threadId: string,
     input: {
       text: string;
+      reply_to?: ReplyTo;
       executionHint?: 'AUTO' | 'CLOUD' | 'LOCAL';
       targetWorkspaceId?: string;
       attachmentArtifactIds?: string[];
@@ -336,6 +343,11 @@ export class LyonClient {
       input: input.text,
       execution_hint: input.executionHint || 'CLOUD',
     };
+    if (input.reply_to) {
+      const caps = this.capabilities ?? await this.getCapabilities(signal);
+      if (!caps.features.reply_to) throw new Error('Replies are unavailable');
+      body.reply_to = input.reply_to;
+    }
     if (input.targetWorkspaceId) body.target_workspace_id = input.targetWorkspaceId;
     if (input.attachmentArtifactIds?.length) {
       body.attachment_artifact_ids = input.attachmentArtifactIds;
@@ -734,6 +746,10 @@ export class LyonClient {
 
   createSpeechProvider(input: CreateSpeechProvider) {
     return this.request<SpeechProvider>('POST', '/v1/speech/providers', { body: input });
+  }
+
+  patchSpeechProvider(id: string, patch: SpeechProviderPatch) {
+    return this.request<SpeechProvider>('PATCH', `/v1/speech/providers/${encodeURIComponent(id)}`, { body: patch });
   }
 
   deleteSpeechProvider(id: string) {

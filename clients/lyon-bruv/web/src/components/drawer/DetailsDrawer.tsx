@@ -21,12 +21,13 @@ import {
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot, FSTreeEntry, LocalPairResp } from '../../api/types';
-import { inSession, useAppStore } from '../../state/store';
+import { botActivity, inSession, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 import { useVoiceChoices, VoiceSpeedPicker } from '../chat/VoiceSpeedPicker';
 import { createPortal } from 'react-dom';
 import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/react-dom';
+import { realtimeRoute } from '../../utils/realtimeVoice';
 import { Library } from './Library';
 
 function buildCron(
@@ -83,6 +84,14 @@ function InspectorVoiceMenu() {
   const [open, setOpen] = useState(false);
   const settingsOpen = useAppStore(s => s.settingsOpen);
   const choices = useVoiceChoices(Number(settingsOpen));
+  const [callVoice, setCallVoice] = useState<string>();
+  useEffect(() => {
+    const run = new AbortController();
+    void realtimeRoute(run.signal).then(route => {
+      if (!run.signal.aborted) setCallVoice(route?.voice);
+    }, () => { if (!run.signal.aborted) setCallVoice(undefined); });
+    return () => run.abort();
+  }, [settingsOpen]);
   const { refs, floatingStyles } = useFloating<HTMLButtonElement>({
     open, placement: 'bottom-end', strategy: 'fixed', whileElementsMounted: autoUpdate,
     middleware: [offset(4), flip({ padding: 8 }), shift({ padding: 8, crossAxis: true })],
@@ -111,11 +120,11 @@ function InspectorVoiceMenu() {
       document.removeEventListener('keydown', escape, true);
     };
   }, [open, refs]);
-  const voice = choices.selected?.name || (choices.loading ? '…' : choices.failed ? (zh ? '不可用' : 'Unavailable') : (zh ? '默认' : 'Default'));
+  const voice = callVoice || choices.selected?.name || (choices.loading ? '…' : choices.failed ? (zh ? '不可用' : 'Unavailable') : (zh ? '默认' : 'Default'));
   const label = getMessages(locale).voiceSession.openSettings;
   return <>
     <button ref={refs.setReference} className="ml-auto flex min-w-0 items-center gap-1 p-3 text-[13px] whitespace-nowrap" aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>
-      <span className="truncate">{voice}</span> · {Number.isInteger(speed) ? speed.toFixed(1) : speed}x<ChevronDown size={14} className="shrink-0" />
+      <span className="truncate">{voice}</span> {Number.isInteger(speed) ? speed.toFixed(1) : speed}x<ChevronDown size={14} className="shrink-0" />
     </button>
     {open && createPortal(<div ref={refs.setFloating} role="dialog" aria-label={zh ? '声音与语速' : 'Voice and speed'} data-popover
       className="z-[100] flex max-h-[calc(100dvh-16px)] w-[282px] max-w-[calc(100vw-16px)] flex-col overflow-y-auto rounded-2xl border border-white/10 bg-[#202020] text-white shadow-xl"
@@ -136,13 +145,7 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
   const t = getMessages(useAppStore((s) => s.locale));
   const zh = useAppStore(s => s.locale === 'zh-CN');
   const tid = bot.main_thread_id || bot.thread_id;
-  const [hidden, setHidden] = useState(() => {
-    try { return localStorage.getItem('lyon-bruv:hideSuggested') === 'true'; } catch { return false; }
-  });
-  function hideSuggested(value: boolean) {
-    setHidden(value);
-    try { localStorage.setItem('lyon-bruv:hideSuggested', String(value)); } catch { /* Private browsing */ }
-  }
+  const idle = useAppStore(s => ['IDLE', 'FAILED'].includes(botActivity(bot, s.threads[tid]).status));
   const approvals = useAppStore((s) => s.inboxItems).filter(
     (i) =>
       i.status === 'OPEN' &&
@@ -202,31 +205,9 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
       </div>
       {tab === 'activity' ? (
         <div className="space-y-5">
-          <Section title={<>{t.inspector.suggested}
-            <button aria-expanded={!hidden} onClick={() => hideSuggested(!hidden)}>
-              {hidden ? (zh ? '显示' : 'Show') : (zh ? '隐藏' : 'Hide')}
-            </button></>}>
-            <div hidden={hidden}>
-            <button
-              className={row}
-              aria-expanded={expanded === 'routine'}
-              onClick={() => setExpanded(expanded === 'routine' ? null : 'routine')}
-            >
-              <Clock size={16} />
-              {t.inspector.routine}
-            </button>
-            {expanded === 'routine' && <SchedulesTab bot={bot} builder />}
-            <button
-              className={row}
-              aria-expanded={expanded === 'memory'}
-              onClick={() => setExpanded(expanded === 'memory' ? null : 'memory')}
-            >
-              <BookOpen size={16} />
-              {t.drawer.overview.memoriesLabel}
-            </button>
-            {expanded === 'memory' && <Memories />}
-            </div>
-          </Section>
+          {idle && !approvals.length && !schedules?.length && <p className="mx-auto max-w-60 py-6 text-center text-[13px] text-[var(--text-secondary)]">
+            {zh ? '交给我任务吧，工作进展都会留在这里，方便你随时查看。' : "Ask me to get to work, and I'll keep it all here for you to check in on"}
+          </p>}
           <Section title={t.drawer.tabs.computer}>
             <ComputerTab bot={bot} onPreview={onWatch} />
           </Section>
@@ -248,14 +229,30 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
               ))}
             </Section>
           )}
-          <Section title={t.drawer.tabs.schedules}>
-            {scheduleError && <button className={row} onClick={() => setReload(n => n + 1)}>{t.common.unknownError} · {t.common.retry}</button>}
-            {schedules?.length ? <SchedulesTab bot={bot} /> : !scheduleError && (
-              <button className={row} disabled={!schedules} onClick={() => { hideSuggested(false); setExpanded('routine'); }}>
-                {schedules ? t.inspector.routine : t.common.loading}
-              </button>
-            )}
-          </Section>
+          {scheduleError && <button className={row} onClick={() => setReload(n => n + 1)}>{t.common.unknownError} · {t.common.retry}</button>}
+          {!!schedules?.length && <Section title={t.drawer.tabs.schedules}><SchedulesTab bot={bot} /></Section>}
+          <details className="px-3 text-xs text-[var(--text-secondary)]">
+            <summary className="cursor-pointer">{zh ? '管理例程、记忆与配对' : 'Manage routines, memories & pairing'}</summary>
+            <button
+              className={row}
+              aria-expanded={expanded === 'routine'}
+              onClick={() => setExpanded(expanded === 'routine' ? null : 'routine')}
+            >
+              <Clock size={16} />
+              {t.inspector.routine}
+            </button>
+            {expanded === 'routine' && <SchedulesTab bot={bot} builder />}
+            <button
+              className={row}
+              aria-expanded={expanded === 'memory'}
+              onClick={() => setExpanded(expanded === 'memory' ? null : 'memory')}
+            >
+              <BookOpen size={16} />
+              {t.drawer.overview.memoriesLabel}
+            </button>
+            {expanded === 'memory' && <Memories />}
+            <LocalPairing />
+          </details>
         </div>
       ) : (
         <Library key={tid} tid={tid} />
@@ -818,10 +815,6 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) 
   const t = getMessages(locale);
 
   const [waking, setWaking] = useState(false);
-  const [pairing, setPairing] = useState(false);
-  const [pairInfo, setPairInfo] = useState<LocalPairResp | null>(null);
-  const [copiedToken, setCopiedToken] = useState(false);
-
   useEffect(() => {
     void api
       .listWorkspaces()
@@ -859,6 +852,42 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) 
     }
   };
 
+  return (
+    <div className="p-3 text-[14px]">
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <button className="block w-full text-left" disabled={!cloudOnline && !starting} onClick={() => onPreview(cloudWs?.workspace_id)}>
+            {locale === 'zh-CN' ? '助手的电脑' : "Bot's computer"}
+            <span className="block text-[13px] text-[var(--text-secondary)]">{cloudStatus}</span>
+          </button>
+          <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
+            {!cloudOnline && !starting && (!cloudWs || ['SLEEPING', 'OFFLINE'].includes(cloudWs.status)) && (
+              <button onClick={handleWakeCloud} className="rounded-full bg-[var(--bg-active)] px-2 py-0.5">
+                {t.inspector.wake}
+              </button>
+            )}
+          </div>
+        </div>
+        <button type="button" className="grok-computer-preview" disabled={!cloudOnline && !starting}
+          aria-label={t.drawer.tabs.computer}
+          data-state={cloudOnline ? 'awake' : starting ? 'waking' : 'asleep'}
+          onClick={() => onPreview(cloudWs?.workspace_id)}>
+          <AssistantAvatar bot={bot} size="sm" working={!cloudOnline && starting} />
+          {!cloudOnline && !starting && <span aria-hidden="true">z</span>}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function LocalPairing() {
+  const workspaces = useSessionWorkspaces();
+  const session = useAppStore(s => s.session);
+  const t = getMessages(useAppStore(s => s.locale));
+  const [pairing, setPairing] = useState(false);
+  const [pairInfo, setPairInfo] = useState<LocalPairResp | null>(null);
+  const [copiedToken, setCopiedToken] = useState(false);
+
   const handlePairLocal = async () => {
     if (!session?.session_id) return;
     setPairing(true);
@@ -885,33 +914,11 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) 
 
   const local = workspaces.some((w) => w.execution_kind === 'LOCAL' && w.status === 'RUNNING');
   return (
-    <div className="p-3 text-[14px]">
-      <div className="flex items-center gap-2">
-        <div className="min-w-0 flex-1">
-          <button className="block w-full text-left" disabled={!cloudOnline && !starting} onClick={() => onPreview(cloudWs?.workspace_id)}>
-            {t.drawer.computer.cloudTitle}
-            <span className="block text-[13px] text-[var(--text-secondary)]">{cloudStatus}</span>
-          </button>
-          <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
-            {!cloudOnline && !starting && (!cloudWs || ['SLEEPING', 'OFFLINE'].includes(cloudWs.status)) && (
-              <button onClick={handleWakeCloud} className="rounded-full bg-[var(--bg-active)] px-2 py-0.5">
-                {t.inspector.wake}
-              </button>
-            )}
-          </div>
+    <div className="px-3 py-2">
           <button disabled={local || pairing || !session?.session_id} onClick={handlePairLocal}
             className="text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
             {local ? t.inspector.local : t.inspector.pair}
           </button>
-        </div>
-        <button type="button" className="grok-computer-preview" disabled={!cloudOnline && !starting}
-          aria-label={t.drawer.tabs.computer}
-          data-state={cloudOnline ? 'awake' : starting ? 'waking' : 'asleep'}
-          onClick={() => onPreview(cloudWs?.workspace_id)}>
-          <AssistantAvatar bot={bot} size="sm" working={!cloudOnline && starting} />
-          {!cloudOnline && !starting && <span aria-hidden="true">z</span>}
-        </button>
-      </div>
       {pairInfo && (
         <div className="mt-3 space-y-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-500/30 dark:bg-sky-500/10">
           <div className="text-[13px] font-semibold text-[var(--text-primary)]">

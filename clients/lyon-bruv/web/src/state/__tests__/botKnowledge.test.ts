@@ -71,10 +71,10 @@ describe('shared knowledge', () => {
     expect(b.personal.map(item => item.id)).toEqual(['skill:one', 'skill:two']);
   });
 
-  it('keeps namespaced IDs distinct and counts packages once without their children', () => {
+  it('keeps namespaced IDs distinct and counts child skills instead of packages', () => {
     const data = classifyKnowledge(pool, 'me');
-    expect(data.builtin.map(item => item.id)).toEqual(['pkg:base', 'skill:system']);
-    expect(data.plugins.map(item => item.id)).toEqual(['pkg:one']);
+    expect(data.builtin.map(item => item.id)).toEqual(['skill:system']);
+    expect(data.plugins.map(item => item.id)).toEqual(['skill:child']);
     expect(data.resources.get('mcp:one')?.source).toBe('connector');
     expect(data.resources.get('skill:shared')?.source).toBe('shared');
     expect(data.resources.get('skill:child')?.parent).toBe('pkg:one');

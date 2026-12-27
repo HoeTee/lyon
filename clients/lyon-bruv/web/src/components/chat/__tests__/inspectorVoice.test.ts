@@ -18,12 +18,18 @@ it('portals the Inspector picker, allows toast activation, and closes on Escape 
   vi.spyOn(api, 'listSchedules').mockResolvedValue([]);
   vi.spyOn(api, 'listWorkspaces').mockResolvedValue([]);
   vi.spyOn(api, 'listAudioVoices').mockResolvedValue({ voices: [], default_voice: '', num_speakers: 0 });
-  useAppStore.setState({ drawerTab: 'activity', voiceEngine: 'cloud', speechProviderId: 'p' });
+  const wake = vi.spyOn(api, 'wakeCloudComputer');
+  useAppStore.setState({ locale: 'en-US', drawerTab: 'activity', voiceEngine: 'cloud', speechProviderId: 'p' });
   try {
     await act(async () => root.render(createElement(DetailsDrawer, {
       bot: { bot_id: 'test', slug: 'test' } as Bot, onVoice: vi.fn(), onWatch: vi.fn(),
     })));
     const trigger = container.querySelector<HTMLButtonElement>('[aria-haspopup="dialog"]')!;
+    expect(container.textContent).toContain("Ask me to get to work");
+    expect(container.textContent).toContain("Bot's computer");
+    expect(container.textContent).not.toMatch(/Suggested|Schedules/);
+    expect(trigger.textContent).not.toContain('·');
+    expect(wake).not.toHaveBeenCalled();
     await act(async () => trigger.click());
     const menu = document.body.querySelector('[data-popover]');
     expect(menu?.parentNode).toBe(document.body);
