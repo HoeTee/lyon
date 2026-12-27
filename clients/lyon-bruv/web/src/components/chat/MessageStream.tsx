@@ -19,7 +19,7 @@ import {
 import { toast } from 'sonner';
 import { speakVoice, voiceError } from './VoiceSession';
 import type { Bot, InboxItem, VoiceCall } from '../../api/types';
-import { useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
+import { botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { unlockAudio } from '../../utils/audioOutput';
 import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
@@ -365,9 +365,8 @@ function ThreadStream({
   if (hasSwarm) keys.push('swarm');
   const inboxStartIndex = keys.length;
   keys.push(...threadInboxItems.map((item) => `inbox-${item.item_id}`));
-  const running = thread.activeTurnStatus !== 'IDLE' && thread.activeTurnStatus !== 'FAILED';
-  const taskIndex =
-    running || thread.activeTools.some((step) => step.status === 'running') ? keys.length : -1;
+  const { status } = botActivity(bot, thread);
+  const taskIndex = ['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) ? keys.length : -1;
   if (taskIndex !== -1) keys.push(`task-${thread.activeTurnId}`);
   const totalVirtualItems = keys.length;
   const groups = messageGrouping(messages, divider);

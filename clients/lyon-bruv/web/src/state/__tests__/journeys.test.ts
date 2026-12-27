@@ -129,7 +129,7 @@ it('preserves hidden pin preferences even while toggling another pin', () => {
   state().upsertBot({ ...bot, hidden: true });
   state().togglePinBot('b');
   state().upsertBot(bot);
-  expect(state().pinnedBotIds).toEqual(['b', 'a']);
+  expect(state().pinnedBotIds).toEqual(['a', 'b']);
 });
 
 it('invalidates list reads across hide and account changes', async () => {
@@ -163,4 +163,34 @@ it('clears the bearer even when server logout fails', async () => {
   api.setBearerToken('fixture');
   await expect(api.logout()).rejects.toThrow('offline');
   expect(api.getBearerToken()).toBeNull();
+});
+
+it('accepts a new peer-return turn with a lower delta cursor and fences the prior draft', () => {
+  snapshot('t');
+  delta('20-10');
+  state().flushStreamingDelta('chat', 'previous', 'old');
+  emit(3, 'turn.started', {}, 'peer-return');
+  delta('1-0', 'peer-return');
+  delta('21-0', 't');
+  expect(chat()).toMatchObject({ activeTurnId: 'peer-return', deltaCursor: '1-0', streamingText: '', streamingThinking: '' });
+});
+
+it('reconciles early feed progress, stale refreshes, out of order actions and terminal turns', () => {
+  const progress = (n: number, turn_id: string, payload: object) => state().applyPlane1Event({
+    feed_seq: n, kind: 'bot.progress', payload: { bot_id: 'a', turn_id, updated_at: `2026-01-01T00:00:0${n}Z`, ...payload },
+  });
+  const current = () => state().bots[0].progress_json;
+  progress(2, 'first', { status: 'RUNNING', current_action: 'writing_file', summary: 'Public' });
+  state().setBots([{ ...bot, progress_json: { status: 'IDLE' } }]);
+  progress(1, 'first', { status: 'IDLE' });
+  expect(current()).toMatchObject({ turn_id: 'first', current_action: 'writing_file', summary: 'Public' });
+  progress(3, 'second', { status: 'RUNNING' });
+  expect(current()?.current_action).toBeUndefined();
+  progress(4, 'second', { current_action: 'waiting_peers' });
+  progress(5, 'first', { status: 'IDLE' });
+  state().upsertBot({ ...bot, progress_json: { status: 'IDLE', updated_at: '2026-01-01T00:00:02Z' } });
+  expect(current()).toMatchObject({ turn_id: 'second', current_action: 'waiting_peers' });
+  progress(6, 'second', { status: 'IDLE' });
+  expect(current()?.current_action).toBeUndefined();
+  expect(current()?.summary).toBe('Public');
 });

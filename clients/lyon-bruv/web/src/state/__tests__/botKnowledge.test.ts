@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import type { Bot, BotBundleView, InstalledPackage } from '../../api/types';
 import { classifyKnowledge, type AccountPool } from '../botKnowledge';
 import { partitionBots, useAppStore } from '../store';
@@ -10,6 +10,7 @@ const bot: Bot = {
 const state = useAppStore.getState;
 
 describe('sidebar projection', () => {
+  beforeEach(() => state().resetSessionState());
   it('keeps a manual unread mark on the active Bot across progress and refresh until reopened', () => {
     state().setBots([bot]);
     state().markBotUnread('a');

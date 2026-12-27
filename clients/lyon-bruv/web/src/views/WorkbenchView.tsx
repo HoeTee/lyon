@@ -53,8 +53,9 @@ const FullscreenFileViewer = React.lazy(() =>
 export function enqueueDelta(batcher: RafDeltaBatcher, threadId: string, delta: Plane2DeltaFrame) {
   const prior = useAppStore.getState().threads[threadId];
   useAppStore.getState().applyPlane2Delta(threadId, delta);
-  if (prior === useAppStore.getState().threads[threadId]) return;
-  if (delta.kind === 'draft.reset') batcher.clear(threadId);
+  const next = useAppStore.getState().threads[threadId];
+  if (prior === next) return;
+  if (delta.kind === 'draft.reset' || (prior?.activeTurnId && prior.activeTurnId !== next.activeTurnId)) batcher.clear(threadId);
   const chunk =
     delta.text ||
     delta.content ||
@@ -65,6 +66,51 @@ export function enqueueDelta(batcher: RafDeltaBatcher, threadId: string, delta: 
   } else if (delta.kind === 'assistant.thinking.delta' && chunk) {
     batcher.push(threadId, 'thinking', chunk);
   }
+}
+
+export function SidebarDivider({ width, onDrag }: { width: number; onDrag: (width?: number) => void }) {
+  const label = getMessages(useAppStore(s => s.locale)).sidebar.assistantsTitle;
+  const drag = useRef<{ id: number; left: number; collapsed: boolean; width: number } | null>(null);
+  useEffect(() => () => {
+    if (drag.current) useAppStore.setState({ sidebarCollapsed: drag.current.collapsed });
+  }, []);
+  function finish(event: React.PointerEvent, cancel = false) {
+    const current = drag.current;
+    if (!current || current.id !== event.pointerId) return;
+    drag.current = null;
+    const state = useAppStore.getState();
+    state.setSidebarCollapsed(cancel ? current.collapsed : current.width === 88);
+    if (!cancel && current.width >= 280) state.setSidebarWidth(current.width);
+    onDrag();
+  }
+  return <div role="separator" aria-orientation="vertical" aria-label={label}
+    aria-valuemin={88} aria-valuemax={400} aria-valuenow={width} tabIndex={0}
+    className="absolute inset-y-0 -right-1 z-30 w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)]"
+    onPointerDown={e => {
+      if (e.button !== 0 || drag.current) return;
+      const left = e.currentTarget.closest('.grok-workspace')!.getBoundingClientRect().left;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      drag.current = { id: e.pointerId, left, collapsed: width === 88, width };
+      onDrag(width);
+    }}
+    onPointerMove={e => {
+      const current = drag.current;
+      if (!current || e.pointerId !== current.id) return;
+      const next = Math.round(e.clientX - current.left);
+      const collapsed = current.width === 88 ? next <= 168 : next < 144;
+      current.width = collapsed ? 88 : Math.min(next, 400);
+      if (collapsed !== useAppStore.getState().sidebarCollapsed) useAppStore.setState({ sidebarCollapsed: collapsed });
+      onDrag(current.width);
+    }}
+    onPointerUp={e => finish(e)} onPointerCancel={e => finish(e, true)} onLostPointerCapture={e => finish(e, true)}
+    onKeyDown={e => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const state = useAppStore.getState();
+      if (e.key === 'ArrowLeft' && width <= 280) state.setSidebarCollapsed(true);
+      else if (width === 88) state.setSidebarCollapsed(false);
+      else state.setSidebarWidth(width + (e.key === 'ArrowLeft' ? -10 : 10));
+    }} />;
 }
 
 export function navigateAssistant(bot: Bot, navigate: (path: string, options: { replace: boolean }) => void) {
@@ -98,7 +144,7 @@ export function WorkbenchView() {
 
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
-  const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
+  const [dragWidth, setDragWidth] = useState<number>();
   const markBotRead = useAppStore((s) => s.markBotRead);
   const bots = useAppStore((s) => s.bots);
   const selectedBotId = useAppStore((s) => s.selectedBotId);
@@ -166,8 +212,8 @@ export function WorkbenchView() {
         if (cancelled) return;
 
         if (botList) {
-          const { pinnedBotIds, selectedBotId } = useAppStore.getState();
-          const previews = botList.filter(bot => !bot.hidden && bot.bot_id !== selectedBotId && !pinnedBotIds.includes(bot.bot_id));
+          const { selectedBotId } = useAppStore.getState();
+          const previews = botList.filter(bot => !bot.hidden && bot.bot_id !== selectedBotId);
           // Include preceding public prose when the newest row is a relay marker.
           async function loadPreviews() {
             while (!cancelled && previews.length) {
@@ -456,7 +502,7 @@ export function WorkbenchView() {
     function back(event: Event) {
       if (event instanceof KeyboardEvent && (event.key !== 'Escape' || event.isComposing)) return;
       if (event instanceof KeyboardEvent && isDictating()) return;
-      if (event instanceof KeyboardEvent && document.querySelector('[data-sidebar-menu], [data-popover]')) return;
+      if (event instanceof KeyboardEvent && document.querySelector('[data-sidebar-menu], [data-sidebar-edit]:focus, [data-popover]')) return;
       const bridge = window as Window & { __lyonBackConsumed?: boolean };
       bridge.__lyonBackConsumed = !!overlay;
       if (!overlay) return;
@@ -528,8 +574,11 @@ export function WorkbenchView() {
       document.documentElement.style.removeProperty('--keyboard-offset');
     };
   }, [setMobileSidebarOpen]);
-  const rail = width < 1024 || (width < 1280 && drawerOpen);
-  const collapsed = rail || sidebarCollapsed;
+  const rail = width < 1024;
+  useEffect(() => {
+    if (rail) setDragWidth(undefined);
+  }, [rail]);
+  const displayedWidth = rail || sidebarCollapsed ? 88 : dragWidth ?? sidebarWidth;
   const threadInboxItems = inboxItems.filter(
     (i) =>
       i.status === 'OPEN' &&
@@ -579,12 +628,12 @@ export function WorkbenchView() {
   const custom = accent !== 'bot_color';
   return (
     <div
-      data-resizing={resizing}
+      data-resizing={resizing || dragWidth !== undefined}
       className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] md:grid lg:[--inspector-size:var(--drawer-width)]"
       style={{
         gridTemplateColumns: 'var(--sidebar-width) minmax(0, 1fr) var(--inspector-size, 0px)',
         '--drawer-width': `${drawerOpen && activeBot ? drawerWidth : 0}px`,
-        '--sidebar-width': `${collapsed ? 88 : width < 1280 ? 280 : sidebarWidth}px`,
+        '--sidebar-width': `${displayedWidth}px`,
         '--bot-accent': custom ? accent : appearance.accent,
         '--bot-accent-soft': custom ? `color-mix(in srgb, ${accent} 18%, transparent)` : appearance.accentSoft,
         '--bot-bubble-bg': custom ? accent : appearance.userBubbleBg,
@@ -594,24 +643,9 @@ export function WorkbenchView() {
       {/* Desktop Left Sidebar sitting seamlessly on chrome */}
       <div inert={!!watch || marketOpen} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
         <ErrorBoundary regionName="sidebar">
-          <LeftSidebar rail={rail} onSelectAssistant={handleSelectAssistant} />
+          <LeftSidebar rail={rail} dragging={dragWidth !== undefined} onSelectAssistant={handleSelectAssistant} />
         </ErrorBoundary>
-        {width >= 1280 && !collapsed && (
-          <div
-            role="separator" aria-orientation="vertical" aria-label={t.sidebar.assistantsTitle}
-            aria-valuemin={280} aria-valuemax={400} aria-valuenow={sidebarWidth} tabIndex={0}
-            className="absolute inset-y-0 -right-1 z-30 w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)]"
-            onPointerDown={(e) => { setResizing(true); e.currentTarget.setPointerCapture(e.pointerId); }}
-            onLostPointerCapture={() => setResizing(false)}
-            onPointerMove={(e) => {
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) setSidebarWidth(e.clientX);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowLeft') setSidebarWidth(sidebarWidth - 10);
-              if (e.key === 'ArrowRight') setSidebarWidth(sidebarWidth + 10);
-            }}
-          />
-        )}
+        {!rail && <SidebarDivider width={displayedWidth} onDrag={setDragWidth} />}
       </div>
 
       {/* Mobile Slide-Over Sidebar */}
@@ -661,7 +695,7 @@ export function WorkbenchView() {
                   e.currentTarget.style.removeProperty('--name-width');
                 }
               }}>
-              <AssistantAvatar bot={activeBot} size="sm" />
+              <AssistantAvatar bot={activeBot} size="sm" switchKey={activeBot.bot_id} />
               <button type="button" aria-expanded={drawerOpen} aria-hidden={voiceActive} tabIndex={voiceActive ? -1 : 0}
                 onClick={() => setDrawerOpen(!drawerOpen)} title={t.chat.openDetails}
                 className="island-name truncate text-[0.9375rem] font-medium">
