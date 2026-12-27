@@ -153,7 +153,7 @@ Lyon 是**完整产品（非 MVP）**，严格划分为互不越界的三端：
 
 ---
 
-## 7. Wave 3–5 图形端与多模态/跨 Bot 演进契约（现行基线）
+## 7. Wave 3–6 图形端与多模态/跨 Bot 演进契约
 
 在保持手脑分离与 `LeaseEpoch` 围栏不变的前提下，图形端（Web / Windows `.exe` / Android `.apk`，`clients/lyon-bruv/web/`）与 Go 控制面（`runtime/`）已按以下新增 ADR 演进并纳入长期真源：
 
@@ -169,4 +169,37 @@ Lyon 是**完整产品（非 MVP）**，严格划分为互不越界的三端：
 4. **Go 核心 + Cordis 插件控制面 + 云端独占扩展与实时语音双模（[ADR-0010](./adr/0010-go-core-cordis-plugin-control-cloud-only-extensions.md)）**：
    - **分工定调**：Go `runtime/` 永久承担主控与核心业务模块（不再向 TS 全量重写）；TS Cordis（`platform/`）专职云端插件热插拔控制模块（依赖图、零停服热升级、Fiber 回收），以双层隔离托管官方 Go 插件与独立无特权沙箱容器中的用户任意语言 JSON-RPC 插件；
    - **云端/本机硬边界**：所有 MCP、Skills、Cordis 插件 100% 仅在云端安装与执行（严禁市场 `fanoutInstall` 推送到本机 `ws-daemon`）；本机仅作为默认关闭、显式授权的纯净工作区/外设机械臂；
-   - **Wave 6 / Wave 7 演进**：Wave 6 落地云端边界止血、SPA Gzip + 按语种懒加载、LLM 流式首句即播 + 开口打断与 `/v1/audio/realtime`（阿里百炼/智谱/OpenAI Realtime）；Wave 7 将 Cordis 插件控制面与双层沙箱容器正式接通线上 Go `runtime/` 并按需补齐云电脑 `Xvfb + noVNC`。
+    - **Wave 6**：云端扩展边界、SPA Gzip 与按语种懒加载、LLM 流式首句即播与开口打断、`/v1/audio/realtime`（阿里百炼/智谱/OpenAI Realtime）。Cordis 插件控制面、双层沙箱接入线上 Go `runtime/` 与云电脑 `Xvfb + noVNC` 属于后续规划。
+
+## 8. Wave 7：实时进度、消息互动与多模型语音
+
+协议见 [OpenAPI v1](./contracts/v1/openapi.yaml)，决策见 [ADR-0011](./adr/0011-public-progress-message-identity-and-speech-updates.md)。客户端按 `GET /v1/capabilities` 返回的 `features` 分别判断 `reply_to`（引用）、`message_reactions`（回应）与 `speech_provider_patch`（编辑语音服务商），缺失或为 `false` 时不发起对应写入。
+
+### 8.1 Plane-1：每个 Bot 的公开进度
+
+`GET /v1/bots/{bid}/progress` 在 `progress` 中返回 `progress_json` 快照，不唤醒工作区。Plane-1 用户流的 `bot.progress` 携带相同字段及 `bot_id`、`thread_id`。
+
+- **归属与顺序**：只有已认领且处于 `RUNNING` 的当前活动轮次才能接管运行进度。后续更新须匹配 `turn_id`；迟到的 `QUEUED` 通知不能覆盖活动轮次。服务端比较旧快照后原子写入，内容相同不广播。每次变更的 `updated_at` 按毫秒严格递增，客户端按 Bot 丢弃旧帧。
+- **阶段**：仅 `status=RUNNING` 时携带 `current_action`，取值限于 `thinking`、`searching`、`dispatching_peers`、`waiting_peers`、`writing_file`、`synthesizing`。等待其他 Bot 仍属运行中；`WAITING` 表示需要输入、审批或重试。暂停、取消、完成、失败或进入 `WAITING` 时清除动作。
+- **摘要**：每次提交公开助手消息（含中间消息）时，`summary` 取脱敏后首个可读行，合并空白，最多 200 个字符。仅切换阶段或没有可读新行时保留原摘要。进度不含工具参数、思考原文或私密委派内容。
+- **委派**：投递后唤醒用户流，空闲接收方可先显示 `QUEUED`。接收方认领任务并通过归属与时效校验后，在自己的时间线写入 `message_from_bot`，与发送方的 `message_to_bot` 对应。两端只投影 `PeerMarker` 元数据。子 Bot 同样报告运行阶段，完成时使用中性摘要 `Delegated task completed`，不公开任务信封或私密报告。
+
+### 8.2 Plane-2：按消息身份引用与回应
+
+公开用户和助手消息的 `message_id` 是该线程内已提交事件 `seq` 的规范十进制字符串。历史、快照的 `messages` 与 `GET /v1/threads/{tid}/events` 的已提交 SSE 消息使用同一身份。服务端校验目标属于该线程且公开可见。
+
+- **引用**：`POST /v1/threads/{tid}/turns` 可附 `reply_to: { message_id, excerpt }`。`excerpt` 是经清理、脱敏的单行预览（1–500 个字符）。服务端将引用与正文分开持久化到 `user_message`，历史、快照与 SSE 均保留该结构。
+- **回应**：`POST /v1/threads/{tid}/messages/{message_id}/reactions/toggle` 要求 `HUMAN_ORIGIN`，仅限本人线程。每次提交一个 `emoji`（最多 32 个 UTF-8 字节），不同表情可并存，再点同一表情取消。重试时复用线程内的可选 UUID `request_id`；同一标识改换载荷返回 `409`。
+- **合并**：HTTP 成功响应与 Plane-2 已提交的 `message.reaction` 都携带 `{ message_id, emoji, user_id, active }`。客户端按消息、用户和表情将状态设为 `active` 指定的值，避免收到回声后再次翻转。历史与快照按消息聚合仍生效的 `reactions`。
+
+### 8.3 多模型语音服务商
+
+`GET /v1/speech/providers` 列出服务商，`POST` 创建；`PATCH /v1/speech/providers/{id}` 原位编辑，`DELETE` 删除。PATCH 要求 `HUMAN_ORIGIN` 且仅能修改本人配置，保留服务商 ID 与协议。可修改名称、`base_url`、`preset`、`realtime_model`、`stt_model`、`tts_model`、`voice`、应用与资源标识及 `is_default`。实时与非实时服务商分别选默认项。
+
+PATCH 省略的字段保留原值；空对象、未知字段或 `null` 均返回 `400`。凭据省略或留空时沿用原值，仅在提供与协议匹配的非空新凭据时轮换。服务端加密保存，响应只返回掩码提示。
+
+`realtime_ws` 可选 `qwen_realtime`、`glm_realtime`、`openai_realtime` 预设，也可用 `preset: custom` 或留空指定任意符合网络策略的 WSS 端点（如使用 `qwen3.8-omni-flash-realtime`）。URL 不含用户信息或片段，查询参数仅允许一个可选的 `model`；非空 `realtime_model` 优先于 URL 中的模型。
+
+### 8.4 滚动部署时的 SPA 资源恢复
+
+网关对 `index.html` 设置 `Cache-Control: no-cache`，对存在的 `/assets/*` 文件设置 `Cache-Control: public, max-age=31536000, immutable`。缺失的 `/assets/*` 必须返回 HTTP `404`，禁止回退到 `index.html`。这样，旧页面按需加载已移除的分块时能明确识别加载失败，重新加载页面即可重新验证入口并获取新版分块地址。
