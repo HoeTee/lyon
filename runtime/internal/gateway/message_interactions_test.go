@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/king-ly01/lyon-core/internal/gateway"
+	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -126,6 +129,83 @@ func TestMessageInteractionsAndColdReads(t *testing.T) {
 	frames, err := readSSEFrames(ctx, base+"/events", e.humanToken, "2", 4)
 	if err != nil || len(frames) != 4 || !strings.Contains(frames[0].Data, "message.reaction") || !strings.Contains(frames[2].Data, `"active":false`) || !strings.Contains(frames[3].Data, `"reply_to"`) || !strings.Contains(frames[3].Data, `"message_id":"7"`) {
 		t.Fatal(frames, err)
+	}
+}
+
+type stalledDeltaReader struct {
+	*rediscache.MemoryCache
+	started chan string
+}
+
+func (c *stalledDeltaReader) ReadDeltaStream(ctx context.Context, tid, anchor string, block time.Duration) ([]rediscache.DeltaStreamEntry, error) {
+	if block > 0 {
+		c.started <- anchor
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.MemoryCache.ReadDeltaStream(ctx, tid, anchor, block)
+}
+
+func TestDeltaWatermarks(t *testing.T) {
+	e := newTestEnv(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, raw := doJSON(t, "POST", e.pubURL+"/v1/sessions", e.humanToken, map[string]any{})
+	var sess struct {
+		Thread string `json:"thread_id"`
+	}
+	if json.Unmarshal(raw, &sess) != nil || sess.Thread == "" {
+		t.Fatal("missing thread")
+	}
+	path := "/v1/threads/" + sess.Thread + "/events"
+	delta := func(text string) string {
+		id, err := e.cache.AppendDeltaStream(ctx, sess.Thread, fmt.Appendf(nil, `{"turn_id":"reply","text":%q}`, text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	commit := func(kind, body string) {
+		if _, err := e.repo.AppendThreadEvent(ctx, nil, seams.ThreadEvent{ThreadID: sess.Thread, TurnID: "reply", Kind: kind, Payload: json.RawMessage(body)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := delta("first")
+	commit("assistant_message", fmt.Sprintf(`{"content":"first","delta_cursor":%q}`, first))
+	second := delta("second")
+	frames, err := readSSEFrames(ctx, e.pubURL+path, e.humanToken, "", 2)
+	if err != nil || len(frames) != 2 || frames[0].Event != "durable" || frames[1].Event != "delta" || !strings.Contains(frames[1].Data, `"delta_id":"`+second+`"`) {
+		t.Fatal(frames, err)
+	}
+	cache := &stalledDeltaReader{e.cache, make(chan string, 1)}
+	srv := httptest.NewServer(gateway.NewPublicServer(gateway.PublicConfig{Repo: e.repo, Auth: e.auth, Cache: cache, SSEPollInterval: 10 * time.Millisecond}).Handler())
+	defer srv.Close()
+	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+path+"?delta_cursor=$", nil)
+	req.Header.Set("Authorization", "Bearer "+e.humanToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	select {
+	case anchor := <-cache.started:
+		if anchor != second {
+			t.Fatalf("live anchor %q, want %q", anchor, second)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	third := delta("return")
+	commit("assistant_message", fmt.Sprintf(`{"content":"return","delta_cursor":%q}`, third))
+	commit("turn.succeeded", `{}`)
+	_ = e.cache.PublishWake(ctx, seams.WakeThreadChannel(sess.Thread))
+	scanner := bufio.NewScanner(resp.Body)
+	for _, want := range []string{"assistant_message", `"delta_id":"` + third + `"`, "assistant_message", "turn.succeeded"} {
+		for scanner.Scan() && !strings.HasPrefix(scanner.Text(), "data: ") {
+		}
+		if !strings.Contains(scanner.Text(), want) {
+			t.Fatalf("want %s, got %s (%v)", want, scanner.Text(), scanner.Err())
+		}
 	}
 }
 

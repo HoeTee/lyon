@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -61,12 +62,26 @@ func (b *Brain) progress(ctx context.Context, t *seams.Turn, status, summary str
 	b.setProgress(ctx, t, status, "", summary, false)
 }
 
-// Only a claimed turn can take over the projection. Compare-and-swap also
-// fences a delayed queued notification racing the receiving runner.
+// Main and project threads share one bot projection and feed order.
+func (b *Brain) lockProgress(botID string) func() {
+	mu := &b.progressLocks[int(sha256.Sum256([]byte(botID))[0])%len(b.progressLocks)]
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (b *Brain) setProgress(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool) {
 	if t == nil || t.TurnID == "" {
 		return
 	}
+	bot, err := b.Repo.GetBotByThread(ctx, t.ThreadID)
+	if err != nil || bot == nil || bot.UserID != t.UserID {
+		return
+	}
+	defer b.lockProgress(bot.BotID)()
+	b.setProgressLocked(ctx, t, status, action, summary, claim)
+}
+
+func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool) {
 	for range 3 {
 		bot, err := b.Repo.GetBotByThread(ctx, t.ThreadID)
 		if err != nil || bot == nil || bot.UserID != t.UserID {

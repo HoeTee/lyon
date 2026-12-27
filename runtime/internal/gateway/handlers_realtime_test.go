@@ -248,7 +248,7 @@ func TestPatchCustomRealtime(t *testing.T) {
 	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
 	key := rand.Text()
 	f.addRealtime("wss://example.org/one", key, true, true, 201)
-	id := f.addRealtime("wss://example.org/two", key, false, true, 201)
+	id := f.addRealtime("wss://llm-dz86nh60blqtpysi.cn-beijing.maas.aliyuncs.com/two", key, false, true, 201)
 	path := speechProvidersPath + "/" + id
 	before, _ := f.server.speechProviders(f.user)
 	const base = "wss://llm-dz86nh60blqtpysi.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
@@ -263,7 +263,7 @@ func TestPatchCustomRealtime(t *testing.T) {
 		t.Fatal("incorrect custom realtime selection")
 	}
 	rotated := rand.Text()
-	raw = f.request("PATCH", path, fmt.Sprintf(`{"preset":"","api_key":%q}`, rotated), 200)
+	raw = f.request("PATCH", path, fmt.Sprintf(`{"base_url":"wss://example.org/new","preset":"","api_key":%q}`, rotated), 200)
 	_, _, got = f.server.resolveRealtime(t.Context(), f.user, nil)
 	if got != rotated || bytes.Contains(raw, []byte(rotated)) {
 		t.Fatal("rotation failed")
@@ -273,4 +273,32 @@ func TestPatchCustomRealtime(t *testing.T) {
 	}
 	f.user = rand.Text()
 	f.request("PATCH", path, `{"name":"other"}`, 404)
+}
+
+func TestSpeechPatchCredentialBoundary(t *testing.T) {
+	f := newSpeechFixture(t)
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
+	f.user = "speech-admin"
+	id := f.addRealtime("wss://example.org/one", rand.Text(), true, true, 201)
+	path := speechProvidersPath + "/" + id
+	before, _ := f.server.speechProviders(f.user)
+	for _, patch := range []string{
+		`{"base_url":"wss://other.example.org/one"}`,
+		`{"base_url":"ws://example.org:443/one","api_key":"  "}`,
+		`{"base_url":"wss://example.org:444/one","api_key":""}`,
+		`{"base_url":"","preset":"qwen_realtime"}`,
+	} {
+		if !bytes.Contains(f.request("PATCH", path, patch, 400), []byte(`"INVALID"`)) {
+			t.Fatal("expected INVALID")
+		}
+	}
+	f.request("PATCH", path, `{"base_url":"wss://EXAMPLE.org:443/two","api_key":" "}`, 200)
+	after, _ := f.server.speechProviders(f.user)
+	if after[0].SecretEnc != before[0].SecretEnc {
+		t.Fatal("same-origin patch lost credential")
+	}
+	f.request("PATCH", path, fmt.Sprintf(`{"protocol":"openai_compatible","base_url":"https://example.org","api_key":%q}`, rand.Text()), 200)
+	f.request("PATCH", path, `{"protocol":"cliproxy_relay"}`, 400)
+	f.request("PATCH", path, `{"protocol":"volcengine_doubao","access_token":" "}`, 400)
+	f.request("PATCH", path, fmt.Sprintf(`{"protocol":"volcengine_doubao","access_token":%q}`, rand.Text()), 200)
 }

@@ -827,7 +827,7 @@ paths:
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
         - { name: cursor, in: query, schema: { type: integer } }
-        - { name: delta_cursor, in: query, schema: { type: string } }
+        - { name: delta_cursor, in: query, description: 'Resume after this stream ID or use $ for the tail at connection time. Replayed assistant messages advance the cursor through their committed deltas.', schema: { type: string } }
       responses:
         "200": { description: text/event-stream }
 
@@ -1781,7 +1781,8 @@ paths:
         '400': { $ref: '#/components/responses/SpeechError' }
   /v1/speech/providers/{id}:
     patch:
-      summary: Edit an owned provider (HUMAN_ORIGIN); omitted fields and empty credentials are preserved
+      summary: Edit an owned provider (HUMAN_ORIGIN)
+      description: Omitted fields are preserved. Changing protocol or destination origin (scheme, host, effective port) requires a nonblank new credential (access_token for volcengine_doubao, api_key otherwise). Only an unchanged protocol and origin allow an omitted or blank credential to retain the saved secret.
       parameters: [{ $ref: '#/components/parameters/SpeechID' }]
       requestBody:
         required: true
@@ -1792,6 +1793,7 @@ paths:
               additionalProperties: false
               properties:
                 name: { type: string }
+                protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay, realtime_ws] }
                 base_url: { type: string, format: uri }
                 preset: { enum: ['', custom, qwen_realtime, glm_realtime, openai_realtime] }
                 realtime_model: { type: string }

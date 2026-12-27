@@ -33,6 +33,7 @@ type CacheExt interface {
 	seams.CacheAndSignal
 	seams.WakePubSub
 	ReadDeltaStream(ctx context.Context, threadID, lastID string, block time.Duration) ([]DeltaStreamEntry, error)
+	DeltaStreamTail(ctx context.Context, threadID string) (string, error)
 	SetToolCatalog(ctx context.Context, sessionID string, payload []byte, ttl time.Duration) error
 	GetToolCatalog(ctx context.Context, sessionID string) ([]byte, error)
 	DeleteRoute(ctx context.Context, key string) error
@@ -150,6 +151,14 @@ func (c *RedisCache) AppendDeltaStream(ctx context.Context, threadID string, pay
 	}
 	_ = c.client.Expire(ctx, key, defaultDeltaTTL).Err()
 	return id, nil
+}
+
+func (c *RedisCache) DeltaStreamTail(ctx context.Context, threadID string) (string, error) {
+	entries, err := c.client.XRevRangeN(ctx, deltaStreamKey(threadID), "+", "-", 1).Result()
+	if err != nil || len(entries) == 0 {
+		return "0-0", err
+	}
+	return entries[0].ID, nil
 }
 
 func (c *RedisCache) ReadDeltaStream(ctx context.Context, threadID, lastID string, block time.Duration) ([]DeltaStreamEntry, error) {
@@ -498,6 +507,16 @@ func parseStreamID(id string) (int64, int64) {
 		seq, _ = strconv.ParseInt(parts[1], 10, 64)
 	}
 	return ms, seq
+}
+
+func (m *MemoryCache) DeltaStreamTail(ctx context.Context, threadID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.streams[threadID]
+	if st == nil || len(st.entries) == 0 || time.Now().After(st.expiresAt) {
+		return "0-0", ctx.Err()
+	}
+	return st.entries[len(st.entries)-1].ID, ctx.Err()
 }
 
 func (m *MemoryCache) ReadDeltaStream(ctx context.Context, threadID, lastID string, block time.Duration) ([]DeltaStreamEntry, error) {

@@ -145,16 +145,27 @@ func (s *PublicServer) handlePatchSpeechProvider(w http.ResponseWriter, r *http.
 	s.writeSpeechProvider(w, r, r.PathValue("id"))
 }
 
+func sameSpeechOrigin(previous string, next *url.URL) bool {
+	old, err := url.Parse(previous)
+	if err != nil || old.Scheme != next.Scheme || strings.ToLower(old.Hostname()) != strings.ToLower(next.Hostname()) {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" || u.Scheme == "wss" {
+			return "443"
+		}
+		return "80"
+	}
+	return port(old) == port(next)
+}
+
 func (s *PublicServer) writeSpeechProvider(w http.ResponseWriter, r *http.Request, id string) {
 	p, _ := principalFromContext(r.Context())
 	if err := s.requireHumanOrigin(p); err != nil {
 		mapError(w, r, err)
-		return
-	}
-	defer s.lockAccount(p.UserID)()
-	providers, err := s.speechProviders(p.UserID)
-	if err != nil {
-		writeError(w, r, 500, "INTERNAL", "cannot read speech providers")
 		return
 	}
 	var req struct {
@@ -162,16 +173,8 @@ func (s *PublicServer) writeSpeechProvider(w http.ResponseWriter, r *http.Reques
 		APIKey      string `json:"api_key"`
 		AccessToken string `json:"access_token"`
 	}
-	index := len(providers)
-	stored := storedSpeechProvider{speechProvider: speechProvider{ID: uuid.NewString(), CreatedAt: time.Now().UTC(), HasSecret: true}}
+	var patch []byte
 	if id != "" {
-		index = slices.IndexFunc(providers, func(item storedSpeechProvider) bool { return item.ID == id })
-		if index < 0 {
-			writeError(w, r, 404, "NOT_FOUND", "unknown speech provider")
-			return
-		}
-		stored = providers[index]
-		req.speechConfig = stored.speechConfig
 		var fields map[string]json.RawMessage
 		if decodeStrictJSON(r, &fields, false) != nil || len(fields) == 0 {
 			writeError(w, r, 400, "INVALID", "invalid speech provider patch")
@@ -183,20 +186,39 @@ func (s *PublicServer) writeSpeechProvider(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			switch key {
-			case "name", "base_url", "preset", "realtime_model", "stt_model", "tts_model", "voice", "app_id", "asr_resource_id", "tts_resource_id", "is_default", "api_key", "access_token":
+			case "name", "protocol", "base_url", "preset", "realtime_model", "stt_model", "tts_model", "voice", "app_id", "asr_resource_id", "tts_resource_id", "is_default", "api_key", "access_token":
 			default:
 				writeError(w, r, 400, "INVALID", "unknown speech provider field")
 				return
 			}
 		}
-		data, _ := json.Marshal(fields)
-		if json.Unmarshal(data, &req) != nil {
+		patch, _ = json.Marshal(fields)
+		if json.Unmarshal(patch, &req) != nil {
 			writeError(w, r, 400, "INVALID", "invalid speech provider patch")
 			return
 		}
 	} else if decodeStrictJSON(r, &req, false) != nil {
 		writeError(w, r, 400, "INVALID", "invalid speech provider")
 		return
+	}
+	defer s.lockAccount(p.UserID)()
+	providers, err := s.speechProviders(p.UserID)
+	if err != nil {
+		writeError(w, r, 500, "INTERNAL", "cannot read speech providers")
+		return
+	}
+	index := len(providers)
+	stored := storedSpeechProvider{speechProvider: speechProvider{ID: uuid.NewString(), CreatedAt: time.Now().UTC(), HasSecret: true}}
+	if id != "" {
+		index = slices.IndexFunc(providers, func(item storedSpeechProvider) bool { return item.ID == id })
+		if index < 0 {
+			writeError(w, r, 404, "NOT_FOUND", "unknown speech provider")
+			return
+		}
+		stored = providers[index]
+		req.speechConfig = stored.speechConfig
+		// Apply only the already validated fields to the latest stored config.
+		_ = json.Unmarshal(patch, &req.speechConfig)
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	req.BaseURL = strings.TrimSpace(req.BaseURL)
@@ -224,6 +246,10 @@ func (s *PublicServer) writeSpeechProvider(w http.ResponseWriter, r *http.Reques
 	u, err := url.Parse(req.BaseURL)
 	if req.Name == "" || (secret == "" && stored.SecretEnc == "") || err != nil || u.Host == "" || u.User != nil || (req.Protocol != realtimeWS && u.RawQuery != "") || u.Fragment != "" {
 		writeError(w, r, 400, "INVALID", "name, credential and base URL without credentials are required")
+		return
+	}
+	if secret == "" && (stored.Protocol != req.Protocol || !sameSpeechOrigin(stored.BaseURL, u)) {
+		writeError(w, r, 400, "INVALID", "changing speech protocol or origin requires a new credential")
 		return
 	}
 	if req.Protocol == realtimeWS {
