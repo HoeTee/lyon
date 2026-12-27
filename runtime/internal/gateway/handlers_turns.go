@@ -11,6 +11,7 @@ import (
 )
 
 type createTurnReq struct {
+	ReplyTo               *seams.ReplyTo `json:"reply_to,omitempty"`
 	RequestID             string         `json:"request_id"`
 	Input                 string         `json:"input"`
 	ExecutionHint         string         `json:"execution_hint,omitempty"` // AUTO | LOCAL | CLOUD
@@ -69,13 +70,25 @@ func (s *PublicServer) handleCreateTurn(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if req.ReplyTo != nil {
+		if !sanitizeReply(req.ReplyTo) {
+			writeError(w, r, 400, "INVALID", "invalid reply_to")
+			return
+		}
+		if err := s.publicMessage(r.Context(), th, req.ReplyTo.MessageID); err != nil {
+			mapError(w, r, err)
+			return
+		}
+	}
 	canonicalPayload, err := json.Marshal(struct {
+		ReplyTo               *seams.ReplyTo `json:"reply_to,omitempty"`
 		Input                 string         `json:"input"`
 		ExecutionHint         string         `json:"execution_hint"`
 		TargetWorkspaceID     string         `json:"target_workspace_id,omitempty"`
 		Options               map[string]any `json:"options,omitempty"`
 		AttachmentArtifactIDs []string       `json:"attachment_artifact_ids,omitempty"`
 	}{
+		ReplyTo:           req.ReplyTo,
 		Input:             req.Input,
 		ExecutionHint:     hint,
 		TargetWorkspaceID: req.TargetWorkspaceID, Options: req.Options,
@@ -414,6 +427,11 @@ func (s *PublicServer) handleThreadSnapshot(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	messages, err := s.recentMessages(r.Context(), th, 0, 50)
+	if err != nil {
+		mapError(w, r, err)
+		return
+	}
 	var lastSeq int64
 	snapshotJSON := json.RawMessage(`{}`)
 	if proj, err := s.repo.GetProjection(r.Context(), th.UserID, tid); err == nil && proj != nil {
@@ -451,6 +469,7 @@ func (s *PublicServer) handleThreadSnapshot(w http.ResponseWriter, r *http.Reque
 		"thread_id": tid, "session_id": th.SessionID, "applied_seq": lastSeq, "last_seq": lastSeq,
 		"turn": latestTurn, "turn_id": turnID, "revision": revision, "status": status, "turn_status": status,
 		"lifecycle_status": th.LifecycleStatus, "blocked_unknown": th.BlockedUnknown,
+		"messages": messages,
 		"snapshot": snapshotJSON, "snapshot_json": snapshotJSON, "delta_cursor": cursor.Delta,
 	})
 }

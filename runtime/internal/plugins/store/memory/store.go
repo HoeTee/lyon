@@ -992,6 +992,9 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 	}
 	if len(patches) == 1 {
 		patch := patches[0]
+		if patch.ExpectedProgress != nil && string(patch.ExpectedProgress) != string(b.ProgressJSON) {
+			return nil, seams.ErrConflict
+		}
 		if patch.ExpectedProfile != nil && string(patch.ExpectedProfile) != string(b.ProfileJSON) {
 			return nil, seams.ErrConflict
 		}
@@ -1693,6 +1696,46 @@ func (s *Store) GetLatestCheckpoint(ctx context.Context, threadID string) (*seam
 		CreatedAt: last.CreatedAt,
 	}
 	return &cp, nil
+}
+
+func (s *Store) ToggleReaction(ctx context.Context, tid, requestID string, r seams.Reaction) (seams.Reaction, error) {
+	if err := ctx.Err(); err != nil {
+		return r, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if th := s.threads[tid]; th == nil || th.UserID != r.UserID {
+		return r, seams.ErrNotFound
+	}
+	r.Active = true
+	found := false
+	for i := len(s.events[tid]) - 1; i >= 0; i-- {
+		e := s.events[tid][i]
+		if e.Kind != "message.reaction" || e.Status != "COMMITTED" || e.UserID != r.UserID {
+			continue
+		}
+		var prior seams.Reaction
+		if err := json.Unmarshal(e.Payload, &prior); err != nil {
+			return r, err
+		}
+		same := prior.MessageID == r.MessageID && prior.Emoji == r.Emoji
+		if requestID != "" && e.StepID == requestID {
+			if !same {
+				return r, seams.ErrConflict
+			}
+			return prior, nil
+		}
+		if same && !found {
+			r.Active = !prior.Active
+			found = true
+			if requestID == "" {
+				break
+			}
+		}
+	}
+	payload, _ := json.Marshal(r)
+	_, err := s.appendThreadEventLocked(seams.ThreadEvent{ThreadID: tid, UserID: r.UserID, Kind: "message.reaction", Status: "COMMITTED", StepID: requestID, Payload: payload})
+	return r, err
 }
 
 func (s *Store) AppendThreadEvent(ctx context.Context, guard *seams.LeaseGuard, evt seams.ThreadEvent) (int64, error) {

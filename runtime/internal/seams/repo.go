@@ -197,11 +197,12 @@ type NotificationItem struct {
 
 // BotPatch extends the legacy profile/budget update without clearing omitted flags.
 type BotPatch struct {
-	ExpectedProfile json.RawMessage
-	PreserveBundles bool
-	Hidden          *bool
-	IsPrimary       *bool
-	LifecycleStatus string
+	ExpectedProgress json.RawMessage
+	ExpectedProfile  json.RawMessage
+	PreserveBundles  bool
+	Hidden           *bool
+	IsPrimary        *bool
+	LifecycleStatus  string
 }
 
 // PeerWrite commits the sender's timeline marker with an accepted delivery or reply.
@@ -234,6 +235,18 @@ func (t Turn) Terminal() bool {
 		return true
 	}
 	return false
+}
+
+type ReplyTo struct {
+	MessageID string `json:"message_id"`
+	Excerpt   string `json:"excerpt"`
+}
+
+type Reaction struct {
+	MessageID string `json:"message_id"`
+	Emoji     string `json:"emoji"`
+	UserID    string `json:"user_id"`
+	Active    bool   `json:"active"`
 }
 
 type Turn struct {
@@ -679,6 +692,7 @@ type Repository interface {
 	// Checkpoints, Events, Projections
 	SaveCheckpoint(ctx context.Context, guard *LeaseGuard, cp Checkpoint) error
 	GetLatestCheckpoint(ctx context.Context, threadID string) (*Checkpoint, error)
+	ToggleReaction(ctx context.Context, threadID, requestID string, reaction Reaction) (Reaction, error)
 	AppendThreadEvent(ctx context.Context, guard *LeaseGuard, evt ThreadEvent) (int64, error)
 	ListThreadEvents(ctx context.Context, threadID string, afterSeq int64, committedOnly bool, limit int) ([]ThreadEvent, error)
 	UpsertProjection(ctx context.Context, guard *LeaseGuard, proj Projection) error

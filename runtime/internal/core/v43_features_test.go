@@ -97,14 +97,14 @@ func TestV43CreateProposalProgressAndUsage(t *testing.T) {
 	var statuses []string
 	for _, f := range feed {
 		if f.Kind == "bot.progress" {
-			var v struct{ Status string }
+			var v botProgress
 			if json.Unmarshal(f.Payload, &v) != nil {
 				t.Fatal(f)
 			}
-			statuses = append(statuses, v.Status)
+			statuses = append(statuses, v.Status+":"+v.Action)
 		}
 	}
-	if strings.Join(statuses, ",") != "RUNNING,WAITING,RUNNING,IDLE" {
+	if strings.Join(statuses, ",") != "RUNNING:thinking,RUNNING:dispatching_peers,WAITING:,RUNNING:thinking,IDLE:" {
 		t.Fatal(statuses)
 	}
 }

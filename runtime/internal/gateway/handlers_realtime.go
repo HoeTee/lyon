@@ -24,6 +24,10 @@ type realtimeCapability struct {
 	WSPath       string `json:"ws_path"`
 }
 
+func validRealtimeModel(model string) bool {
+	return len(model) <= 256 && !strings.ContainsAny(model, "\r\n\x00")
+}
+
 func (s *PublicServer) resolveRealtime(ctx context.Context, user string, query url.Values) (realtimeCapability, *url.URL, string) {
 	off := realtimeCapability{WSPath: realtimePath}
 	providers, err := s.speechProviders(user)
@@ -31,7 +35,7 @@ func (s *PublicServer) resolveRealtime(ctx context.Context, user string, query u
 		return off, nil, ""
 	}
 	id, model := query.Get("provider_id"), strings.TrimSpace(query.Get("model"))
-	if len(query["provider_id"]) > 1 || len(query["model"]) > 1 || len(model) > 256 || strings.ContainsAny(model, "\r\n\x00") {
+	if len(query["provider_id"]) > 1 || len(query["model"]) > 1 || !validRealtimeModel(model) {
 		return off, nil, ""
 	}
 	for _, p := range providers {

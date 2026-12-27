@@ -245,6 +245,55 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	deltaCursor := strings.TrimSpace(r.URL.Query().Get("delta_cursor"))
+	if deltaCursor == "" {
+		deltaCursor = "0-0"
+	}
+	startCursor := deltaCursor
+	sendDelta := func(entry rediscache.DeltaStreamEntry) error {
+		if rediscache.CompareStreamID(entry.ID, deltaCursor) <= 0 {
+			return nil
+		}
+		deltaCursor = entry.ID
+		if len(entry.Payload) == 0 {
+			return nil
+		}
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(entry.Payload, &payload) != nil || payload == nil {
+			return nil
+		}
+		if rawTID, ok := payload["turn_id"]; ok {
+			var dTurnID string
+			if json.Unmarshal(rawTID, &dTurnID) == nil && dTurnID != "" && terminalTurns[dTurnID] {
+				return nil
+			}
+		}
+		payload["delta_id"], _ = json.Marshal(entry.ID)
+		data, _ := json.Marshal(payload)
+		return writeSSEEvent(w, fl, "", "delta", data)
+	}
+	// A durable wake can overtake the asynchronous reader. Drain through the
+	// committed watermark before replacing a live draft, never on historical replay.
+	flushThrough := func(end string) error {
+		if s.cacheExt == nil || end == "" || deltaCursor == "$" {
+			return nil
+		}
+		for rediscache.CompareStreamID(deltaCursor, end) < 0 {
+			entries, err := s.cacheExt.ReadDeltaStream(ctx, tid, deltaCursor, 0)
+			if err != nil || len(entries) == 0 {
+				return nil
+			}
+			for _, entry := range entries {
+				if rediscache.CompareStreamID(entry.ID, end) > 0 {
+					return nil
+				}
+				if err := sendDelta(entry); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	sendDurable := func() error {
 		events, lErr := s.repo.ListThreadEvents(ctx, tid, cursor, true, 500)
 		if lErr != nil {
@@ -266,7 +315,25 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 				evt.Kind = marker.Kind
 				payload, _ = json.Marshal(marker)
 			} else if evt.Kind == "assistant_message" || evt.Kind == "assistant.message" {
+				if evt.Seq > th.LastEventSeq && !terminalTurns[evt.TurnID] {
+					var fence struct {
+						Cursor string `json:"delta_cursor"`
+					}
+					if json.Unmarshal(payload, &fence) == nil {
+						if err := flushThrough(fence.Cursor); err != nil {
+							return err
+						}
+					}
+				}
 				payload = withoutDispatchArgs(payload)
+			}
+			switch evt.Kind {
+			case "assistant_message", "assistant.message", "user_message", "user.message":
+				var fields map[string]json.RawMessage
+				if json.Unmarshal(payload, &fields) == nil && fields != nil {
+					fields["message_id"], _ = json.Marshal(strconv.FormatInt(evt.Seq, 10))
+					payload, _ = json.Marshal(fields)
+				}
 			}
 			if len(payload) == 0 {
 				payload = json.RawMessage(`{}`)
@@ -313,10 +380,6 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 	}
 
 	if s.cacheExt != nil {
-		deltaCursor := strings.TrimSpace(r.URL.Query().Get("delta_cursor"))
-		if deltaCursor == "" {
-			deltaCursor = "0-0"
-		}
 		go func(lastID string) {
 			defer close(deltaCh)
 			for {
@@ -344,7 +407,7 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 					}
 				}
 			}
-		}(deltaCursor)
+		}(startCursor)
 	} else {
 		close(deltaCh)
 	}
@@ -383,22 +446,7 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 				deltaCh = nil
 				continue
 			}
-			if len(entry.Payload) == 0 {
-				continue
-			}
-			var payload map[string]json.RawMessage
-			if json.Unmarshal(entry.Payload, &payload) != nil || payload == nil {
-				continue
-			}
-			if rawTID, ok := payload["turn_id"]; ok {
-				var dTurnID string
-				if json.Unmarshal(rawTID, &dTurnID) == nil && dTurnID != "" && terminalTurns[dTurnID] {
-					continue
-				}
-			}
-			payload["delta_id"], _ = json.Marshal(entry.ID)
-			data, _ := json.Marshal(payload)
-			if err := writeSSEEvent(w, fl, "", "delta", data); err != nil {
+			if err := sendDelta(entry); err != nil {
 				return
 			}
 		case <-keepaliveTicker.C:

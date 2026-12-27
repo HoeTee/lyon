@@ -36,6 +36,8 @@ type parkedStepMeta struct {
 
 // toolExecCtx carries per-dispatch context that tools and middlewares need without mutating seams.
 type toolExecCtx struct {
+	synthesis     bool
+	lastDeltaID   string
 	delegated     bool
 	workspaceID   string
 	thread        *seams.Thread

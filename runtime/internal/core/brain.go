@@ -560,7 +560,6 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 
 	turn := plan.turn
 	*turnOut = turn
-	b.progress(ctx, turn, "RUNNING", "Working")
 
 	// Create Run record, register in ActiveRuns, start 5s/20s Lease Watchdog.
 	runID := "run_" + uuid.NewString()[:12]
@@ -629,6 +628,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 		return
 	}
 	tc := &toolExecCtx{
+		synthesis:     meter.synthesis,
 		delegated:     meter.delegated,
 		thread:        th,
 		bot:           bot,
@@ -639,12 +639,14 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 	}
 
 	runCtx = withToolExecCtx(runCtx, tc)
+	b.setProgress(runCtx, turn, "RUNNING", b.modelPhase(runCtx, turn, tc.synthesis), "", true)
 	// Execute any newly human-approved steps before invoking the model again.
 	for _, st := range plan.approvedStepsToRun {
 		var meta parkedStepMeta
 		_ = json.Unmarshal(st.ResultJSON, &meta)
 		tc.toolCallID = meta.ToolCallID
 		tc.approvedSteps[st.StepID] = meta.ArgsDigest
+		b.setProgress(runCtx, turn, "RUNNING", toolPhase(meta.ToolName), "", false)
 		resp, callErr := b.dispatchToolCall(runCtx, guard, tc, st.StepID, st.ParentStepID, st.CallSeq, meta.ToolName, meta.ArgsJSON)
 		delete(tc.approvedSteps, st.StepID)
 		if fenced.Load() || errors.Is(callErr, seams.ErrFenced) {
@@ -776,6 +778,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			return
 		}
 		var streamed seams.ModelUsage
+		b.setProgress(runCtx, turn, "RUNNING", b.modelPhase(runCtx, turn, tc.synthesis), "", false)
 		// Stage 3: Stream through Model Onion Chain; broadcast deltas to rt:delta:{tid}.
 		resp, err := b.modelChain(runCtx, promptReq, func(chunk seams.ModelChunk) error {
 			if !b.ActiveRuns.VerifySerial(lt.ThreadID, activeRun.Serial, lt.LeaseEpoch) {
@@ -809,7 +812,9 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 						Payload: chunkPayload,
 					})
 				}
-				_, _ = b.Cache.AppendDeltaStream(runCtx, lt.ThreadID, deltaBytes)
+				if id, err := b.Cache.AppendDeltaStream(runCtx, lt.ThreadID, deltaBytes); err == nil {
+					tc.lastDeltaID = id
+				}
 			}
 			return nil
 		})
@@ -938,6 +943,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			return
 		}
 
+		b.setProgress(runCtx, turn, "RUNNING", b.modelPhase(runCtx, turn, tc.synthesis), "", false)
 		// Commit tool_result events in exact tool_calls order.
 		for _, oc := range outcomes {
 			if err := b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, oc.stepID, oc.toolCallID, oc.toolName, oc.output, oc.isError, oc.artifactID); err != nil {
@@ -1061,6 +1067,7 @@ func (b *Brain) claimOrResumeTurn(
 						if err := b.Repo.UpdateTurn(ctx, guard, *activeTurn); err != nil {
 							return nil, err
 						}
+						b.progress(ctx, activeTurn, "PAUSED", "")
 						_ = b.Repo.MarkInboxStatus(ctx, guard, it.ID, "CONSUMED", nil)
 						return &resumePlan{stayParked: true}, nil
 					}
@@ -1505,6 +1512,7 @@ func (b *Brain) drainInboxAtSafePoint(
 				}
 				tc.hopCount = max(tc.hopCount, it.HopCount)
 				if it.SenderID == "dispatch" {
+					tc.synthesis = true
 					tc.delegated = false
 				}
 			} else {
@@ -1543,6 +1551,7 @@ func (b *Brain) handleSafePointStop(
 			turn.Revision++
 			_ = b.Repo.UpdateTurn(ctx, guard, *turn)
 		}
+		b.progress(ctx, turn, "PAUSED", "")
 		pausePayload, _ := json.Marshal(map[string]any{"revision": turn.Revision})
 		_, _ = b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
 			ThreadID: lt.ThreadID,
@@ -1752,20 +1761,15 @@ func (b *Brain) executeToolBatch(
 		}, false, false, nil
 	}
 
-	if len(calls) == 1 {
-		oc, pk, unk, err := runOne(0, calls[0])
-		outcomes[0] = oc
-		return outcomes, pk, unk, err
-	}
-
 	// Execute calls in contiguous concurrency segments preserving exact tool_calls ordering:
 	//  - CLASS_READ_PARALLEL: concurrent up to readParallelMaxConcurrency (8).
 	//  - CLASS_SCOPED_WRITE: concurrent across distinct paths (FileMutationQueue serializes same-path writes).
 	//  - CLASS_EXCLUSIVE: strictly serial in call order, acting as an ordering barrier.
 	var firstErr error
 	for start := 0; start < len(calls); {
+		b.setProgress(ctx, tc.turn, "RUNNING", toolPhase(calls[start].Name), "", false)
 		class := ClassifyToolConcurrency(calls[start].Name)
-		if class == ClassExclusive {
+		if len(calls) == 1 || class == ClassExclusive {
 			oc, pk, unk, err := runOne(start, calls[start])
 			outcomes[start] = oc
 			if pk {
@@ -1968,7 +1972,11 @@ func (b *Brain) finishTurnSucceeded(
 		return err
 	}
 
-	b.progress(ctx, turn, "IDLE", publicText)
+	if delegatedTurn(ctx) {
+		b.progress(ctx, turn, "IDLE", "Delegated task completed")
+	} else {
+		b.progress(ctx, turn, "IDLE", publicText)
+	}
 	donePayload, _ := json.Marshal(map[string]any{
 		"usage":           usage,
 		"revision":        turn.Revision,
@@ -2007,7 +2015,20 @@ func (b *Brain) parkTurnWaiting(ctx context.Context, guard *seams.LeaseGuard, lt
 		turn.Revision++
 		_ = b.Repo.UpdateTurn(ctx, guard, *turn)
 	}
-	b.progress(ctx, turn, "WAITING", "Waiting for input or reconciliation")
+	pendingSteps, _ := b.Repo.ListPendingStepsForTurn(ctx, turn.TurnID)
+	var peerWait *parkedStepMeta
+	for _, st := range pendingSteps {
+		var meta parkedStepMeta
+		if json.Unmarshal(st.ResultJSON, &meta) == nil && meta.Kind == "SWARM_WAIT" {
+			peerWait = &meta
+			break
+		}
+	}
+	if peerWait != nil {
+		b.setProgress(ctx, turn, "RUNNING", "waiting_peers", "", false)
+	} else {
+		b.progress(ctx, turn, "WAITING", "")
+	}
 	waitPayload, _ := json.Marshal(map[string]any{"revision": turn.Revision})
 	_, _ = b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
 		ThreadID: lt.ThreadID,
@@ -2021,19 +2042,11 @@ func (b *Brain) parkTurnWaiting(ctx context.Context, guard *seams.LeaseGuard, lt
 	// Guard against lost wakeup: if a SWARM_WAIT job finished or RESPOND arrived
 	// concurrently while parking, re-arm next_ready_at immediately.
 	var nextReady *time.Time
-	if pendingSteps, err := b.Repo.ListPendingStepsForTurn(ctx, turn.TurnID); err == nil {
-		for _, st := range pendingSteps {
-			var meta parkedStepMeta
-			if len(st.ResultJSON) > 0 && json.Unmarshal(st.ResultJSON, &meta) == nil {
-				if meta.Kind == "SWARM_WAIT" {
-					_, allTerm, anyTerm, wErr := CheckJobTerminal(ctx, b.Repo, meta.WaitingJobID)
-					if wErr == nil && ((meta.WaitAll && allTerm) || (!meta.WaitAll && anyTerm)) {
-						now := time.Now().UTC()
-						nextReady = &now
-						break
-					}
-				}
-			}
+	if peerWait != nil {
+		_, allTerm, anyTerm, wErr := CheckJobTerminal(ctx, b.Repo, peerWait.WaitingJobID)
+		if wErr == nil && ((peerWait.WaitAll && allTerm) || (!peerWait.WaitAll && anyTerm)) {
+			now := time.Now().UTC()
+			nextReady = &now
 		}
 	}
 	if nextReady == nil {
@@ -2057,7 +2070,7 @@ func (b *Brain) markTurnUnknown(ctx context.Context, guard *seams.LeaseGuard, lt
 		turn.Revision++
 		_ = b.Repo.UpdateTurn(ctx, guard, *turn)
 	}
-	b.progress(ctx, turn, "WAITING", "Waiting for input or reconciliation")
+	b.progress(ctx, turn, "WAITING", "")
 	waitPayload, _ := json.Marshal(map[string]any{
 		"status":   turn.Status,
 		"revision": turn.Revision,
@@ -2099,7 +2112,7 @@ func (b *Brain) recordFailureWithSettlement(ctx context.Context, guard *seams.Le
 		Payload:  data,
 	}); err == nil {
 		b.publishWake(ctx, seams.WakeThreadChannel(turn.ThreadID))
-		b.progress(ctx, turn, "FAILED", reason)
+		b.progress(ctx, turn, "FAILED", "")
 	}
 }
 
@@ -2187,7 +2200,7 @@ func (b *Brain) handleTransientFailure(ctx context.Context, guard *seams.LeaseGu
 	delay := b.retryDelay(turn.Failures)
 	retryAt := time.Now().UTC().Add(delay)
 	turn.RetryAt = &retryAt
-	b.progress(ctx, turn, "WAITING", "Retry scheduled")
+	b.progress(ctx, turn, "WAITING", "")
 	_ = b.Repo.UpdateTurn(ctx, guard, *turn)
 	_ = b.Repo.ReleaseLease(ctx, lt.ThreadID, b.cfg.NodeID, lt.LeaseEpoch, &retryAt)
 }
@@ -2339,13 +2352,15 @@ func (b *Brain) publishWake(ctx context.Context, channel string) {
 
 func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, kind, content string, hopCount int, submit ...json.RawMessage) error {
 	var metadata struct {
-		RoutineID   string   `json:"routine_id,omitempty"`
-		Attachments []string `json:"attachment_artifact_ids,omitempty"`
+		ReplyTo     *seams.ReplyTo `json:"reply_to,omitempty"`
+		RoutineID   string         `json:"routine_id,omitempty"`
+		Attachments []string       `json:"attachment_artifact_ids,omitempty"`
 	}
 	if len(submit) > 0 {
 		_ = json.Unmarshal(submit[0], &metadata)
 	}
 	payload, _ := json.Marshal(ThreadEventPayload{
+		ReplyTo:               metadata.ReplyTo,
 		RoutineID:             metadata.RoutineID,
 		AttachmentArtifactIDs: metadata.Attachments,
 		Role:                  "user",
@@ -2368,11 +2383,20 @@ func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGu
 
 func (b *Brain) appendAssistantEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) error {
 	_, err := b.appendAssistantEventWithSeq(ctx, guard, lt, turnID, runID, resp)
+	if err == nil && !delegatedTurn(ctx) && resp.Text != "" {
+		b.progress(ctx, &seams.Turn{TurnID: turnID, ThreadID: lt.ThreadID, UserID: lt.UserID}, "RUNNING", resp.Text)
+	}
 	return err
 }
 
 func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) (int64, error) {
+	var deltaCursor string
+	if tc := getToolExecCtx(ctx); tc != nil && !tc.delegated {
+		deltaCursor = tc.lastDeltaID
+		tc.lastDeltaID = ""
+	}
 	payload, _ := json.Marshal(ThreadEventPayload{
+		DeltaCursor:     deltaCursor,
 		Private:         delegatedTurn(ctx),
 		Role:            "assistant",
 		Content:         resp.Text,

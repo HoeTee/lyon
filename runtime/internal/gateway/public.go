@@ -334,6 +334,7 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("GET /v1/bots/{bid}/progress", s.handleGetBotProgress)
 
 	// Turns, Controls & Plane 2 SSE
+	authed.HandleFunc("POST /v1/threads/{tid}/messages/{message_id}/reactions/toggle", s.handleToggleReaction)
 	authed.HandleFunc("POST /v1/threads/{tid}/turns", s.handleCreateTurn)
 	authed.HandleFunc("POST /v1/threads/{tid}/turns/{turn_id}/control", s.handleControlTurn)
 	authed.HandleFunc("POST /v1/threads/{tid}/compact", s.handleCompactThread)
@@ -404,6 +405,7 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("DELETE /v1/speech/models/{id}", s.handleDeleteSpeechModel)
 	authed.HandleFunc("GET /v1/speech/providers", s.handleSpeechProviders)
 	authed.HandleFunc("POST /v1/speech/providers", s.handleCreateSpeechProvider)
+	authed.HandleFunc("PATCH /v1/speech/providers/{id}", s.handlePatchSpeechProvider)
 	authed.HandleFunc("DELETE /v1/speech/providers/{id}", s.handleDeleteSpeechProvider)
 	authed.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
 	authed.HandleFunc("POST /v1/audio/speech", s.handleAudioSpeech)

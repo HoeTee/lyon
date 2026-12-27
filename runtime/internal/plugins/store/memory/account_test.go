@@ -1,6 +1,7 @@
 package memory_test
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"sync"
@@ -48,6 +49,54 @@ func testAccount(t *testing.T, s seams.Repository) {
 	}
 	check(s.CreateSessionWithPrimaryBot(ctx, u, seams.Session{SessionID: sid}, seams.Bot{BotID: bid, Slug: "main", IsPrimary: true}, seams.Thread{ThreadID: u + "main"}, &seams.Workspace{WorkspaceID: u, ExecutionKind: "CLOUD", Provisioner: "k8s-pod", Status: "RUNNING"}))
 	check(s.CreateBot(ctx, seams.Bot{BotID: peer, UserID: u, SessionID: sid, Slug: "peer", Hidden: true}, seams.Thread{ThreadID: u + "peer"}))
+	t.Run("progress fencing", func(t *testing.T) {
+		bot, err := s.GetBot(ctx, u, bid)
+		check(err)
+		patch := seams.BotPatch{ExpectedProgress: bot.ProgressJSON}
+		_, err = s.UpdateBot(ctx, u, bid, nil, json.RawMessage(`{"status":"RUNNING"}`), nil, patch)
+		check(err)
+		if _, err = s.UpdateBot(ctx, u, bid, nil, json.RawMessage(`{"status":"IDLE"}`), nil, patch); !errors.Is(err, seams.ErrConflict) {
+			t.Fatal("stale projection accepted", err)
+		}
+	})
+	t.Run("serialized reaction toggles", func(t *testing.T) {
+		tid := u + "main"
+		seq, err := s.AppendThreadEvent(ctx, nil, seams.ThreadEvent{UserID: u, ThreadID: tid, Kind: "user_message", Payload: json.RawMessage(`{"content":"hello"}`)})
+		if err != nil || seq != 1 {
+			t.Fatal(seq, err)
+		}
+		reaction := seams.Reaction{UserID: u, MessageID: "1", Emoji: "👍"}
+		id := uuid.NewString()
+		var wg sync.WaitGroup
+		for i := range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				key := ""
+				if i%2 == 0 {
+					key = id
+				}
+				if _, err := s.ToggleReaction(ctx, tid, key, reaction); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		events, err := s.ListThreadEvents(ctx, tid, 1, true, 100)
+		if err != nil || len(events) != 11 {
+			t.Fatal(len(events), err)
+		}
+		for i, e := range events {
+			var r seams.Reaction
+			if e.Kind != "message.reaction" || json.Unmarshal(e.Payload, &r) != nil || r.Active != (i%2 == 0) || r.MessageID != "1" || r.Emoji != reaction.Emoji || r.UserID != u {
+				t.Fatal(i, r)
+			}
+		}
+		reaction.Emoji = "🎉"
+		if _, err := s.ToggleReaction(ctx, tid, id, reaction); !errors.Is(err, seams.ErrConflict) {
+			t.Fatal(err)
+		}
+	})
 	t.Run("atomic cancel and replay", func(t *testing.T) {
 		tid, id := u+"main", u+"cancel"
 		if err := s.CreateTurn(ctx, nil, seams.Turn{UserID: u, ThreadID: tid, TurnID: id, Status: "WAITING", Revision: 2}); err != nil {

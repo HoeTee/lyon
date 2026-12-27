@@ -16,6 +16,9 @@ import (
 )
 
 type historyMessage struct {
+	MessageID string           `json:"message_id,omitempty"`
+	ReplyTo   *seams.ReplyTo   `json:"reply_to,omitempty"`
+	Reactions []seams.Reaction `json:"reactions,omitempty"`
 	*PeerMarker
 	TurnID    string         `json:"turn_id,omitempty"`
 	CreatedAt *time.Time     `json:"created_at,omitempty"`
@@ -119,6 +122,7 @@ func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seam
 		return historyMessage{}, false
 	}
 	var m struct {
+		ReplyTo                 *seams.ReplyTo `json:"reply_to"`
 		Role, Text              string
 		Content, Result, Output json.RawMessage
 		artifactPayload
@@ -131,6 +135,8 @@ func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seam
 		msg.CreatedAt = &e.CreatedAt
 	}
 	if role != "tool" {
+		msg.MessageID = strconv.FormatInt(e.Seq, 10)
+		msg.ReplyTo = m.ReplyTo
 		var content string
 		_ = json.Unmarshal(m.Content, &content)
 		msg.Content = redact.Text(cmp.Or(content, m.Text))
@@ -226,12 +232,21 @@ func (s *PublicServer) historyPage(w http.ResponseWriter, r *http.Request, th *s
 		return
 	}
 	limit = min(limit, 200)
-	end := th.LastEventSeq
-	// Library pages scan newer IDs too, so an older reference never reappears.
-	if before > 0 && !library {
-		end = min(end, before-1)
+	if !library {
+		items, err := s.recentMessages(r.Context(), th, before, limit+1)
+		if err != nil {
+			mapError(w, r, err)
+			return
+		}
+		var next int64
+		if len(items) > limit {
+			items = items[1:]
+			next = items[0].Seq
+		}
+		writeJSON(w, 200, map[string]any{"thread_id": th.ThreadID, "items": items, "next_before_seq": next})
+		return
 	}
-	items := make([]historyMessage, 0, limit+1)
+	end := th.LastEventSeq
 	cards := []threadArtifactItem{}
 	seen := map[string]bool{}
 	more := false
@@ -239,10 +254,6 @@ func (s *PublicServer) historyPage(w http.ResponseWriter, r *http.Request, th *s
 		m, ok := s.transcriptMessage(r.Context(), th.UserID, e)
 		if !ok {
 			return true
-		}
-		if !library {
-			items = append(items, m)
-			return len(items) <= limit
 		}
 		for _, a := range m.Artifacts {
 			if seen[a.ID] {
@@ -264,21 +275,41 @@ func (s *PublicServer) historyPage(w http.ResponseWriter, r *http.Request, th *s
 		mapError(w, r, err)
 		return
 	}
-	if library {
-		page := map[string]any{"thread_id": th.ThreadID, "items": cards, "has_more": more}
-		if more {
-			page["next_before_seq"] = cards[len(cards)-1].Seq
+	page := map[string]any{"thread_id": th.ThreadID, "items": cards, "has_more": more}
+	if more {
+		page["next_before_seq"] = cards[len(cards)-1].Seq
+	}
+	writeJSON(w, 200, page)
+}
+
+// Scan from the head even for older pages: reactions can postdate the page boundary.
+func (s *PublicServer) recentMessages(ctx context.Context, th *seams.Thread, before int64, limit int) ([]historyMessage, error) {
+	items := make([]historyMessage, 0, limit)
+	seen := map[[3]string]bool{}
+	active := map[string][]seams.Reaction{}
+	err := s.reverseEvents(ctx, th.ThreadID, th.LastEventSeq, func(e seams.ThreadEvent) bool {
+		if e.Kind == "message.reaction" {
+			var r seams.Reaction
+			if json.Unmarshal(e.Payload, &r) == nil {
+				key := [3]string{r.MessageID, r.UserID, r.Emoji}
+				if !seen[key] && r.Active {
+					active[r.MessageID] = append(active[r.MessageID], r)
+				}
+				seen[key] = true
+			}
+			return true
 		}
-		writeJSON(w, 200, page)
-		return
-	}
-	var next int64
-	if len(items) > limit {
-		items = items[:limit]
-		next = items[limit-1].Seq
-	}
+		if before > 0 && e.Seq >= before {
+			return true
+		}
+		if m, ok := s.transcriptMessage(ctx, th.UserID, e); ok {
+			m.Reactions = active[m.MessageID]
+			items = append(items, m)
+		}
+		return len(items) < limit
+	})
 	slices.Reverse(items)
-	writeJSON(w, 200, map[string]any{"thread_id": th.ThreadID, "items": items, "next_before_seq": next})
+	return items, err
 }
 
 // Repository reads forward; walk disjoint sequence windows from the requested end.
