@@ -432,11 +432,7 @@ func (r *Registry) SyncUserFromRepo(ctx context.Context, userID string) (*Regist
 		}
 		placement := strings.ToUpper(strings.TrimSpace(srv.Placement))
 		if placement == "" || placement == "AUTO" {
-			if strings.EqualFold(srv.Transport, "STDIO") {
-				placement = "LOCAL_DAEMON"
-			} else {
-				placement = "CLOUD_GATEWAY"
-			}
+			placement = "CLOUD_GATEWAY"
 		}
 		for _, tc := range toolsByServer[srv.ServerID] {
 			if strings.TrimSpace(tc.ToolName) == "" {

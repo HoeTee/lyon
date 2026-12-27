@@ -10,6 +10,20 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestCloudMCPRejectsLocalReconnect(t *testing.T) {
+	hub := NewHub(Config{AllowUnpairedForTest: true})
+	defer hub.Close()
+	for _, mode := range []string{"CLOUD", "LOCAL"} {
+		hub.registerDaemon(newConnectedDaemon(ConnectedWorkspace{WorkspaceID: "same-id", Mode: mode}, false))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := hub.Call(ctx, "same-id", &handsv1.HostFrame{McpProxy: &handsv1.McpProxyReq{RequiredPlacement: "CLOUD_WORKSPACE", ServerName: "demo", Method: "tools/call"}})
+	if !errors.Is(err, seams.ErrForbidden) {
+		t.Fatalf("expected rejection before enqueue, got %v", err)
+	}
+}
+
 func TestHubPreDispatchOfflineVsInFlightDisconnect(t *testing.T) {
 	ctx := context.Background()
 	hub := NewHub(Config{AllowUnpairedForTest: true})

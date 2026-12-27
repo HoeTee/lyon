@@ -300,8 +300,8 @@ func TestM6_ThreeDimensionalMCPRoutingAndPolicy(t *testing.T) {
 	if got := resolveCoreMCPPlacement("STREAMABLE_HTTP", "AUTO", "https://mcp.example.com/v1"); got != "CLOUD_GATEWAY" {
 		t.Fatalf("expected remote HTTPS auto-placement CLOUD_GATEWAY, got %s", got)
 	}
-	if got := resolveCoreMCPPlacement("STDIO", "AUTO", ""); got != "LOCAL_DAEMON" {
-		t.Fatalf("expected STDIO auto-placement LOCAL_DAEMON, got %s", got)
+	if got := resolveCoreMCPPlacement("STDIO", "AUTO", ""); got != "CLOUD_WORKSPACE" {
+		t.Fatalf("expected registered STDIO auto-placement CLOUD_WORKSPACE, got %s", got)
 	}
 
 	mcpSrv, err := env.repo.UpsertMCPServer(ctx, seams.MCPServer{

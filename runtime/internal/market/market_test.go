@@ -93,6 +93,9 @@ func TestSkillMDUploadsAreIndependent(t *testing.T) {
 		t.Fatalf("lost skills: %d, %v", len(skills), err)
 	}
 	for _, sk := range skills {
+		if len(sk.Environments) != 1 || sk.Environments[0] != "CLOUD" {
+			t.Fatalf("package environments: %v", sk.Environments)
+		}
 		if !ids[sk.PackageID] {
 			t.Fatal("unrelated skill replaced")
 		}

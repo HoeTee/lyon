@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,13 @@ func TestRealtimeProviderSelection(t *testing.T) {
 	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
 	f.addRealtime("ws://127.0.0.1/?token=invalid", key, false, true, 400)
 	first := f.addRealtime("ws://127.0.0.1/?model=existing", key, false, true, 201)
+	for query, want := range map[string]string{"": "", "?model=override": "", "?provider_id=" + first + "&model=override": "override"} {
+		var out struct{ Realtime realtimeCapability }
+		raw := f.request("GET", "/v1/speech/capabilities"+query, "", 200)
+		if json.Unmarshal(raw, &out) != nil || out.Realtime.Ready != (want != "") || out.Realtime.Model != want {
+			t.Errorf("%s: unexpected selection %+v", query, out.Realtime)
+		}
+	}
 	def := f.addRealtime("ws://127.0.0.1/", key, true, true, 201)
 	disabled := f.addRealtime("ws://127.0.0.1/", key, false, false, 201)
 	for _, path := range []string{speechModelsPath, "/v1/speech/capabilities"} {
@@ -51,7 +59,7 @@ func TestRealtimeProviderSelection(t *testing.T) {
 				t.Fatal("invalid capabilities")
 			}
 			rt := out.Realtime
-			if rt.Ready != (want != "") || rt.ProviderID != want || rt.WSPath != realtimePath || (rt.Ready && (rt.Voice != "nova" || rt.ProviderName != "phone")) || (want == first && rt.Model != "existing") || (want == def && rt.Model != "voice-live") {
+			if rt.Ready != (want != "") || rt.ProviderID != want || rt.WSPath != realtimePath || (rt.Ready && (rt.Voice != "nova" || rt.ProviderName != "phone" || rt.Model != "voice-live")) {
 				t.Fatalf("wrong capability: %+v", rt)
 			}
 		}
@@ -64,7 +72,7 @@ func TestRealtimeProviderSelection(t *testing.T) {
 		}
 	}
 	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "false")
-	if rt, _, _ := f.server.resolveRealtime(t.Context(), f.user, first); rt.Ready {
+	if rt, _, _ := f.server.resolveRealtime(t.Context(), f.user, url.Values{"provider_id": {first}}); rt.Ready {
 		t.Fatal("private endpoint not rechecked")
 	}
 }
@@ -85,7 +93,7 @@ func TestRealtimeBridge(t *testing.T) {
 		{websocket.TextMessage, `{"type":"response.create"}`, `{"type":"response.done"}`},
 	}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+key || r.URL.RawQuery != "model=voice-live" || r.Header.Get("Cookie") != "" || r.Header.Get("Sec-WebSocket-Protocol") != "" {
+		if r.Header.Get("Authorization") != "Bearer "+key || r.URL.RawQuery != "model=gpt-realtime" || r.Header.Get("OpenAI-Beta") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Sec-WebSocket-Protocol") != "" {
 			t.Error("incorrect upstream authentication or model")
 		}
 		var upgrader websocket.Upgrader
@@ -111,7 +119,7 @@ func TestRealtimeBridge(t *testing.T) {
 		closed <- err
 	}))
 	defer up.Close()
-	id := f.addRealtime("ws"+strings.TrimPrefix(up.URL, "http"), key, false, true, 201)
+	id := f.addRealtime("ws"+strings.TrimPrefix(up.URL, "http")+"?model=stale", key, false, true, 201)
 	finished := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.handler.ServeHTTP(w, r)
@@ -120,7 +128,7 @@ func TestRealtimeBridge(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	endpoint := "ws" + strings.TrimPrefix(srv.URL, "http") + realtimePath + "?provider_id=" + id
+	endpoint := "ws" + strings.TrimPrefix(srv.URL, "http") + realtimePath + "?provider_id=" + id + "&model=gpt-realtime"
 	for status, h := range map[int]http.Header{401: {}, 403: {"Authorization": {"Bearer " + f.user}, "Origin": {"https://other.invalid"}}, 503: {"Authorization": {"Bearer " + rand.Text()}}} {
 		c, resp, err := websocket.DefaultDialer.Dial(endpoint, h)
 		if err == nil {

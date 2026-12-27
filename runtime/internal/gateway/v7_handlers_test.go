@@ -10,6 +10,30 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestLegacyPackageSkillInventory(t *testing.T) {
+	env := newTestEnv(t)
+	sk, _, err := env.repo.UpsertSkill(t.Context(), seams.Skill{OwnerUserID: "u_alice", Name: "Notes", PackageID: "office", Environments: []string{"CLOUD", "LOCAL"}, Enabled: true}, "PERSON", "u_alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, raw := doJSON(t, "GET", env.pubURL+"/v1/skills", env.humanToken, nil)
+	if resp.StatusCode != 200 || !bytes.Contains(raw, []byte(`"environments":["CLOUD"]`)) {
+		t.Fatalf("legacy package inventory: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, "POST", env.pubURL+"/v1/skills", env.humanToken, map[string]any{"skill_id": sk.SkillID, "name": sk.Name, "body_md": "updated", "environments": []string{"LOCAL"}})
+	if resp.StatusCode != 201 || !bytes.Contains(raw, []byte(`"package_id":"office"`)) || !bytes.Contains(raw, []byte(`"environments":["CLOUD"]`)) {
+		t.Fatalf("package edit lost placement: %d %s", resp.StatusCode, raw)
+	}
+}
+
+func TestRegisteredSTDIORequiresCloud(t *testing.T) {
+	env := newTestEnv(t)
+	resp, raw := doJSON(t, "POST", env.pubURL+"/v1/mcp/servers", env.humanToken, map[string]any{"name": "docs", "transport": "STDIO", "placement": "LOCAL_DAEMON"})
+	if resp.StatusCode != 201 || !bytes.Contains(raw, []byte(`"effective_placement":"CLOUD_WORKSPACE"`)) || bytes.Contains(raw, []byte("LOCAL_DAEMON")) {
+		t.Fatalf("registered STDIO placement: %d %s", resp.StatusCode, raw)
+	}
+}
+
 func TestGlobalMCPPublicInventory(t *testing.T) {
 	env := newTestEnv(t)
 	_, err := env.repo.UpsertMCPServer(t.Context(), seams.MCPServer{UserID: "u_admin", TenantScope: "GLOBAL", Name: "shared", Transport: "STREAMABLE_HTTP", HeadersJSON: json.RawMessage(`{"X-Private":"header-marker"}`), CommandJSON: json.RawMessage(`{"args":["arg-marker"]}`), EndpointURL: "https://example.org/url-marker", Enabled: true})

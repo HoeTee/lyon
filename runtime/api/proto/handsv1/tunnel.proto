@@ -116,6 +116,7 @@ message McpProxyReq {
   string method      = 2;
   bytes  params_json = 3;
   uint32 timeout_sec = 4;
+  string required_placement = 5;
 }
 
 message CancelRequest {

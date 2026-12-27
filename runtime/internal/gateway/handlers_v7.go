@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -17,17 +18,14 @@ import (
 )
 
 // ResolveMCPPlacement applies M6 auto-placement rules:
-//   - STDIO -> LOCAL_DAEMON (unless explicitly CLOUD_WORKSPACE)
+//   - Registered STDIO -> CLOUD_WORKSPACE
 //   - STREAMABLE_HTTP / HTTP_SSE pointing to localhost/loopback -> LOCAL_DAEMON
 //   - STREAMABLE_HTTP / HTTP_SSE pointing to remote host -> CLOUD_GATEWAY
 func ResolveMCPPlacement(transport, placement, endpointURL string) string {
 	t := strings.ToUpper(strings.TrimSpace(transport))
 	p := strings.ToUpper(strings.TrimSpace(placement))
 	if t == "STDIO" {
-		if p == "CLOUD_WORKSPACE" {
-			return "CLOUD_WORKSPACE"
-		}
-		return "LOCAL_DAEMON"
+		return "CLOUD_WORKSPACE"
 	}
 	if mcpclient.IsLocalhostURL(endpointURL) {
 		if p == "CLOUD_WORKSPACE" {
@@ -102,6 +100,17 @@ func (s *PublicServer) handleCreateSkillV2(w http.ResponseWriter, r *http.Reques
 		Enabled:                true,
 		CreatedAt:              time.Now().UTC(),
 	}
+	if sk.SkillID != "" {
+		previous, err := s.repo.GetSkill(r.Context(), p.UserID, sk.SkillID)
+		if err != nil && !errors.Is(err, seams.ErrNotFound) {
+			mapError(w, r, err)
+			return
+		}
+		if previous != nil && previous.SkillID == sk.SkillID && previous.PackageID != "" {
+			sk.PackageID, sk.LocalRelPath, sk.SourceRepo = previous.PackageID, previous.LocalRelPath, previous.SourceRepo
+			sk.RestrictPackageEnv()
+		}
+	}
 	authorKind := "PERSON"
 	if p.Origin != seams.OriginHuman {
 		authorKind = "BOT"
@@ -158,6 +167,7 @@ func (s *PublicServer) handleRevertSkill(w http.ResponseWriter, r *http.Request)
 		mapError(w, r, err)
 		return
 	}
+	saved.RestrictPackageEnv()
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -313,7 +323,9 @@ func (s *PublicServer) handleUpsertMCPServer(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	placement := strings.ToUpper(strings.TrimSpace(req.Placement))
-	if placement == "" {
+	if transport == "STDIO" {
+		placement = "CLOUD_WORKSPACE"
+	} else if placement == "" {
 		placement = "AUTO"
 	}
 	enabled := true

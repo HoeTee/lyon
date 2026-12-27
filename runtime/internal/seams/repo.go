@@ -461,6 +461,13 @@ type Skill struct {
 	UpdatedAt              time.Time `json:"updated_at,omitempty" db:"updated_at"`
 }
 
+// RestrictPackageEnv also covers packages installed before CLOUD-only fanout.
+func (s *Skill) RestrictPackageEnv() {
+	if s.PackageID != "" {
+		s.Environments = []string{"CLOUD"}
+	}
+}
+
 type SkillRevision struct {
 	SkillID     string    `json:"skill_id" db:"skill_id"`
 	Revision    int       `json:"revision" db:"revision"`
@@ -481,12 +488,16 @@ type BotSkillBinding struct {
 	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
 }
 
-// WithMarketPlacement constrains package servers, including legacy rows and bot overrides.
+// WithMarketPlacement constrains registered STDIO and package servers, including
+// legacy rows and bot overrides. Workspace-native catalogs bypass registration.
 func (s MCPServer) WithMarketPlacement(placement string) string {
+	if strings.EqualFold(strings.TrimSpace(s.Transport), "STDIO") {
+		return "CLOUD_WORKSPACE"
+	}
 	if s.PackageID == "" {
 		return placement
 	}
-	if strings.EqualFold(s.Transport, "STDIO") || placement == "CLOUD_WORKSPACE" {
+	if placement == "CLOUD_WORKSPACE" {
 		return "CLOUD_WORKSPACE"
 	}
 	return "CLOUD_GATEWAY"

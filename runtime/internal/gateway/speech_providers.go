@@ -70,7 +70,7 @@ func realtimeEndpoint(ctx context.Context, c speechConfig) (*url.URL, bool) {
 			return nil, false
 		}
 	}
-	if q.Get("model") == "" && c.RealtimeModel != "" {
+	if c.RealtimeModel != "" {
 		q.Set("model", c.RealtimeModel)
 		u.RawQuery = q.Encode()
 	}
