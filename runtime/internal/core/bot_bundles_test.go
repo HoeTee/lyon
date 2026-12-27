@@ -13,8 +13,33 @@ import (
 	"github.com/king-ly01/lyon-sdk/pluginv1"
 )
 
+func TestCloudPlacementReachesMCPProxy(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	ctx := t.Context()
+	host := newFakeExecHost()
+	e.brain.ExecHost = host
+	_, err := e.repo.UpsertMCPServer(ctx, seams.MCPServer{UserID: e.userID, Name: "docs", PackageID: "office", Enabled: true, ScopeDefault: "GLOBAL", Transport: "STDIO"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := e.brain.execDynamicMCPTool(ctx, &middleware.ToolReq{UserID: e.userID, SessionID: e.sessionID, ToolName: "mcp.docs.run", ArgsJSON: json.RawMessage(`{}`)})
+	if err != nil || resp.IsError {
+		t.Fatal(resp, err)
+	}
+	tool := &pluginbus.CompiledTool{PluginID: "docs", Placement: "CLOUD_WORKSPACE", Transport: "STDIO", Contract: pluginv1.ToolContract{Name: "run"}}
+	result, err := e.brain.dispatchPluginBusTool(ctx, tool, pluginv1.InvokeReq{UserID: e.userID, SessionID: e.sessionID, Arguments: json.RawMessage(`{}`)})
+	if err != nil || result.IsError || host.CallCount() != 2 {
+		t.Fatal(result, err, host.CallCount())
+	}
+	for _, frame := range host.callFrames {
+		if frame.McpProxy == nil || frame.McpProxy.RequiredPlacement != "CLOUD_WORKSPACE" {
+			t.Fatalf("lost cloud placement: %+v", frame.McpProxy)
+		}
+	}
+}
+
 func TestDottedMCPPolicyAndDispatch(t *testing.T) {
-	e := setupTestEnv(t, "LOCAL", nil)
+	e := setupTestEnv(t, "CLOUD", nil)
 	bot, err := e.repo.GetBot(t.Context(), e.userID, e.botID)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +71,7 @@ func TestDottedMCPPolicyAndDispatch(t *testing.T) {
 	}
 	proxy := host.callFrames[0].McpProxy
 	var args struct{ Name string }
-	if proxy.ServerName != "docs.example.org" || json.Unmarshal(proxy.ParamsJSON, &args) != nil || args.Name != "search.all" {
+	if proxy.RequiredPlacement != "CLOUD_WORKSPACE" || proxy.ServerName != "docs.example.org" || json.Unmarshal(proxy.ParamsJSON, &args) != nil || args.Name != "search.all" {
 		t.Fatalf("wrong routing: %+v", proxy)
 	}
 }
@@ -129,7 +154,16 @@ func TestBotBundleTurnIsolation(t *testing.T) {
 		if has("mcp.docs.read") != enabled || has("mcp.docs.edit") {
 			t.Fatalf("%s leaked or missing MCP tools", bot.BotID)
 		}
-		resp, err := e.brain.execSkillLoad(c, &middleware.ToolReq{UserID: e.userID, ArgsJSON: json.RawMessage(`{"skill_id":"notes"}`)})
+		for _, env := range []string{"LOCAL", "LOCAL (running)", ""} {
+			if len(e.brain.EffectiveSkills(c, e.userID, bot.BotID, env)) != 0 {
+				t.Fatalf("package advertised in %q", env)
+			}
+			resp, err := e.brain.execSkillLoad(c, &middleware.ToolReq{UserID: e.userID, ExecutionKind: env, ArgsJSON: json.RawMessage(`{"skill_id":"notes"}`)})
+			if err != nil || !resp.IsError || len(resp.Data) != 0 {
+				t.Fatal(resp, err)
+			}
+		}
+		resp, err := e.brain.execSkillLoad(c, &middleware.ToolReq{UserID: e.userID, ExecutionKind: "CLOUD", ArgsJSON: json.RawMessage(`{"skill_id":"notes"}`)})
 		if err != nil || resp.IsError == enabled {
 			t.Fatal(resp, err)
 		}

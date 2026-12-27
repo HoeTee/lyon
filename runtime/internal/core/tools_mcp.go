@@ -142,9 +142,10 @@ func (b *Brain) dispatchPluginBusTool(ctx context.Context, tool *pluginbus.Compi
 		LeaseEpoch:  epoch,
 		WorkspaceID: wsID,
 		McpProxy: &handsv1.McpProxyReq{
-			ServerName: cmp.Or(tool.PluginName, tool.PluginID),
-			Method:     "tools/call",
-			ParamsJSON: callParams,
+			RequiredPlacement: strings.ToUpper(strings.TrimSpace(tool.Placement)),
+			ServerName:        cmp.Or(tool.PluginName, tool.PluginID),
+			Method:            "tools/call",
+			ParamsJSON:        callParams,
 		},
 	})
 	if err != nil {
@@ -229,9 +230,10 @@ func (b *Brain) execDynamicMCPTool(ctx context.Context, req *middleware.ToolReq)
 			LeaseEpoch:  epoch,
 			WorkspaceID: wsID,
 			McpProxy: &handsv1.McpProxyReq{
-				ServerName: eff.Server.Name,
-				Method:     "tools/call",
-				ParamsJSON: callParams,
+				RequiredPlacement: eff.EffectivePlacement,
+				ServerName:        eff.Server.Name,
+				Method:            "tools/call",
+				ParamsJSON:        callParams,
 			},
 		})
 		if err != nil {

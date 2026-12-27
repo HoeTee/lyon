@@ -199,11 +199,25 @@ func skillAllowsEnv(envs []string, env string) bool {
 func (b *Brain) EffectiveSkills(ctx context.Context, userID, botID, env string) []EffectiveSkill {
 	var out []EffectiveSkill
 	for _, v := range b.snapshot(ctx, userID, botID).skills {
+		if v.Skill.PackageID != "" && !hasCloudEnvironment(env) {
+			continue
+		}
 		if skillAllowsEnv(v.Skill.Environments, env) {
 			out = append(out, v)
 		}
 	}
 	return out
+}
+
+// Runtime context lists workspace kinds with optional status, e.g. "CLOUD (running)".
+func hasCloudEnvironment(env string) bool {
+	for _, entry := range strings.Split(env, ",") {
+		kind, _, _ := strings.Cut(entry, "(")
+		if strings.EqualFold(strings.TrimSpace(kind), "CLOUD") {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Brain) snapshotSkills(ctx context.Context, s *bundleSnapshot) []EffectiveSkill {
@@ -221,6 +235,7 @@ func (b *Brain) snapshotSkills(ctx context.Context, s *bundleSnapshot) []Effecti
 			v = BundleBinding{Enabled: true, Mode: "ATTACHED"}
 		}
 		if v.Enabled {
+			sk.RestrictPackageEnv()
 			out = append(out, EffectiveSkill{Skill: sk, Mode: v.Mode})
 		}
 	}
@@ -263,6 +278,10 @@ func (b *Brain) execSkillLoad(ctx context.Context, req *middleware.ToolReq) (*mi
 			return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_NOT_FOUND", Output: fmt.Sprintf("skill %q not found", lookup)}, nil
 		}
 	}
+	if sk.PackageID != "" && !strings.EqualFold(req.ExecutionKind, "CLOUD") {
+		return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_DISABLED", Output: "Package skills require a CLOUD workspace"}, nil
+	}
+	sk.RestrictPackageEnv()
 	if !sk.Enabled || (sk.Status != "" && sk.Status != "ACTIVE") {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "SKILL_INACTIVE", Output: fmt.Sprintf("skill %q is not active (status=%s)", lookup, sk.Status)}, nil
 	}
@@ -352,10 +371,7 @@ func resolveCoreMCPPlacement(transport, placement, endpointURL string) string {
 	t := strings.ToUpper(strings.TrimSpace(transport))
 	p := strings.ToUpper(strings.TrimSpace(placement))
 	if t == "STDIO" {
-		if p == "CLOUD_WORKSPACE" {
-			return "CLOUD_WORKSPACE"
-		}
-		return "LOCAL_DAEMON"
+		return "CLOUD_WORKSPACE"
 	}
 	if mcpclient.IsLocalhostURL(endpointURL) {
 		if p == "CLOUD_WORKSPACE" {

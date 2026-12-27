@@ -252,6 +252,9 @@ func (s *PublicServer) handleListSkills(w http.ResponseWriter, r *http.Request) 
 	if skills == nil {
 		skills = []seams.Skill{}
 	}
+	for i := range skills {
+		skills[i].RestrictPackageEnv()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"skills": skills})
 }
 

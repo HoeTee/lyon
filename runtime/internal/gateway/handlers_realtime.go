@@ -24,27 +24,35 @@ type realtimeCapability struct {
 	WSPath       string `json:"ws_path"`
 }
 
-func (s *PublicServer) resolveRealtime(ctx context.Context, user, id string) (realtimeCapability, *url.URL, string) {
+func (s *PublicServer) resolveRealtime(ctx context.Context, user string, query url.Values) (realtimeCapability, *url.URL, string) {
 	off := realtimeCapability{WSPath: realtimePath}
 	providers, err := s.speechProviders(user)
 	if err != nil || s.secretBox == nil {
 		return off, nil, ""
 	}
-	for _, preferred := range []bool{true, false} {
-		for _, p := range providers {
-			if p.Protocol != realtimeWS || p.Default != preferred || (id != "" && id != p.ID) || (p.Enabled != nil && !*p.Enabled) || p.SecretEnc == "" {
-				continue
-			}
-			u, ok := realtimeEndpoint(ctx, p.speechConfig)
-			if !ok {
-				continue
-			}
-			key, err := s.secretBox.Decrypt(p.SecretEnc)
-			if err != nil || key == "" {
-				continue
-			}
-			return realtimeCapability{Ready: true, ProviderID: p.ID, ProviderName: p.Name, Model: u.Query().Get("model"), Voice: p.Voice, WSPath: realtimePath}, u, key
+	id, model := query.Get("provider_id"), strings.TrimSpace(query.Get("model"))
+	if len(query["provider_id"]) > 1 || len(query["model"]) > 1 || len(model) > 256 || strings.ContainsAny(model, "\r\n\x00") {
+		return off, nil, ""
+	}
+	for _, p := range providers {
+		if (id == "" && !p.Default) || (id != "" && id != p.ID) {
+			continue
 		}
+		if p.Protocol != realtimeWS || (p.Enabled != nil && !*p.Enabled) || p.SecretEnc == "" {
+			continue
+		}
+		if model != "" {
+			p.RealtimeModel = model
+		}
+		u, ok := realtimeEndpoint(ctx, p.speechConfig)
+		if !ok {
+			continue
+		}
+		key, err := s.secretBox.Decrypt(p.SecretEnc)
+		if err != nil || key == "" {
+			continue
+		}
+		return realtimeCapability{Ready: true, ProviderID: p.ID, ProviderName: p.Name, Model: u.Query().Get("model"), Voice: p.Voice, WSPath: realtimePath}, u, key
 	}
 	return off, nil, ""
 }
@@ -72,7 +80,7 @@ func (s *PublicServer) handleRealtime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := principalFromContext(r.Context())
-	capability, u, key := s.resolveRealtime(r.Context(), p.UserID, r.URL.Query().Get("provider_id"))
+	capability, u, key := s.resolveRealtime(r.Context(), p.UserID, r.URL.Query())
 	if !capability.Ready {
 		writeError(w, r, 503, "UNAVAILABLE", "realtime provider unavailable")
 		return
@@ -83,9 +91,6 @@ func (s *PublicServer) handleRealtime(w http.ResponseWriter, r *http.Request) {
 	}
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+key)
-	if strings.EqualFold(u.Hostname(), "api.openai.com") {
-		h.Set("OpenAI-Beta", "realtime=v1")
-	}
 	up, resp, err := dialer.DialContext(r.Context(), u.String(), h)
 	if err != nil {
 		if resp != nil {

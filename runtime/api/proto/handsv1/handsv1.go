@@ -155,10 +155,11 @@ type ExecRequest struct {
 }
 
 type McpProxyReq struct {
-	ServerName string `json:"server_name"`
-	Method     string `json:"method"`
-	ParamsJSON []byte `json:"params_json,omitempty"`
-	TimeoutSec uint32 `json:"timeout_sec,omitempty"`
+	RequiredPlacement string `json:"required_placement,omitempty"`
+	ServerName        string `json:"server_name"`
+	Method            string `json:"method"`
+	ParamsJSON        []byte `json:"params_json,omitempty"`
+	TimeoutSec        uint32 `json:"timeout_sec,omitempty"`
 }
 
 type CancelRequest struct {

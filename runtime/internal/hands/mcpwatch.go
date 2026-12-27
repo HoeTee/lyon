@@ -2109,6 +2109,10 @@ func (m *McpManager) proxyScoped(ctx context.Context, req *handsv1.McpProxyReq, 
 		return nil, newHandsError(CodeInvalidArg, "server_name and method are required", nil)
 	}
 
+	if req.RequiredPlacement == "CLOUD_WORKSPACE" && mode != ModeCloud {
+		return nil, newHandsError(CodeEACCES, "CLOUD_WORKSPACE MCP requires a CLOUD daemon", nil)
+	}
+
 	// Check managed_mcp.json first (trusted by construction via human-approved package install).
 	_, _ = m.ScanManaged()
 	m.mu.RLock()

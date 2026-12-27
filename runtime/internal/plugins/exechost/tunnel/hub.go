@@ -192,6 +192,9 @@ func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *han
 	if frame.WorkspacePkg != nil && d.info.Mode != "CLOUD" {
 		return nil, seams.ErrForbidden
 	}
+	if frame.McpProxy != nil && frame.McpProxy.RequiredPlacement == "CLOUD_WORKSPACE" && d.info.Mode != "CLOUD" {
+		return nil, fmt.Errorf("%w: CLOUD_WORKSPACE MCP requires a CLOUD daemon, connected mode is %q", seams.ErrForbidden, d.info.Mode)
+	}
 	cp := *frame
 	cp.ReqID = reqID
 	respCh := make(chan *handsv1.DaemonFrame, 1)

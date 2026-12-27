@@ -422,6 +422,13 @@ done
 		t.Fatalf("TrustMcp failed: %+v", trustResp)
 	}
 
+	denied, _ := d.Dispatch(ctx, &handsv1.HostFrame{McpProxy: &handsv1.McpProxyReq{
+		RequiredPlacement: "CLOUD_WORKSPACE", ServerName: "demo", Method: "tools/list",
+	}})
+	if denied.Error == nil || denied.Error.Code != CodeEACCES {
+		t.Fatalf("trusted local server accepted cloud request: %+v", denied)
+	}
+
 	// Now tools/list and tools/call succeed over stdio JSON-RPC!
 	listResp, _ := d.Dispatch(ctx, &handsv1.HostFrame{
 		ReqID:    3,
