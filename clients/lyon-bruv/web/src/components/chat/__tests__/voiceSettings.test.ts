@@ -103,6 +103,33 @@ it('unlocks and previews a scoped candidate without committing it, then aborts o
   expect(signal.aborted).toBe(true);
 });
 
+it.each([
+  ['Qwen-Omni-Realtime', 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime', 'qwen-omni-turbo-realtime', 'Cherry'],
+  ['GLM-Realtime', 'wss://open.bigmodel.cn/api/paas/v4/realtime', 'glm-realtime', 'tongtong'],
+  ['OpenAI Realtime', 'wss://api.openai.com/v1/realtime', 'gpt-realtime', 'alloy'],
+])('creates, selects and removes %s without legacy speech fields', async (label, base_url, realtime_model, voice) => {
+  const realtime = { ...provider, protocol: 'realtime_ws' as const, id: 'rt', name: label };
+  const create = vi.spyOn(api, 'createSpeechProvider').mockResolvedValue(realtime);
+  vi.mocked(api.listSpeechProviders).mockResolvedValue({ providers: [realtime] });
+  const remove = vi.spyOn(api, 'deleteSpeechProvider').mockResolvedValue(undefined);
+  const setup = [...document.querySelectorAll('section')].find(section => section.textContent?.includes(label));
+  await act(async () => setup!.querySelector('button')!.click());
+  const form = document.querySelector('form')!;
+  const key = form.querySelector<HTMLInputElement>('[type=password]')!;
+  key.value = crypto.randomUUID();
+  await act(async () => form.requestSubmit());
+  expect(key.value).toBe('');
+  expect(create.mock.calls[0][0]).toEqual({ protocol: 'realtime_ws', name: expect.stringContaining(label), base_url,
+    realtime_model, voice, is_default: false, api_key: expect.any(String) });
+  expect(useAppStore.getState().speechProviderId).toBe('rt');
+  vi.mocked(api.getSpeechCapabilities).mockRejectedValue(new APIError(503, {}));
+  expect((await resolveSpeech('stt')).browser).toBe(true);
+  expect((await resolveSpeech('tts')).browser).toBe(true);
+  await click('Delete');
+  expect(remove).toHaveBeenCalledWith('rt');
+  expect(useAppStore.getState().speechProviderId).toBe('');
+});
+
 it('sends separate optional Doubao resource IDs without a cluster or shared resource', async () => {
   const create = vi.spyOn(api, 'createSpeechProvider').mockResolvedValue(provider);
   const setup = [...document.querySelectorAll('button')].find(b => b.closest('section')?.textContent?.includes('Volcengine') && b.textContent === 'Set up');

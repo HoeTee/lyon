@@ -5,6 +5,7 @@ import { speakWithBrowserTts } from './browserSpeech';
 import { isDictating } from './localDictation';
 import { markdownToSpeech, speechChunks } from './markdownToSpeech';
 import { deadline, resolveSpeech, speechLocale } from './speechRoute';
+import { streamingTtsQueue } from './streamingTtsQueue';
 
 let context: AudioContext | undefined;
 let output: AbortController | undefined;
@@ -16,6 +17,54 @@ export function unlockAudio() {
     if (context.state !== 'running') void context.resume().catch(() => {});
   } catch { /* HTMLAudioElement works without Web Audio. */ }
   if (globalThis.speechSynthesis?.paused) globalThis.speechSynthesis.resume();
+}
+
+export function audioContext() {
+  unlockAudio();
+  if (!context) throw new Error('Web Audio unavailable');
+  return context;
+}
+
+export function audioSchedule(ctx: AudioContext, meter: (level: number) => void, idle: () => void) {
+  const sources = new Set<AudioBufferSourceNode>();
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 512;
+  const samples = new Float32Array(analyser.fftSize);
+  let frame = 0;
+  let next = 0;
+  function tick() {
+    analyser.getFloatTimeDomainData(samples);
+    meter(Math.min(1, 9 * Math.sqrt(samples.reduce((sum, n) => sum + n * n, 0) / samples.length)));
+    frame = requestAnimationFrame(tick);
+  }
+  return {
+    play(buffer: AudioBuffer, rate = 1) {
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = rate;
+      source.connect(ctx.destination);
+      source.connect(analyser);
+      source.onended = () => {
+        source.disconnect();
+        if (sources.delete(source) && !sources.size) {
+          cancelAnimationFrame(frame);
+          idle();
+        }
+      };
+      const start = Math.max(ctx.currentTime, next);
+      source.start(start);
+      next = start + buffer.duration / rate;
+      if (!sources.size) tick();
+      sources.add(source);
+    },
+    clear() {
+      cancelAnimationFrame(frame);
+      for (const node of sources) { node.onended = null; node.stop(); node.disconnect(); }
+      sources.clear();
+      next = 0;
+    },
+    get playing() { return sources.size > 0; },
+  };
 }
 
 export function subscribeOutput(listener: () => void) {
@@ -126,8 +175,7 @@ type PlaybackOptions = {
   blocked?: Blocked;
 };
 
-export async function speakVoice(text: string, parent: AbortSignal, options: PlaybackOptions = {}) {
-  const { ready, meter, candidate, scope, blocked } = options;
+function claimOutput(parent: AbortSignal) {
   parent.throwIfAborted();
   if (isDictating()) throw new DOMException('Microphone in use', 'InvalidStateError');
   stopOutput();
@@ -135,40 +183,82 @@ export async function speakVoice(text: string, parent: AbortSignal, options: Pla
   const signal = AbortSignal.any([run.signal, parent]);
   output = run;
   listeners.forEach(listener => listener());
-  try {
-    const { locale, speechLanguage, voiceSpeed, browserVoice, voiceEngine } = useAppStore.getState();
-    const route = await resolveSpeech('tts', signal);
-    if (scope && route.scope !== scope) throw new Error('Speech route changed');
-    const speed = Math.max(.5, Math.min(2, voiceSpeed));
-    const voice = candidate ?? route.voice;
-    let browser = route.browser;
-    for (const chunk of speechChunks(markdownToSpeech(text), browser ? 240 : 3500)) {
-      signal.throwIfAborted();
-      if (!chunk.trim()) continue;
-      let blob: Blob | undefined;
-      if (!browser) {
-        try {
-          blob = await api.synthesizeSpeech({ ...route.params, model: route.override || undefined,
-            text: chunk, voice: voice || undefined, language: speechLanguage || 'auto', signal: deadline(signal) });
-          if (!blob.size || !blob.type.startsWith('audio/')) throw new Error('Invalid speech response');
-        } catch (error) {
-          if (candidate || voiceEngine !== 'auto' || route.params.mode === 'local' ||
-            !(error instanceof APIError && error.status === 503 && error.code === 'UNAVAILABLE')) throw error;
-          browser = true;
-        }
+  return { signal, release() {
+    if (output === run) {
+      output = undefined;
+      listeners.forEach(listener => listener());
+    }
+  } };
+}
+
+async function speechPlayer(signal: AbortSignal, options: PlaybackOptions, streaming = false) {
+  const { ready, meter, candidate, scope, blocked } = options;
+  const { locale, speechLanguage, voiceSpeed, browserVoice, voiceEngine } = useAppStore.getState();
+  const route = await resolveSpeech('tts', signal);
+  if (scope && route.scope !== scope) throw new Error('Speech route changed');
+  const speed = Math.max(.5, Math.min(2, voiceSpeed));
+  const voice = candidate ?? route.voice;
+  let browser = route.browser;
+  let drained: (() => void) | undefined;
+  const schedule = streaming && context?.state === 'running' && typeof context.decodeAudioData === 'function'
+    ? audioSchedule(context, meter ?? (() => {}), () => drained?.()) : undefined;
+  const drain = async () => {
+    if (schedule?.playing) await new Promise<void>(resolve => { drained = resolve; });
+    signal.throwIfAborted();
+  };
+  signal.addEventListener('abort', () => { schedule?.clear(); drained?.(); }, { once: true });
+  async function prepare(chunk: string) {
+    signal.throwIfAborted();
+    let blob: Blob | undefined;
+    if (!browser) {
+      try {
+        blob = await api.synthesizeSpeech({ ...route.params, model: route.override || undefined,
+          text: chunk, voice: voice || undefined, language: speechLanguage || 'auto', signal: deadline(signal) });
+        if (!blob.size || !blob.type.startsWith('audio/')) throw new Error('Invalid speech response');
+      } catch (error) {
+        if (candidate || voiceEngine !== 'auto' || route.params.mode === 'local' ||
+          !(error instanceof APIError && error.status === 503 && error.code === 'UNAVAILABLE')) throw error;
+        browser = true;
       }
+    }
+    signal.throwIfAborted();
+    const buffer = schedule && blob ? await context!.decodeAudioData(await blob.arrayBuffer()).catch(() => undefined) : undefined;
+    return async () => {
       signal.throwIfAborted();
+      if (schedule && buffer && context?.state === 'running') {
+        schedule.play(buffer, speed);
+        ready?.();
+        return;
+      }
+      await drain();
       if (blob) await withActivation(() => playBlob(blob, signal, speed, ready, meter), signal, blocked);
       else for (const part of speechChunks(chunk, 240)) {
         signal.throwIfAborted();
         if (part.trim()) await withActivation(() => speakWithBrowserTts(part, speechLocale(locale, speechLanguage), signal,
           speed, route.browser ? voice : browserVoice, ready), signal, blocked);
       }
-    }
-  } finally {
-    if (output === run) {
-      output = undefined;
-      listeners.forEach(listener => listener());
-    }
+    };
   }
+  return { prepare, drain };
+}
+
+export function streamVoice(parent: AbortSignal, options: PlaybackOptions) {
+  const session = claimOutput(parent);
+  let player: ReturnType<typeof speechPlayer> | undefined;
+  const queue = streamingTtsQueue(session.signal, async (text, signal) => {
+    player ??= speechPlayer(signal, options, true);
+    return (await player).prepare(text);
+  });
+  const done = queue.done.then(async () => (await player)?.drain()).finally(session.release);
+  return { update: queue.update, finish: queue.finish, done };
+}
+
+export async function speakVoice(text: string, parent: AbortSignal, options: PlaybackOptions = {}) {
+  const session = claimOutput(parent);
+  try {
+    const player = await speechPlayer(session.signal, options);
+    for (const chunk of speechChunks(markdownToSpeech(text))) {
+      if (chunk.trim()) await (await player.prepare(chunk))();
+    }
+  } finally { session.release(); }
 }

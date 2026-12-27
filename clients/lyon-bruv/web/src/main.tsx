@@ -2,6 +2,8 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import { App } from './App';
+import { loadLocale } from './i18n';
+import { useAppStore } from './state/store';
 import { applyUiScale, getUiScale } from './utils/uiScale';
 
 applyUiScale(getUiScale());
@@ -17,6 +19,7 @@ try {
   // Ignore storage restrictions
 }
 
+await loadLocale(useAppStore.getState().locale);
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

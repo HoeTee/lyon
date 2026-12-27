@@ -204,6 +204,42 @@ describe('REQ-UI-009/010 voice routing and cleanup', () => {
     expect(abort).toHaveBeenCalledTimes(2);
   });
 
+  it('stops call recording after 480 ms of silence following speech', async () => {
+    useAppStore.setState({ voiceEngine: 'cloud' });
+    let tick: FrameRequestCallback;
+    let rms = 0;
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { tick = fn; return 1; });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } });
+    vi.stubGlobal('AudioContext', class {
+      close() {}
+      createAnalyser() { return { getFloatTimeDomainData: (data: Float32Array) => data.fill(rms) }; }
+      createMediaStreamSource() { return { connect: vi.fn() }; }
+    });
+    const stopped = vi.fn();
+    vi.stubGlobal('MediaRecorder', class {
+      state = 'recording';
+      onstop = vi.fn();
+      ondataavailable = vi.fn();
+      start() {}
+      stop() { stopped(); this.ondataavailable({ data: new Blob(['speech']) }); this.onstop(); }
+    });
+    vi.spyOn(api, 'transcribeAudio').mockResolvedValue({ text: 'hello', model: 'test' });
+    const input = captureVoice(new AbortController().signal, {
+      meter: vi.fn(), recorded: vi.fn(), listening() {
+        tick(5000);
+        rms = .04;
+        tick(5010);
+        rms = 0;
+        tick(5489);
+        expect(stopped).not.toHaveBeenCalled();
+        tick(5490);
+      },
+    });
+    await expect(input).resolves.toBe('hello');
+    expect(stopped).toHaveBeenCalledOnce();
+  });
+
   it('hangup stops cloud recording, releases tracks and closes the analyser', async () => {
     useAppStore.setState({ voiceEngine: 'cloud' });
     const run = new AbortController();

@@ -30,7 +30,7 @@ type TimelineSource = Pick<ThreadProjection, 'threadId' | 'messages' | 'voiceCal
 export function voiceTimeline(thread: TimelineSource, unreadAfter?: string) {
   const calls = new Map<string, CallRow>();
   for (const call of thread.voiceCalls ?? []) {
-    if (call.thread_id !== thread.threadId || !call.turn_ids.length) continue;
+    if (call.thread_id !== thread.threadId || (!call.turn_ids.length && !call.summary)) continue;
     calls.set(call.call_id, {
       id: `call-${call.call_id}`, role: 'system', createdAt: call.started_at, call, transcript: [],
     });

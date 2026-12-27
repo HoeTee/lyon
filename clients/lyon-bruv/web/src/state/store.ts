@@ -24,7 +24,7 @@ import type {
   VoiceCall,
   Workspace,
 } from '../api/types';
-import type { Locale } from '../i18n';
+import { loadLocale, type Locale } from '../i18n';
 
 export function upsertVoiceCall(call: VoiceCall) {
   useAppStore.setState(({ threads }) => {
@@ -345,6 +345,7 @@ export interface AppState {
   voiceProviderId: string;
   voiceSpeed: number;
   speechProviderId: string;
+  realtimeProviderId: string;
   speechLanguage: string;
   localStt: boolean;
   localTts: boolean;
@@ -368,7 +369,7 @@ export interface AppState {
   selectBot: (botId: string | null, delegation?: DelegationContext | null) => void;
   setSimpleMode: (v: boolean) => void;
   setTheme: (theme: ThemeMode) => void;
-  setLocale: (locale: Locale) => void;
+  setLocale: (locale: Locale) => Promise<void>;
   setDrawerOpen: (open: boolean, tab?: DrawerTab | 'computer') => void;
   setDrawerTab: (tab: DrawerTab) => void;
   setMarketplaceOpen: (open: boolean, target?: string) => void;
@@ -391,6 +392,7 @@ export interface AppState {
     voiceProviderId?: string;
     voiceSpeed?: number;
     speechProviderId?: string;
+    realtimeProviderId?: string;
     speechLanguage?: string;
     localStt?: boolean;
     localTts?: boolean;
@@ -527,6 +529,7 @@ export function resolveLanguage(language: Preferences['language']): Locale {
 export const accentPresets = { blue: '#3878ed', purple: '#8954dc', green: '#14865b', orange: '#db6919', pink: '#d64687' };
 const preferenceDefaults = { spellCheck: true, accentMode: 'bot_color', timezone: 'auto', languagePref: 'auto' as const, savingPreferences: false };
 const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') === 'en-US' ? 'en-US' : 'zh-CN';
+let localeRequest = 0;
 
 export const useAppStore = create<AppState>((set, get) => ({
   ...preferenceDefaults,
@@ -543,6 +546,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const prefs = await (patch ? api.updatePreferences(patch) : api.getPreferences());
       if (get().user?.user_id !== user.user_id) return;
       const locale = resolveLanguage(prefs.language);
+      const request = ++localeRequest;
+      await loadLocale(locale);
+      if (request !== localeRequest || get().user?.user_id !== user.user_id) return;
       writeStorage('lyon-bruv:locale', locale);
       const accentMode = accentPresets[prefs.accent as keyof typeof accentPresets] ?? prefs.accent;
       set({ locale, languagePref: prefs.language, timezone: prefs.timezone, accentMode, spellCheck: prefs.spell_check });
@@ -626,6 +632,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   voiceProviderId: readStorage<string>('lyon-bruv:voiceProviderId', ''),
   voiceSpeed: readStorage<number>('lyon-bruv:voiceSpeed', 1),
   speechProviderId: readStorage<string>('lyon-bruv:speechProviderId', ''),
+  realtimeProviderId: readStorage<string>('lyon-bruv:realtimeProviderId', ''),
   speechLanguage: readStorage<string>('lyon-bruv:speechLanguage', ''),
   localStt: readStorage<boolean>('lyon-bruv:localStt', false),
   localTts: readStorage<boolean>('lyon-bruv:localTts', false),
@@ -719,7 +726,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ theme });
   },
 
-  setLocale: (locale) => {
+  setLocale: async (locale) => {
+    const request = ++localeRequest;
+    await loadLocale(locale);
+    if (request !== localeRequest) return;
     writeStorage('lyon-bruv:locale', locale);
     set({ locale });
   },
@@ -759,6 +769,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         voiceProviderId: patch.voiceProviderId ?? state.voiceProviderId,
         voiceSpeed: patch.voiceSpeed ?? state.voiceSpeed,
         speechProviderId: patch.speechProviderId ?? state.speechProviderId,
+        realtimeProviderId: patch.realtimeProviderId ?? (patch.speechProviderId === undefined ? state.realtimeProviderId : ''),
         speechLanguage: patch.speechLanguage ?? state.speechLanguage,
         localStt: patch.localStt ?? state.localStt,
         localTts: patch.localTts ?? state.localTts,
@@ -774,6 +785,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       writeStorage('lyon-bruv:voiceProviderId', next.voiceProviderId);
       writeStorage('lyon-bruv:voiceSpeed', next.voiceSpeed);
       writeStorage('lyon-bruv:speechProviderId', next.speechProviderId);
+      writeStorage('lyon-bruv:realtimeProviderId', next.realtimeProviderId);
       writeStorage('lyon-bruv:speechLanguage', next.speechLanguage);
       writeStorage('lyon-bruv:localStt', next.localStt);
       writeStorage('lyon-bruv:localTts', next.localTts);

@@ -3,7 +3,8 @@ import { Mic, MicOff, Phone, Settings, MessageSquareText } from 'lucide-react';
 import { api, APIError } from '../../api/client';
 import { toast } from 'sonner';
 import { getMessages } from '../../i18n';
-import { outputActive, speakVoice, subscribeOutput } from '../../utils/audioOutput';
+import { outputActive, streamVoice, subscribeOutput } from '../../utils/audioOutput';
+import { realtimeRoute, realtimeVoice, type TranscriptLine } from '../../utils/realtimeVoice';
 import { deadline, resolveSpeech, speechLocale } from '../../utils/speechRoute';
 import { localDictation } from '../../utils/localDictation';
 import { VoiceSpeedPicker } from './VoiceSpeedPicker';
@@ -18,6 +19,7 @@ export type VoiceState = {
   error?: 'noSpeech' | 'submitUnknown' | 'denied' | 'unavailable' | 'failed' | 'unconfigured' | 'inactive' | 'unreachable' | 'upstream' | 'speechBusy' | 'microphoneMissing';
 };
 type VoiceEvent =
+  | 'nativeSpeaking' | 'nativeListening'
   | 'connect'
   | 'retry'
   | 'start'
@@ -29,6 +31,8 @@ type VoiceEvent =
   | NonNullable<VoiceState['error']>;
 
 export function transition(state: VoiceState, event: VoiceEvent): VoiceState {
+  if (event === 'nativeSpeaking') return { phase: 'speaking' };
+  if (event === 'nativeListening') return { phase: 'listening' };
   if (event === 'cancel') return { phase: 'idle' };
   if (event === 'noSpeech' || event === 'submitUnknown' || event === 'denied' || event === 'unavailable' || event === 'failed' || event === 'unconfigured' ||
       event === 'inactive' || event === 'unreachable' || event === 'upstream' || event === 'speechBusy' || event === 'microphoneMissing')
@@ -71,14 +75,13 @@ export function voiceError(
   return 'failed';
 }
 
-// Only durable messages from the submitted turn can be spoken. A terminal
-// frame may have arrived before the HTTP receipt, so check immediately too.
+// A terminal frame may have arrived before the HTTP receipt.
 export function finalReply(thread: ThreadProjection | undefined, id: string) {
   if (thread?.lastFinishedTurn?.id !== id) return thread?.finishedTurns?.find(turn => turn.id === id)?.reply;
   return thread.lastFinishedTurn.reply;
 }
 
-function waitForReply(threadId: string, id: string, signal: AbortSignal) {
+function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?: (text: string) => void) {
   return new Promise<string>((resolve, reject) => {
     const finish = (text?: string | null, timedOut = false) => {
       unsubscribe();
@@ -88,9 +91,17 @@ function waitForReply(threadId: string, id: string, signal: AbortSignal) {
       else reject(timedOut ? new DOMException('Playback wait expired', 'TimeoutError') : new Error('No completed reply'));
     };
     const cancel = () => finish();
+    let last = '';
     const check = () => {
-      const text = finalReply(useAppStore.getState().threads[threadId], id);
+      const thread = useAppStore.getState().threads[threadId];
+      const text = finalReply(thread, id);
       if (text !== undefined) finish(text);
+      // assistant.message clears the draft before turn.completed. Do not erase
+      // the spoken cursor in between those two durable events.
+      else if (thread?.activeTurnId === id && (!thread.deltaTurnId || thread.deltaTurnId === id) && thread.streamingText && thread.streamingText !== last) {
+        last = thread.streamingText;
+        draft?.(last);
+      }
     };
     const timeout = setTimeout(() => finish(null, true), 180000);
     const unsubscribe = useAppStore.subscribe(check);
@@ -99,9 +110,10 @@ function waitForReply(threadId: string, id: string, signal: AbortSignal) {
   });
 }
 
-export async function submitVoice(threadId: string, text: string, signal: AbortSignal, member?: (turnId: string) => void) {
+export async function submitVoice(threadId: string, text: string, signal: AbortSignal, member?: (turnId: string) => void, draft?: (text: string) => void) {
   const { selectedModelOverride, reasoningEffort } = useAppStore.getState();
-  const options: Record<string, string> = {};
+  const caps = api.getCachedCapabilities();
+  const options: Record<string, unknown> = !caps || caps.features.voice_mode ? { voice_mode: true } : {};
   if (selectedModelOverride) options.model = selectedModelOverride;
   if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
   const submitting = deadline(signal, 30000);
@@ -113,7 +125,9 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   member?.(turn_id);
   const interrupt = () => {
     if (finalReply(useAppStore.getState().threads[threadId], turn_id) === undefined) {
-      void api.controlTurn(threadId, turn_id, { kind: 'CANCEL' }).catch(() => {
+      void api.controlTurn(threadId, turn_id, { kind: 'CANCEL' }).then(receipt => {
+        useAppStore.getState().reconcileControl(threadId, turn_id, receipt);
+      }).catch(() => {
         toast.error(useAppStore.getState().locale === 'zh-CN' ? '无法取消任务，请检查聊天记录。' : 'Could not cancel the task. Check the chat.');
       });
     }
@@ -124,7 +138,7 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   }
   signal.addEventListener('abort', interrupt);
   try {
-    const reply = await waitForReply(threadId, turn_id, signal);
+    const reply = await waitForReply(threadId, turn_id, signal, draft);
     signal.throwIfAborted();
     return reply;
   } finally {
@@ -133,12 +147,14 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
 }
 
 type Meter = (level: number) => void;
-function monitor(input: MediaStream, level: Meter, stop?: () => void) {
+function monitor(input: MediaStream, level: Meter, stop?: () => void, barge?: () => void) {
   if (typeof AudioContext === 'undefined') return;
   let context: AudioContext;
   try { context = new AudioContext(); } catch { return; }
   let frame = 0;
   let lastSound = 0;
+  let loudSince: number | undefined;
+  let loudFrames = 0;
   const close = () => {
     cancelAnimationFrame(frame);
     void context.close();
@@ -153,7 +169,14 @@ function monitor(input: MediaStream, level: Meter, stop?: () => void) {
       const rms = Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
       level(Math.min(1, rms * 9));
       if (rms > 0.025) lastSound = now;
-      if (stop && lastSound && now - lastSound > 950) return stop();
+      if (stop && lastSound && now - lastSound >= 480) return stop();
+      if (barge && rms >= .09) {
+        loudSince ??= now;
+        if (++loudFrames >= 4 && now - loudSince >= 180) return barge();
+      } else {
+        loudSince = undefined;
+        loudFrames = 0;
+      }
       frame = requestAnimationFrame(sample);
     };
     frame = requestAnimationFrame(sample);
@@ -164,6 +187,7 @@ function monitor(input: MediaStream, level: Meter, stop?: () => void) {
 }
 
 type Capture = {
+  stream?: MediaStream;
   listening: (stop: () => void) => void;
   recorded: () => void;
   text?: (text: string, final?: boolean, stable?: string) => void;
@@ -172,7 +196,7 @@ type Capture = {
 };
 
 async function record(signal: AbortSignal, capture: Capture) {
-  const stream = await openMicrophone(signal);
+  const stream = capture.stream ?? await openMicrophone(signal);
   let close: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -214,7 +238,7 @@ async function record(signal: AbortSignal, capture: Capture) {
     return new Blob(chunks, { type: mic.mimeType || chunks[0].type });
   } finally {
     clearTimeout(timer);
-    stream.getTracks().forEach((track) => track.stop());
+    if (!capture.stream) stream.getTracks().forEach((track) => track.stop());
     close?.();
   }
 }
@@ -253,9 +277,9 @@ export async function captureVoice(signal: AbortSignal, capture: Capture) {
   let cleanup: (() => void) | undefined;
   if (capture.meter && typeof AudioContext !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
     const meter = capture.meter;
-    void openMicrophone(signal, true)
+    void (capture.stream ? Promise.resolve(capture.stream) : openMicrophone(signal, true))
       .then((stream) => {
-        const release = () => stream.getTracks().forEach((track) => track.stop());
+        const release = () => { if (!capture.stream) stream.getTracks().forEach(track => track.stop()); };
         if (done || signal.aborted) return release();
         try {
           const close = monitor(stream, meter);
@@ -299,7 +323,12 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   const [muted, setMuted] = useState(false);
   const [panel, setPanel] = useState<'voice' | 'transcript' | null>(null);
   const [text, setText] = useState('');
-  const [transcript, setTranscript] = useState<{ role: 'user' | 'assistant'; text: string }[]>([]);
+  const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
+  const native = useRef<(() => void) | null>(null);
+  const nativeLines = useRef<TranscriptLine[]>([]);
+  const shared = useRef<MediaStream | null>(null);
+  const handoff = useRef(false);
+  const interrupted = useRef<string | null>(null);
   const [call] = useState(() => createVoiceCall(threadId));
   const gear = useRef<HTMLButtonElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -310,13 +339,20 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   const stop = useRef<() => void>(undefined);
   const current = useRef<AbortController | null>(null);
   const status = useAppStore((s) => s.threads[threadId]?.activeTurnStatus);
-  const busy = !!status && status !== 'IDLE' && status !== 'FAILED';
+  const activeId = useAppStore(s => s.threads[threadId]?.activeTurnId);
+  const busy = !!status && status !== 'IDLE' && status !== 'FAILED' && !(activeId && interrupted.current === activeId);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
   const labels = t.voiceSession;
   const settings = useAppStore((s) => s.settingsOpen);
   const listening = state.phase === 'listening';
   const speaking = state.phase === 'speaking';
+  const interrupt = () => {
+    if (native.current) return native.current();
+    handoff.current = !!shared.current;
+    interrupted.current = activeId ?? null;
+    playback.current?.abort();
+  };
   const capturing = listening || state.phase === 'connecting' || state.phase === 'transcribing';
   const levels = useRef<number[]>(Array(14).fill(0));
   const meter = (level: number) => {
@@ -353,6 +389,8 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   useLayoutEffect(
     () => {
       const leave = () => {
+        shared.current?.getTracks().forEach(track => track.stop());
+        shared.current = null;
         current.current?.abort();
         current.current = null;
         void call.finish();
@@ -360,6 +398,8 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
       window.addEventListener('pagehide', leave);
       return () => {
         window.removeEventListener('pagehide', leave);
+        shared.current?.getTracks().forEach(track => track.stop());
+        shared.current = null;
         current.current?.abort();
         current.current = null;
         // Strict Mode immediately replays setup before the first capture.
@@ -369,9 +409,40 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
     [call],
   );
   useLayoutEffect(() => {
-    if ((muted || settings || busy || output) && capturing && !playback.current) {
+    if (!speaking || muted || settings || native.current || !navigator.mediaDevices?.getUserMedia) return;
+    const run = new AbortController();
+    const owner = current.current;
+    owner?.signal.addEventListener('abort', cancel, { once: true });
+    let close: (() => void) | undefined;
+    function cancel() {
+      run.abort();
+      close?.();
+      close = undefined;
+    }
+    void openMicrophone(run.signal).then(stream => {
+      if (run.signal.aborted) return stream.getTracks().forEach(track => track.stop());
+      shared.current = stream;
+      close = monitor(stream, () => {}, undefined, interrupt);
+    }).catch(() => {}); // Permission/analysis is optional; tap remains available.
+    return () => {
+      owner?.signal.removeEventListener('abort', cancel);
+      cancel();
+      if (!handoff.current) {
+        shared.current?.getTracks().forEach(track => track.stop());
+        shared.current = null;
+      }
+    };
+  }, [speaking, muted, settings, activeId]);
+  useLayoutEffect(() => {
+    if (muted || settings || (busy && !playback.current)) {
+      shared.current?.getTracks().forEach(track => track.stop());
+      shared.current = null;
+      handoff.current = false;
+    }
+    if ((muted || settings || busy || output) && (capturing || native.current) && !playback.current) {
       current.current?.abort();
       current.current = null;
+      native.current = null;
       dispatch('cancel');
     }
     if (muted || settings || busy || output || current.current || state.phase !== 'idle' || state.error)
@@ -389,7 +460,36 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         setText('');
         levels.current.fill(0);
         meter(0);
+        const route = handoff.current ? undefined : await realtimeRoute(signal);
+        signal.throwIfAborted();
+        if (route) {
+          const stream = await openMicrophone(signal);
+          const prior = nativeLines.current.length;
+          operation = 'audio';
+          await realtimeVoice(threadId, route, stream, signal, {
+            meter,
+            connected(cancel) {
+              native.current = cancel;
+              if (!prior) call.summarize(labels.title);
+              dispatch('nativeListening');
+            },
+            speaking(active) { dispatch(active ? 'nativeSpeaking' : 'nativeListening'); },
+            transcript(line) {
+              const lines = nativeLines.current;
+              const index = line.id ? lines.findIndex((row, i) => i >= prior && row.role === line.role && row.id === line.id) : -1;
+              if (index < 0) lines.push(line);
+              else lines[index] = line;
+              setTranscript([...lines]);
+              call.summarize(lines.map(row => `${row.role}: ${row.text}`).join('\n'));
+            },
+          });
+          return;
+        }
+        const stream = shared.current ?? undefined;
+        shared.current = null;
+        handoff.current = false;
         const input = await captureVoice(signal, {
+          stream,
           meter,
           text: value => { if (!signal.aborted) setText(value); },
           listening: (finish) => {
@@ -401,7 +501,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
             operation = 'audio';
             dispatch('recorded');
           },
-        });
+        }).finally(() => stream?.getTracks().forEach(track => track.stop()));
         signal.throwIfAborted();
         if (!input) throw new Error('Empty transcript');
         setText('');
@@ -409,19 +509,36 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         operation = 'submit';
         setLeg('thinking');
         dispatch('transcribed');
-        const response = await submitVoice(threadId, input, signal, call.member);
-        signal.throwIfAborted();
-        setLeg('playback');
-        setTranscript(rows => [...rows, { role: 'assistant', text: response }]);
+        playback.current = new AbortController();
+        const playing = AbortSignal.any([signal, playback.current.signal]);
+        let started = false;
+        const queue = streamVoice(playing, { meter, ready: () => {
+          if (started || playing.aborted) return;
+          started = true;
+          setLeg('playback');
+          dispatch('ready');
+        } });
+        const answer = (text: string) => setTranscript(rows => [
+          ...(rows.at(-1)?.role === 'assistant' ? rows.slice(0, -1) : rows), { role: 'assistant', text },
+        ]);
+        const reply = submitVoice(threadId, input, signal, call.member, draft => {
+          answer(draft);
+          queue.update(draft);
+        }).then(response => {
+          signal.throwIfAborted();
+          answer(response);
+          void queue.finish(response);
+          return response;
+        });
+        const [response] = await Promise.all([reply, queue.done.catch(error => {
+          operation = 'audio';
+          throw error;
+        })]);
         if (!hasSpeech(response)) {
           dispatch('noSpeech');
           setPanel('transcript');
           return;
         }
-        operation = 'audio';
-        levels.current.fill(0);
-        playback.current = new AbortController();
-        await speakVoice(response, AbortSignal.any([signal, playback.current.signal]), { ready: () => dispatch('ready'), meter });
         if (!signal.aborted) dispatch('cancel');
       } catch (error) {
         if (signal.aborted) return;
@@ -442,6 +559,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         if (current.current === run) {
           current.current = null;
           playback.current = null;
+          native.current = null;
         }
         run.abort();
       }
@@ -459,9 +577,9 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         ref={wave}
         className="voice-wave"
         title={speaking ? (locale === 'zh-CN' ? '停止播放' : 'Stop speaking') : listening ? labels.send : statusText}
-        disabled={!listening && !speaking && !state.error}
+        disabled={(!listening || !!native.current) && !speaking && !state.error}
         onClick={() => {
-          if (speaking) playback.current?.abort();
+          if (speaking) interrupt();
           else if (listening) stop.current?.();
           else dispatch('cancel');
         }}
@@ -526,7 +644,10 @@ async function openMicrophone(signal: AbortSignal, system = false) {
   return new Promise<MediaStream>((resolve, reject) => {
     const cancel = () => reject(pending.reason);
     pending.addEventListener('abort', cancel);
-    navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { exact: id } } : true }).then(stream => {
+    navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+      ...(id ? { deviceId: { exact: id } } : {}),
+    } }).then(stream => {
       const actual = stream.getAudioTracks?.()[0]?.getSettings?.().deviceId;
       if (pending.aborted || (id && actual && actual !== id)) {
         stream.getTracks().forEach(track => track.stop());

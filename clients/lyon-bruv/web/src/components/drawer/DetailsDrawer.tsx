@@ -43,7 +43,8 @@ function buildCron(
 
 async function describeCronHuman(expr: string, locale: 'zh-CN' | 'en-US'): Promise<string> {
   try {
-    const mod = await import('cronstrue/i18n');
+    const mod = await import('cronstrue');
+    if (locale === 'zh-CN') await import('cronstrue/locales/zh_CN');
     const cronstrue = mod.default || mod;
     return cronstrue.toString(expr, {
       locale: locale === 'zh-CN' ? 'zh_CN' : 'en',
