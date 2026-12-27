@@ -15,8 +15,10 @@ describe('LyonClient protocol guarantees', () => {
       await client.listAudioVoices({ mode: 'cloud', speechProviderId: 'a/b' }, signal);
       await client.transcribeAudio(new Blob(['audio'], { type: 'audio/wav' }), { mode: 'local', signal });
       await client.synthesizeSpeech({ text: 'sample', mode: 'local', signal });
+      await client.getSpeechCapabilities(signal, 'a/b');
       expect(fetch.mock.calls.map(([url]) => new URL(url, 'https://localhost').href.split('/v1/')[1])).toEqual([
         'speech/capabilities', 'audio/voices?engine=cloud&speech_provider_id=a%2Fb', 'capabilities', 'audio/transcriptions', 'audio/speech',
+        'speech/capabilities?provider_id=a%2Fb',
       ]);
       for (const [, init] of fetch.mock.calls) expect(init.signal).toBe(signal);
       expect((fetch.mock.calls[3][1].body as FormData).get('file')).toMatchObject({ name: 'voice.wav' });

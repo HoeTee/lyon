@@ -72,7 +72,7 @@ it.each(['pagehide', 'code', 'hangup', 'deadline'])('handles voice session %s wi
   } finally { await act(async () => root.unmount()); }
 });
 
-it.each(['complete', 'barge'])('starts speech before the terminal event and handles %s', async scenario => {
+it.each(['complete', 'barge', 'no AEC', 'playback failure'])('starts speech before the terminal event and handles %s', async scenario => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US', selectedModelOverride: 'voice-model', reasoningEffort: 'high' });
   const start = vi.fn();
@@ -99,7 +99,8 @@ it.each(['complete', 'barge'])('starts speech before the terminal event and hand
     createAnalyser() { return { getFloatTimeDomainData: (data: Float32Array) => data.fill(rms) }; }
     createMediaStreamSource() { return { connect: vi.fn() }; }
   });
-  const mic = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+  const mic = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }],
+    getAudioTracks: () => [{ getSettings: () => ({ echoCancellation: scenario !== 'no AEC' }) }] }));
   vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: mic } });
   const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'mine', status: 'RUNNING', cursor: 0 });
   const control = vi.spyOn(api, 'controlTurn').mockResolvedValue({ thread_id: 't', turn_id: 'mine', kind: 'CANCEL', status: 'CANCELLING', revision: 1, serial: 1 });
@@ -118,24 +119,40 @@ it.each(['complete', 'barge'])('starts speech before the terminal event and hand
       state().flushStreamingDelta('t', 'First', 'thinking!');
     });
     expect(speak).not.toHaveBeenCalled();
+    const recognitionMeter = tick!;
     await act(async () => state().flushStreamingDelta('t', '! Last', ''));
     expect(speak.mock.calls[0][0].text).toBe('First!');
     expect(state().threads.t.lastFinishedTurn).toBeFalsy();
     expect(mic).toHaveBeenLastCalledWith({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    if (scenario === 'barge') {
+    if (scenario === 'barge' || scenario === 'playback failure') {
+      if (scenario === 'barge') {
+        await act(async () => {
+          tick(1); tick(61); tick(121);
+          rms = .002;
+          tick(181);
+          rms = .2;
+          tick(241); tick(301); tick(361);
+        });
+        expect(cancel).not.toHaveBeenCalled();
+        await act(async () => tick(421));
+        expect(cancel).toHaveBeenCalledOnce();
+      } else {
+        await act(async () => speak.mock.calls[0][0].onerror({ error: 'synthesis-failed' }));
+        expect(host.querySelector('[role=status]')).toBeTruthy();
+      }
+      expect(control).not.toHaveBeenCalled();
+      expect(start).toHaveBeenCalledOnce();
       await act(async () => {
-        tick(1); tick(61); tick(121);
-        rms = .002;
-        tick(181);
-        rms = .2;
-        tick(241); tick(301); tick(361);
+        state().applyPlane2Durable({ thread_id: 't', turn_id: 'mine', seq: 1, kind: 'assistant.message', payload: { text: 'First! Full tool result' } });
+        state().applyPlane2Durable({ thread_id: 't', turn_id: 'mine', seq: 2, kind: 'turn.completed', payload: {} });
       });
-      expect(cancel).not.toHaveBeenCalled();
-      await act(async () => tick(421));
-      expect(cancel).toHaveBeenCalledOnce();
-      expect(control).toHaveBeenCalledWith('t', 'mine', { kind: 'CANCEL' });
-      expect(mic).toHaveBeenCalledTimes(2);
+      expect(control).not.toHaveBeenCalled();
+      if (scenario === 'playback failure') {
+        expect(host.textContent).toContain('First! Full tool result');
+        return;
+      }
     } else {
+      if (scenario === 'no AEC') expect(tick!).toBe(recognitionMeter);
       await act(async () => {
         state().applyPlane2Durable({ thread_id: 't', turn_id: 'mine', seq: 1, kind: 'assistant.message', payload: { text: 'First! Last' } });
         state().applyPlane2Durable({ thread_id: 't', turn_id: 'mine', seq: 2, kind: 'turn.completed', payload: {} });

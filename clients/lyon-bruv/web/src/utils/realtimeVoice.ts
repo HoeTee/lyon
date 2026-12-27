@@ -3,26 +3,44 @@ import { useAppStore } from '../state/store';
 import { audioContext, audioSchedule } from './audioOutput';
 import { deadline } from './speechRoute';
 
-type Route = { provider_id: string; model?: string; voice?: string };
+export type Route = { provider_id: string; provider_name?: string; model: string; voice?: string; openAI?: boolean };
 export type TranscriptLine = { role: 'user' | 'assistant'; text: string; id?: string };
 
 export async function realtimeRoute(signal: AbortSignal): Promise<Route | undefined> {
   const state = useAppStore.getState();
   if (state.voiceEngine === 'browser' || state.browserStt || state.browserTts || state.localStt || state.localTts) return;
-  if (state.speechProviderId) {
-    const { providers } = await api.listSpeechProviders(deadline(signal, 15000)).catch(error => {
-      if (state.realtimeProviderId === state.speechProviderId || signal.aborted) throw error;
-      return { providers: [] };
-    });
-    const provider = providers.find(p => p.id === state.speechProviderId);
-    if (provider?.protocol === 'realtime_ws') {
-      return { provider_id: provider.id, model: provider.realtime_model, voice: provider.voice };
-    }
+  const id = state.speechProviderId;
+  if (!id && (state.voiceProviderId || state.voiceEngine !== 'auto')) return;
+  const probe = deadline(signal, 15000);
+  const caps = await api.getSpeechCapabilities(probe, id || undefined).catch(() => undefined);
+  const rt = caps?.realtime;
+  if (!id && (!rt?.ready || [caps?.stt, caps?.tts].some(leg => leg?.ready && leg.effective_engine === 'local'))) return;
+  // Older gateways also advertise a ready non-default provider as a fallback.
+  const list = await api.listSpeechProviders(probe).catch(() => undefined);
+  const provider = list?.providers.find(p => p.id === (id || rt?.provider_id));
+  if (!id && !provider?.is_default) return;
+  if (provider?.protocol !== 'realtime_ws') {
+    if (id && id === state.realtimeProviderId) throw new Error('Realtime provider unavailable');
     return;
   }
-  if (state.voiceProviderId) return;
-  const caps = await api.getSpeechCapabilities(deadline(signal, 15000)).catch(() => undefined);
-  if (caps?.realtime?.ready) return caps.realtime;
+  if (!rt?.ready || rt.provider_id !== provider.id || !rt.model) throw new Error('Realtime provider unavailable');
+  return { ...rt, provider_name: rt.provider_name || provider.name, openAI: /^wss?:\/\/api\.openai\.com[:/]/i.test(provider.base_url) };
+}
+
+function sessionConfig(route: Route, ga: boolean, qwen: boolean) {
+  const instructions = 'Have a natural phone conversation. Reply briefly in the language of the caller.';
+  const turn_detection = { type: 'server_vad' };
+  const voice = route.voice || undefined;
+  const format = { type: 'audio/pcm', rate: 24000 };
+  if (ga) return {
+    type: 'realtime', output_modalities: ['audio', 'text'], instructions,
+    audio: { input: { format, turn_detection, transcription: { model: 'whisper-1' } }, output: { format, voice } },
+  };
+  return {
+    modalities: ['text', 'audio'], voice, instructions, turn_detection,
+    input_audio_format: 'pcm16', output_audio_format: 'pcm16',
+    ...(!/^glm/i.test(route.model) && { input_audio_transcription: { model: qwen ? 'gummy-realtime-v1' : 'whisper-1' } }),
+  };
 }
 
 // Carry fractional sample positions across callbacks (including 44.1 kHz).
@@ -92,11 +110,11 @@ type Call = {
   meter: (level: number) => void;
   speaking: (active: boolean) => void;
   transcript: (line: TranscriptLine) => void;
-  connected: (interrupt: () => void) => void;
+  connected: (interrupt: () => void, mute: (muted: boolean) => void) => void;
 };
 
 // Own the microphone until abort, transport failure or remote close.
-export async function realtimeVoice(threadId: string, route: Route, stream: MediaStream, parent: AbortSignal, call: Call) {
+export async function realtimeVoice(route: Route, stream: MediaStream, parent: AbortSignal, call: Call) {
   const run = new AbortController();
   const signal = AbortSignal.any([run.signal, parent]);
   let socket: WebSocket | undefined;
@@ -106,12 +124,13 @@ export async function realtimeVoice(threadId: string, route: Route, stream: Medi
     const ctx = audioContext();
     const playback = audioSchedule(ctx, call.meter, () => call.speaking(false));
     signal.addEventListener('abort', playback.clear, { once: true });
-    const ws = socket = api.realtimeSocket(threadId, route.provider_id, route.model, route.voice);
+    const ws = socket = api.realtimeSocket(route.provider_id);
     const send = (type: string, payload = {}) => {
       if (!signal.aborted && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, ...payload }));
     };
-    const rate = /^(qwen|glm)/i.test(route.model ?? '') ? 16000 : 24000;
-    const encode = pcmEncoder(ctx.sampleRate, rate, audio => send('input_audio_buffer.append', { audio }));
+    const ga = !!route.openAI || /^gpt-realtime/i.test(route.model);
+    const qwen = !ga && /^qwen/i.test(route.model);
+    let muted = false;
     let response = '';
     let ignored = false;
     let responding = false;
@@ -130,27 +149,38 @@ export async function realtimeVoice(threadId: string, route: Route, stream: Medi
       const fail = () => reject(new Error('Realtime voice disconnected'));
       timer = setTimeout(fail, 15000);
       ws.onerror = ws.onclose = fail;
-      ws.onopen = () => {
-        if (signal.aborted) return;
+      const encoder = () => pcmEncoder(ctx.sampleRate, qwen ? 16000 : 24000, audio => {
+        if (muted) return;
+        if (ws.bufferedAmount >= 64 * 1024) return fail();
+        send('input_audio_buffer.append', { audio });
+      });
+      let encode = encoder();
+      const mute = (value: boolean) => {
+        if (muted === value) return;
+        muted = value;
+        stream.getTracks().forEach(track => { track.enabled = !value; });
+        encode = encoder(); // Discard any partial frame across a mute boundary.
+      };
+      let started = false;
+      const start = () => {
+        if (started || signal.aborted) return;
+        started = true;
         clearTimeout(timer);
-        send('session.update', { session: {
-          modalities: ['text', 'audio'], voice: route.voice,
-          instructions: 'Have a natural phone conversation. Reply briefly in the language of the caller.',
-          turn_detection: { type: 'server_vad' }, input_audio_format: 'pcm16', output_audio_format: 'pcm16',
-          ...(!/^glm/i.test(route.model ?? '') && {
-            input_audio_transcription: { model: rate === 24000 ? 'whisper-1' : 'gummy-realtime-v1' },
-          }),
-        } });
         void capture(ctx, stream, signal, data => {
-          if (signal.aborted || !data.length) return;
+          if (signal.aborted || muted || !data.length) return;
           if (!playback.playing) call.meter(Math.min(1, 9 * Math.sqrt(data.reduce((sum, n) => sum + n * n, 0) / data.length)));
           encode(data);
-        }).then(() => { if (!signal.aborted) call.connected(() => interrupt(true)); }, reject);
+        }).then(() => { if (!signal.aborted) call.connected(() => interrupt(true), mute); }, reject);
+      };
+      ws.onopen = () => {
+        send('session.update', { session: sessionConfig(route, ga, qwen) });
+        if (!ga) start();
       };
       ws.onmessage = event => {
         if (signal.aborted) return;
         try {
           const msg = JSON.parse(event.data);
+          if (msg.type === 'session.updated') return start();
           const id = msg.response_id || msg.response?.id;
           if (id && cancelled.has(id)) return;
           if (msg.type === 'error') {

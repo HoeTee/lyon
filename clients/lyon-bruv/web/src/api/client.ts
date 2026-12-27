@@ -724,18 +724,12 @@ export class LyonClient {
     return this.request<{ providers: SpeechProvider[] }>('GET', '/v1/speech/providers', { signal });
   }
 
-  realtimeSocket(threadId: string, providerId: string, model?: string, voice?: string) {
-    const url = new URL('/v1/audio/realtime', location.origin);
-    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  realtimeSocket(providerId: string) {
+    const url = new URL(this.buildUrl('/v1/audio/realtime'), location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('provider_id', providerId);
-    url.searchParams.set('thread_id', threadId);
-    if (model) url.searchParams.set('model', model);
-    if (voice) url.searchParams.set('voice', voice);
-    // The released Plan 023 gateway negotiates the two-part bearer protocol.
     const token = this.bearerToken;
-    const protocols = !token ? [] : this.getCachedCapabilities()?.features.realtime_ws
-      ? ['bearer', token] : [`lyon.bearer.${token}`];
-    return new WebSocket(url.href, protocols);
+    return new WebSocket(url.href, token ? ['bearer', token] : []);
   }
 
   createSpeechProvider(input: CreateSpeechProvider) {
@@ -746,8 +740,9 @@ export class LyonClient {
     return this.request<void>('DELETE', `/v1/speech/providers/${encodeURIComponent(id)}`);
   }
 
-  getSpeechCapabilities(signal?: AbortSignal) {
-    return this.request<SpeechCapabilities>('GET', '/v1/speech/capabilities', { signal });
+  getSpeechCapabilities(signal?: AbortSignal, providerId?: string) {
+    const query = providerId ? `?provider_id=${encodeURIComponent(providerId)}` : '';
+    return this.request<SpeechCapabilities>('GET', `/v1/speech/capabilities${query}`, { signal });
   }
 
   listAudioVoices(params: AudioRoute & { engine?: 'auto' | AudioRoute['mode'] } = {}, signal?: AbortSignal) {

@@ -13,6 +13,7 @@ import { streamVoice, unlockAudio } from '../audioOutput';
 class Socket {
   static OPEN = 1;
   readyState = 1;
+  bufferedAmount = 0;
   onopen = () => {};
   onmessage = (_event: { data: string }) => {};
   close = vi.fn();
@@ -23,7 +24,8 @@ class Socket {
 }
 let socket: Socket;
 const stop = vi.fn();
-const stream = { getTracks: () => [{ stop }] } as unknown as MediaStream;
+const track = { stop, enabled: true };
+const stream = { getTracks: () => [track] } as unknown as MediaStream;
 const processor = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: vi.fn() };
 const sources: Source[] = [];
 class Source {
@@ -92,18 +94,22 @@ it('streams PCM16, meters both legs, schedules adjacent audio and cancels immedi
   const token = crypto.randomUUID();
   api.setBearerToken(token);
   const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
-  const done = realtimeVoice('t/1', route, stream, run.signal, call);
+  const done = realtimeVoice(route, stream, run.signal, call);
   const url = new URL(socket.url);
   expect(url.host).toBe(location.host);
   expect(url.pathname).toBe('/v1/audio/realtime');
-  expect(url.searchParams.get('thread_id')).toBe('t/1');
+  expect([...url.searchParams.keys()]).toEqual(['provider_id']);
   expect(url.searchParams.get('provider_id')).toBe(route.provider_id);
   expect(url.href).not.toContain(token);
-  expect(socket.protocols).toEqual([`lyon.bearer.${token}`]);
+  expect(socket.protocols).toEqual(['bearer', token]);
   socket.onopen();
   await Promise.resolve();
-  expect(socket.sent[0]).toMatchObject({ type: 'session.update', session: { voice: 'alloy', modalities: ['text', 'audio'],
-    input_audio_format: 'pcm16', output_audio_format: 'pcm16', turn_detection: { type: 'server_vad' } } });
+  expect(call.connected).not.toHaveBeenCalled();
+  expect(socket.sent[0]).toMatchObject({ type: 'session.update', session: { type: 'realtime', output_modalities: ['audio', 'text'],
+    audio: { input: { format: { type: 'audio/pcm', rate: 24000 }, turn_detection: { type: 'server_vad' } }, output: { voice: 'alloy' } } } });
+  expect(socket.sent[0].session).not.toHaveProperty('modalities');
+  socket.receive('session.updated');
+  await Promise.resolve();
   processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(-.5) } });
   expect(socket.sent[1]).toEqual({ type: 'input_audio_buffer.append', audio: btoa('\0\xc0'.repeat(480)) });
   expect(call.meter).toHaveBeenCalledWith(1);
@@ -133,7 +139,12 @@ it('uses the advertised Plan 023 bearer handshake without putting credentials in
   vi.spyOn(api, 'getCachedCapabilities').mockReturnValue({ api_major: 1, contract_version: '1', features: { realtime_ws: true } });
   const token = crypto.randomUUID();
   api.setBearerToken(token);
-  api.realtimeSocket('t', 'rt');
+  const base = api.getBaseUrl();
+  try {
+    api.setBaseUrl('https://example.org/proxy/');
+    api.realtimeSocket('rt');
+    expect(socket.url).toBe('wss://example.org/proxy/v1/audio/realtime?provider_id=rt');
+  } finally { api.setBaseUrl(base); }
   expect(socket.protocols).toEqual(['bearer', token]);
   expect(socket.url).not.toContain(token);
 });
@@ -142,8 +153,11 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
   const run = new AbortController();
   useAppStore.setState({ speechProviderId: 'selected', voiceEngine: 'cloud' });
   vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: 'selected', protocol: 'realtime_ws',
-    realtime_model: 'qwen-omni-turbo-realtime', voice: 'Cherry' } as SpeechProvider] });
+    realtime_model: 'gpt-realtime', voice: 'alloy' } as SpeechProvider] });
+  const probe = vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ready: true,
+    provider_id: 'selected', model: 'qwen-omni-turbo-realtime', voice: 'Cherry' } } as SpeechCapabilities);
   const selected = await realtimeRoute(run.signal);
+  expect(probe).toHaveBeenCalledWith(expect.anything(), 'selected');
   expect(selected).toMatchObject({ provider_id: 'selected', voice: 'Cherry' });
   const addModule = vi.fn().mockResolvedValue(undefined);
   const port = { onmessage: vi.fn(), close: vi.fn() };
@@ -151,8 +165,9 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
   vi.stubGlobal('AudioWorkletNode', class { port = port; connect = vi.fn(); disconnect = vi.fn(); });
   const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
   try {
-    const done = realtimeVoice('t', selected!, stream, run.signal, call);
+    const done = realtimeVoice(selected!, stream, run.signal, call);
     socket.onopen();
+    expect(socket.sent[0].session).toMatchObject({ modalities: ['text', 'audio'], voice: 'Cherry', input_audio_transcription: { model: 'gummy-realtime-v1' } });
     await vi.waitFor(() => expect(call.connected).toHaveBeenCalledOnce());
     expect(addModule).toHaveBeenCalledWith('/voice-pcm.js');
     for (let i = 0; i < 8; i++) port.onmessage({ data: new Float32Array(128).fill(.5) });
@@ -165,9 +180,40 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
   } finally { Reflect.deleteProperty(Context.prototype, 'audioWorklet'); run.abort(); }
 });
 
-it('routes an automatic native call, updates a single live bubble, releases on mute and saves a summary-only row', async () => {
+it('keeps GLM on flat PCM16 at 24 kHz and closes a stalled socket before sending more frames', async () => {
+  const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
+  const done = realtimeVoice({ ...route, model: 'glm-realtime' }, stream, new AbortController().signal, call);
+  socket.onopen();
+  await Promise.resolve();
+  expect(socket.sent[0].session).toMatchObject({ modalities: ['text', 'audio'], input_audio_format: 'pcm16' });
+  expect(socket.sent[0].session).not.toHaveProperty('input_audio_transcription');
+  const frame = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+  frame();
+  expect(socket.sent[1].audio).toBe(btoa('\0'.repeat(960)));
+  socket.bufferedAmount = 1024 * 1024;
+  frame();
+  await expect(done).rejects.toThrow('disconnected');
+  expect(socket.sent).toHaveLength(2);
+  expect(socket.close).toHaveBeenCalledOnce();
+});
+
+it('keeps Auto on the thread bot for non-default providers or active local speech', async () => {
+  useAppStore.setState({ voiceEngine: 'auto', speechProviderId: '' });
+  const provider = { id: route.provider_id, protocol: 'realtime_ws', is_default: false } as SpeechProvider;
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [provider] });
+  const caps = { realtime: { ...route, ready: true } } as SpeechCapabilities;
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue(caps);
+  const signal = new AbortController().signal;
+  expect(await realtimeRoute(signal)).toBeUndefined();
+  provider.is_default = true;
+  Object.assign(caps, { tts: { ready: true, effective_engine: 'local' } });
+  expect(await realtimeRoute(signal)).toBeUndefined();
+});
+
+it('routes a default native call, keeps playback and conversation alive on mute and saves a summary-only row', async () => {
   useAppStore.setState({ voiceEngine: 'auto', locale: 'en-US', threads: { t: createEmptyThreadProjection('t') } });
   vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
   const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id } as VoiceCall));
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -175,7 +221,7 @@ it('routes an automatic native call, updates a single live bubble, releases on m
   try {
     await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
     expect(socket.protocols).toEqual([]);
-    await act(async () => socket.onopen());
+    await act(async () => { socket.onopen(); socket.receive('session.updated'); });
     await click(1);
     await act(async () => {
       socket.receive('conversation.item.input_audio_transcription.completed', { transcript: 'Question' });
@@ -191,10 +237,21 @@ it('routes an automatic native call, updates a single live bubble, releases on m
     });
     expect(host.querySelectorAll('.voice-bubble')).toHaveLength(2);
     await click(2);
+    const frame = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+    expect(track.enabled).toBe(false);
+    frame();
+    expect(socket.sent).toHaveLength(1);
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(sources[0].stop).not.toHaveBeenCalled();
+    await click(2);
+    expect(track.enabled).toBe(true);
+    frame();
+    expect(socket.sent[1].type).toBe('input_audio_buffer.append');
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    await click(3);
     expect(stop).toHaveBeenCalledOnce();
     expect(socket.close).toHaveBeenCalledOnce();
     expect(sources[0].stop).toHaveBeenCalledOnce();
-    await click(3);
     expect(save).toHaveBeenCalledWith('t', expect.objectContaining({ ended_at: expect.any(String), turn_ids: [], summary: 'user: Question\nassistant: Final answer' }));
     expect(voiceTimeline(useAppStore.getState().threads.t).rows).toHaveLength(1);
   } finally { await act(async () => root.unmount()); }

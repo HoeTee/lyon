@@ -25,6 +25,8 @@ export function audioContext() {
   return context;
 }
 
+const maxScheduledSeconds = 12;
+
 export function audioSchedule(ctx: AudioContext, meter: (level: number) => void, idle: () => void) {
   const sources = new Set<AudioBufferSourceNode>();
   const analyser = ctx.createAnalyser();
@@ -32,13 +34,25 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
   const samples = new Float32Array(analyser.fftSize);
   let frame = 0;
   let next = 0;
+  let resume: (() => void) | undefined;
+  const fits = (seconds: number) => sources.size < 512 && seconds > 0 &&
+    Math.max(0, next - ctx.currentTime) + seconds <= maxScheduledSeconds;
   function tick() {
     analyser.getFloatTimeDomainData(samples);
     meter(Math.min(1, 9 * Math.sqrt(samples.reduce((sum, n) => sum + n * n, 0) / samples.length)));
     frame = requestAnimationFrame(tick);
   }
   return {
+    // Cascaded speech has a single FIFO producer; realtime cannot wait.
+    async waitForSpace(seconds: number, signal: AbortSignal) {
+      while (!fits(seconds)) {
+        signal.throwIfAborted();
+        await new Promise<void>(resolve => { resume = resolve; });
+      }
+      signal.throwIfAborted();
+    },
     play(buffer: AudioBuffer, rate = 1) {
+      if (!fits(buffer.duration / rate)) throw new Error('Audio schedule overflow');
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.playbackRate.value = rate;
@@ -46,7 +60,11 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
       source.connect(analyser);
       source.onended = () => {
         source.disconnect();
-        if (sources.delete(source) && !sources.size) {
+        sources.delete(source);
+        resume?.();
+        resume = undefined;
+        if (!sources.size) {
+          next = 0;
           cancelAnimationFrame(frame);
           idle();
         }
@@ -62,6 +80,8 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
       for (const node of sources) { node.onended = null; node.stop(); node.disconnect(); }
       sources.clear();
       next = 0;
+      resume?.();
+      resume = undefined;
     },
     get playing() { return sources.size > 0; },
   };
@@ -225,7 +245,10 @@ async function speechPlayer(signal: AbortSignal, options: PlaybackOptions, strea
     const buffer = schedule && blob ? await context!.decodeAudioData(await blob.arrayBuffer()).catch(() => undefined) : undefined;
     return async () => {
       signal.throwIfAborted();
-      if (schedule && buffer && context?.state === 'running') {
+      // A single long sentence cannot fit the graph; stream its blob instead.
+      if (schedule && buffer && buffer.duration > 0 && buffer.duration / speed <= maxScheduledSeconds && context?.state === 'running') {
+        await schedule.waitForSpace(buffer.duration / speed, signal);
+        signal.throwIfAborted();
         schedule.play(buffer, speed);
         ready?.();
         return;
@@ -239,16 +262,20 @@ async function speechPlayer(signal: AbortSignal, options: PlaybackOptions, strea
       }
     };
   }
-  return { prepare, drain };
+  return { prepare, drain, local: route.params.mode === 'local' };
 }
 
 export function streamVoice(parent: AbortSignal, options: PlaybackOptions) {
   const session = claimOutput(parent);
   let player: ReturnType<typeof speechPlayer> | undefined;
   const queue = streamingTtsQueue(session.signal, async (text, signal) => {
-    player ??= speechPlayer(signal, options, true);
+    // Start serially until Auto has resolved the sidecar vs cloud route.
+    player ??= speechPlayer(signal, options, true).then(resolved => {
+      queue.setConcurrency(resolved.local ? 1 : 2);
+      return resolved;
+    });
     return (await player).prepare(text);
-  });
+  }, 1);
   const done = queue.done.then(async () => (await player)?.drain()).finally(session.release);
   return { update: queue.update, finish: queue.finish, done };
 }

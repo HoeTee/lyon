@@ -7,6 +7,7 @@ import { useSpeechRoute, useVoiceChoices, VoiceSpeedPicker } from '../components
 import { isBrowserSttSupported, isBrowserTtsSupported } from '../utils/browserSpeech';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
+import { realtimeRoute, type Route } from '../utils/realtimeVoice';
 
 const services = [
   { protocol: 'realtime_ws', name: '阿里云百炼 Qwen-Omni-Realtime', url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime', model: 'qwen-omni-turbo-realtime', voice: 'Cherry' },
@@ -42,6 +43,15 @@ export function VoiceSettings({ addProvider = false } = {}) {
   const automatic = voiceEngine === 'auto' && !legacy && !speechProviderId && !localStt && !localTts && !browserStt && !browserTts;
   const recognition = useSpeechRoute('stt', refresh);
   const choices = useVoiceChoices(refresh);
+  const [callRoute, setCallRoute] = useState<Route | 'loading' | 'unavailable'>();
+  useEffect(() => {
+    const run = new AbortController();
+    setCallRoute('loading');
+    void realtimeRoute(run.signal).then(route => {
+      if (!run.signal.aborted) setCallRoute(route);
+    }, () => { if (!run.signal.aborted) setCallRoute('unavailable'); });
+    return () => run.abort();
+  }, [refresh, voiceEngine, legacy, speechProviderId, localStt, localTts, browserStt, browserTts]);
   function destination(route: typeof recognition, kind: 'tts' | 'stt') {
     if (route === undefined) return t.common.loading;
     if (!route) return zh ? '不可用' : 'Unavailable';
@@ -152,8 +162,10 @@ export function VoiceSettings({ addProvider = false } = {}) {
     </div>
     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
       <div aria-live="polite" className="min-w-0 space-y-1">
-        {!browser && providers?.filter(p => p.id === speechProviderId && p.protocol === 'realtime_ws' && !browserStt && !browserTts && !localStt && !localTts)
-          .map(p => <p key={p.id}>Realtime · {p.name} · {p.realtime_model} · {p.voice}</p>)}
+        <p>{zh ? '通话引擎' : 'Call engine'} · {callRoute === 'loading' ? t.common.loading
+          : callRoute === 'unavailable' ? (zh ? '不可用' : 'Unavailable')
+          : callRoute ? ['Realtime', callRoute.provider_name || callRoute.provider_id, callRoute.model, callRoute.voice].filter(Boolean).join(' · ')
+          : (zh ? '当前会话机器人' : 'Thread bot')}</p>
         <p>{zh ? '语音识别' : 'Recognition'} · {destination(recognition, 'stt')}</p>
         {recognition?.browser && <p>{zh ? '浏览器使用系统管理的麦克风和界面默认语言。' : 'Browser recognition uses the system microphone and defaults to the app language.'}</p>}
         <p>{zh ? '语音合成' : 'Synthesis'} · {destination(choices.route, 'tts')}</p>
