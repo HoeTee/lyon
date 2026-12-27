@@ -10,6 +10,71 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+type pausedProgressRepo struct {
+	seams.Repository
+	queued, release chan struct{}
+}
+
+func (r *pausedProgressRepo) AppendUserFeed(ctx context.Context, user, kind string, payload []byte) (int64, error) {
+	var p botProgress
+	if kind == "bot.progress" && json.Unmarshal(payload, &p) == nil && p.Status == "QUEUED" {
+		close(r.queued)
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	return r.Repository.AppendUserFeed(ctx, user, kind, payload)
+}
+
+func TestProgressPublicationFollowsCAS(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	r := &pausedProgressRepo{e.repo, make(chan struct{}), make(chan struct{})}
+	e.brain.Repo = r
+	turn := &seams.Turn{ThreadID: e.threadID, UserID: e.userID, TurnID: "peer", Status: "RUNNING"}
+	go e.brain.progress(ctx, turn, "QUEUED", "")
+	select {
+	case <-r.queued:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := e.repo.CreateTurn(ctx, nil, *turn); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.brain.setProgress(ctx, turn, "RUNNING", "thinking", "", true)
+	}()
+	select {
+	case <-done:
+		t.Fatal("RUNNING overtook a pending QUEUED append")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(r.release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	feed, _ := e.repo.ListUserFeed(ctx, e.userID, 0, 100)
+	var got []botProgress
+	for _, ev := range feed {
+		var p botProgress
+		if ev.Kind == "bot.progress" && json.Unmarshal(ev.Payload, &p) == nil {
+			got = append(got, p)
+		}
+	}
+	bot, _ := e.repo.GetBot(ctx, e.userID, e.botID)
+	var stored botProgress
+	if len(got) != 2 || got[0].Status != "QUEUED" || got[1].Status != "RUNNING" || !got[1].UpdatedAt.After(got[0].UpdatedAt) || json.Unmarshal(bot.ProgressJSON, &stored) != nil || stored != got[1] {
+		t.Fatalf("progress feed diverged: %+v", got)
+	}
+}
+
 func TestLiveProgressAndPeerStream(t *testing.T) {
 	e := setupTestEnv(t, "CLOUD", nil)
 	ctx := t.Context()
@@ -67,7 +132,7 @@ func TestLiveProgressAndPeerStream(t *testing.T) {
 			t.Fatalf("missing %s: %v", want, phases)
 		}
 	}
-	if !strings.Contains(child, "RUNNING:thinking:") || !strings.HasSuffix(child, "IDLE::Delegated task completed") {
+	if !strings.HasPrefix(child, "QUEUED::|RUNNING:thinking:") || !strings.HasSuffix(child, "IDLE::Delegated task completed") {
 		t.Fatal(child)
 	}
 	entries, _ := e.cache.ReadDeltaStream(ctx, e.threadID, "0-0", 0)

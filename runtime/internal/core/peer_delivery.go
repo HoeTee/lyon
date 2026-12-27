@@ -98,6 +98,9 @@ func (b *Brain) deliverTask(ctx context.Context, req *middleware.ToolReq, target
 	payload, _ := json.Marshal(peerEnvelope{origin, sender.Slug, WrapProvenance("bot:"+sender.Slug, "bot_message", origin.Origin, text), hop})
 	marker := peerWrite(*req.LeaseGuard, req.TurnID, "message_to_bot", target, id)
 	targetTurnID := "trn_" + d.DispatchID
+	// The runner can poll the inbox even before a wake. Serialize delivery
+	// through QUEUED publication with the target's turn claim.
+	defer b.lockProgress(target.BotID)()
 	err = b.Repo.DeliverCrossBotMessage(ctx, req.ThreadID, target.ThreadID, seams.ControlInboxItem{TurnID: targetTurnID, UserID: req.UserID, ThreadID: target.ThreadID, RequestID: id, Kind: "BOT_MESSAGE", SenderKind: "BOT", SenderID: sender.BotID, HopCount: hop, Payload: payload, Status: "PENDING", CreatedAt: time.Now().UTC()}, marker)
 	if err != nil {
 		if d.Status == "QUEUED" && !errors.Is(err, seams.ErrConflict) {
@@ -106,10 +109,10 @@ func (b *Brain) deliverTask(ctx context.Context, req *middleware.ToolReq, target
 		}
 		return err
 	}
-	b.publishWake(ctx, seams.WakeThreadChannel(req.ThreadID))
 	if d.Status == "QUEUED" {
-		b.progress(ctx, &seams.Turn{UserID: req.UserID, ThreadID: target.ThreadID, TurnID: targetTurnID}, "QUEUED", "")
+		b.setProgressLocked(ctx, &seams.Turn{UserID: req.UserID, ThreadID: target.ThreadID, TurnID: targetTurnID}, "QUEUED", "", "", false)
 	}
+	b.publishWake(ctx, seams.WakeThreadChannel(req.ThreadID))
 	b.publishWake(ctx, seams.WakeFeedChannel(req.UserID))
 	return nil
 }
@@ -235,6 +238,10 @@ func (b *Brain) consumePeerWithClaim(ctx context.Context, guard *seams.LeaseGuar
 		}
 	} else {
 		modern := env.Subtype == "task"
+		if modern && claim != nil {
+			// Wait for delivery to publish QUEUED before binding the dispatch.
+			defer b.lockProgress(target.BotID)()
+		}
 		ds, err := b.Repo.ListBotDispatchesByTarget(ctx, lt.UserID, target.BotID)
 		if err != nil {
 			return err

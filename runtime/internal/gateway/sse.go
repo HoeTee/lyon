@@ -231,7 +231,17 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	fl := prepareSSE(w)
+	deltaCursor := strings.TrimSpace(r.URL.Query().Get("delta_cursor"))
+	if deltaCursor == "$" && s.cacheExt != nil {
+		deltaCursor, err = s.cacheExt.DeltaStreamTail(ctx, tid)
+		if err != nil {
+			writeError(w, r, 503, "UNAVAILABLE", "cannot resolve delta stream tail")
+			return
+		}
+	}
+	if deltaCursor == "" || deltaCursor == "$" {
+		deltaCursor = "0-0"
+	}
 	wakeCh, unsubWake := s.subscribeWake(ctx, seams.WakeThreadChannel(tid))
 	defer unsubWake()
 
@@ -245,11 +255,7 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	deltaCursor := strings.TrimSpace(r.URL.Query().Get("delta_cursor"))
-	if deltaCursor == "" {
-		deltaCursor = "0-0"
-	}
-	startCursor := deltaCursor
+	fl := prepareSSE(w)
 	sendDelta := func(entry rediscache.DeltaStreamEntry) error {
 		if rediscache.CompareStreamID(entry.ID, deltaCursor) <= 0 {
 			return nil
@@ -275,7 +281,7 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 	// A durable wake can overtake the asynchronous reader. Drain through the
 	// committed watermark before replacing a live draft, never on historical replay.
 	flushThrough := func(end string) error {
-		if s.cacheExt == nil || end == "" || deltaCursor == "$" {
+		if s.cacheExt == nil || end == "" {
 			return nil
 		}
 		for rediscache.CompareStreamID(deltaCursor, end) < 0 {
@@ -315,11 +321,13 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 				evt.Kind = marker.Kind
 				payload, _ = json.Marshal(marker)
 			} else if evt.Kind == "assistant_message" || evt.Kind == "assistant.message" {
-				if evt.Seq > th.LastEventSeq && !terminalTurns[evt.TurnID] {
-					var fence struct {
-						Cursor string `json:"delta_cursor"`
-					}
-					if json.Unmarshal(payload, &fence) == nil {
+				var fence struct {
+					Cursor string `json:"delta_cursor"`
+				}
+				if json.Unmarshal(payload, &fence) == nil && rediscache.CompareStreamID(fence.Cursor, deltaCursor) > 0 {
+					if evt.Seq <= th.LastEventSeq {
+						deltaCursor = fence.Cursor
+					} else if !terminalTurns[evt.TurnID] {
 						if err := flushThrough(fence.Cursor); err != nil {
 							return err
 						}
@@ -360,9 +368,15 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 		return nil
 	}
 
-	// Step 1: Immediate durable replay.
-	if err := sendDurable(); err != nil {
-		return
+	// Finish historical pages before starting the reader at the replay floor.
+	for {
+		before := cursor
+		if err := sendDurable(); err != nil {
+			return
+		}
+		if cursor >= th.LastEventSeq || cursor == before {
+			break
+		}
 	}
 
 	// Step 2: Concurrent delta stream reader feeding deltaCh so only this goroutine writes to w.
@@ -407,7 +421,7 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 					}
 				}
 			}
-		}(startCursor)
+		}(deltaCursor)
 	} else {
 		close(deltaCh)
 	}

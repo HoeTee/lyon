@@ -142,6 +142,7 @@ type Brain struct {
 	pollTriggerCh chan struct{}
 	stopAcquireCh chan struct{}
 	stopAcqOnce   sync.Once
+	progressLocks [64]sync.Mutex
 	draining      atomic.Bool
 
 	mu      sync.Mutex

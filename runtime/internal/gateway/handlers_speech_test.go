@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -63,6 +64,46 @@ func (f *speechFixture) request(method, path, body string, status int) []byte {
 
 const speechModelsPath = "/v1/speech/models"
 const speechProvidersPath = "/v1/speech/providers"
+
+type speechReadProbe struct {
+	io.Reader
+	check func()
+}
+
+func (p speechReadProbe) Read(buf []byte) (int, error) {
+	p.check()
+	return p.Reader.Read(buf)
+}
+
+func TestSpeechBodyReadOutsideAccountLock(t *testing.T) {
+	f := newSpeechFixture(t)
+	t.Setenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS", "true")
+	lock := &f.server.accountLocks[int(sha256.Sum256([]byte(f.user))[0])%len(f.server.accountLocks)]
+	path := speechProvidersPath
+	for _, method := range []string{"POST", "PATCH"} {
+		body := `{"name":"edited"}`
+		if method == "POST" {
+			body = `{"name":"test","protocol":"realtime_ws","base_url":"wss://example.org","api_key":"` + rand.Text() + `"}`
+		}
+		read := false
+		r := httptest.NewRequest(method, path, speechReadProbe{strings.NewReader(body), func() {
+			read = true
+			if !lock.TryLock() {
+				t.Fatalf("%s held account lock in Body.Read", method)
+			}
+			lock.Unlock()
+		}})
+		r.Header.Set("Authorization", "Bearer "+f.user)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		f.handler.ServeHTTP(w, r)
+		var provider speechProvider
+		if !read || w.Code >= 300 || json.Unmarshal(w.Body.Bytes(), &provider) != nil || provider.ID == "" {
+			t.Fatalf("%s status %d", method, w.Code)
+		}
+		path += "/" + provider.ID
+	}
+}
 
 func (f *speechFixture) waitFor(status string, progress int) speechModel {
 	f.t.Helper()
