@@ -240,6 +240,28 @@ func TestM5_ThreeLayerSkillsVisibilityAndOverrides(t *testing.T) {
 	}
 }
 
+func TestMarketMCPRejectsLocalFallback(t *testing.T) {
+	e := setupTestEnv(t, "LOCAL", nil)
+	ctx := t.Context()
+	srv, err := e.repo.UpsertMCPServer(ctx, seams.MCPServer{UserID: e.userID, PackageID: "legacy", Name: "legacy", Transport: "STDIO", Placement: "LOCAL_DAEMON", Enabled: true, ScopeDefault: "GLOBAL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.repo.UpsertBotMCPBinding(ctx, seams.BotMCPBinding{UserID: e.userID, BotID: e.botID, ServerID: srv.ServerID, Enabled: true, PlacementOverride: "LOCAL_DAEMON"}); err != nil {
+		t.Fatal(err)
+	}
+	servers := e.brain.EffectiveMCPServers(ctx, e.userID, e.botID)
+	if len(servers) != 1 || servers[0].EffectivePlacement != "CLOUD_WORKSPACE" {
+		t.Fatal("legacy package or bot override selected a local daemon")
+	}
+	bot, _ := e.repo.GetBot(ctx, e.userID, e.botID)
+	ctx = withToolExecCtx(ctx, &toolExecCtx{bot: bot, turn: &seams.Turn{TargetWorkspaceID: e.wsID}})
+	res, err := e.brain.execDynamicMCPTool(ctx, &middleware.ToolReq{UserID: e.userID, SessionID: e.sessionID, WorkspaceID: e.wsID, ToolName: "mcp.legacy.run"})
+	if err != nil || res.ErrorCode != "MCP_UNAVAILABLE" {
+		t.Fatalf("expected offline cloud, got %+v %v", res, err)
+	}
+}
+
 func TestM6_ThreeDimensionalMCPRoutingAndPolicy(t *testing.T) {
 	env := setupTestEnv(t, "CLOUD", nil)
 	ctx := t.Context()

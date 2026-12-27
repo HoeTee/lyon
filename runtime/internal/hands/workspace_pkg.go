@@ -61,6 +61,9 @@ type installedPkgMeta struct {
 }
 
 func (d *Daemon) handleWorkspacePkg(ctx context.Context, frame *handsv1.HostFrame) (*handsv1.ResultFrame, error) {
+	if d.mode != ModeCloud {
+		return nil, newHandsError(CodeEACCES, "workspace packages require a cloud daemon", nil)
+	}
 	req := frame.WorkspacePkg
 	if req == nil {
 		return nil, newHandsError(CodeInvalidArg, "workspace_pkg request is nil", nil)

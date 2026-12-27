@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -478,6 +479,17 @@ type BotSkillBinding struct {
 	Mode      string    `json:"mode" db:"mode"` // ATTACHED | PINNED_ALWAYS | DISABLED
 	PinnedRev *int      `json:"pinned_rev,omitempty" db:"pinned_rev"`
 	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+}
+
+// WithMarketPlacement constrains package servers, including legacy rows and bot overrides.
+func (s MCPServer) WithMarketPlacement(placement string) string {
+	if s.PackageID == "" {
+		return placement
+	}
+	if strings.EqualFold(s.Transport, "STDIO") || placement == "CLOUD_WORKSPACE" {
+		return "CLOUD_WORKSPACE"
+	}
+	return "CLOUD_GATEWAY"
 }
 
 type MCPServer struct {

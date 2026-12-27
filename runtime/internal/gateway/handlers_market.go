@@ -32,7 +32,7 @@ func (d *gatewayMarketDispatcher) OnlineWorkspaces(userID string) []string {
 
 	d.s.mu.RLock()
 	for _, ws := range d.s.connectedWS {
-		if ws.UserID == userID && hasWorkspaceCap(ws.Caps, "workspace_pkg") {
+		if ws.UserID == userID && ws.Mode == "CLOUD" && hasWorkspaceCap(ws.Caps, "workspace_pkg") {
 			if !seen[ws.WorkspaceID] {
 				seen[ws.WorkspaceID] = true
 				out = append(out, ws.WorkspaceID)
@@ -46,10 +46,10 @@ func (d *gatewayMarketDispatcher) OnlineWorkspaces(userID string) []string {
 		defer cancel()
 		if workspaces, err := ps.ListWorkspacesByUser(ctx, userID); err == nil {
 			for _, ws := range workspaces {
-				if seen[ws.WorkspaceID] {
+				if ws.ExecutionKind != "CLOUD" || seen[ws.WorkspaceID] {
 					continue
 				}
-				if conn, online := d.s.hub.GetConnectedWorkspace(ws.WorkspaceID); online && hasWorkspaceCap(conn.Caps, "workspace_pkg") {
+				if conn, online := d.s.hub.GetConnectedWorkspace(ws.WorkspaceID); online && conn.Mode == "CLOUD" && hasWorkspaceCap(conn.Caps, "workspace_pkg") {
 					seen[ws.WorkspaceID] = true
 					out = append(out, ws.WorkspaceID)
 				}

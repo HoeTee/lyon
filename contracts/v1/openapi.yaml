@@ -198,6 +198,15 @@ components:
     SpeechCapabilities:
       type: object
       properties:
+        realtime:
+          type: object
+          properties:
+            ready: { type: boolean }
+            provider_id: { type: string }
+            provider_name: { type: string }
+            model: { type: string }
+            voice: { type: string }
+            ws_path: { const: /v1/audio/realtime }
         stt: { $ref: '#/components/schemas/SpeechLeg' }
         tts: { $ref: '#/components/schemas/SpeechLeg' }
         local_sidecar:
@@ -254,8 +263,11 @@ components:
       required: [name, protocol]
       properties:
         name: { type: string }
-        protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay] }
-        base_url: { type: string, format: uri, description: Required except for Doubao (defaults to https://openspeech.bytedance.com) }
+        protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay, realtime_ws] }
+        enabled: { type: boolean, default: true }
+        realtime_model: { type: string, description: Upstream model unless already specified in the WSS URL }
+        preset: { enum: [qwen_realtime, glm_realtime, openai_realtime], description: Supplies realtime_ws endpoint and model defaults }
+        base_url: { type: string, format: uri, description: Required except for Doubao or realtime presets. For realtime_ws use a WSS endpoint with only an optional model query. }
         app_id: { type: string }
         resource_id: { type: string, deprecated: true, description: Legacy fallback for matching resource family }
         asr_resource_id: { type: string, default: volc.bigasr.auc_turbo }
@@ -302,6 +314,8 @@ components:
           type: object
           properties:
             dedicated_speech: { type: boolean, description: Speech management and audio routing options supported }
+            realtime_ws: { type: boolean }
+            voice_mode: { type: boolean }
             per_bot_bundles: { type: boolean, description: Independent bot bundle mounts supported }
             cookie_auth:
               type: boolean
@@ -605,6 +619,16 @@ paths:
   /v1/threads/{tid}/turns:
     post:
       summary: Submit a Turn (idempotent by request_id; accepts target_workspace_id, execution_hint, attachment_artifact_ids, options)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                options:
+                  type: object
+                  properties:
+                    voice_mode: { type: boolean, default: false, description: Request concise spoken replies for this turn }
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
       responses:
@@ -1547,8 +1571,27 @@ paths:
         '400': { $ref: '#/components/responses/SpeechError' }
         '404': { $ref: '#/components/responses/SpeechError' }
         '409': { $ref: '#/components/responses/SpeechError' }
+  /v1/audio/realtime:
+    get:
+      summary: Upgrade to a realtime speech WebSocket
+      description: >-
+        Authenticate with a session cookie, Authorization Bearer, or WebSocket subprotocols
+        bearer and the session token. Never send credentials in the URL. Relays text JSON
+        and binary messages up to 2 MiB in both directions. The server authenticates to
+        the selected enabled realtime_ws provider using its encrypted API key.
+      parameters:
+        - { name: provider_id, in: query, schema: { type: string } }
+      responses:
+        '101': { description: Switching protocols }
+        '400': { description: Invalid upgrade }
+        '401': { description: Authentication required }
+        '403': { description: Origin denied }
+        '502': { description: Upstream connection failed }
+        '503': { description: Realtime provider unavailable }
   /v1/speech/capabilities:
     get:
+      parameters:
+        - { name: provider_id, in: query, schema: { type: string } }
       summary: Resolve the account's automatic speech routes independently
       responses:
         '200':
@@ -1579,6 +1622,8 @@ paths:
         '503': { $ref: '#/components/responses/SpeechError' }
   /v1/speech/models:
     get:
+      parameters:
+        - { name: provider_id, in: query, schema: { type: string } }
       summary: List local speech artifacts and active selections
       responses:
         '200':
@@ -1658,7 +1703,12 @@ paths:
                     access_token: { type: string, writeOnly: true }
                   if: { properties: { protocol: { const: volcengine_doubao } } }
                   then: { required: [access_token] }
-                  else: { required: [base_url, api_key] }
+                  else:
+                    required: [api_key]
+                    anyOf:
+                      - required: [base_url]
+                      - required: [preset]
+                        properties: { protocol: { const: realtime_ws } }
       responses:
         '201':
           description: Created provider with masked credential

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -225,11 +226,30 @@ func TestWorkspacePkgInstallStatusListUninstallAndRetry(t *testing.T) {
 	}
 }
 
+func TestLocalDaemonRejectsMarketPackages(t *testing.T) {
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, managedMCPFileName), []byte(`{"mcpServers":{"old":{"command":"old"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDaemon(DaemonConfig{WorkspaceID: "paired", Mode: ModeLocal, RootDir: t.TempDir(), StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Mcp().Close()
+	if slices.Contains(d.helloFrame().Hello.Caps, "workspace_pkg") || len(d.Mcp().managedServers) != 0 {
+		t.Fatal("local daemon enabled managed packages")
+	}
+	r, _ := d.Dispatch(t.Context(), &handsv1.HostFrame{ReqID: 1, WorkspacePkg: &handsv1.WorkspacePkgReq{Op: handsv1.WorkspacePkgOpInstall, PackageID: "old"}})
+	if r.Error == nil || r.Error.Code != CodeEACCES {
+		t.Fatal("expected local package install denial")
+	}
+}
+
 func TestWorkspacePkgSecurityGuards(t *testing.T) {
 	rootDir := t.TempDir()
 
 	// 1. Empty stateDir rejected
-	dNoState, err := NewDaemon(DaemonConfig{WorkspaceID: "ws_nostate", Mode: ModeLocal, RootDir: rootDir})
+	dNoState, err := NewDaemon(DaemonConfig{WorkspaceID: "ws_nostate", Mode: ModeCloud, RootDir: rootDir})
 	if err != nil {
 		t.Fatalf("NewDaemon: %v", err)
 	}

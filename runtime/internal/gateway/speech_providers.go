@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -15,11 +16,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 )
 
 const (
-	doubao   = "volcengine_doubao"
-	cliRelay = "cliproxy_relay"
+	doubao     = "volcengine_doubao"
+	cliRelay   = "cliproxy_relay"
+	realtimeWS = "realtime_ws"
 )
 
 type speechConfig struct {
@@ -33,8 +36,45 @@ type speechConfig struct {
 	Cluster       string `json:"cluster"`
 	STTModel      string `json:"stt_model"`
 	TTSModel      string `json:"tts_model"`
+	RealtimeModel string `json:"realtime_model,omitempty"`
+	Preset        string `json:"preset,omitempty"`
+	Enabled       *bool  `json:"enabled,omitempty"`
 	Voice         string `json:"voice"`
 	Default       bool   `json:"is_default"`
+}
+
+var realtimePresets = map[string]struct{ url, model string }{
+	"qwen_realtime":   {"wss://dashscope.aliyuncs.com/api-ws/v1/realtime", "qwen-omni-turbo-realtime"},
+	"glm_realtime":    {"wss://open.bigmodel.cn/api/paas/v4/realtime", "glm-realtime"},
+	"openai_realtime": {"wss://api.openai.com/v1/realtime", "gpt-realtime"},
+}
+
+func allowPrivateSpeech() bool {
+	return strings.EqualFold(os.Getenv("ALLOW_PRIVATE_SPEECH_ENDPOINTS"), "true")
+}
+
+func realtimeEndpoint(ctx context.Context, c speechConfig) (*url.URL, bool) {
+	u, err := url.Parse(c.BaseURL)
+	private := allowPrivateSpeech()
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Scheme != "wss" && !(private && u.Scheme == "ws")) {
+		return nil, false
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q) > 0 && (len(q) != 1 || len(q["model"]) != 1) {
+		return nil, false
+	}
+	if !private {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := netguard.CheckHostAllowed(ctx, nil, u.Hostname()); err != nil {
+			return nil, false
+		}
+	}
+	if q.Get("model") == "" && c.RealtimeModel != "" {
+		q.Set("model", c.RealtimeModel)
+		u.RawQuery = q.Encode()
+	}
+	return u, true
 }
 
 func (c speechConfig) resource(tts bool) string {
@@ -111,9 +151,20 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	req.BaseURL = strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	req.BaseURL = strings.TrimSpace(req.BaseURL)
+	if req.Protocol != realtimeWS {
+		req.BaseURL = strings.TrimRight(req.BaseURL, "/")
+	}
 	secret := strings.TrimSpace(req.APIKey)
 	switch req.Protocol {
+	case realtimeWS:
+		preset, ok := realtimePresets[req.Preset]
+		if req.Preset != "" && !ok {
+			writeError(w, r, 400, "INVALID", "unknown realtime preset")
+			return
+		}
+		req.BaseURL = cmp.Or(req.BaseURL, preset.url)
+		req.RealtimeModel = cmp.Or(strings.TrimSpace(req.RealtimeModel), preset.model)
 	case doubao:
 		req.BaseURL = cmp.Or(req.BaseURL, "https://openspeech.bytedance.com")
 		secret = strings.TrimSpace(req.AccessToken)
@@ -123,11 +174,16 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 		return
 	}
 	u, err := url.Parse(req.BaseURL)
-	if req.Name == "" || secret == "" || err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if req.Name == "" || secret == "" || err != nil || u.Host == "" || u.User != nil || (req.Protocol != realtimeWS && u.RawQuery != "") || u.Fragment != "" {
 		writeError(w, r, 400, "INVALID", "name, credential and base URL without credentials are required")
 		return
 	}
-	if err := validateProviderBaseURL(r.Context(), req.BaseURL, isAdminPrincipal(p)); err != nil {
+	if req.Protocol == realtimeWS {
+		if _, ok := realtimeEndpoint(r.Context(), req.speechConfig); !ok {
+			writeError(w, r, 400, "INVALID", "invalid or blocked realtime endpoint")
+			return
+		}
+	} else if err := validateProviderBaseURL(r.Context(), req.BaseURL, isAdminPrincipal(p)); err != nil {
 		mapError(w, r, err)
 		return
 	}
@@ -141,6 +197,9 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 		return
 	}
 	provider := speechProvider{speechConfig: req.speechConfig, ID: uuid.NewString(), HasSecret: true, Hint: secretbox.MaskSecret(secret), CreatedAt: time.Now().UTC()}
+	if provider.Protocol == realtimeWS {
+		provider.Hint = "****"
+	}
 	defer s.lockAccount(p.UserID)()
 	providers, err := s.speechProviders(p.UserID)
 	if err != nil {
@@ -149,7 +208,9 @@ func (s *PublicServer) handleCreateSpeechProvider(w http.ResponseWriter, r *http
 	}
 	if provider.Default {
 		for i := range providers {
-			providers[i].Default = false
+			if (provider.Protocol == realtimeWS) == (providers[i].Protocol == realtimeWS) {
+				providers[i].Default = false
+			}
 		}
 	}
 	providers = append(providers, storedSpeechProvider{provider, enc})

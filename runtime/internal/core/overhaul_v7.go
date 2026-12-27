@@ -399,7 +399,7 @@ func (b *Brain) snapshotServers(ctx context.Context, s *bundleSnapshot) []Effect
 		if hasBind && strings.TrimSpace(bind.PlacementOverride) != "" {
 			placement = bind.PlacementOverride
 		}
-		effPlacement := resolveCoreMCPPlacement(srv.Transport, placement, srv.EndpointURL)
+		effPlacement := srv.WithMarketPlacement(resolveCoreMCPPlacement(srv.Transport, placement, srv.EndpointURL))
 		disabled := map[string]bool{}
 		for _, dt := range v.DisabledTools {
 			disabled[strings.TrimPrefix(dt, "mcp."+srv.Name+".")] = true

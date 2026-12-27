@@ -597,8 +597,12 @@ func (b *Brain) buildContextAndCompactForTurn(
 			var opts struct {
 				Model           string `json:"model"`
 				ReasoningEffort string `json:"reasoning_effort"`
+				VoiceMode       bool   `json:"voice_mode"`
 			}
 			if json.Unmarshal(turn.OptionsJSON, &opts) == nil {
+				if opts.VoiceMode {
+					sysPrompt += "\n\nVoice mode: Speak naturally and concisely, as on a real-time phone call. Start with a short, punchy first sentence. Use conversational phrasing. Avoid Markdown tables, bullets and fenced code unless explicitly requested."
+				}
 				if m := strings.TrimSpace(opts.Model); m != "" {
 					modelName = m
 					turnModelOverride = true

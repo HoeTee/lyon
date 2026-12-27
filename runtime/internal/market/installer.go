@@ -657,6 +657,11 @@ func (s *Service) commitBundle(ctx context.Context, userID string, isAdmin bool,
 	}, nil
 }
 
+func (s *Service) cloudWorkspace(ctx context.Context, userID, wsID string) bool {
+	ws, err := s.Repo.GetWorkspace(ctx, userID, wsID)
+	return err == nil && ws != nil && ws.ExecutionKind == "CLOUD"
+}
+
 // Uninstall removes a capability package, its skills, MCP servers, archive, sync rows,
 // and fans out HostFrame=22 (UNINSTALL) to all online workspaces.
 func (s *Service) Uninstall(ctx context.Context, userID string, isAdmin bool, pkgID string) error {
@@ -688,6 +693,9 @@ func (s *Service) Uninstall(ctx context.Context, userID string, isAdmin bool, pk
 
 	if s.Dispatcher != nil {
 		for _, wsID := range s.Dispatcher.OnlineWorkspaces(userID) {
+			if !s.cloudWorkspace(ctx, userID, wsID) {
+				continue
+			}
 			unCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			_, _ = s.Dispatcher.SendWorkspacePkg(unCtx, wsID, &handsv1.WorkspacePkgReq{
 				Op:        handsv1.WorkspacePkgOpUninstall,
@@ -705,7 +713,7 @@ func (s *Service) Uninstall(ctx context.Context, userID string, isAdmin bool, pk
 // SyncWorkspaceOnHello reconciles all user/global packages onto a newly connected workspace
 // that advertises the "workspace_pkg" capability.
 func (s *Service) SyncWorkspaceOnHello(ctx context.Context, userID, wsID string) {
-	if userID == "" || wsID == "" || s.Dispatcher == nil {
+	if userID == "" || wsID == "" || s.Dispatcher == nil || !s.cloudWorkspace(ctx, userID, wsID) {
 		return
 	}
 	ps, err := s.pkgStore()
@@ -754,6 +762,9 @@ func (s *Service) fanoutInstall(ctx context.Context, userID string, pkg seams.Us
 	}
 	out := make([]seams.WorkspacePackageSync, 0, len(wsIDs))
 	for _, wsID := range wsIDs {
+		if !s.cloudWorkspace(ctx, userID, wsID) {
+			continue
+		}
 		if st := s.syncSingleWorkspacePackage(ctx, userID, wsID, pkg, archiveBytes, manager); st != nil {
 			out = append(out, *st)
 		}

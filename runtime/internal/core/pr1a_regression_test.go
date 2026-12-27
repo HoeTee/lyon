@@ -539,3 +539,25 @@ func TestPR1_TurnOptionsModelOverridesBotProfile(t *testing.T) {
 		t.Fatalf("expected turn options reasoning_effort high, got %q", req.ReasoningEffort)
 	}
 }
+
+func TestVoiceModeTurnPrompt(t *testing.T) {
+	ctx := t.Context()
+	th := seams.Thread{UserID: "u", ThreadID: "th"}
+	for id, options := range map[string]string{"spoken": `{"voice_mode":true}`, "silent": `{"voice_mode":false}`, "omitted": `{}`} {
+		t.Run(id, func(t *testing.T) {
+			repo := memory.New()
+			b := NewBrain(BrainConfig{}, BrainDeps{Repo: repo})
+			lt := seams.LeasedThread{ThreadID: th.ThreadID, UserID: th.UserID}
+			if _, err := b.createOrClaimTurn(ctx, nil, lt, &th, id, json.RawMessage(`{"options":`+options+`}`)); err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := b.buildContextAndCompactForTurn(ctx, nil, lt, &th, nil, id, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Messages[0].Role != "system" || strings.Contains(got.Messages[0].Content, "real-time phone call") != (id == "spoken") {
+				t.Fatal("incorrect voice guidance")
+			}
+		})
+	}
+}
