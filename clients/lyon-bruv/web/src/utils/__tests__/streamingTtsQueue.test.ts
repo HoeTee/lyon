@@ -1,6 +1,56 @@
 import { expect, it, vi } from 'vitest';
 import { sentenceSplitter, streamingTtsQueue } from '../streamingTtsQueue';
 
+it('reconciles normalized spoken spans by position, preserving intentional repeats', () => {
+  const spoken: string[] = [];
+  const feed = sentenceSplitter(text => spoken.push(text));
+  feed('Hello! Next');
+  feed('Hello！ Next', true);
+  expect(spoken).toEqual(['Hello!', 'Next']);
+  feed('**Hello**！ Next! Hello!', true);
+  expect(spoken).toEqual(['Hello!', 'Next', 'Hello!']);
+});
+
+it('distinguishes indented code from fences, even at the start of a draft', () => {
+  const spoken: string[] = [];
+  const feed = sentenceSplitter(text => spoken.push(text));
+  const draft = '    ```\n\nFirst!\n   ```js\nsecret!\n    ```\nstill secret!\n   ```\n\n    ```\n\nFinal answer.';
+  feed(draft, true);
+  expect(spoken).toEqual(['First!', 'Final answer.']);
+});
+
+it('bounds prepared audio behind stalled playback and resumes through the latest final tail', async () => {
+  let resume!: () => void;
+  const stalled = new Promise<void>(resolve => { resume = resolve; });
+  const played: string[] = [];
+  const prepare = vi.fn(async (text: string) => async () => { played.push(text); await stalled; });
+  const queue = streamingTtsQueue(new AbortController().signal, prepare);
+  const prefix = 'First!Second!Third!';
+  queue.update(prefix + 'Old!'.repeat(100));
+  await new Promise(resolve => setTimeout(resolve));
+  expect(prepare).toHaveBeenCalledTimes(3);
+  expect(played).toEqual(['First!']);
+  const long = 'a'.repeat(15000);
+  const done = queue.finish(prefix + long);
+  expect(prepare).toHaveBeenCalledTimes(3);
+  resume();
+  await done;
+  expect(played.join('')).toBe(prefix + long);
+});
+
+it('applies the same preparation window within one oversized sentence', async () => {
+  let resume!: () => void;
+  const stalled = new Promise<void>(resolve => { resume = resolve; });
+  const prepare = vi.fn(async () => () => stalled);
+  const queue = streamingTtsQueue(new AbortController().signal, prepare);
+  const done = queue.finish('a'.repeat(15000));
+  await new Promise(resolve => setTimeout(resolve));
+  expect(prepare).toHaveBeenCalledTimes(3);
+  resume();
+  await done;
+  expect(prepare).toHaveBeenCalledTimes(5);
+});
+
 it('emits one early long clause, cleans Markdown, skips split fences and flushes the tail once', () => {
   const spoken: string[] = [];
   const feed = sentenceSplitter(text => spoken.push(text));

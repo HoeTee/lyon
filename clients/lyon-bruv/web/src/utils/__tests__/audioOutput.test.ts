@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { api } from '../../api/client';
 import type { SpeechCapabilities } from '../../api/types';
 import { useAppStore } from '../../state/store';
-import { outputActive, playBlob, speakVoice, stopOutput, unlockAudio } from '../audioOutput';
+import { audioSchedule, outputActive, playBlob, speakVoice, stopOutput, streamVoice, unlockAudio } from '../audioOutput';
 import { markdownToSpeech, speechChunks } from '../markdownToSpeech';
 import { resolveSpeech } from '../speechRoute';
 import { toast } from 'sonner';
@@ -76,6 +76,78 @@ function mockAudio() {
   vi.stubGlobal('window', {});
   return { play, pause, players };
 }
+
+it.each(['local', 'dedicated'] as const)('uses resolved Auto %s concurrency for streaming synthesis', async engine => {
+  const { players } = mockAudio();
+  useAppStore.setState({ voiceEngine: 'auto', localTts: false, browserTts: false });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ ...caps, tts: { ...caps.tts, effective_engine: engine } });
+  let release!: () => void;
+  const first = new Promise<void>(resolve => { release = resolve; });
+  const synth = vi.spyOn(api, 'synthesizeSpeech').mockResolvedValue(blob).mockImplementationOnce(async () => { await first; return blob; });
+  const queue = streamVoice(new AbortController().signal, {});
+  void queue.finish('First!Second!');
+  await new Promise(resolve => setTimeout(resolve));
+  expect(synth).toHaveBeenCalledTimes(engine === 'local' ? 1 : 2);
+  release();
+  await vi.waitFor(() => expect(players).toHaveLength(1));
+  expect(synth).toHaveBeenCalledTimes(2);
+  players[0].onended!();
+  await vi.waitFor(() => expect(players).toHaveLength(2));
+  players[1].onended!();
+  await queue.done;
+});
+
+function mockGraph() {
+  const nodes: { start: ReturnType<typeof vi.fn>; onended: (() => void) | null }[] = [];
+  const ctx = {
+    state: 'running', currentTime: 0,
+    createAnalyser: () => ({ getFloatTimeDomainData: vi.fn() }),
+    decodeAudioData: async () => ({ duration: 6 }),
+    createBufferSource() {
+      const node = { playbackRate: { value: 1 }, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn(), onended: null };
+      nodes.push(node);
+      return node;
+    },
+  };
+  vi.stubGlobal('requestAnimationFrame', vi.fn());
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  return { ctx, nodes };
+}
+
+it('rejects realtime overflow before allocating a source and frees elapsed seconds', () => {
+  const { ctx, nodes } = mockGraph();
+  const schedule = audioSchedule(ctx as unknown as AudioContext, vi.fn(), vi.fn());
+  const buffer = { duration: 12 } as AudioBuffer;
+  schedule.play(buffer, 2);
+  schedule.play(buffer, 2);
+  expect(() => schedule.play(buffer, 2)).toThrow(/overflow/);
+  expect(nodes).toHaveLength(2);
+  ctx.currentTime = 6;
+  schedule.play(buffer, 2);
+  expect(nodes[2].start).toHaveBeenCalledWith(12);
+  schedule.clear();
+});
+
+it('backpressures TTS at twelve seconds, resumes on end and interrupts a full schedule', async () => {
+  const { ctx, nodes } = mockGraph();
+  vi.stubGlobal('AudioContext', vi.fn(function () { return ctx; }));
+  unlockAudio();
+  useAppStore.setState({ localTts: true, voiceSpeed: 1 });
+  const synth = vi.spyOn(api, 'synthesizeSpeech').mockResolvedValue(blob);
+  const run = new AbortController();
+  const queue = streamVoice(run.signal, {});
+  queue.update('Sentence!'.repeat(100));
+  await vi.waitFor(() => expect(synth).toHaveBeenCalledTimes(5));
+  expect(nodes).toHaveLength(2);
+  ctx.currentTime = 6;
+  nodes[0].onended!();
+  await vi.waitFor(() => expect(synth).toHaveBeenCalledTimes(6));
+  expect(nodes).toHaveLength(3);
+  expect(nodes[2].start).toHaveBeenCalledWith(12);
+  run.abort();
+  await expect(queue.done).rejects.toMatchObject({ name: 'AbortError' });
+  ctx.state = 'closed';
+});
 
 it('unlocks on the gesture but never diverts speakers into a suspended graph', async () => {
   const { play, players, pause } = mockAudio();

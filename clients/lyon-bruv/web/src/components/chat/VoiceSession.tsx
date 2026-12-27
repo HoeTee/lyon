@@ -170,7 +170,7 @@ function monitor(input: MediaStream, level: Meter, stop?: () => void, barge?: ()
       level(Math.min(1, rms * 9));
       if (rms > 0.025) lastSound = now;
       if (stop && lastSound && now - lastSound >= 480) return stop();
-      if (barge && rms >= .09) {
+      if (barge && rms >= .15) {
         loudSince ??= now;
         if (++loudFrames >= 4 && now - loudSince >= 180) return barge();
       } else {
@@ -187,7 +187,6 @@ function monitor(input: MediaStream, level: Meter, stop?: () => void, barge?: ()
 }
 
 type Capture = {
-  stream?: MediaStream;
   listening: (stop: () => void) => void;
   recorded: () => void;
   text?: (text: string, final?: boolean, stable?: string) => void;
@@ -196,7 +195,7 @@ type Capture = {
 };
 
 async function record(signal: AbortSignal, capture: Capture) {
-  const stream = capture.stream ?? await openMicrophone(signal);
+  const stream = await openMicrophone(signal);
   let close: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -238,7 +237,7 @@ async function record(signal: AbortSignal, capture: Capture) {
     return new Blob(chunks, { type: mic.mimeType || chunks[0].type });
   } finally {
     clearTimeout(timer);
-    if (!capture.stream) stream.getTracks().forEach((track) => track.stop());
+    stream.getTracks().forEach((track) => track.stop());
     close?.();
   }
 }
@@ -277,9 +276,9 @@ export async function captureVoice(signal: AbortSignal, capture: Capture) {
   let cleanup: (() => void) | undefined;
   if (capture.meter && typeof AudioContext !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
     const meter = capture.meter;
-    void (capture.stream ? Promise.resolve(capture.stream) : openMicrophone(signal, true))
+    void openMicrophone(signal, true)
       .then((stream) => {
-        const release = () => { if (!capture.stream) stream.getTracks().forEach(track => track.stop()); };
+        const release = () => stream.getTracks().forEach(track => track.stop());
         if (done || signal.aborted) return release();
         try {
           const close = monitor(stream, meter);
@@ -324,11 +323,8 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   const [panel, setPanel] = useState<'voice' | 'transcript' | null>(null);
   const [text, setText] = useState('');
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
-  const native = useRef<(() => void) | null>(null);
+  const native = useRef<{ interrupt: () => void; mute: (value: boolean) => void } | null>(null);
   const nativeLines = useRef<TranscriptLine[]>([]);
-  const shared = useRef<MediaStream | null>(null);
-  const handoff = useRef(false);
-  const interrupted = useRef<string | null>(null);
   const [call] = useState(() => createVoiceCall(threadId));
   const gear = useRef<HTMLButtonElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -339,8 +335,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   const stop = useRef<() => void>(undefined);
   const current = useRef<AbortController | null>(null);
   const status = useAppStore((s) => s.threads[threadId]?.activeTurnStatus);
-  const activeId = useAppStore(s => s.threads[threadId]?.activeTurnId);
-  const busy = !!status && status !== 'IDLE' && status !== 'FAILED' && !(activeId && interrupted.current === activeId);
+  const busy = !!status && status !== 'IDLE' && status !== 'FAILED';
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
   const labels = t.voiceSession;
@@ -348,9 +343,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   const listening = state.phase === 'listening';
   const speaking = state.phase === 'speaking';
   const interrupt = () => {
-    if (native.current) return native.current();
-    handoff.current = !!shared.current;
-    interrupted.current = activeId ?? null;
+    if (native.current) return native.current.interrupt();
     playback.current?.abort();
   };
   const capturing = listening || state.phase === 'connecting' || state.phase === 'transcribing';
@@ -389,8 +382,6 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   useLayoutEffect(
     () => {
       const leave = () => {
-        shared.current?.getTracks().forEach(track => track.stop());
-        shared.current = null;
         current.current?.abort();
         current.current = null;
         void call.finish();
@@ -398,8 +389,6 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
       window.addEventListener('pagehide', leave);
       return () => {
         window.removeEventListener('pagehide', leave);
-        shared.current?.getTracks().forEach(track => track.stop());
-        shared.current = null;
         current.current?.abort();
         current.current = null;
         // Strict Mode immediately replays setup before the first capture.
@@ -421,25 +410,19 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
     }
     void openMicrophone(run.signal).then(stream => {
       if (run.signal.aborted) return stream.getTracks().forEach(track => track.stop());
-      shared.current = stream;
-      close = monitor(stream, () => {}, undefined, interrupt);
+      const release = () => stream.getTracks().forEach(track => track.stop());
+      if (stream.getAudioTracks?.()[0]?.getSettings?.().echoCancellation !== true) return release();
+      const stopMonitor = monitor(stream, () => {}, undefined, interrupt);
+      close = () => { stopMonitor?.(); release(); };
     }).catch(() => {}); // Permission/analysis is optional; tap remains available.
     return () => {
       owner?.signal.removeEventListener('abort', cancel);
       cancel();
-      if (!handoff.current) {
-        shared.current?.getTracks().forEach(track => track.stop());
-        shared.current = null;
-      }
     };
-  }, [speaking, muted, settings, activeId]);
+  }, [speaking, muted, settings]);
   useLayoutEffect(() => {
-    if (muted || settings || (busy && !playback.current)) {
-      shared.current?.getTracks().forEach(track => track.stop());
-      shared.current = null;
-      handoff.current = false;
-    }
-    if ((muted || settings || busy || output) && (capturing || native.current) && !playback.current) {
+    native.current?.mute(muted);
+    if (((muted && !native.current) || settings || busy || output) && (capturing || native.current) && !playback.current) {
       current.current?.abort();
       current.current = null;
       native.current = null;
@@ -460,16 +443,16 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         setText('');
         levels.current.fill(0);
         meter(0);
-        const route = handoff.current ? undefined : await realtimeRoute(signal);
+        const route = await realtimeRoute(signal);
         signal.throwIfAborted();
         if (route) {
           const stream = await openMicrophone(signal);
           const prior = nativeLines.current.length;
           operation = 'audio';
-          await realtimeVoice(threadId, route, stream, signal, {
+          await realtimeVoice(route, stream, signal, {
             meter,
-            connected(cancel) {
-              native.current = cancel;
+            connected(interrupt, mute) {
+              native.current = { interrupt, mute };
               if (!prior) call.summarize(labels.title);
               dispatch('nativeListening');
             },
@@ -485,11 +468,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
           });
           return;
         }
-        const stream = shared.current ?? undefined;
-        shared.current = null;
-        handoff.current = false;
         const input = await captureVoice(signal, {
-          stream,
           meter,
           text: value => { if (!signal.aborted) setText(value); },
           listening: (finish) => {
@@ -501,7 +480,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
             operation = 'audio';
             dispatch('recorded');
           },
-        }).finally(() => stream?.getTracks().forEach(track => track.stop()));
+        });
         signal.throwIfAborted();
         if (!input) throw new Error('Empty transcript');
         setText('');
@@ -521,19 +500,25 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         const answer = (text: string) => setTranscript(rows => [
           ...(rows.at(-1)?.role === 'assistant' ? rows.slice(0, -1) : rows), { role: 'assistant', text },
         ]);
-        const reply = submitVoice(threadId, input, signal, call.member, draft => {
+        // Only the call owner can cancel a submitted turn. Speech may end much earlier.
+        let playbackError: VoiceState['error'];
+        const drained = queue.done.catch(error => {
+          if (signal.aborted) return;
+          if (playing.aborted) return dispatch('cancel');
+          playbackError = voiceError(error, 'audio');
+          setLeg('playback');
+          dispatch(playbackError);
+          setPanel('transcript');
+        });
+        const response = await submitVoice(threadId, input, signal, call.member, draft => {
           answer(draft);
           queue.update(draft);
-        }).then(response => {
-          signal.throwIfAborted();
-          answer(response);
-          void queue.finish(response);
-          return response;
         });
-        const [response] = await Promise.all([reply, queue.done.catch(error => {
-          operation = 'audio';
-          throw error;
-        })]);
+        signal.throwIfAborted();
+        answer(response);
+        void queue.finish(response);
+        await drained;
+        if (playbackError) return dispatch(playbackError);
         if (!hasSpeech(response)) {
           dispatch('noSpeech');
           setPanel('transcript');

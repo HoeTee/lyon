@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api, APIError } from '../../../api/client';
-import type { SpeechModel, SpeechProvider } from '../../../api/types';
+import type { SpeechCapabilities, SpeechModel, SpeechProvider } from '../../../api/types';
 import { useAppStore } from '../../../state/store';
 import { VoiceSettings } from '../../../views/VoiceSettings';
 import { resolveSpeech } from '../../../utils/speechRoute';
@@ -60,6 +60,17 @@ it('switches browser legs independently and clears the right overrides on local,
   expect(useAppStore.getState()).toMatchObject({ browserStt: false, browserTts: false, speechProviderId: '', voiceProviderId: '', voiceEngine: 'auto' });
   await click('Browser speech');
   expect(document.querySelectorAll('[role="switch"]')).toHaveLength(1);
+});
+
+it('shows the resolved call destination and hides a non-default realtime provider on Auto', async () => {
+  const realtime = { ...provider, protocol: 'realtime_ws' as const, realtime_model: 'gpt-realtime', is_default: false };
+  vi.mocked(api.listSpeechProviders).mockResolvedValue({ providers: [realtime] });
+  vi.mocked(api.getSpeechCapabilities).mockResolvedValue({ realtime: { ready: true, provider_id: 'p',
+    provider_name: 'My provider', model: 'qwen-omni-turbo-realtime', voice: 'Cherry' } } as SpeechCapabilities);
+  await click('Auto routing');
+  expect(document.body.textContent).toContain('Call engine · Thread bot');
+  await click('Use');
+  expect(document.body.textContent).toContain('Call engine · Realtime · My provider · qwen-omni-turbo-realtime · Cherry');
 });
 
 it('uses a loadable pre-extracted sidecar bank without activating an absent archive', async () => {

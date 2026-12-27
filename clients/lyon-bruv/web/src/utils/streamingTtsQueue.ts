@@ -2,17 +2,25 @@ import { markdownToSpeech, speechChunks } from './markdownToSpeech';
 
 // A draft is cumulative. Keep the raw cursor separate from cleaned speech so
 // Markdown removal never shifts the next boundary or replays a spoken prefix.
-export function sentenceSplitter(emit: (text: string) => void) {
+export function sentenceSplitter(emit: (text: string) => void, canEmit = () => true) {
   let previous = '';
+  const spoken: string[] = [];
+  let chunks: string[] = [];
+  const flush = () => {
+    while (chunks.length && canEmit()) emit(chunks.pop()!);
+    return !chunks.length;
+  };
+  let span = 0;
   let start = 0;
   let first = true;
   let fence = '';
   return (draft: string, final = false) => {
-    draft = draft.trimStart();
+    if (!flush()) return false;
     if (!draft.startsWith(previous)) {
-      const prefix = previous.slice(0, start);
-      start = draft.startsWith(prefix) ? prefix.length : 0;
-      previous = draft.slice(0, start);
+      // Reparse revisions, comparing cleaned spans rather than raw offsets.
+      previous = '';
+      start = span = 0;
+      first = true;
       fence = '';
     }
     const cut = (end: number, clause = false) => {
@@ -22,16 +30,25 @@ export function sentenceSplitter(emit: (text: string) => void) {
       start = end;
       if (!length) return;
       first = false;
-      for (const chunk of speechChunks(text)) emit(chunk);
+      const key = text.normalize('NFKC').replace(/[。.!?;,、]+$/u, '').trimEnd();
+      if (spoken[span] === key) { span++; return; }
+      spoken.length = span;
+      spoken[span++] = key;
+      chunks = speechChunks(text).reverse();
+      flush();
     };
     // A token may end right after a period, before the distinguishing space.
     const resume = previous.endsWith('.') ? Math.max(start, previous.length - 1) : previous.length;
     for (let i = resume; i < draft.length; i++) {
+      if (!canEmit()) {
+        previous = draft.slice(0, i);
+        return false;
+      }
       const ch = draft[i];
       const period = ch === '.' && /\s/.test(draft[i + 1] ?? '');
       if (ch === '\n' || (!fence && (period || /[。！？!?；;，,、]/.test(ch)))) {
         const line = draft.slice(draft.lastIndexOf('\n', i - 1) + 1, i);
-        const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+        const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
         if (fence || marker) {
           if (ch !== '\n') continue;
           if (!fence) fence = marker!;
@@ -44,15 +61,17 @@ export function sentenceSplitter(emit: (text: string) => void) {
     }
     previous = draft;
     if (final && !fence && start < draft.length) cut(draft.length);
+    return !chunks.length;
   };
 }
 
 type Play = () => Promise<void>;
 
-export function streamingTtsQueue(parent: AbortSignal, prepare: (text: string, signal: AbortSignal) => Promise<Play>) {
+export function streamingTtsQueue(parent: AbortSignal, prepare: (text: string, signal: AbortSignal) => Promise<Play>, concurrency: 1 | 2 = 2) {
   const run = new AbortController();
   const signal = AbortSignal.any([parent, run.signal]);
-  const pending: string[] = [];
+  let draft = '';
+  let outstanding = 0;
   let active = 0;
   let tail = Promise.resolve();
   let finished = false;
@@ -60,29 +79,34 @@ export function streamingTtsQueue(parent: AbortSignal, prepare: (text: string, s
   let reject!: (reason: unknown) => void;
   const done = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
   const interrupt = () => run.abort();
-  const abort = () => { pending.length = 0; reject(signal.reason); };
+  const abort = () => { draft = ''; reject(signal.reason); };
   if (signal.aborted) abort();
   else signal.addEventListener('abort', abort, { once: true });
 
+  // Keep the unparsed suffix as text. At most one playing and two prefetched
+  // sentences may hold audio, even when the first request is slow.
+  const capacity = () => active < concurrency && outstanding < 3;
+  const split = sentenceSplitter(text => {
+    active++;
+    outstanding++;
+    const ready = prepare(text, signal);
+    // Observe failures even if an earlier sentence is still playing.
+    void ready.then(() => { active--; pump(); }, error => run.abort(error));
+    tail = Promise.all([tail, ready]).then(([, play]) => {
+      signal.throwIfAborted();
+      return play();
+    }).then(() => { outstanding--; pump(); }, error => run.abort(error));
+  }, capacity);
   function pump() {
-    if (signal.aborted) return;
-    while (active < 2 && pending.length) {
-      active++;
-      const ready = prepare(pending.shift()!, signal);
-      // Observe failures even if an earlier sentence is still playing.
-      void ready.then(() => { active--; pump(); }, error => run.abort(error));
-      tail = Promise.all([tail, ready]).then(([, play]) => {
-        signal.throwIfAborted();
-        return play();
-      }).catch(error => run.abort(error));
-    }
-    if (finished && !active) void tail.then(resolve);
+    if (signal.aborted || !capacity()) return;
+    const consumed = split(draft, finished);
+    if (finished && consumed && !outstanding) resolve();
   }
-  const split = sentenceSplitter(text => { pending.push(text); pump(); });
   return {
-    update(draft: string) { if (!finished && !signal.aborted) split(draft); },
+    setConcurrency(limit: 1 | 2) { concurrency = limit; pump(); },
+    update(text: string) { if (!finished && !signal.aborted) { draft = text; pump(); } },
     finish(reply: string) {
-      if (!finished && !signal.aborted) split(reply, true);
+      if (!finished && !signal.aborted) draft = reply;
       finished = true;
       pump();
       return done;
