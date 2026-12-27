@@ -3,9 +3,10 @@ import { act, createElement as h, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Bot } from '../../../api/types';
+import { api } from '../../../api/client';
 import { createEmptyThreadProjection, useAppStore } from '../../../state/store';
 import { RafDeltaBatcher } from '../../../state/rafBatcher';
-import { enqueueDelta, SidebarDivider } from '../../../views/WorkbenchView';
+import { enqueueDelta, resyncHistory, SidebarDivider } from '../../../views/WorkbenchView';
 import { AssistantAvatar } from '../../common/Avatar';
 import { botView, FloatingTaskBar } from '../FloatingTaskBar';
 
@@ -23,6 +24,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -42,13 +44,14 @@ it('tracks workspace-relative widths, snaps and reopens on one capture, and reme
   }
   const size = () => Number(divider.getAttribute('aria-valuenow'));
   pointer('pointerdown', 364);
-  for (const [input, expected] of [[205, 205], [144, 144], [143, 88], [168, 88], [169, 169]]) {
+  for (const [input, expected] of [[205, 280], [144, 280], [143, 88], [168, 88], [169, 280]]) {
     pointer('pointermove', input);
     expect(size()).toBe(expected);
   }
   pointer('pointerup', 169);
-  expect(size()).toBe(364);
-  pointer('pointerdown', 364);
+  expect(size()).toBe(280);
+  expect(state().sidebarWidth).toBe(280);
+  pointer('pointerdown', 280);
   pointer('pointermove', 90);
   pointer('pointerup', 90);
   expect(size()).toBe(88);
@@ -59,10 +62,22 @@ it('tracks workspace-relative widths, snaps and reopens on one capture, and reme
   expect(size()).toBe(88);
   const key = (key: string) => act(() => { divider.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key })); });
   key('ArrowRight');
-  expect(size()).toBe(364);
-  act(() => state().setSidebarWidth(280));
+  expect(size()).toBe(280);
   key('ArrowLeft');
   expect(size()).toBe(88);
+});
+
+it('falls back to snapshot messages after a resync history error without losing pagination', async () => {
+  state().hydrateThreadHistory('chat', [{ seq: 5, role: 'user', content: 'prompt' }], 5);
+  const snap = { thread_id: 'chat', session_id: 's', status: 'IDLE', applied_seq: 7, last_seq: 7,
+    delta_cursor: '0-0', messages: [{ seq: 6, role: 'assistant', content: 'recovered' }] };
+  state().applyThreadSnapshot('chat', snap);
+  vi.spyOn(api, 'getThreadHistory').mockRejectedValue(new Error('offline'));
+  await resyncHistory('chat', snap, () => true);
+  expect(state().threads.chat.messages).toHaveLength(1);
+  await resyncHistory('chat', snap, () => false);
+  expect(state().threads.chat).toMatchObject({ appliedSeq: 7, nextBeforeSeq: 5,
+    messages: [{ content: 'prompt' }, { content: 'recovered' }] });
 });
 
 it('isolates unflushed tokens when the next turn starts with a delta', () => {

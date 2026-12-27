@@ -99,6 +99,41 @@ it('keeps the exhausted page frontier and one enriched output after a head refre
   expect(chat().messages.flatMap(m => m.artifacts ?? [])).toMatchObject([{ filename: 'out.csv' }]);
 });
 
+it('restores a failed snapshot row once without reviving a retired turn', () => {
+  state().hydrateThreadHistory('chat', [{ seq: 1, turn_id: 't', role: 'user', content: 'hello' }], 0);
+  state().applyThreadSnapshot('chat', { turn_id: 't', turn_status: 'FAILED', applied_seq: 1 } as ThreadSnapshotResp);
+  const finishedAt = chat().finishedAt;
+  emit(2, 'turn.failed', { reason: 'timeout' });
+  emit(2, 'turn.failed');
+  emit(3, 'turn.started');
+  delta('5-0');
+  expect(chat().messages).toMatchObject([{ content: 'hello' }, { failure: 'timeout', turnId: 't' }]);
+  expect(chat()).toMatchObject({ activeTurnStatus: 'FAILED', activeTurnId: null, finishedAt, appliedSeq: 3 });
+  snapshot('next');
+  emit(2, 'turn.failed');
+  expect(chat().activeTurnId).toBe('next');
+});
+
+it('merges buffered reaction additions and removals into only the matching older page', () => {
+  const original = { message_id: '4', emoji: '👍', user_id: 'a', active: true };
+  const other = { ...original, user_id: 'b' };
+  const star = { ...original, emoji: '⭐' };
+  const item = { seq: 4, role: 'assistant', content: 'old', message_id: '4', reactions: [original] };
+  emit(11, 'message.reaction', original);
+  emit(12, 'message.reaction', other);
+  emit(13, 'message.reaction', { ...original, active: false });
+  emit(11, 'message.reaction', original);
+  emit(14, 'message.reaction', star);
+  state().hydrateThreadHistory('other', [item], 0, true, 10);
+  state().hydrateThreadHistory('chat', [{ ...item, seq: 7, message_id: '7', reactions: [] }], 7, true, 10);
+  state().hydrateThreadHistory('chat', [item], 0, true, 10);
+  expect(state().threads.other.messages[0].reactions).toEqual([original]);
+  expect(chat().messages[1].reactions).toEqual([]);
+  expect(chat().messages[0].reactions).toEqual([other, star]);
+  state().hydrateThreadHistory('chat', [item], 0, false, 15);
+  expect(chat().messages[0].reactions).toEqual([original]);
+});
+
 it('shows a safe keyed failure before any output, never raw upstream diagnostics', () => {
   emit(1, 'user_message', { content: 'hello' });
   emit(2, 'turn.failed', { reason: 'internal diagnostics' });

@@ -21,8 +21,8 @@ export interface Resource {
 }
 
 export function classifyKnowledge(pool: AccountPool, owner: string, bindings?: BotBundles) {
-  const mounted = new Map(bindings?.mounted?.map(item => [item.id, item]));
-  const bundles = new Map([...(bindings?.available ?? []), ...mounted.values()].map(item => [item.id, item]));
+  const mounted = new Map(bindings?.mounted?.filter(item => item.enabled !== false).map(item => [item.id, item]));
+  const bundles = new Map([...(bindings?.available ?? []), ...(bindings?.mounted ?? [])].map(item => [item.id, item]));
   const resources = new Map<string, Resource>();
   for (const preset of pool.presets) {
     const id = `pkg:${preset.id}`;
@@ -49,8 +49,10 @@ export function classifyKnowledge(pool: AccountPool, owner: string, bindings?: B
   }
   const catalog = [...resources.values()];
   const skills = catalog.filter(item => item.id.startsWith('skill:') && (!item.parent || resources.get(item.parent)?.installed));
-  const own = new Set(skills.filter(item => mounted.has(item.parent ?? item.id)).map(item => item.id));
-  for (const bundle of mounted.values()) if (bundle.kind === 'skill') own.add(bundle.id);
+  const own = new Set([...mounted.values()].filter(bundle => bundle.kind === 'skill').map(bundle => bundle.id));
+  for (const { id, parent } of skills) {
+    if (parent && mounted.has(parent) && bundles.get(id)?.enabled !== false) own.add(id);
+  }
   return { mounted, bundles, catalog, resources, own,
     personal: skills.filter(item => item.source === 'personal'),
     builtin: skills.filter(item => item.source === 'builtin'),

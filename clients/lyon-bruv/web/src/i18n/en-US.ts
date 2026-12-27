@@ -442,6 +442,8 @@ export const enUS: DeepStringify<Messages> = {
     voiceSttLabel: 'Speech-to-text model',
     voiceTtsLabel: 'Text-to-speech model',
     voiceTimbreLabel: 'Voice timbre',
+    speechKeepCredential: 'Leave blank to keep for the same origin',
+    speechOriginCredentialRequired: 'Enter a new API key or access token when changing the protocol, host, or port.',
     voiceProviderLabel: 'Audio provider',
     voiceProviderAuto: 'Auto (prefer ready local speech)',
   },

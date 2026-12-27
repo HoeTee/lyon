@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { speakVoice, voiceError } from './VoiceSession';
-import type { Bot, InboxItem, VoiceCall } from '../../api/types';
+import type { Bot, InboxItem, ReplyTo, VoiceCall } from '../../api/types';
 import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { unlockAudio } from '../../utils/audioOutput';
 import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
@@ -227,6 +227,8 @@ export function MessageBubble({
     if (threadId && id) void toggleReaction(threadId, id, emoji).catch(() => toast.error(t.common.unknownError));
   }
   const reactions = visibleReactions(message);
+  const openActions = () => onLongPress({ text: message.content, user, incomplete,
+    reply: canReply ? reply : undefined, react: !user && canReact ? react : undefined });
   const more = <button title={zh ? '更多' : 'More'} aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis size={14} /></button>;
   const press = useRef<AbortController | null>(null);
   const cancelPress = () => press.current?.abort();
@@ -250,9 +252,7 @@ export function MessageBubble({
           const timer = window.setTimeout(() => {
             // Suppress the synthetic tap on the newly opened sheet at finger lift.
             bubble.addEventListener('touchend', (end) => end.preventDefault(), { signal, passive: false });
-            onLongPress({ text: message.content, user, incomplete,
-              reply: canReply ? reply : undefined,
-              react: !user && canReact ? react : undefined });
+            openActions();
           }, 450);
           signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
         }}
@@ -279,6 +279,9 @@ export function MessageBubble({
         )}
         {message.artifacts?.map(art => <ArtifactCard key={art.artifactId} artifact={art} />)}
         {message.failed && <p role="status" className="mt-2 text-xs text-rose-500">{locale === 'zh-CN' ? '回复已中断' : 'Reply interrupted'}</p>}
+        {message.content && <button type="button" aria-label={zh ? '更多' : 'More'} aria-haspopup="dialog"
+          className={`message-compact-actions absolute top-1/2 -translate-y-1/2 place-items-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)] ${user ? 'right-full' : 'left-full'}`}
+          onClick={openActions}><Ellipsis size={18} /></button>}
         {message.content && (
           <div ref={refs.setReference} data-open={!!menu}
             className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button:hover]:text-[var(--text-primary)] ${user ? 'right-full pr-1.5' : 'left-full pl-1.5'}`}>
@@ -347,7 +350,7 @@ interface StreamProps {
   thread: ThreadProjection;
   threadInboxItems: InboxItem[];
   onLoadOlder: () => void;
-  onStarterClick: (prompt: string) => void;
+  onStarterClick: (prompt: string, reply_to?: ReplyTo) => void;
   onQuote: (target: ReplyTarget) => void;
   onLongPress: (actions: SheetActions) => void;
 }
@@ -573,7 +576,7 @@ function ThreadStream({
                           {locale === 'zh-CN' ? '回复失败' : 'Reply failed'} · {message.failure}
                           <button disabled={!!thread.activeTurnId || thread.activeTurnStatus === 'QUEUED'} className="ml-3 underline" onClick={() => {
                             const prompt = thread.messages.find(m => m.turnId === message.turnId && m.role === 'user');
-                            if (prompt) onStarterClick(prompt.content);
+                            if (prompt) onStarterClick(prompt.content, prompt.reply_to);
                           }}>{t.common.retry}</button>
                         </div>
                       ) : <MessageBubble

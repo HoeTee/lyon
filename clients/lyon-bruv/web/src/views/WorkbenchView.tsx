@@ -9,10 +9,10 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api/client';
-import type { Bot, Plane2DeltaFrame, Plane2DurableFrame } from '../api/types';
+import type { Bot, Plane2DeltaFrame, Plane2DurableFrame, ReplyTo, ThreadSnapshotResp } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { clampSidebarWidth, setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
 import { stopOutput, unlockAudio } from '../utils/audioOutput';
 import { isDictating } from '../utils/localDictation';
 import { recoverHistoryTurns } from '../utils/voiceCall';
@@ -68,6 +68,16 @@ export function enqueueDelta(batcher: RafDeltaBatcher, threadId: string, delta: 
   }
 }
 
+export async function resyncHistory(threadId: string, snap: ThreadSnapshotResp, disposed: () => boolean) {
+  const page = await api.getThreadHistory(threadId, { limit: 60 }).catch(() => undefined);
+  if (disposed()) return;
+  const items = page?.items ?? snap.messages;
+  if (!Array.isArray(items)) return;
+  const state = useAppStore.getState();
+  const before = page ? page.next_before_seq : state.threads[threadId]?.nextBeforeSeq;
+  state.hydrateThreadHistory(threadId, items, before ?? 0, false, snap.applied_seq);
+}
+
 export function SidebarDivider({ width, onDrag }: { width: number; onDrag: (width?: number) => void }) {
   const label = getMessages(useAppStore(s => s.locale)).sidebar.assistantsTitle;
   const drag = useRef<{ id: number; left: number; collapsed: boolean; width: number } | null>(null);
@@ -98,7 +108,7 @@ export function SidebarDivider({ width, onDrag }: { width: number; onDrag: (widt
       if (!current || e.pointerId !== current.id) return;
       const next = Math.round(e.clientX - current.left);
       const collapsed = current.width === 88 ? next <= 168 : next < 144;
-      current.width = collapsed ? 88 : Math.min(next, 400);
+      current.width = collapsed ? 88 : clampSidebarWidth(next);
       if (collapsed !== useAppStore.getState().sidebarCollapsed) useAppStore.setState({ sidebarCollapsed: collapsed });
       onDrag(current.width);
     }}
@@ -399,10 +409,7 @@ export function WorkbenchView() {
           if (disposed) return;
           batcher.flushNow();
           applyThreadSnapshot(activeThreadId, snap);
-          void api
-            .getThreadHistory(activeThreadId, { limit: 60 })
-            .then((h) => !disposed && hydrateThreadHistory(activeThreadId, h.items || [], h.next_before_seq || 0, false, snap.applied_seq))
-            .catch(() => {});
+          void resyncHistory(activeThreadId, snap, () => disposed || epoch !== useAppStore.getState().sessionEpoch);
         },
         onEvent: (msg) => {
           if (disposed || epoch !== useAppStore.getState().sessionEpoch) return;
@@ -460,11 +467,12 @@ export function WorkbenchView() {
     }
   };
 
-  const handleStarterClick = async (prompt: string) => {
+  const handleStarterClick = async (prompt: string, reply_to?: ReplyTo) => {
     if (!activeThreadId) return;
     try {
       await submitChatTurn(activeThreadId, {
         text: prompt,
+        reply_to,
       });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.common.unknownError);

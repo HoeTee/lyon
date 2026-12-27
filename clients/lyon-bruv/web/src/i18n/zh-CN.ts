@@ -432,6 +432,8 @@ export const zhCN = {
     voiceSttLabel: '语音转文字模型',
     voiceTtsLabel: '文字转语音模型',
     voiceTimbreLabel: '播报音色',
+    speechKeepCredential: '同源时留空保留原密钥',
+    speechOriginCredentialRequired: '更改协议、主机或端口后，请输入新的 API 密钥或访问令牌。',
     voiceProviderLabel: '语音服务商',
     voiceProviderAuto: '自动匹配（优先就绪的本地语音引擎）',
   },
