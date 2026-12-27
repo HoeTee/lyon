@@ -20,6 +20,18 @@ const services = [
   { protocol: 'volcengine_doubao', name: '火山豆包语音 · Volcengine Seed-ASR / TTS', url: 'https://openspeech.bytedance.com' },
 ] as const;
 
+export function needsFreshCredential(provider: SpeechProvider, protocol: string, next: string) {
+  if (provider.protocol !== protocol) return true;
+  if ((provider.base_url ?? '') === next) return false;
+  try {
+    const before = new URL(provider.base_url);
+    const after = new URL(next);
+    return before.origin === 'null' || before.protocol !== after.protocol || before.origin !== after.origin;
+  } catch {
+    return true;
+  }
+}
+
 export function VoiceSettings({ addProvider = false } = {}) {
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
@@ -37,6 +49,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
   const [cloud, setCloud] = useState(addProvider || (!!speechProviderId && !localStt && !localTts));
   const [catalog, setCatalog] = useState<SpeechCatalog>();
   const [providers, setProviders] = useState<SpeechProvider[]>();
+  const [editedUrl, setEditedUrl] = useState<string>();
   const [setup, setSetup] = useState<string | undefined>(addProvider ? services.find(s => s.protocol === 'openai_compatible')?.name : undefined);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState(false);
@@ -159,7 +172,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
       <h3 className="font-semibold">{zh ? '语音模型' : 'Speech model'}</h3>
       <div className="flex rounded-xl border border-current/10 p-0.5">
         {[zh ? '本地模型' : 'On this server', zh ? '云端服务' : 'Cloud'].map((label, i) =>
-          <button key={label} onClick={() => setCloud(i === 1)} aria-pressed={cloud === (i === 1)}
+          <button key={label} onClick={() => { if (!i) setEditedUrl(undefined); setCloud(i === 1); }} aria-pressed={cloud === (i === 1)}
             className="aria-pressed:bg-[var(--bg-active)]">{label}</button>)}
       </div>
     </div>
@@ -228,6 +241,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
         const realtime = protocol === 'realtime_ws';
         const doubao = protocol === 'volcengine_doubao';
         const secret = doubao ? 'access_token' : 'api_key';
+        const changed = provider && setup === key && needsFreshCredential(provider, protocol, editedUrl ?? url);
         const selected = provider && !browser && speechProviderId === provider.id && !localStt && !localTts && !browserStt && !browserTts;
         return <section key={key}>{provider ? <div className="settings-line flex-wrap" key={provider.id}>
           <div className="min-w-0 flex-1 basis-36">{provider.name} {provider.is_default && <small>· {zh ? '默认' : 'Default'}</small>}
@@ -235,7 +249,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
             <p className="text-xs text-[var(--text-muted)]">{[provider.realtime_model || provider.stt_model, provider.tts_model, provider.base_url].filter(Boolean).join(' · ')}</p>
           </div>
           <button disabled={selected} onClick={() => selectProvider(provider)}>{selected ? (zh ? '✓ 使用中' : '✓ In use') : useLabel}</button>
-          {canEdit && <button aria-expanded={setup === key} onClick={() => setSetup(setup === key ? undefined : key)}>{zh ? '编辑' : 'Edit'}</button>}
+          {canEdit && <button aria-expanded={setup === key} onClick={() => { setEditedUrl(undefined); setSetup(setup === key ? undefined : key); }}>{zh ? '编辑' : 'Edit'}</button>}
           <button aria-label={t.common.delete} onClick={() => run(async () => {
             await api.deleteSpeechProvider(provider.id);
             if (speechProviderId === provider.id) configure({ speechProviderId: '', voiceProviderId: '', voiceEngine: browser ? 'browser' : 'auto' });
@@ -252,7 +266,14 @@ export function VoiceSettings({ addProvider = false } = {}) {
             const form = event.currentTarget;
             const data = new FormData(form);
             const field = (key: string) => String(data.get(key) || '').trim();
-            form.querySelector<HTMLInputElement>('input[type=password]')!.value = '';
+            const password = form.querySelector<HTMLInputElement>('input[type=password]')!;
+            password.value = '';
+            if (provider && !field(secret) && needsFreshCredential(provider, protocol, field('base_url'))) {
+              setEditedUrl(field('base_url'));
+              toast.error(t.settings.speechOriginCredentialRequired);
+              password.focus();
+              return;
+            }
             void run(async () => {
               const fields = { name: field('name'), base_url: field('base_url'),
                 ...(field(secret) && { [secret]: field(secret) }), is_default: data.has('is_default'), voice: field('voice'),
@@ -264,13 +285,18 @@ export function VoiceSettings({ addProvider = false } = {}) {
             });
           }}>
             <label>{zh ? '名称' : 'Name'}<input className="block w-full" name="name" defaultValue={name} required /></label>
-            <label>Base URL<input className="block w-full" name="base_url" type="url" placeholder={realtime ? "wss://…/realtime" : "https://…/v1"} defaultValue={url} required={!doubao} /></label>
+            <label>Base URL<input className="block w-full" name="base_url" type="url" placeholder={realtime ? "wss://…/realtime" : "https://…/v1"} defaultValue={url} required={!doubao}
+              onChange={provider ? e => setEditedUrl(e.currentTarget.value.trim()) : undefined} /></label>
             {doubao && <>
               <label>App ID<input className="block w-full" name="app_id" defaultValue={provider?.app_id} /></label>
               <label>ASR Resource ID ({zh ? '可选' : 'optional'})<input className="block w-full" name="asr_resource_id" defaultValue={provider?.asr_resource_id} /></label>
               <label>TTS Resource ID ({zh ? '可选' : 'optional'})<input className="block w-full" name="tts_resource_id" defaultValue={provider?.tts_resource_id} /></label>
             </>}
-            <label>{doubao ? 'Access Token' : 'API key'}<input className="block w-full" type="password" name={secret} autoComplete="new-password" required={!provider} placeholder={provider ? (zh ? "留空保留原密钥" : "Leave blank to keep current") : ""} /></label>
+            <label>{doubao ? 'Access Token' : 'API key'}
+              <input className="block w-full" type="password" name={secret} autoComplete="new-password" required={!provider || changed}
+                placeholder={provider && !changed ? t.settings.speechKeepCredential : ''} />
+              {changed && <span role="status">{t.settings.speechOriginCredentialRequired}</span>}
+            </label>
             {realtime && <label>Realtime model<input className="block w-full" name="realtime_model" defaultValue={'model' in service ? service.model : provider?.realtime_model} required /></label>}
             {!doubao && !realtime && <>
               <label>STT<input className="block w-full" name="stt_model" defaultValue={provider?.stt_model} /></label>

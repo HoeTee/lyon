@@ -133,6 +133,33 @@ it('defers IME, excludes self, supports two atomic tokens and sends canonical UT
   ] } });
 });
 
+it('retries the original quoted prompt after reopening a failed turn', async () => {
+  const reply_to = { message_id: '9007199254740993', excerpt: 'quoted text' };
+  state().hydrateThreadHistory('chat', [{ seq: 2, role: 'user', content: 'answer', turn_id: 't', reply_to }], 0);
+  state().applyThreadSnapshot('chat', { thread_id: 'chat', session_id: 's', status: 'FAILED', turn_id: 't',
+    applied_seq: 2, last_seq: 3, delta_cursor: '0-0' });
+  state().applyPlane2Durable({ seq: 3, thread_id: 'chat', turn_id: 't', kind: 'turn.failed', payload: { reason: 'timeout' } });
+  const retry = vi.fn();
+  await render(h(MessageStream, { bot, thread: state().threads.chat, threadInboxItems: [],
+    onLoadOlder: vi.fn(), onStarterClick: retry, onLongPress: vi.fn(), onQuote: vi.fn() }));
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('timeout');
+  await click('Retry');
+  expect(retry).toHaveBeenCalledWith('answer', reply_to);
+});
+
+it('opens the narrow message action sheet from a focusable button', async () => {
+  state().hydrateThreadHistory('chat', [{ seq: 1, role: 'assistant', content: 'answer' }], 0);
+  const open = vi.fn();
+  await render(h(MessageStream, { bot, thread: state().threads.chat, threadInboxItems: [],
+    onLoadOlder: vi.fn(), onStarterClick: vi.fn(), onLongPress: open, onQuote: vi.fn() }));
+  const trigger = host.querySelector<HTMLButtonElement>('.message-bubble button[aria-haspopup="dialog"]')!;
+  trigger.focus();
+  expect(document.activeElement).toBe(trigger);
+  expect(trigger.getAttribute('aria-label')).toBe('More');
+  trigger.click();
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({ text: 'answer', reply: expect.any(Function), react: expect.any(Function) }));
+});
+
 it('renders clickable mentions in both bubbles, skips links/code and keeps centered relay rows body-free', async () => {
   state().hydrateThreadHistory('chat', [
     { seq: 1, role: 'user', content: '请转告@club' },

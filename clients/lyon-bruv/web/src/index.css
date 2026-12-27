@@ -320,6 +320,13 @@
   .message-bubble { max-width: 88%; }
 }
 
+.message-compact-actions { display: none; }
+
+@media (width < 768px) and (pointer: fine) {
+  .message-bubble { max-width: min(80%, 560px, calc(100% - 44px)); }
+  .message-compact-actions { display: grid; }
+}
+
 @media (pointer: coarse), (width < 768px) {
   .grok-workspace button, .grok-workspace .sidebar-search {
     min-width: 44px;

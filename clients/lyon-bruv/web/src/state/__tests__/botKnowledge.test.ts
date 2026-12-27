@@ -61,6 +61,16 @@ const pool: AccountPool = {
 };
 
 describe('shared knowledge', () => {
+  it('honors an explicit disabled child even in a mounted package projection', () => {
+    const child = { ...skill, id: 'skill:child', enabled: false };
+    const data = classifyKnowledge(pool, 'me', { bot_id: 'a', available: [], mounted: [
+      { ...skill, id: 'pkg:one', kind: 'package' }, child,
+    ] });
+    expect(data.own.has(child.id)).toBe(false);
+    expect(data.mounted.has(child.id)).toBe(false);
+    expect(data.bundles.get(child.id)).toEqual(child);
+  });
+
   it('uses each Bot’s complete mounted partition without mutating the account pool', () => {
     const a = classifyKnowledge(pool, 'me', { bot_id: 'a', mounted: [skill, skill], available: [] });
     const b = classifyKnowledge(pool, 'me', { bot_id: 'b', mounted: [], available: [skill] });

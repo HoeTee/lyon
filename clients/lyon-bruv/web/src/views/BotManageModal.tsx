@@ -50,8 +50,8 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
   const preview = { ...bot, profile_json: style };
   const close = () => store.setManageBotId(null);
   const { data, failed, busy, refresh } = knowledge;
-  const connectors = [...data?.mounted.values() ?? []].filter(item => item.kind === 'mcp' ||
-    (item.kind === 'package' && (item.tools_count || data?.resources.get(item.id)?.preset?.kind === 'TOOL_PACK')));
+  const connectors = [...data?.mounted.values() ?? []].filter(item => (item.kind === 'mcp' && !item.inherited) ||
+    (item.kind === 'package' && (item.tools_count || item.tool_names?.length || data?.resources.get(item.id)?.preset?.kind === 'TOOL_PACK')));
 
   useLayoutEffect(() => {
     const previous = document.activeElement;

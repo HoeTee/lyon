@@ -113,6 +113,7 @@ export interface ThreadProjection {
   deltaCursor: string;
   deltaTurnId?: string;
   retiredTurns?: string[];
+  bufferedReactions?: Map<string, Map<string, { seq: number; reaction: Reaction }>>;
   messages: ChatMessage[];
   replyTarget?: ReplyTarget;
   streamingText: string;
@@ -295,6 +296,13 @@ function toolArtifacts(payload: Record<string, unknown>) {
     for (const a of artifactsFor(raw as Record<string, unknown>) ?? []) files.set(a.artifactId, a);
   }
   return files.size ? [...files.values()] : undefined;
+}
+
+function appendFailure(messages: ChatMessage[], turnId: string, seq: number, rawReason: unknown): ChatMessage[] {
+  if (messages.some(m => m.turnId === turnId && m.role === 'assistant')) return messages;
+  const reason = String(rawReason || '').toLowerCase();
+  return [...messages, { id: `failure-${turnId}`, seq, turnId, role: 'assistant', content: '', failed: true,
+    failure: ['timeout', 'rate_limit', 'unavailable'].includes(reason) ? reason : 'failed' }];
 }
 
 function flushTurn(thread: ThreadProjection, seq: number, failed: boolean, turnId?: string,
@@ -542,7 +550,7 @@ function marker(kind: string | undefined, raw: Partial<PeerMarker>): PeerMarker 
   return { kind, peer_bot_id, peer_slug, peer_display_name, delivery_id };
 }
 
-function clampWidth(width: number) {
+export function clampSidebarWidth(width: number) {
   return Number.isFinite(width) ? Math.max(280, Math.min(400, width)) : 340;
 }
 
@@ -660,14 +668,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     writeStorage(`lyon-bruv:sidebarSections:${get().user?.user_id ?? ''}`, sidebarSections);
     set({ sidebarSections });
   },
-  sidebarWidth: clampWidth(readStorage('lyon-bruv:sidebarWidth', 340)),
+  sidebarWidth: clampSidebarWidth(readStorage('lyon-bruv:sidebarWidth', 340)),
   sidebarCollapsed: readStorage('lyon-bruv:sidebarCollapsed', false),
   pinsCustomized: Array.isArray(savedPins),
   pinnedBotIds: [],
   pinPreferences: Array.isArray(savedPins) ? [...new Set(savedPins.filter((id) => typeof id === 'string'))].slice(0, 8) : [],
   unreadByBot: Object.fromEntries(Object.entries(savedUnread ?? {}).filter(([, v]) => v === true)),
   setSidebarWidth: (width) => {
-    const sidebarWidth = clampWidth(width);
+    const sidebarWidth = clampSidebarWidth(width);
     writeStorage('lyon-bruv:sidebarWidth', sidebarWidth);
     set({ sidebarWidth });
   },
@@ -920,6 +928,20 @@ export const useAppStore = create<AppState>((set, get) => ({
           } : msg);
         }
       }
+      const bufferedReactions = new Map(existing.bufferedReactions);
+      for (const [seq, message] of bySeq) {
+        if (!bufferedReactions.size) break;
+        if (!message.message_id) continue;
+        const updates = bufferedReactions.get(message.message_id);
+        if (!updates) continue;
+        let merged = message;
+        for (const update of updates.values()) {
+          if (requestedAtSeq !== undefined && update.seq <= requestedAtSeq) continue;
+          merged = { ...commitReaction(merged, update.reaction), reactionSeq: Math.max(merged.reactionSeq ?? 0, update.seq) };
+        }
+        bySeq.set(seq, merged);
+        bufferedReactions.delete(message.message_id);
+      }
       const deliveries = new Set<string>();
       const ordered = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
       // History can omit turn IDs. Link a tool-only row to the live result by
@@ -974,6 +996,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...existing,
             appliedSeq: Math.max(existing.appliedSeq, maxSeq),
             messages: [...deduped, ...pending],
+            bufferedReactions,
             historyLoaded: true,
             paginated: prepend || existing.paginated,
             nextBeforeSeq: !prepend && existing.paginated ? existing.nextBeforeSeq : nextBeforeSeq,
@@ -1091,8 +1114,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (kind === 'message.reaction') {
         const { message_id, user_id, emoji, active } = payload;
         if (typeof message_id !== 'string' || typeof user_id !== 'string' || typeof emoji !== 'string' || typeof active !== 'boolean') return advance;
-        advance.threads[tid].messages = existing.messages.map(m => m.message_id === message_id && (m.reactionSeq ?? 0) < frame.seq
-          ? { ...commitReaction(m, { message_id, user_id, emoji, active }), reactionSeq: frame.seq } : m);
+        const reaction = { message_id, user_id, emoji, active };
+        const message = existing.messages.find(m => m.message_id === message_id);
+        if (!message) {
+          const updates = new Map(existing.bufferedReactions?.get(message_id));
+          const key = JSON.stringify([emoji, user_id]);
+          if ((updates.get(key)?.seq ?? 0) >= frame.seq) return advance;
+          updates.set(key, { seq: frame.seq, reaction });
+          advance.threads[tid].bufferedReactions = new Map(existing.bufferedReactions).set(message_id, updates);
+        } else if ((message.reactionSeq ?? 0) < frame.seq) {
+          advance.threads[tid].messages = existing.messages.map(m => m === message
+            ? { ...commitReaction(m, reaction), reactionSeq: frame.seq } : m);
+        }
         return advance;
       }
       const legacyRelay = kind === 'bot_message' || (kind === 'bot.message' && /INFORMATION_ONLY|botbatch:|From bot:dispatch/.test(extractText(payload)));
@@ -1104,7 +1137,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           turnId: frame.turn_id, peer, createdAt: frame.occurred_at };
         return { threads: { ...state.threads, [tid]: { ...existing, appliedSeq: nextSeq, messages: [...existing.messages, row] } } };
       }
-      if (frame.turn_id && retired(existing, frame.turn_id) && !/^(assistant|user)[._]message$/.test(kind)) return advance;
+      const failed = kind === 'turn.failed' || kind === 'turn_failed';
+      if (frame.turn_id && retired(existing, frame.turn_id) && !/^(assistant|user)[._]message$/.test(kind)) {
+        // A terminal snapshot can precede the failure event at its projection cursor.
+        if (failed && existing.activeTurnStatus === 'FAILED' && existing.lastFinishedTurn?.id === frame.turn_id) {
+          advance.threads[tid].messages = appendFailure(existing.messages, frame.turn_id, frame.seq, payload.reason);
+        }
+        return advance;
+      }
       const foreign = frame.turn_id && existing.activeTurnId && frame.turn_id !== existing.activeTurnId;
       const startsTurn = (kind === 'turn.started' || kind === 'turn_started') && frame.seq > existing.appliedSeq;
       if (foreign && !startsTurn && !/^(assistant|user)[._]message$/.test(kind)) return advance;
@@ -1275,8 +1315,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         kind === 'turn.done' ||
         kind === 'turn.cancelled' ||
         kind === 'turn.canceled' ||
-        kind === 'turn.failed' ||
-        kind === 'turn_failed'
+        failed
       ) {
         resetSwarm = true;
         finishedAt = Date.parse(frame.occurred_at || '') || Date.now();
@@ -1295,18 +1334,14 @@ export const useAppStore = create<AppState>((set, get) => ({
             const owner = item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id;
             return owner ? owner !== id : item.thread_id !== tid;
           });
-          if ((kind === 'turn.failed' || kind === 'turn_failed') && !messages.some(m => m.turnId === id && m.role === 'assistant')) {
-            const reason = String(payload.reason || '').toLowerCase();
-            messages = [...messages, { id: `failure-${id}`, seq: frame.seq, turnId: id, role: 'assistant', content: '',
-              failed: true, failure: ['timeout', 'rate_limit', 'unavailable'].includes(reason) ? reason : 'failed' }];
-          }
+          if (failed) messages = appendFailure(messages, id, frame.seq, payload.reason);
           const finalText = extractText(payload).trim() || messages.slice().reverse().find(
             (m) => m.turnId === id && m.role === 'assistant' && m.content.trim(),
           )?.content.trim();
           lastFinishedTurn = { id, reply: succeeded && finalText ? finalText : null };
         }
         activeTurnId = null;
-        activeTurnStatus = kind === 'turn.failed' || kind === 'turn_failed' ? 'FAILED' : 'IDLE';
+        activeTurnStatus = failed ? 'FAILED' : 'IDLE';
       }
 
       return {

@@ -8,6 +8,7 @@ import type { Bot, BotBundleView, InstalledPackage, Reaction, ThreadArtifactsPag
 import { classifyKnowledge } from '../../../state/botKnowledge';
 import { setReplyTarget, toggleReaction, useAppStore, visibleReactions } from '../../../state/store';
 import { KnowledgeCard } from '../../../views/KnowledgeCard';
+import { BotManageModal } from '../../../views/BotManageModal';
 import { messageGrouping } from '../../../utils/messageGrouping';
 import { ErrorBoundary } from '../../common/ErrorBoundary';
 import { Library } from '../../drawer/Library';
@@ -77,6 +78,46 @@ it('ignores late artifacts from another thread', async () => {
   await act(async () => root.render(h(Library, { tid: 'b' })));
   await act(async () => finish({ thread_id: 'a', has_more: false, items: [{ artifact_id: 'old', origin: 'assistant', seq: 1, created_at: '', turn_id: '' }] }));
   expect(document.querySelector('input,button')).toBeNull();
+});
+
+it('removes inherited skills through the package and restores disabled siblings individually', async () => {
+  const data = classifyKnowledge({ skills: ['active', 'off', 'implicit'].map(name => ({ skill_id: name, name, package_id: 'p' })),
+    servers: [], presets: [], packages: [{ package_id: 'p', display_name: 'Pack' } as InstalledPackage] }, 'me', {
+    bot_id: 'b', mounted: [{ id: 'pkg:p', kind: 'package', enabled: true },
+      { id: 'skill:active', kind: 'skill', enabled: true, inherited: true }] as BotBundleView[],
+    available: [{ id: 'skill:off', kind: 'skill', enabled: false, mode: 'DISABLED' } as BotBundleView],
+  });
+  expect(data.own).toEqual(new Set(['skill:active', 'skill:implicit']));
+  const update = vi.fn();
+  await act(async () => root.render(h(KnowledgeCard, { bot, knowledge: { data, update, busy: false, failed: false, refresh: vi.fn() } })));
+  const active = document.querySelector('p[title="active"]')!.parentElement!.parentElement!;
+  expect(active.querySelector('small')?.textContent).toBe('Pack');
+  expect(active.querySelector('button')?.textContent).toBe('Remove package');
+  await act(async () => active.querySelector('button')!.click());
+  expect(update).toHaveBeenCalledWith('pkg:p', { enabled: false });
+  await click('Plugins 3Show');
+  const restore = document.querySelector('p[title="off"]')!.parentElement!.parentElement!.querySelector('button')!;
+  expect(restore.textContent).toBe('Add');
+  await act(async () => restore.click());
+  expect(update).toHaveBeenCalledWith('skill:off', { enabled: true, mode: 'ATTACHED' });
+});
+
+it('offers only package and standalone controls for inherited MCP tools', async () => {
+  const data = classifyKnowledge({ skills: [], servers: [], presets: [], packages: [] }, 'me', {
+    bot_id: 'b', available: [], mounted: [
+      { id: 'pkg:p', kind: 'package', display_name: 'Pack', tools_count: 2, tool_names: ['read', 'write'], disabled_tools: ['write'], mode: 'PINNED_ALWAYS' },
+      { id: 'mcp:child', kind: 'mcp', display_name: 'Inherited', inherited: true, tool_names: ['read'] },
+      { id: 'mcp:direct', kind: 'mcp', display_name: 'Direct', tool_names: ['search'], mode: 'ATTACHED' },
+    ] as BotBundleView[],
+  });
+  const update = vi.fn().mockResolvedValue(undefined);
+  await act(async () => root.render(h(BotManageModal, { bot, knowledge: { data, update, busy: false, failed: false, refresh: vi.fn() } })));
+  const tools = [...document.querySelectorAll<HTMLInputElement>('details input[type=checkbox]')];
+  expect(tools.map(input => input.parentElement?.textContent)).toEqual(['read', 'write', 'search']);
+  await act(async () => tools[0].click());
+  expect(update).toHaveBeenCalledWith('pkg:p', { enabled: true, mode: 'PINNED_ALWAYS', disabled_tools: ['write', 'read'] });
+  await act(async () => tools[2].click());
+  expect(update).toHaveBeenCalledWith('mcp:direct', { enabled: true, mode: 'ATTACHED', disabled_tools: ['search'] });
 });
 
 it('previews 8 actual skills independently per group and attaches package children via the parent', async () => {

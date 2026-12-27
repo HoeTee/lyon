@@ -279,6 +279,7 @@ export interface HistoryResp {
 }
 
 export interface ThreadSnapshotResp {
+  messages?: HistoryMessage[];
   thread_id: string;
   session_id: string;
   applied_seq: number;

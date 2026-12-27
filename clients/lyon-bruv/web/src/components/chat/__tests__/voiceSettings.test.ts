@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api, APIError } from '../../../api/client';
 import type { SpeechCapabilities, SpeechModel, SpeechProvider } from '../../../api/types';
 import { useAppStore } from '../../../state/store';
-import { VoiceSettings } from '../../../views/VoiceSettings';
+import { needsFreshCredential, VoiceSettings } from '../../../views/VoiceSettings';
 import { resolveSpeech } from '../../../utils/speechRoute';
 import { speakVoice, unlockAudio } from '../../../utils/audioOutput';
 
@@ -158,7 +158,20 @@ it('sends separate optional Doubao resource IDs without a cluster or shared reso
   expect(payload).not.toHaveProperty('cluster');
 });
 
-it('edits a saved realtime route without submitting a blank credential or deleting it', async () => {
+it('requires a replacement access token when moving Doubao from its default endpoint', async () => {
+  const patch = vi.spyOn(api, 'patchSpeechProvider').mockResolvedValue(provider);
+  await click('Edit');
+  const form = document.querySelector('form')!;
+  form.querySelector<HTMLInputElement>('[name=base_url]')!.value = 'https://other.example';
+  await act(async () => form.requestSubmit());
+  expect(patch).not.toHaveBeenCalled();
+  const replacement = crypto.randomUUID();
+  form.querySelector<HTMLInputElement>('[name=access_token]')!.value = replacement;
+  await act(async () => form.requestSubmit());
+  expect(patch).toHaveBeenCalledWith('p', expect.objectContaining({ access_token: replacement }));
+});
+
+async function editRealtime() {
   const saved = { ...provider, protocol: 'realtime_ws' as const, realtime_model: 'original', base_url: 'wss://example.org/ws', voice: 'Luna' };
   vi.mocked(api.listSpeechProviders).mockResolvedValue({ providers: [saved] });
   const patch = vi.spyOn(api, 'patchSpeechProvider').mockResolvedValue(saved);
@@ -166,11 +179,57 @@ it('edits a saved realtime route without submitting a blank credential or deleti
   await click('Cloud');
   await click('Edit');
   const form = document.querySelector('form')!;
+  return { saved, patch, form, url: form.querySelector<HTMLInputElement>('[name=base_url]')! };
+}
+
+it('requires a fresh secret for a different provider protocol even at the same origin', () => {
+  const base_url = 'https://example.org/api';
+  expect(needsFreshCredential({ ...provider, base_url }, 'openai_compatible', base_url)).toBe(true);
+});
+
+it('prompts inline while the destination differs and restores blank-key preservation when reverted', async () => {
+  const { form, url } = await editRealtime();
+  const key = form.querySelector<HTMLInputElement>('[name=api_key]')!;
+  const change = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(url, value);
+    url.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  change('wss://new.example/ws');
+  expect(key.required).toBe(true);
+  expect(form.querySelector('[role=status]')?.textContent).toContain('Enter a new API key');
+  expect(form.checkValidity()).toBe(false);
+  change('wss://example.org/other');
+  expect(key.required).toBe(false);
+  expect(form.querySelector('[role=status]')).toBeNull();
+  expect(key.placeholder).toContain('Leave blank');
+});
+
+it('keeps the saved credential for same-origin realtime edits', async () => {
+  const { saved, patch, form, url } = await editRealtime();
+  url.value = 'wss://EXAMPLE.org:443/updated?mode=voice';
   form.querySelector<HTMLInputElement>('[name=realtime_model]')!.value = 'updated';
   form.querySelector<HTMLInputElement>('[name=is_default]')!.checked = true;
   await act(async () => form.requestSubmit());
-  expect(patch).toHaveBeenCalledWith('p', { name: saved.name, base_url: saved.base_url, realtime_model: 'updated', voice: 'Luna', is_default: true });
+  expect(patch).toHaveBeenCalledWith('p', { name: saved.name, base_url: url.value, realtime_model: 'updated', voice: 'Luna', is_default: true });
 });
+
+it.each(['wss://other.example/ws', 'wss://example.org:8443/ws', 'ws://example.org/ws'])(
+  'requires a fresh credential before patching a realtime origin to %s', async base_url => {
+    const { patch, form, url } = await editRealtime();
+    const key = form.querySelector<HTMLInputElement>('[name=api_key]')!;
+    url.value = base_url;
+    for (const blank of ['', '   ']) {
+      key.value = blank;
+      await act(async () => form.requestSubmit());
+      expect(patch).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(key);
+    }
+    const replacement = crypto.randomUUID();
+    key.value = replacement;
+    await act(async () => form.requestSubmit());
+    expect(patch).toHaveBeenCalledWith('p', expect.objectContaining({ base_url, api_key: replacement }));
+    expect(key.value).toBe('');
+  });
 
 it('offers empty custom WS and prefilled MaaS forms, both without credentials', async () => {
   for (const [label, url, model] of [
