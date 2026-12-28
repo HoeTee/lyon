@@ -43,7 +43,7 @@ describe('REQ-UI-005/006 live progress', () => {
     store().setDrawerOpen(true, 'library');
     expect(wake).not.toHaveBeenCalled();
     await submitChatTurn('chat', { text: '运行脚本' });
-    expect(send).toHaveBeenCalledWith('chat', { text: '运行脚本', executionHint: 'CLOUD' });
+    expect(send).toHaveBeenCalledWith('chat', { text: '运行脚本', requestId: expect.any(String), executionHint: 'CLOUD' });
     expect(wake).toHaveBeenCalledTimes(1);
     expect(store().threads.other.cloudWaking).toBeFalsy();
     expect(progress()).toEqual({ label: '正在唤醒云端电脑…', badge: '云端', working: false });

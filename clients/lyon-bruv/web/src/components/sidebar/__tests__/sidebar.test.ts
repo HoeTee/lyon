@@ -3,7 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../../api/client';
-import type { Bot } from '../../../api/types';
+import type { Bot, InboxItem } from '../../../api/types';
+import css from '../../../index.css?raw';
 import { useAppStore } from '../../../state/store';
 import { LeftSidebar } from '../LeftSidebar';
 
@@ -107,6 +108,7 @@ it('offers four groups and eight commands, then six on pins, and marks a selecte
   expect(menu().querySelectorAll('hr')).toHaveLength(3);
   await click('Mark as unread');
   expect(row('Alpha').querySelector('.sidebar-unread')).toBeTruthy();
+  expect(row('Alpha').querySelector('.bot-idle')).toBeTruthy();
   open('Alpha');
   await click('Pin');
   open('Alpha');
@@ -114,6 +116,100 @@ it('offers four groups and eight commands, then six on pins, and marks a selecte
   const popup = vi.spyOn(window, 'open').mockReturnValue(null);
   await click('New window');
   expect(popup).toHaveBeenCalledWith('/assistant/Alpha', '_blank', expect.stringContaining('noopener'));
+});
+
+const request: InboxItem = {
+  item_id: 'first', thread_id: 'Alpha-chat', user_id: 'u', session_id: 's', kind: 'DESKTOP_TAKEOVER',
+  priority: 0, title: 'Take control: Log in', status: 'OPEN', created_at: '',
+};
+
+it('limits the wave, waiting loop and one-shot smile motion to no-preference', () => {
+  const motion = [...css.matchAll(/@media \(prefers-reduced-motion: no-preference\)\s*\{([^@]*?)\n\}/g)]
+    .map(match => match[1]).join('\n');
+  expect(motion).toContain('sidebar-wave 1333ms ease-in-out infinite');
+  expect(motion).toContain('animation-delay: 444ms');
+  expect(motion).toContain('animation-delay: 888ms');
+  expect(motion).toContain('bot-wait 2100ms ease-in-out infinite');
+  expect(motion).toContain('bot-celebrate 1800ms ease-in-out;');
+});
+
+it.each(['row', 'pin', 'rail'])('shows one fixed dot and the open request ahead of unread in %s', layout => {
+  vi.useFakeTimers();
+  const pinned = layout === 'pin';
+  useAppStore.setState({ pinnedBotIds: pinned ? ['Alpha'] : [], unreadByBot: { Alpha: true },
+    inboxItems: [request, { ...request, item_id: 'second', bot_id: 'Alpha', thread_id: '' }] });
+  render(layout === 'rail');
+  const button = row('Alpha');
+  expect(button.parentElement!.querySelectorAll('button')).toHaveLength(1);
+  expect(button.textContent).not.toMatch(/\d/);
+  expect(button.querySelectorAll('.sidebar-dot')).toHaveLength(1);
+  expect(button.querySelector('.sidebar-unread')).toBeNull();
+  expect(button.querySelector('.bot-waiting .bot-squint')).toBeTruthy();
+  const dot = button.querySelector('.sidebar-dot')!;
+  expect(dot.parentElement).toBe(layout === 'row' ? button : button.querySelector('svg')!.parentElement);
+  expect(button.getAttribute('aria-description')).toBe('Waiting for you: Log in');
+  act(() => button.focus());
+  act(() => vi.advanceTimersByTime(300));
+  const preview = layout === 'row' ? button : document.querySelector('[role="tooltip"]');
+  expect(preview?.textContent).toContain('Waiting for you: Log in');
+  act(() => useAppStore.setState({ inboxItems: [{ ...request, status: 'RESOLVED' }, { ...request, bot_id: 'Bravo' }] }));
+  expect(button.querySelectorAll('.sidebar-unread')).toHaveLength(1);
+  expect(button.querySelector('.bot-waiting')).toBeNull();
+  act(() => useAppStore.getState().selectBot('Alpha'));
+  expect(button.querySelector('.sidebar-dot')).toBeNull();
+  expect(row('Bravo').querySelector('.bot-waiting')).toBeTruthy();
+});
+
+it('prioritizes an open request over thinking dots and opens its Needs you item', async () => {
+  useAppStore.setState({ bots: [{ ...bots[0], progress_json: { status: 'RUNNING', current_action: 'thinking' } }],
+    inboxItems: [{ ...request, payload_json: { reason: 'Take control: Verify the order' } }] });
+  render();
+  expect(row('Alpha').querySelector('.grok-dot')).toBeNull();
+  expect(row('Alpha').textContent).toContain('Waiting for you: Verify the order');
+  open('Alpha');
+  await click('Needs you');
+  expect(useAppStore.getState()).toMatchObject({ needsYouOpen: true, inboxFocus: 'first' });
+});
+
+it('keeps waiting through a reply and does not replay it when the request closes', () => {
+  useAppStore.setState({ locale: 'zh-CN', inboxItems: [{ ...request, title: 'Take control：请登录' }] });
+  render();
+  expect(row('Alpha').textContent).toContain('等待你的操作：请登录');
+  act(() => useAppStore.setState({ celebrateNonceByBot: { Alpha: 1 } }));
+  expect(row('Alpha').querySelector('.bot-waiting')).toBeTruthy();
+  act(() => useAppStore.setState({ inboxItems: [] }));
+  expect(row('Alpha').querySelector('.sidebar-dot')).toBeNull();
+  expect(row('Alpha').querySelector('.bot-idle')).toBeTruthy();
+  act(() => useAppStore.setState({ celebrateNonceByBot: { Alpha: 2 } }));
+  expect(row('Alpha').querySelector('.bot-celebrate')).toBeTruthy();
+  expect(row('Alpha').querySelector('.sidebar-dot')).toBeNull();
+});
+
+it('restarts the smile on a new reply only, keeping unread after 1800ms and across remounts', () => {
+  vi.useFakeTimers();
+  const reply = (seq: number) => act(() => useAppStore.getState().applyPlane1Event({
+    kind: 'bot.progress', feed_seq: seq, payload: { bot_id: 'Bravo', last_reply_seq: seq, status: seq === 1 ? 'RUNNING' : 'IDLE', current_action: 'searching' },
+  }));
+  useAppStore.getState().setBots(bots);
+  reply(1);
+  render();
+  expect(row('Bravo').querySelector('.bot-working')).toBeTruthy();
+  reply(2);
+  const smile = () => row('Bravo').querySelector('.bot-celebrate .bot-smile');
+  const first = smile();
+  expect(first).toBeTruthy();
+  act(() => vi.advanceTimersByTime(1000));
+  reply(3);
+  expect(smile()).not.toBe(first);
+  act(() => vi.advanceTimersByTime(1799));
+  reply(3);
+  expect(smile()).toBeTruthy();
+  act(() => vi.advanceTimersByTime(1));
+  expect(row('Bravo').querySelector('.bot-idle')).toBeTruthy();
+  act(() => root.render(null));
+  render(true);
+  expect(smile()).toBeNull();
+  expect(row('Bravo').querySelector('.sidebar-unread')).toBeTruthy();
 });
 
 it.each([true, false])('selects an inline name, cancels or commits with the current revision (rail=%s)', async rail => {

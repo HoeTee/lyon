@@ -181,6 +181,8 @@ export interface BotProfile {
 }
 
 export interface BotProgress {
+  last_reply_seq?: number;
+  last_reply_at?: string;
   turn_id?: string;
   status?: string;
   summary?: string;
@@ -260,6 +262,7 @@ export interface ReplyTo { message_id: string; excerpt: string }
 export interface Reaction { message_id: string; emoji: string; user_id: string; active: boolean }
 
 export interface HistoryMessage extends Partial<PeerMarker> {
+  client_request_id?: string;
   request_id?: string;
   message_id?: string;
   reply_to?: ReplyTo;
@@ -316,6 +319,8 @@ export interface ControlTurnResp {
 }
 
 export interface InboxItem {
+  seq?: number;
+  decision?: string;
   item_kind?: string;
   turn_id?: string;
   hydration?: 'pending' | 'failed';

@@ -115,6 +115,7 @@ export const zhCN = {
     },
   },
   sidebar: {
+    waitingForYou: '等待你的操作：{reason}',
     pin: '置顶助手',
     unpin: '取消置顶',
     collapse: '收起侧栏',
@@ -142,6 +143,10 @@ export const zhCN = {
     statusError: '需留意',
   },
   chat: {
+    takeover: {
+      computer: '电脑', action: '需要你操作', preview: '桌面预览',
+      skip: '跳过', confirm: '我已完成', open: '接管电脑', done: '已完成', skipped: '已跳过', closed: '已处理',
+    },
     placeholder: '给 {name} 发消息',
     share: '分享',
     transcriptCopied: '已复制对话',

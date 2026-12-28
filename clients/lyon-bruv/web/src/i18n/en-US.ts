@@ -125,6 +125,7 @@ export const enUS: DeepStringify<Messages> = {
     },
   },
   sidebar: {
+    waitingForYou: 'Waiting for you: {reason}',
     pin: 'Pin to top',
     unpin: 'Unpin',
     collapse: 'Collapse sidebar',
@@ -152,6 +153,10 @@ export const enUS: DeepStringify<Messages> = {
     statusError: 'Attention',
   },
   chat: {
+    takeover: {
+      computer: 'Computer', action: 'Action needed', preview: 'Desktop preview',
+      skip: 'Skip', confirm: "I'm done", open: 'Take over', done: 'Done', skipped: 'Skipped', closed: 'Closed',
+    },
     placeholder: 'Message {name}',
     share: 'Share',
     transcriptCopied: 'Transcript copied',

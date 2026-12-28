@@ -368,14 +368,33 @@ function ThreadStream({
   });
   // ID-based diff also handles an optimistic echo and the final arriving together.
   const priorIds = thread.messages === previous.current ? undefined : new Set(previous.current.map(m => m.id));
-  const hasSwarm = thread.swarmWorkers.length > 0;
-  const keys = messages.map((m) => m.id);
-  const swarmIndex = hasSwarm ? messages.length : -1;
-  if (hasSwarm) keys.push('swarm');
+  const takeovers = threadInboxItems.filter(i => i.kind === 'DESKTOP_TAKEOVER')
+    .sort((a, b) => a.seq && b.seq ? a.seq - b.seq : Date.parse(a.created_at) - Date.parse(b.created_at));
+  const openTakeover = takeovers.some(i => i.status === 'OPEN');
+  const rows: (typeof messages[number] | InboxItem)[] = [...messages];
+  for (const item of takeovers) {
+    const created = Date.parse(item.created_at);
+    if (item.status !== 'OPEN' && thread.nextBeforeSeq > 0 && messages.length &&
+        (item.seq ? item.seq < thread.nextBeforeSeq : created < Date.parse(messages[0].createdAt ?? ''))) continue;
+    const index = rows.findIndex(row => {
+      if ('item_id' in row) return false;
+      if ('seq' in row && row.optimistic) return true;
+      if ('seq' in row && row.seq && item.seq) return row.seq > item.seq;
+      const time = Date.parse(row.createdAt ?? '');
+      return time > created || (time === created && row.role === 'user');
+    });
+    rows.splice(index < 0 ? rows.length : index, 0, item);
+  }
+  const keys = rows.map(row => 'item_id' in row ? `inbox-${row.item_id}` : row.id);
+  const swarmIndex = thread.swarmWorkers.length ? keys.length : -1;
+  if (swarmIndex >= 0) keys.push('swarm');
   const inboxStartIndex = keys.length;
-  keys.push(...threadInboxItems.map((item) => `inbox-${item.item_id}`));
+  const otherItems = threadInboxItems.filter(i => i.kind !== 'DESKTOP_TAKEOVER');
+  keys.push(...otherItems.map(item => `inbox-${item.item_id}`));
   const { status } = botActivity(bot, thread);
-  const generating = ['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) || !!thread.streamingText || !!thread.streamingThinking;
+  const waitingOnCard = openTakeover || (status === 'WAITING' && takeovers.some(item => thread.activeTurnId &&
+    (item.turn_id || item.payload_json?.turn_id) === thread.activeTurnId) && !otherItems.length);
+  const generating = !waitingOnCard && (['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) || !!thread.streamingText || !!thread.streamingThinking);
   const taskIndex = generating ? keys.length : -1;
   // Swap the live row for an equally tall gap; its fading copy never changes list height.
   const lastTask = useRef<{ bot: Bot; thread: ThreadProjection }>(undefined);
@@ -393,7 +412,8 @@ function ThreadStream({
   }, [generating]);
   if (taskIndex !== -1) keys.push(`task-${thread.activeTurnId}`);
   const totalVirtualItems = keys.length;
-  const groups = messageGrouping(messages, divider);
+  const dividerIndex = divider < 0 ? -1 : rows.indexOf(messages[divider]);
+  const groups = messageGrouping(rows.map(row => 'item_id' in row ? { role: 'system' as const, createdAt: row.created_at } : row), dividerIndex);
   const virtualizer = useVirtualizer({
     count: totalVirtualItems,
     getItemKey: (index) => keys[index],
@@ -512,7 +532,8 @@ function ThreadStream({
           )}
 
           {virtualizer.getVirtualItems().map(({ index, key, start }) => {
-            const message = messages[index];
+            const row = rows[index];
+            const message = row && !('item_id' in row) ? row : undefined;
             return (
               <div
                 key={key}
@@ -530,7 +551,7 @@ function ThreadStream({
                         {new Date(message.createdAt).toLocaleTimeString(locale, { timeStyle: 'short' })}
                       </time>
                     )}
-                    {index === divider && (
+                    {index === dividerIndex && (
                       <div className="mt-4 flex items-center gap-2 text-[10px] font-medium text-[var(--bot-accent)]">
                         <span className="h-px flex-1 bg-current opacity-25" />
                         {t.chat.newMessages}
@@ -568,13 +589,13 @@ function ThreadStream({
                   <SwarmProgressCard workers={thread.swarmWorkers} />
                 ) : (
                   <div className="py-2">
-                    <InboxItemCard item={threadInboxItems[index - inboxStartIndex]} />
+                    <InboxItemCard item={row && 'item_id' in row ? row : otherItems[index - inboxStartIndex]} />
                   </div>
                 )}
               </div>
             );
           })}
-          {!generating && tail && <div inert className="task-tail absolute inset-x-0 bottom-4 h-10 overflow-hidden"><FloatingTaskBar {...tail} /></div>}
+          {!generating && !waitingOnCard && tail && <div inert className="task-tail absolute inset-x-0 bottom-4 h-10 overflow-hidden"><FloatingTaskBar {...tail} /></div>}
         </div>
       </div>
       {showJump && (

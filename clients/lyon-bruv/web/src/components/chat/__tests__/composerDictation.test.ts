@@ -8,7 +8,7 @@ import { isDictating } from '../../../utils/localDictation';
 const mocks = vi.hoisted(() => ({
   captureVoice: vi.fn(), submit: vi.fn(), controlTurn: vi.fn(), uploadFile: vi.fn(),
   unlockAudio: vi.fn(), stopOutput: vi.fn(), error: vi.fn(),
-  state: { locale: 'en-US', requireCtrlEnter: false, selectedModelOverride: 'model', reasoningEffort: 'high' },
+  state: { threads: { thread: { activeTurnStatus: 'RUNNING' } }, appendOptimisticUserMessage: vi.fn(), locale: 'en-US', requireCtrlEnter: false, selectedModelOverride: 'model', reasoningEffort: 'high' },
 }));
 vi.mock('../VoiceSession', () => ({ captureVoice: mocks.captureVoice, SpeechRecovery: () => null, voiceError: () => 'failed' }));
 vi.mock('../MentionPopover', () => ({ MentionPopover: () => null }));
@@ -248,7 +248,8 @@ describe('inline Composer dictation', () => {
 
   it('never cancels a running turn from dictation; sends one STEER at the expected revision', async () => {
     render({ activeTurnId: 'turn', activeTurnRevision: 5, activeTurnStatus: 'RUNNING' });
-    expect(button('Stop')).toBeTruthy();
+    expect(button('Stop')).toBeNull();
+    expect(button('Start voice chat')).toBeTruthy();
     click('Dictate');
     click('Finish dictation');
     await complete('first');
@@ -257,7 +258,7 @@ describe('inline Composer dictation', () => {
     expect(button('Guide')!.querySelector('.lucide-arrow-up')).toBeTruthy();
     click('Guide');
     await complete('second');
-    expect(mocks.controlTurn).toHaveBeenCalledExactlyOnceWith('thread', 'turn', { kind: 'STEER', expectedRevision: 5, text: 'first second' });
+    expect(mocks.controlTurn).toHaveBeenCalledExactlyOnceWith('thread', 'turn', { kind: 'STEER', requestId: expect.any(String), expectedRevision: 5, text: 'first second' });
     expect(mocks.submit).not.toHaveBeenCalled();
   });
 

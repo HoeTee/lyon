@@ -11,6 +11,29 @@ const state = useAppStore.getState;
 
 describe('sidebar projection', () => {
   beforeEach(() => state().resetSessionState());
+  it('seeds reply watermarks, then celebrates each new reply once independently of selection and manual marks', () => {
+    state().setBots([bot, { ...bot, bot_id: 'b', is_primary: false, progress_json: { last_reply_seq: 7 } }]);
+    state().markBotRead('b');
+    const progress = (feed_seq: number, last_reply_seq: number, bot_id = 'b') => state().applyPlane1Event({
+      feed_seq, kind: 'bot.progress', payload: { bot_id, last_reply_seq, status: 'IDLE' },
+    });
+    progress(1, 7);
+    expect(state().celebrateNonceByBot.b).toBeUndefined();
+    expect(state().unreadByBot.b).toBeUndefined();
+    progress(2, 8);
+    expect(state().unreadByBot.b).toBe(true);
+    state().selectBot('b');
+    progress(3, 8);
+    progress(4, 6);
+    expect(state().unreadByBot.b).toBeUndefined();
+    state().markBotUnread('b');
+    expect(state().celebrateNonceByBot.b).toBe(1);
+    state().selectBot('b');
+    progress(5, 9);
+    expect(state().celebrateNonceByBot.b).toBe(2);
+    expect(state().unreadByBot.b).toBeUndefined();
+  });
+
   it('keeps a manual unread mark on the active Bot across progress and refresh until reopened', () => {
     state().setBots([bot]);
     state().markBotUnread('a');

@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { api, APIError } from '../../api/client';
 import { uuidv7 } from '../../api/uuidv7';
 import type { Bot, InboxItem } from '../../api/types';
-import { inSession, useAppStore } from '../../state/store';
+import { inSession, resolveTakeover, useAppStore } from '../../state/store';
 import { getMessages } from '../../i18n';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 import { FilesTab } from './DetailsDrawer';
@@ -188,12 +188,11 @@ export default function ComputerWatchModal({ bot, workspaceId, takeover, onClose
       if (done && takeover && session.current === active) {
         setBusy(true);
         try {
-          await api.resolveInboxItem(takeover.item_id, { decision: 'CONFIRM' });
+          if (!await resolveTakeover(takeover.item_id, 'CONFIRM')) return;
         } finally {
           if (session.current === active) setBusy(false);
         }
         if (session.current !== active) return;
-        useAppStore.getState().removeInboxItem(takeover.item_id);
         onClose();
       }
     } catch {

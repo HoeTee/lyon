@@ -13,7 +13,7 @@ import { OpenComputer } from '../components/chat/InteractiveCards';
 import type { Bot, InboxItem, Plane2DeltaFrame, Plane2DurableFrame, ReplyTo, ThreadSnapshotResp } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { clampSidebarWidth, setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { clampSidebarWidth, setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadTakeoverHistory, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
 import { stopOutput, unlockAudio } from '../utils/audioOutput';
 import { isDictating } from '../utils/localDictation';
 import { recoverHistoryTurns } from '../utils/voiceCall';
@@ -163,6 +163,7 @@ export function WorkbenchView() {
   const delegation = useAppStore((s) => s.delegation);
   const threads = useAppStore((s) => s.threads);
   const inboxItems = useAppStore((s) => s.inboxItems);
+  const settledTakeovers = useAppStore(s => s.settledTakeovers);
   const drawerOpen = useAppStore((s) => s.drawerOpen);
   const mobileSidebarOpen = useAppStore((s) => s.mobileSidebarOpen);
   const onboardingDismissed = useAppStore((s) => s.onboardingDismissed);
@@ -211,6 +212,7 @@ export function WorkbenchView() {
         }
         if (cancelled) return;
         setSession(activeSession);
+        void loadTakeoverHistory();
 
         const [botList, wsList, modelList, presetList, pkgList] = await Promise.all([
           refreshBots().catch(() => null),
@@ -593,10 +595,8 @@ export function WorkbenchView() {
     if (rail) setDragWidth(undefined);
   }, [rail]);
   const displayedWidth = rail || sidebarCollapsed ? 88 : dragWidth ?? sidebarWidth;
-  const threadInboxItems = inboxItems.filter(
-    (i) =>
-      i.status === 'OPEN' &&
-      (i.bot_id ? i.bot_id === activeBot?.bot_id : !!activeThreadId && i.thread_id === activeThreadId),
+  const threadInboxItems = [...inboxItems, ...settledTakeovers].filter(i =>
+    i.thread_id ? i.thread_id === activeThreadId : i.bot_id === activeBot?.bot_id,
   );
 
 
