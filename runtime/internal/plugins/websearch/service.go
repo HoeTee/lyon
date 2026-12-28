@@ -86,6 +86,7 @@ type Config struct {
 type Service struct {
 	cfg            Config
 	searchClient   *http.Client
+	searxngClient  *http.Client
 	fetchClient    *http.Client
 	BrowserFetcher BrowserFetcher
 }
@@ -110,7 +111,7 @@ func NewService(cfg Config) *Service {
 		cfg.DuckDuckGoURL = "https://html.duckduckgo.com/html/"
 	}
 	if cfg.BingURL == "" {
-		cfg.BingURL = "https://cn.bing.com/search"
+		cfg.BingURL = "https://www.bing.com/search"
 	}
 	if cfg.WikipediaURL == "" {
 		cfg.WikipediaURL = "https://en.wikipedia.org/w/api.php"
@@ -119,6 +120,16 @@ func NewService(cfg Config) *Service {
 	if sc == nil {
 		sc = NewSSRFProtectedClient(cfg.HTTPTimeout, cfg.Resolver)
 	}
+	// Only the chart's fixed service may resolve to a private IP. Bypass
+	// environment proxies and never follow redirects off the search endpoint.
+	searxng := sc
+	if cfg.SearxngURL == "http://lyon-searxng:8080" {
+		searxng = &http.Client{
+			Timeout:       cfg.HTTPTimeout,
+			Transport:     &http.Transport{IdleConnTimeout: 90 * time.Second},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
 	fc := cfg.FetchHTTPClient
 	if fc == nil {
 		fc = NewSSRFProtectedClient(cfg.HTTPTimeout, cfg.Resolver)
@@ -126,6 +137,7 @@ func NewService(cfg Config) *Service {
 	return &Service{
 		cfg:            cfg,
 		searchClient:   sc,
+		searxngClient:  searxng,
 		fetchClient:    fc,
 		BrowserFetcher: cfg.BrowserFetcher,
 	}
@@ -600,7 +612,7 @@ func (s *Service) searchSearxng(ctx context.Context, req SearchRequest, limit in
 		return nil, err
 	}
 	httpReq.Header.Set("Accept", "application/json")
-	resp, err := s.searchClient.Do(httpReq)
+	resp, err := s.searxngClient.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}

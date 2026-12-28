@@ -884,6 +884,9 @@ func (s *Store) CreateBot(ctx context.Context, bot seams.Bot, thread seams.Threa
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.createBotLocked(bot, thread)
+}
+func (s *Store) createBotLocked(bot seams.Bot, thread seams.Thread) error {
 	if _, exists := s.bots[bot.BotID]; exists || s.primaryConflict(bot) {
 		return seams.ErrConflict
 	}
@@ -968,13 +971,21 @@ func (s *Store) GetBotByThread(ctx context.Context, threadID string) (*seams.Bot
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	b := s.botByThreadLocked(threadID)
+	if b == nil {
+		return nil, seams.ErrNotFound
+	}
+	cp := cloneBot(*b)
+	return &cp, nil
+}
+
+func (s *Store) botByThreadLocked(threadID string) *seams.Bot {
 	for _, b := range s.bots {
 		if b.ThreadID == threadID || b.MainThreadID == threadID || (s.threads[threadID] != nil && (s.threads[threadID].Kind == "BOT_PROJECT" || s.threads[threadID].Kind == "BOT_MAIN") && s.threads[threadID].OwnerBotID == b.BotID) {
-			cp := cloneBot(*b)
-			return &cp, nil
+			return b
 		}
 	}
-	return nil, seams.ErrNotFound
+	return nil
 }
 
 func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON, progressJSON json.RawMessage, budgetMicros *int64, patches ...seams.BotPatch) (*seams.Bot, error) {
@@ -989,6 +1000,13 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 	}
 	if len(patches) > 1 {
 		return nil, seams.ErrConflict
+	}
+	if len(progressJSON) > 0 && (len(patches) == 0 || patches[0].ExpectedProgress == nil) {
+		var err error
+		progressJSON, err = seams.PreserveReplyCursor(b.ProgressJSON, progressJSON)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(patches) == 1 {
 		patch := patches[0]
@@ -1353,7 +1371,7 @@ func (s *Store) NotifySwarmWorkerDone(ctx context.Context, userID, parentThreadI
 	return nil
 }
 
-func (s *Store) ListPendingInbox(ctx context.Context, threadID string, limit int) ([]seams.ControlInboxItem, error) {
+func (s *Store) ListPendingInbox(ctx context.Context, threadID string, limit int, prioritizeTurn ...string) ([]seams.ControlInboxItem, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1365,7 +1383,15 @@ func (s *Store) ListPendingInbox(ctx context.Context, threadID string, limit int
 			out = append(out, cloneInboxItem(*it))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	priority := func(it seams.ControlInboxItem) bool {
+		return len(prioritizeTurn) > 0 && prioritizeTurn[0] != "" && it.Kind != "SUBMIT" && (it.TurnID == prioritizeTurn[0] || it.Kind == "RESPOND" && it.TurnID == "")
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if priority(out[i]) != priority(out[j]) {
+			return priority(out[i])
+		}
+		return out[i].ID < out[j].ID
+	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
@@ -1782,6 +1808,19 @@ func (s *Store) appendThreadEventLocked(evt seams.ThreadEvent) (int64, error) {
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = s.currentTime()
 	}
+	if cp.PublicReply() {
+		if bot := s.botByThreadLocked(cp.ThreadID); bot != nil && bot.UserID == cp.UserID {
+			var progress map[string]json.RawMessage
+			if json.Unmarshal(bot.ProgressJSON, &progress) != nil || progress == nil {
+				progress = make(map[string]json.RawMessage)
+			}
+			var seq int64
+			_ = json.Unmarshal(progress["last_reply_seq"], &seq)
+			progress["last_reply_seq"], _ = json.Marshal(seq + 1)
+			progress["last_reply_at"], _ = json.Marshal(cp.CreatedAt.Format(time.RFC3339Nano))
+			bot.ProgressJSON, _ = json.Marshal(progress)
+		}
+	}
 	s.events[evt.ThreadID] = append(s.events[evt.ThreadID], cp)
 	return seq, nil
 }
@@ -1859,6 +1898,10 @@ func (s *Store) AppendSessionFeed(ctx context.Context, userID, sessionID, kind s
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendSessionFeedLocked(userID, sessionID, kind, payload)
+}
+
+func (s *Store) appendSessionFeedLocked(userID, sessionID, kind string, payload json.RawMessage) (seams.SessionFeedEvent, error) {
 	sess, ok := s.sessions[sessionID]
 	if !ok || (userID != "" && sess.UserID != userID) {
 		return seams.SessionFeedEvent{}, seams.ErrNotFound
@@ -2123,6 +2166,57 @@ func (s *Store) GetInteraction(ctx context.Context, interactionID string) (*seam
 	return &cp, nil
 }
 
+func (s *Store) SupersedeDesktopTakeover(ctx context.Context, guard *seams.LeaseGuard, steerID int64, interactionID, summary string, ev seams.ThreadEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if guard == nil || guard.ThreadID != ev.ThreadID {
+		return seams.ErrFenced
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyGuardLocked(guard); err != nil {
+		return err
+	}
+	turn, steer, step, inter := s.turns[ev.TurnID], s.inbox[steerID], s.toolSteps[ev.StepID], s.interactions[interactionID]
+	if turn == nil || turn.Status != "WAITING" || turn.ThreadID != ev.ThreadID || turn.UserID != ev.UserID ||
+		steer == nil || steer.TurnID != ev.TurnID || steer.ThreadID != ev.ThreadID || steer.Kind != "STEER" || steer.Status != "PENDING" ||
+		step == nil || step.TurnID != ev.TurnID || step.Status != "WAITING_APPROVAL" || step.ToolName != "desktop_action" ||
+		inter == nil || inter.StepID != ev.StepID || inter.TurnID != ev.TurnID || inter.UserID != ev.UserID || inter.ThreadID != ev.ThreadID || inter.Kind != "DESKTOP_TAKEOVER" || inter.Status != "PENDING" {
+		return seams.ErrConflict
+	}
+	for _, other := range s.toolSteps {
+		if other.ThreadID == ev.ThreadID && other.Status == "UNKNOWN" || other.TurnID == ev.TurnID && other.StepID != ev.StepID && (other.Status == "PENDING" || other.Status == "WAITING_APPROVAL") {
+			return seams.ErrConflict
+		}
+	}
+	for _, it := range s.userInbox {
+		if it.UserID != ev.UserID || it.ThreadID != ev.ThreadID || it.Kind != "DESKTOP_TAKEOVER" || it.Status != "OPEN" || it.DedupKey != "DESKTOP_TAKEOVER:"+ev.StepID {
+			continue
+		}
+		var ref struct {
+			ID string `json:"interaction_id"`
+		}
+		if json.Unmarshal(it.PayloadJSON, &ref) != nil || ref.ID != interactionID {
+			continue
+		}
+		payload := seams.TakeoverClosedPayload(it.ItemID, ev.ThreadID)
+		if _, err := s.appendSessionFeedLocked(ev.UserID, it.SessionID, "inbox.resolved", payload); err != nil {
+			return err
+		}
+		now := s.currentTime()
+		it.Status, it.ResolvedAt = "CANCELLED", &now
+		inter.Status, inter.DecisionJSON, inter.ResolvedAt = "CANCELLED", json.RawMessage(seams.SupersededTakeover), &now
+		step.Status, step.ResultSummary, step.ResultJSON, step.UpdatedAt = "COMPLETED", summary, json.RawMessage(seams.SupersededTakeover), now
+		if _, err := s.appendThreadEventLocked(ev); err != nil {
+			return err
+		}
+		_, err := s.appendUserFeedLocked(ev.UserID, "inbox.resolved", payload)
+		return err
+	}
+	return seams.ErrConflict
+}
+
 func (s *Store) ResolveInteraction(ctx context.Context, interactionID, status, resolvedBy string, decisionJSON json.RawMessage) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -2132,6 +2226,9 @@ func (s *Store) ResolveInteraction(ctx context.Context, interactionID, status, r
 	inter, ok := s.interactions[interactionID]
 	if !ok {
 		return seams.ErrNotFound
+	}
+	if inter.Kind == "DESKTOP_TAKEOVER" && inter.Status != "PENDING" {
+		return seams.ErrConflict
 	}
 	inter.Status = status
 	inter.ResolvedBy = resolvedBy
@@ -2341,6 +2438,9 @@ func (s *Store) ResolveUserInboxItem(ctx context.Context, userID, itemID, status
 	it, ok := s.userInbox[itemID]
 	if !ok || it.UserID != userID {
 		return nil, seams.ErrNotFound
+	}
+	if it.Kind == "DESKTOP_TAKEOVER" && it.Status != "OPEN" {
+		return nil, seams.ErrConflict
 	}
 	it.Status = status
 	it.ResolvedBy = resolvedBy
@@ -2801,4 +2901,18 @@ func cloneSwarmWorker(v seams.SwarmWorker) seams.SwarmWorker {
 	v.TelemetryJSON = cloneBytes(v.TelemetryJSON)
 	v.DeadlineAt = cloneTimePtr(v.DeadlineAt)
 	return v
+}
+
+func (s *Store) HasCompletedScreenshot(ctx context.Context, userID, threadID, turnID, workspaceID string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, st := range s.toolSteps {
+		if st.UserID == userID && st.ThreadID == threadID && st.TurnID == turnID && st.WorkspaceID == workspaceID && st.ToolName == "desktop_screenshot" && st.Status == "COMPLETED" {
+			return true, nil
+		}
+	}
+	return false, nil
 }

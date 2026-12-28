@@ -1,0 +1,74 @@
+{{- if .Values.searxng.enabled }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "lyon-searxng" | default dict }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: lyon-searxng
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+data:
+  SEARXNG_SECRET: {{ dig "data" "SEARXNG_SECRET" "" $existing | default (randAlphaNum 48 | b64enc) | quote }}
+stringData:
+  settings.yml: |
+    use_default_settings: true
+    search:
+      formats: [html, json]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lyon-searxng
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lyon-searxng
+  template:
+    metadata:
+      labels:
+        app: lyon-searxng
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: searxng
+          image: {{ .Values.searxng.image | quote }}
+          ports:
+            - containerPort: 8080
+          env:
+            - name: SEARXNG_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: lyon-searxng
+                  key: SEARXNG_SECRET
+            {{- include "lyon.proxyEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/searxng/settings.yml
+              subPath: settings.yml
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+      volumes:
+        - name: settings
+          secret:
+            secretName: lyon-searxng
+            items:
+              - key: settings.yml
+                path: settings.yml
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lyon-searxng
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app: lyon-searxng
+  ports:
+    - port: 8080
+      targetPort: 8080
+{{- end }}

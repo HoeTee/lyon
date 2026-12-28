@@ -17,6 +17,9 @@ images:
 storageClass: local-path
 useEmptyDir: true
 
+searxng:
+  enabled: true
+
 controlPlane:
   replicas: 2
   terminationGracePeriodSeconds: 45

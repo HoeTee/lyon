@@ -90,6 +90,23 @@ RUN mkdir -p /opt/playwright /opt/playwright-browsers \
  && chmod -R a+rX /opt/playwright /opt/playwright-browsers \
  && rm -rf /var/lib/apt/lists/* /root/.npm
 
+# Match the Hands display allocation (:99 is slot zero).
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'set -eu' \
+    'display=${DISPLAY:-:99}' \
+    'display=${display##*:}' \
+    'display=${display%%.*}' \
+    'SLOT=0' \
+    'case "$display" in ""|*[!0-9]*) ;; *) if [ "$display" -ge 99 ]; then SLOT=$(expr "$display" - 99) || SLOT=0; fi ;; esac' \
+    'profile=/workspace/.lyon-chrome-profile/$SLOT' \
+    'umask 077' \
+    'mkdir -p "$profile"' \
+    'chmod 0700 "$profile"' \
+    'exec /usr/local/bin/chromium --user-data-dir="$profile" --new-window "$@"' > /usr/local/bin/lyon-browser \
+ && chown root:root /usr/local/bin/lyon-browser \
+ && chmod 0755 /usr/local/bin/lyon-browser
+
 # Dual UID layout per spec/07-deploy-slices.md §2.1:
 #   lyon-daemon (10001) runs ws-daemon
 #   workspace   (10002) owns /workspace files & user commands
@@ -116,7 +133,7 @@ RUN mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME
     '<openbox_menu xmlns="http://openbox.org/3.4/menu">' \
     '  <menu id="root-menu" label="Lyon">' \
     '    <item label="Terminal"><action name="Execute"><command>xfce4-terminal --working-directory=/workspace</command></action></item>' \
-    '    <item label="Chromium Browser"><action name="Execute"><command>/usr/local/bin/chromium --new-window</command></action></item>' \
+    '    <item label="Chromium Browser"><action name="Execute"><command>/usr/local/bin/lyon-browser</command></action></item>' \
     '    <separator/>' \
     '    <item label="Reconfigure"><action name="Reconfigure"/></item>' \
     '    <item label="Exit"><action name="Exit"/></item>' \
@@ -136,7 +153,7 @@ RUN mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME
     'Exec=/usr/bin/xfce4-terminal --working-directory=/workspace' \
     "Icon=$HOME/.local/share/icons/lyon-terminal.svg" > "$HOME/.local/share/applications/lyon-terminal.desktop" \
  && printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Chromium Browser' \
-    'Exec=/usr/local/bin/chromium --new-window' \
+    'Exec=/usr/local/bin/lyon-browser' \
     "Icon=$HOME/.local/share/icons/lyon-browser.svg" > "$HOME/.local/share/applications/lyon-browser.desktop"
 
 RUN printf '%s\n' \

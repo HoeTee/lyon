@@ -93,6 +93,10 @@ func (s *Store) AppendUserFeed(ctx context.Context, u, kind string, payload []by
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendUserFeedLocked(u, kind, payload)
+}
+
+func (s *Store) appendUserFeedLocked(u, kind string, payload []byte) (int64, error) {
 	if len(payload) == 0 {
 		payload = []byte(`{}`)
 	}
@@ -408,6 +412,9 @@ func (s *Store) CreateRoutine(ctx context.Context, r seams.Routine) (*seams.Rout
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.createRoutineLocked(r)
+}
+func (s *Store) createRoutineLocked(r seams.Routine) (*seams.Routine, error) {
 	if !s.ownsBot(r.UserID, r.BotID) {
 		return nil, seams.ErrNotFound
 	}

@@ -13,13 +13,7 @@ import (
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
 
-type botProgress struct {
-	TurnID    string    `json:"turn_id"`
-	Status    string    `json:"status"`
-	Action    string    `json:"current_action,omitempty"`
-	Summary   string    `json:"summary"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
+type botProgress = seams.BotProgress
 
 func publicPreview(text string) string {
 	for line := range strings.SplitSeq(redact.Text(text), "\n") {
@@ -70,6 +64,10 @@ func (b *Brain) lockProgress(botID string) func() {
 }
 
 func (b *Brain) setProgress(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool) {
+	b.updateProgress(ctx, t, status, action, summary, claim, nil)
+}
+
+func (b *Brain) updateProgress(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool, reply *seams.ThreadEvent) {
 	if t == nil || t.TurnID == "" {
 		return
 	}
@@ -78,10 +76,10 @@ func (b *Brain) setProgress(ctx context.Context, t *seams.Turn, status, action, 
 		return
 	}
 	defer b.lockProgress(bot.BotID)()
-	b.setProgressLocked(ctx, t, status, action, summary, claim)
+	b.setProgressLocked(ctx, t, status, action, summary, claim, reply)
 }
 
-func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool) {
+func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool, reply *seams.ThreadEvent) {
 	for range 3 {
 		bot, err := b.Repo.GetBotByThread(ctx, t.ThreadID)
 		if err != nil || bot == nil || bot.UserID != t.UserID {
@@ -104,28 +102,33 @@ func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, ac
 			if err != nil || owner.TurnID != t.TurnID || owner.Status != "RUNNING" {
 				return
 			}
-		} else if old.TurnID != "" && old.TurnID != t.TurnID {
+		}
+		// The event append already advanced the durable bot cursor. Publish it even
+		// when another thread owns the live status, without stealing that status.
+		publicReply := reply != nil && reply.PublicReply()
+		owns := claim || status == "QUEUED" || ((old.TurnID == "" || old.TurnID == t.TurnID) && (status != "RUNNING" || old.Status == "RUNNING"))
+		if !owns && !publicReply {
 			return
 		}
-		if status == "RUNNING" && !claim && old.Status != "RUNNING" {
-			return
-		}
-		next := botProgress{TurnID: t.TurnID, Status: status, Summary: old.Summary, UpdatedAt: old.UpdatedAt}
-		if status == "RUNNING" {
-			if action == "" {
-				action = old.Action
+		next := old
+		if owns {
+			next.TurnID, next.Status, next.Action = t.TurnID, status, ""
+			if status == "RUNNING" {
+				if action == "" {
+					action = old.Action
+				}
+				switch action {
+				case "thinking", "searching", "dispatching_peers", "waiting_peers", "writing_file", "synthesizing":
+					next.Action = action
+				default:
+					return
+				}
 			}
-			switch action {
-			case "thinking", "searching", "dispatching_peers", "waiting_peers", "writing_file", "synthesizing":
-				next.Action = action
-			default:
-				return
+			if preview := publicPreview(summary); preview != "" {
+				next.Summary = preview
 			}
 		}
-		if preview := publicPreview(summary); preview != "" {
-			next.Summary = preview
-		}
-		if old == next {
+		if old == next && !publicReply {
 			return
 		}
 		next.UpdatedAt = time.Now().UTC()

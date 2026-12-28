@@ -11,14 +11,15 @@ import (
 // ActiveRun tracks a live per-thread execution inside a Brain process (L1 volatile state).
 // Losing this map on pod crash has zero correctness impact because PG holds authoritative state.
 type ActiveRun struct {
-	screenshot atomic.Pointer[string]
-	ThreadID   string
-	TurnID     string
-	RunID      string
-	LeaseEpoch int64
-	Serial     int64              // aligned with PG turns.serial; monotonic on cancel/retry
-	Cancel     context.CancelFunc // cancels LLM SSE stream & tool waits in milliseconds
-	InFlight   sync.Map           // step_id (string) -> workspace_id (string)
+	desktopObserved atomic.Pointer[desktopObservation]
+	screenshot      atomic.Pointer[string]
+	ThreadID        string
+	TurnID          string
+	RunID           string
+	LeaseEpoch      int64
+	Serial          int64              // aligned with PG turns.serial; monotonic on cancel/retry
+	Cancel          context.CancelFunc // cancels LLM SSE stream & tool waits in milliseconds
+	InFlight        sync.Map           // step_id (string) -> workspace_id (string)
 }
 
 // ActiveRunRegistry is the process-local L1 registry of active runs, providing

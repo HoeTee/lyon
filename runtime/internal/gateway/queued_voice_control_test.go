@@ -26,7 +26,10 @@ func TestQueuedVoiceMembershipAndHangup(t *testing.T) {
 	f.request("POST", "/v1/threads/t/voice-calls", call, 200)
 	control := path + "/" + id + "/control"
 	f.request("POST", control, `{"kind":"CANCEL","request_id":"wrong-rev","expected_revision":2}`, 409)
-	f.request("POST", control, `{"kind":"STEER","text":"also stop this","request_id":"steer"}`, 200)
+	receipt := waveDecode[map[string]any](t, f.request("POST", control, `{"kind":"STEER","text":"also stop this","request_id":"steer"}`, 200))
+	if receipt["request_id"] != "steer" {
+		t.Fatal(receipt)
+	}
 	for range 2 {
 		f.request("POST", control, `{"kind":"CANCEL","request_id":"hangup","expected_revision":1}`, 200)
 	}

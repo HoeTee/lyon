@@ -678,6 +678,21 @@ func TestInvariant_I5_RejectedOrCancelledApprovalNeverExecutes(t *testing.T) {
 			return false
 		})
 
+		before, _ := env.repo.GetThread(ctx, env.threadID)
+		active, _ := env.repo.GetActiveTurn(ctx, env.threadID)
+		if _, _, err := env.repo.EnqueueControl(ctx, seams.ControlInboxItem{UserID: env.userID, ThreadID: env.threadID, TurnID: active.TurnID, Kind: "STEER", RequestID: "steer-approval", Payload: []byte(`{"text":"new instruction"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 3*time.Second, "steer inspected while waiting", func() bool {
+			th, _ := env.repo.GetThread(ctx, env.threadID)
+			return th.LeaseEpoch > before.LeaseEpoch && th.LeaseOwner == ""
+		})
+		parked, _ := env.repo.GetTurn(ctx, active.TurnID)
+		card, _ := env.repo.GetUserInboxItem(ctx, env.userID, inboxItem.ItemID)
+		if parked.Status != "WAITING" || card.Status != "OPEN" || env.execHost.CallCount() != 0 || env.model.CallCount() != 1 || !env.brain.hasPendingSteer(ctx, env.threadID, active.TurnID) {
+			t.Fatal("STEER bypassed approval", parked, card)
+		}
+
 		// Human rejects the approval.
 		human := seams.Principal{UserID: env.userID, Role: "user", Origin: seams.OriginHuman}
 		if err := env.policy.ResolveInboxItem(ctx, human, inboxItem.ItemID, json.RawMessage(`{"approved":false,"decision":"reject"}`)); err != nil {
@@ -1152,15 +1167,20 @@ func TestBrain_SteerConsumedBeforeSucceeded(t *testing.T) {
 	env.model.OnThreadCall(env.threadID, func(_ context.Context, _ seams.ModelReq, _ func(seams.ModelChunk) error) (*seams.ModelResp, error) {
 		// Enqueue STEER while model call #1 is finishing (before turn can succeed).
 		payload, _ := json.Marshal(map[string]string{"content": "actually change format to JSON"})
-		_, _, _ = env.repo.EnqueueControl(ctx, seams.ControlInboxItem{
-			UserID:     env.userID,
-			ThreadID:   env.threadID,
-			RequestID:  "req_steer_1",
-			Kind:       "STEER",
-			SenderKind: "HUMAN",
-			SenderID:   env.userID,
-			Payload:    payload,
-		})
+		for _, id := range []string{"req_steer_1", "req_steer_2"} {
+			_, _, err := env.repo.EnqueueControl(ctx, seams.ControlInboxItem{
+				UserID:     env.userID,
+				ThreadID:   env.threadID,
+				RequestID:  id,
+				Kind:       "STEER",
+				SenderKind: "HUMAN",
+				SenderID:   env.userID,
+				Payload:    payload,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 		return &seams.ModelResp{Text: "draft answer"}, nil
 	})
 	env.model.OnThreadCall(env.threadID, func(_ context.Context, req seams.ModelReq, _ func(seams.ModelChunk) error) (*seams.ModelResp, error) {
@@ -1186,6 +1206,23 @@ func TestBrain_SteerConsumedBeforeSucceeded(t *testing.T) {
 
 	if !sawSteerInSecondCall.Load() {
 		t.Fatalf("STEER was not consumed before SUCCEEDED")
+	}
+	events, err := env.repo.ListThreadEvents(ctx, env.threadID, 0, true, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, ev := range events {
+		if ev.Kind == "user_message" {
+			var msg ThreadEventPayload
+			if err := json.Unmarshal(ev.Payload, &msg); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, msg.RequestID)
+		}
+	}
+	if strings.Join(ids, ",") != "req_steer_init,req_steer_1,req_steer_2" {
+		t.Fatal(ids)
 	}
 	if got := len(env.model.CallsForThread(env.threadID)); got != 2 {
 		t.Fatalf("expected 2 model calls (pre-steer and post-steer), got %d", got)

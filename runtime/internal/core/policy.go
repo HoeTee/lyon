@@ -419,7 +419,7 @@ func (p *PolicyEngine) ResolveInboxItem(ctx context.Context, principal seams.Pri
 	} else if principal.Origin != seams.OriginHuman && principal.Role != "admin" {
 		return seams.ErrForbidden
 	}
-	item, err := p.Repo.ResolveUserInboxItem(ctx, principal.UserID, itemID, "RESOLVED", principal.UserID)
+	item, err := p.Repo.GetUserInboxItem(ctx, principal.UserID, itemID)
 	if err != nil {
 		return err
 	}
@@ -429,11 +429,7 @@ func (p *PolicyEngine) ResolveInboxItem(ctx context.Context, principal seams.Pri
 		TurnID        string `json:"turn_id"`
 	}
 	_ = json.Unmarshal(item.PayloadJSON, &payload)
-	if payload.InteractionID != "" {
-		_ = p.Repo.ResolveInteraction(ctx, payload.InteractionID, "RESOLVED", principal.UserID, resolution)
-	}
-	// Enqueue RESPOND into thread control_inbox and mark thread ready.
-	_, _, _ = p.Repo.EnqueueControl(ctx, seams.ControlInboxItem{
+	control := seams.ControlInboxItem{
 		UserID:     item.UserID,
 		ThreadID:   item.ThreadID,
 		RequestID:  "inbox_resolved:" + item.ItemID,
@@ -445,7 +441,6 @@ func (p *PolicyEngine) ResolveInboxItem(ctx context.Context, principal seams.Pri
 		Payload:    resolution,
 		Status:     "PENDING",
 		CreatedAt:  time.Now().UTC(),
-	})
-	_ = p.Repo.MarkThreadReady(ctx, item.ThreadID, time.Now().UTC())
-	return nil
+	}
+	return p.Repo.CommitResolution(ctx, seams.InboxResolution{Item: *item, InteractionID: payload.InteractionID, Control: control})
 }

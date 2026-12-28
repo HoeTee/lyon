@@ -81,7 +81,7 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 		},
 		{
 			Name:        "web_search",
-			Description: "Search the web via the Control Plane AI Gateway (parallel multi-provider aggregation with time_range and topic filters).",
+			Description: "Start public_read here for public posts, news and research. Search multiple providers with time_range and topic filters, then verify with web_fetch before considering desktop access.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer"},"time_range":{"type":"string","enum":["day","week","month","year"]},"topic":{"type":"string","enum":["general","news"]}},"required":["query"]}`),
 		},
 		{
@@ -160,7 +160,7 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"},"arguments":{"type":"object"},"workspace":{"type":"string","enum":["AUTO","LOCAL","CLOUD"]}},"required":["target"]}`),
 		},
 		{Name: "desktop_screenshot", Description: "Observe this bot's CLOUD desktop (1280x800). A screenshot is attached to the next model request.", Parameters: json.RawMessage(`{"type":"object","properties":{}}`)},
-		{Name: "desktop_action", Description: "Operate this bot's CLOUD desktop. Use request_takeover with a reason for login, 2FA or CAPTCHA. Positive scroll delta moves down.", Parameters: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"enum":["open_url","click","double_click","type","key","scroll","wait","request_takeover"]},"url":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"},"text":{"type":"string"},"key":{"type":"string"},"delta":{"type":"integer"},"duration_ms":{"type":"integer"},"reason":{"type":"string"}}}`)},
+		{Name: "desktop_action", Description: "Operate this bot's CLOUD desktop. Exhaust web_search/web_fetch for public information first. Only request_takeover for necessary account access after open_url and observing a real blocker with desktop_screenshot. Explain why, shared persistent login and next steps in the user's language. Never request takeover for rate limits or temporary bans; stop and give the URL. Positive scroll delta moves down.", Parameters: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"enum":["open_url","click","double_click","type","key","scroll","wait","request_takeover"]},"url":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"},"text":{"type":"string"},"key":{"type":"string"},"delta":{"type":"integer"},"duration_ms":{"type":"integer"},"reason":{"type":"string"}}}`)},
 	}
 }
 
