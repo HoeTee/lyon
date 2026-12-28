@@ -436,6 +436,17 @@ func RegisterTunnelRelayServer(s grpc.ServiceRegistrar, srv TunnelRelayServer) {
 		HandlerType: (*TunnelRelayServer)(nil),
 		Streams: []grpc.StreamDesc{
 			{
+				StreamName: "Desktop",
+				Handler: func(srv any, stream grpc.ServerStream) error {
+					r, ok := srv.(DesktopRelayServer)
+					if !ok {
+						return status.Error(codes.Unimplemented, "desktop relay unavailable")
+					}
+					return r.RelayDesktop(&grpc.GenericServerStream[DesktopRelayFrame, DesktopRelayFrame]{ServerStream: stream})
+				},
+				ServerStreams: true, ClientStreams: true,
+			},
+			{
 				StreamName: "Forward",
 				Handler: func(srv any, stream grpc.ServerStream) error {
 					return srv.(TunnelRelayServer).Forward(&tunnelRelayForwardServer{stream})
@@ -489,6 +500,28 @@ func (c *tunnelRelayForwardClient) Recv() (*DaemonFrame, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// DesktopRelayFrame stays on the authenticated control-plane relay service.
+type DesktopRelayFrame struct {
+	Kind        string `json:"kind"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	BotID       string `json:"bot_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Data        []byte `json:"data,omitempty"`
+}
+
+type DesktopRelayServer interface {
+	RelayDesktop(grpc.BidiStreamingServer[DesktopRelayFrame, DesktopRelayFrame]) error
+}
+
+func OpenDesktopRelay(ctx context.Context, cc grpc.ClientConnInterface) (grpc.BidiStreamingClient[DesktopRelayFrame, DesktopRelayFrame], error) {
+	stream, err := cc.NewStream(ctx, &grpc.StreamDesc{StreamName: "Desktop", ServerStreams: true, ClientStreams: true}, "/"+TunnelRelayServiceName+"/Desktop", CallOptionForceCodec())
+	if err != nil {
+		return nil, err
+	}
+	return &grpc.GenericClientStream[DesktopRelayFrame, DesktopRelayFrame]{ClientStream: stream}, nil
 }
 
 type DesktopReq struct {

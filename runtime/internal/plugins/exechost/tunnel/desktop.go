@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/desktopconfig"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"google.golang.org/grpc"
 )
@@ -23,6 +24,7 @@ type Desktop struct {
 	Done         chan struct{}
 	once         sync.Once
 	close        func()
+	Controls     func() bool
 }
 
 func (v *Desktop) Close() { v.once.Do(v.close) }
@@ -101,14 +103,14 @@ func (s *desktopState) control(bot, session, action string, now time.Time) (Desk
 }
 func (h *Hub) DesktopControl(wid, bot, session, action string) (DesktopLease, bool) {
 	d := h.getLocalDaemon(wid)
-	if d == nil {
+	if d == nil || !desktopconfig.Enabled() {
 		return DesktopLease{}, false
 	}
 	return d.desktop.control(bot, session, action, time.Now().UTC())
 }
 func (h *Hub) ControlsDesktop(wid, bot, session string) bool {
 	d := h.getLocalDaemon(wid)
-	if d == nil {
+	if d == nil || !desktopconfig.Enabled() {
 		return false
 	}
 	s := &d.desktop
@@ -122,6 +124,9 @@ func (h *Hub) ControlsDesktop(wid, bot, session string) bool {
 func (d *connectedDaemon) beginAction(ctx context.Context, bot string) (func(), error) {
 	s := &d.desktop
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		s.Lock()
 		delay := time.Until(s.leases[bot].Expires)
 		if delay <= 0 && !s.busy[bot] {
@@ -153,9 +158,14 @@ func (d *connectedDaemon) beginAction(ctx context.Context, bot string) (func(), 
 }
 func (h *Hub) OpenDesktop(ctx context.Context, wid, bot, session string) (*Desktop, error) {
 	d := h.getLocalDaemon(wid)
-	if d == nil || d.isHTTP || d.info.Mode != "CLOUD" {
+	if d == nil || d.isHTTP || d.info.Mode != "CLOUD" || !desktopconfig.Enabled() {
 		return nil, seams.ErrWorkspaceOffline
 	}
+	return h.openLocalDesktop(ctx, d, bot, session)
+}
+
+func (h *Hub) openLocalDesktop(ctx context.Context, d *connectedDaemon, bot, session string) (*Desktop, error) {
+	wid := d.info.WorkspaceID
 	var ticket [32]byte
 	if _, err := rand.Read(ticket[:]); err != nil {
 		return nil, err
@@ -163,6 +173,7 @@ func (h *Hub) OpenDesktop(ctx context.Context, wid, bot, session string) (*Deskt
 	id := hex.EncodeToString(ticket[:])
 	s := &d.desktop
 	v := &Desktop{bot: bot, session: session, ready: make(chan struct{}), Input: make(chan []byte, 8), Output: make(chan []byte, 8), Done: make(chan struct{})}
+	v.Controls = func() bool { return h.ControlsDesktop(wid, bot, session) }
 	v.close = func() { s.Lock(); defer s.Unlock(); delete(s.viewers, id); s.release(bot, session); close(v.Done) }
 	s.Lock()
 	if s.viewers == nil {

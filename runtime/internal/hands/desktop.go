@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/desktopconfig"
 )
 
 const desktopIdle = 30 * time.Minute
@@ -108,10 +109,7 @@ type desktopManager struct {
 }
 
 func newDesktopManager(root string) *desktopManager {
-	limit, err := strconv.Atoi(os.Getenv("WORKSPACE_DESKTOP_LIMIT"))
-	if err != nil || limit < 1 || limit > 6 {
-		limit = 6
-	}
+	limit := desktopconfig.MaxDisplays()
 	return &desktopManager{root: root, limit: limit, displays: map[string]*display{}, launch: launchDisplay, capture: captureScreen, cookies: map[string]browserCookie{}, browsers: map[*desktopBrowser]bool{}}
 }
 func (m *desktopManager) expire(now time.Time, shutdown bool) {
@@ -143,6 +141,9 @@ func (m *desktopManager) run(ctx context.Context) {
 	}
 }
 func (m *desktopManager) acquire(ctx context.Context, bot string, cold bool) (*display, error) {
+	if !desktopconfig.Enabled() {
+		return nil, newHandsError(CodeEACCES, "desktop disabled", nil)
+	}
 	if cold {
 		if !m.mu.TryLock() {
 			return nil, nil
@@ -151,6 +152,9 @@ func (m *desktopManager) acquire(ctx context.Context, bot string, cold bool) (*d
 		m.mu.Lock()
 	}
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if m.closed.Load() || bot == "" || len(bot) > 128 {
 		return nil, errors.New("invalid desktop")
 	}
@@ -381,6 +385,9 @@ func (d *Daemon) handleDesktop(ctx context.Context, f *handsv1.HostFrame) (*hand
 		return &handsv1.ResultFrame{Status: "NOT_FOUND"}, nil
 	}
 	defer m.release(x, cold, false)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	res := &handsv1.ResultFrame{Status: "COMPLETED"}
 	if r.Op == "action" {
 		return res, m.action(ctx, x, r.Args)

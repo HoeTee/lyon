@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -11,6 +10,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/desktopconfig"
+	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -18,7 +19,7 @@ var desktopID = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
 
 func (s *PublicServer) desktopWorkspace(w http.ResponseWriter, r *http.Request) (*seams.Workspace, string) {
 	p, _ := principalFromContext(r.Context())
-	if s.requireHumanOrigin(p) != nil {
+	if !desktopconfig.Enabled() || s.requireHumanOrigin(p) != nil {
 		mapError(w, r, seams.ErrForbidden)
 		return nil, ""
 	}
@@ -41,28 +42,21 @@ func (s *PublicServer) desktopWorkspace(w http.ResponseWriter, r *http.Request) 
 	}
 	return ws, bot
 }
-func (s *PublicServer) desktopOnline(ws *seams.Workspace) bool {
-	if s.hub == nil {
-		return false
-	}
-	d, ok := s.hub.GetConnectedWorkspace(ws.WorkspaceID)
-	return ok && d.UserID == ws.UserID && d.Mode == "CLOUD" && hasWorkspaceCap(d.Caps, "desktop")
-}
 func (s *PublicServer) handleDesktopThumbnail(w http.ResponseWriter, r *http.Request) {
 	ws, bot := s.desktopWorkspace(w, r)
 	if ws == nil {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if ws.Status != "RUNNING" || !s.desktopOnline(ws) {
+	if s.hub == nil {
 		w.WriteHeader(204)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	res, err := s.hub.Call(ctx, ws.WorkspaceID, &handsv1.HostFrame{Priority: handsv1.PriorityNormal, ReadOnly: true, Desktop: &handsv1.DesktopReq{Op: "thumbnail", BotID: bot}})
-	var data []byte
-	if err != nil || res == nil || res.Status != "COMPLETED" || json.Unmarshal(res.PayloadJSON, &data) != nil {
+	res, err := s.hub.RouteDesktop(ctx, handsv1.DesktopRelayFrame{Kind: "thumbnail", WorkspaceID: ws.WorkspaceID, UserID: ws.UserID, BotID: bot})
+	data := res.Thumbnail
+	if err != nil || len(data) == 0 {
 		w.WriteHeader(204)
 		return
 	}
@@ -89,16 +83,22 @@ func (s *PublicServer) handleDesktopControl(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, 400, "INVALID", "invalid control request")
 		return
 	}
-	if !s.desktopOnline(ws) {
+	if s.hub == nil {
 		mapError(w, r, seams.ErrWorkspaceOffline)
 		return
 	}
-	lease, ok := s.hub.DesktopControl(ws.WorkspaceID, req.Bot, req.Session, req.Action)
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	result, err := s.hub.RouteDesktop(ctx, handsv1.DesktopRelayFrame{Kind: req.Action, WorkspaceID: ws.WorkspaceID, UserID: ws.UserID, BotID: req.Bot, SessionID: req.Session})
+	if err != nil {
+		mapError(w, r, seams.ErrWorkspaceOffline)
+		return
+	}
 	status := 200
-	if !ok {
+	if !result.Granted {
 		status = 409
 	}
-	writeJSON(w, status, lease)
+	writeJSON(w, status, result.Lease)
 }
 func (s *PublicServer) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 	ws, bot := s.desktopWorkspace(w, r)
@@ -116,8 +116,17 @@ func (s *PublicServer) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if !s.workspaceOnline(wid) && s.hub != nil && s.cloudProvisioner != nil {
-		err := func() error {
+	if s.hub == nil {
+		mapError(w, r, seams.ErrWorkspaceOffline)
+		return
+	}
+	attach := func() (*tunnel.Desktop, error) {
+		result, err := s.hub.RouteDesktop(ctx, handsv1.DesktopRelayFrame{Kind: "attach", WorkspaceID: wid, UserID: ws.UserID, BotID: bot, SessionID: session})
+		return result.Viewer, err
+	}
+	v, err := attach()
+	if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) && s.cloudProvisioner != nil {
+		err = func() error {
 			defer s.lockAccount(ws.UserID)()
 			id, err := s.accountCloudID(ctx, ws.UserID, wid)
 			if err != nil || id != wid {
@@ -138,7 +147,11 @@ func (s *PublicServer) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 		}
 		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
-		for !s.workspaceOnline(wid) {
+		for {
+			v, err = attach()
+			if !errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+				break
+			}
 			select {
 			case <-wait.Done():
 				mapError(w, r, seams.ErrWorkspaceOffline)
@@ -147,12 +160,7 @@ func (s *PublicServer) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if !s.desktopOnline(ws) {
-		mapError(w, r, seams.ErrWorkspaceOffline)
-		return
-	}
-	v, err := s.hub.OpenDesktop(ctx, wid, bot, session)
-	if err != nil {
+	if err != nil || v == nil {
 		writeError(w, r, 503, "UNAVAILABLE", "desktop unavailable")
 		return
 	}
@@ -175,7 +183,7 @@ func (s *PublicServer) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil || kind != websocket.BinaryMessage {
 				return
 			}
-			if filter.feed(data, func() bool { return s.hub.ControlsDesktop(wid, bot, session) }, func(msg []byte) error {
+			if filter.feed(data, v.Controls, func(msg []byte) error {
 				select {
 				case v.Input <- msg:
 					return nil

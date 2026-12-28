@@ -5,8 +5,8 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// Only the new DesktopStream uses binary protobuf framing. Connect and relay
-// keep their existing JSON codec; video never incurs base64 expansion.
+// DesktopStream uses binary protobuf framing between Hands and its owner.
+// Connect and the internal relay use the JSON codec.
 func (f *DesktopFrame) marshalWire() []byte {
 	b := make([]byte, 0, len(f.Data)+128)
 	for i, s := range [...]string{f.StreamID, f.WorkspaceID, f.BotID, f.Kind} {

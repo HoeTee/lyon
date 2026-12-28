@@ -15,16 +15,21 @@ import (
 )
 
 func TestBuildPodManifestCompliance(t *testing.T) {
+	t.Setenv("WORKSPACE_DESKTOP_ENABLED", "false")
+	t.Setenv("WORKSPACE_DESKTOP_MAX_DISPLAYS", "1")
+	t.Setenv("WORKSPACE_DESKTOP_LIMIT", "6")
 	prov, err := New(Config{
 		APIServer:         "https://k8s.local",
 		Namespace:         "lyon-core",
 		BearerToken:       "sa-tok",
 		DefaultTunnelAddr: "control-plane.lyon-core.svc:9090",
 		ExtraEnv: map[string]string{
-			"CUSTOM_OK":                "1",
-			"GOMODCACHE":               "/bad/override",
-			"PLAYWRIGHT_BROWSERS_PATH": "/bad/override",
-			"XDG_CACHE_HOME":           "/bad/override",
+			"WORKSPACE_DESKTOP_ENABLED":      "true",
+			"WORKSPACE_DESKTOP_MAX_DISPLAYS": "5",
+			"CUSTOM_OK":                      "1",
+			"GOMODCACHE":                     "/bad/override",
+			"PLAYWRIGHT_BROWSERS_PATH":       "/bad/override",
+			"XDG_CACHE_HOME":                 "/bad/override",
 		},
 	})
 	if err != nil {
@@ -70,14 +75,16 @@ func TestBuildPodManifestCompliance(t *testing.T) {
 		envMap[e.Name] = e.Value
 	}
 	for k, want := range map[string]string{
-		"WORKSPACE_ID":       "ws_Alpha_01",
-		"TUNNEL_ADDR":        "cp.lyon-core.svc:9090",
-		"PAIR_TOKEN":         "pair_xyz",
-		"MODE":               "CLOUD",
-		"DOCKER_HOST":        "unix:///var/run/dind/docker.sock",
-		"LYON_DAEMON_UID":    "10001",
-		"LYON_WORKSPACE_UID": "10002",
-		"CUSTOM_OK":          "1",
+		"WORKSPACE_DESKTOP_ENABLED":      "false",
+		"WORKSPACE_DESKTOP_MAX_DISPLAYS": "1",
+		"WORKSPACE_ID":                   "ws_Alpha_01",
+		"TUNNEL_ADDR":                    "cp.lyon-core.svc:9090",
+		"PAIR_TOKEN":                     "pair_xyz",
+		"MODE":                           "CLOUD",
+		"DOCKER_HOST":                    "unix:///var/run/dind/docker.sock",
+		"LYON_DAEMON_UID":                "10001",
+		"LYON_WORKSPACE_UID":             "10002",
+		"CUSTOM_OK":                      "1",
 	} {
 		if envMap[k] != want {
 			t.Errorf("env %s = %q, want %q", k, envMap[k], want)

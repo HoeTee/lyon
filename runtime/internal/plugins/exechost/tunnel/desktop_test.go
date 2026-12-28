@@ -2,12 +2,102 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"testing"
 	"time"
 )
+
+func TestDesktopModelFenceAndCancellation(t *testing.T) {
+	for _, op := range []string{"action", "screenshot"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+			defer stop()
+			d := newConnectedDaemon(ConnectedWorkspace{Mode: "CLOUD"}, false)
+			defer d.close()
+			ready := make(chan struct{})
+			close(ready)
+			d.desktop.viewers = map[string]*Desktop{"viewer": {bot: "b", session: "s", ready: ready}}
+			control := func(action string) bool { _, ok := d.desktop.control("b", "s", action, time.Now()); return ok }
+			run := func(ctx context.Context, id uint64, op string) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, err := d.dispatch(ctx, id, &handsv1.HostFrame{Priority: handsv1.PriorityNormal, Desktop: &handsv1.DesktopReq{BotID: "b", Op: op}})
+					done <- err
+				}()
+				return done
+			}
+			queued, cancel := context.WithCancel(ctx)
+			done := run(queued, 1, op)
+			for len(d.normalCh) == 0 {
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("queued cancellation stalled")
+			}
+			if !control("take") {
+				t.Fatal("unclaimed generation still busy")
+			}
+			blocked := run(ctx, 2, op)
+			thumb := run(ctx, 3, "thumbnail")
+			f, err := d.nextFrame(ctx)
+			if err != nil || f.ReqID != 3 {
+				t.Fatal("stale or human-excluded work reached writer", f, err)
+			}
+			d.deliverResponse(&handsv1.DaemonFrame{ReqID: 3})
+			if err := <-thumb; err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-d.normalCh:
+				t.Fatal("model bypassed takeover")
+			case <-time.After(20 * time.Millisecond):
+			}
+			if !control("release") {
+				t.Fatal("release")
+			}
+			f, err = d.nextFrame(ctx)
+			if err != nil || f.ReqID != 2 || control("take") {
+				t.Fatal("take raced in-flight operation", f, err)
+			}
+			d.deliverResponse(&handsv1.DaemonFrame{ReqID: 2})
+			if err := <-blocked; err != nil {
+				t.Fatal(err)
+			}
+			claimed, cancel := context.WithCancel(ctx)
+			done = run(claimed, 4, op)
+			if _, err = d.nextFrame(ctx); err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) || control("take") {
+				t.Fatal("caller cancellation released claimed generation", err)
+			}
+			if !d.deliverResponse(&handsv1.DaemonFrame{ReqID: 4}) {
+				t.Fatal("lost completion")
+			}
+			for !control("take") {
+				select {
+				case <-ctx.Done():
+					t.Fatal("completion did not release fence")
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
+	}
+}
 
 func TestDesktopLeaseExclusionExpiryAndBotResume(t *testing.T) {
 	d := newConnectedDaemon(ConnectedWorkspace{Mode: "CLOUD"}, false)

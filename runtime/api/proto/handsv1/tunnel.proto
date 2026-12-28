@@ -11,6 +11,16 @@ service WorkspaceTunnel {
 service TunnelRelay {
   // Cross-replica internal forwarding between Brain/CP and tunnel-owning Control Plane :9091
   rpc Forward(stream HostFrame) returns (stream DaemonFrame);
+  rpc Desktop(stream DesktopRelayFrame) returns (stream DesktopRelayFrame);
+}
+
+message DesktopRelayFrame {
+  string kind = 1;
+  string workspace_id = 2;
+  string user_id = 3;
+  string bot_id = 4;
+  string session_id = 5;
+  bytes data = 6;
 }
 
 message HostFrame {

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/king-ly01/lyon-core/internal/desktopconfig"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -414,6 +415,8 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 		{Name: "TUNNEL_ADDR", Value: tunnelAddr},
 		{Name: "PAIR_TOKEN", Value: ws.PairToken},
 		{Name: "MODE", Value: "CLOUD"},
+		{Name: desktopconfig.EnabledEnv, Value: fmt.Sprint(desktopconfig.Enabled())},
+		{Name: desktopconfig.MaxEnv, Value: fmt.Sprint(desktopconfig.MaxDisplays())},
 		{Name: "LYON_DAEMON_UID", Value: fmt.Sprintf("%d", p.daemonUID)},
 		{Name: "LYON_WORKSPACE_UID", Value: fmt.Sprintf("%d", p.workspaceUID)},
 	}
@@ -421,7 +424,7 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 		env = append(env, EnvVar{Name: "DOCKER_HOST", Value: "unix:///var/run/dind/docker.sock"})
 	}
 	for k, v := range p.extraEnv {
-		if ForbiddenEnvKeys[k] {
+		if ForbiddenEnvKeys[k] || k == desktopconfig.EnabledEnv || k == desktopconfig.MaxEnv || k == desktopconfig.LegacyEnv {
 			continue
 		}
 		env = append(env, EnvVar{Name: k, Value: v})
