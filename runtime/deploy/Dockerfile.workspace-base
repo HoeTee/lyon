@@ -30,7 +30,17 @@ RUN apt-get update \
     python3 \
     python3-pip \
     python3-venv \
+    xvfb \
+    xauth \
+    openbox \
+    xfce4-terminal \
+    x11vnc \
+    xdotool \
+    scrot \
+    dbus-x11 \
+    xclip \
     fonts-noto-cjk \
+    fonts-noto-color-emoji \
     fonts-liberation \
     libnss3 \
     libnspr4 \
@@ -70,7 +80,7 @@ RUN mkdir -p /opt/playwright /opt/playwright-browsers \
  && apt-get update \
  && /opt/playwright/node_modules/.bin/playwright install-deps chromium \
  && /opt/playwright/node_modules/.bin/playwright install chromium \
- && CHROME_BIN="$(find /opt/playwright-browsers -type f \( -name chrome -o -name headless_shell \) | sort | head -n 1)" \
+ && CHROME_BIN="$(find /opt/playwright-browsers -type f -name chrome -print -quit)" \
  && test -n "${CHROME_BIN}" \
  && printf '#!/bin/sh\nexec "%s" --no-sandbox --disable-dev-shm-usage "$@"\n' "${CHROME_BIN}" > /usr/local/bin/chromium \
  && chmod 0755 /usr/local/bin/chromium \
@@ -89,6 +99,12 @@ RUN groupadd -g 10001 lyon \
  && chown -R 10001:10001 /var/lib/ws-daemon \
  && chmod 0755 /var/lib/ws-daemon \
  && chmod 0755 /skills
+
+# Xvfb expects a root-owned sticky socket directory even when started by UID 10001.
+ENV HOME=/home/lyon-daemon
+RUN install -d -m 1777 /tmp/.X11-unix \
+ && install -d -o 10001 -g 10001 -m 0700 "$HOME/.config" "$HOME/.config/openbox" "$HOME/.cache" \
+ && install -o 10001 -g 10001 -m 0600 /etc/xdg/openbox/rc.xml "$HOME/.config/openbox/rc.xml"
 
 # Preserve standard cache locations (never overwrite GOMODCACHE / PLAYWRIGHT_BROWSERS_PATH / XDG_CACHE_HOME).
 ENV WORKSPACE_ROOT=/workspace \
