@@ -92,6 +92,28 @@ func TestCookieConflictObservationOrder(t *testing.T) {
 	}
 }
 
+func TestDisplayStopReapsExtras(t *testing.T) {
+	x := &display{}
+	stopped := &desktopProcess{done: make(chan struct{})}
+	close(stopped.done)
+	x.extras = []*desktopProcess{nil, stopped}
+	for range 2 {
+		p, err := x.start(exec.Command("sleep", "30"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.stop)
+		x.extras = append(x.extras, p)
+	}
+	live := x.extras[2:]
+	x.stop()
+	for _, p := range live {
+		if p.alive() || p.cmd.ProcessState == nil {
+			t.Errorf("extra process %d not reaped", p.cmd.Process.Pid)
+		}
+	}
+}
+
 func TestLazyDesktopSlotIsolationAndReaping(t *testing.T) {
 	t.Setenv("WORKSPACE_DESKTOP_LIMIT", "6")
 	d, _ := newTestDaemon(t, ModeCloud)
