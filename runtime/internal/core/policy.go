@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -203,6 +204,32 @@ func (p *PolicyEngine) hasSessionAlwaysAllow(ctx context.Context, userID, sessio
 	return err == nil && ok
 }
 
+// Match root operands, including later operands and root globs, without
+// classifying every absolute path as a deletion of the filesystem root.
+func removesRoot(cmd, pattern string) bool {
+	if !strings.Contains(cmd, "rm") {
+		return false
+	}
+	cmd = strings.NewReplacer(`"`, "", "'", "", "\\", "").Replace(cmd)
+	for _, segment := range strings.FieldsFunc(cmd, func(r rune) bool { return strings.ContainsRune(";|&()<>`\n", r) }) {
+		segment = strings.Join(strings.Fields(segment), " ")
+		_, operands, ok := strings.Cut(segment, strings.TrimSuffix(pattern, "/"))
+		if !ok {
+			continue
+		}
+		for _, arg := range strings.Fields(operands) {
+			if !strings.HasPrefix(arg, "/") {
+				continue
+			}
+			clean := path.Clean(arg)
+			if clean == "/" || strings.IndexAny(clean, "*?[${") == 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *PolicyEngine) evalExec(req seams.PolicyEvalReq) seams.PolicyDecision {
 	var args struct {
 		Command string   `json:"command"`
@@ -210,15 +237,22 @@ func (p *PolicyEngine) evalExec(req seams.PolicyEvalReq) seams.PolicyDecision {
 	}
 	_ = json.Unmarshal(req.ArgsJSON, &args)
 	cmd := strings.TrimSpace(args.Command)
-	if cmd == "" && len(args.Argv) > 0 {
+	if len(args.Argv) > 0 {
 		cmd = strings.Join(args.Argv, " ")
 	}
 	lower := strings.ToLower(cmd)
 
 	for _, bad := range p.catastrophicPatterns() {
-		if strings.Contains(lower, bad) {
+		if bad == "rm -rf /" || bad == "rm -fr /" {
+			if removesRoot(lower, bad) {
+				return seams.PolicyDeny
+			}
+		} else if strings.Contains(lower, bad) {
 			return seams.PolicyDeny
 		}
+	}
+	if req.ExecutionKind != "LOCAL" {
+		return seams.PolicyAllow
 	}
 
 	isAsk := false
@@ -229,10 +263,8 @@ func (p *PolicyEngine) evalExec(req seams.PolicyEvalReq) seams.PolicyDecision {
 		}
 	}
 
-	if !isAsk && req.ExecutionKind == "LOCAL" {
-		if cmd != "" && !p.isSafeLocalCompoundCommand(lower) {
-			isAsk = true
-		}
+	if !isAsk && cmd != "" && !p.isSafeLocalCompoundCommand(lower) {
+		isAsk = true
 	}
 
 	if isAsk {

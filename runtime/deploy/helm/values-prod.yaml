@@ -46,6 +46,8 @@ brain:
       memory: 2Gi
 
 workspacePod:
+  egressProxy:
+    enabled: false
   enableDindSidecar: false
   dindImage: docker:27-dind-rootless
   enablePVC: true

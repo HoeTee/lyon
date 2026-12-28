@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/king-ly01/lyon-core/internal/crypto/secretbox"
 	"github.com/king-ly01/lyon-core/internal/gateway"
 	"github.com/king-ly01/lyon-core/internal/model"
+	"github.com/king-ly01/lyon-core/internal/netguard"
 	authdefault "github.com/king-ly01/lyon-core/internal/plugins/auth/default"
 	rediscache "github.com/king-ly01/lyon-core/internal/plugins/cache/redis"
 	"github.com/king-ly01/lyon-core/internal/plugins/llm/openai"
@@ -76,8 +79,41 @@ func startControlPlane(
 		Policy:             policyEng,
 		Audit:              repo,
 	})
+	var listener net.Listener
+	if addr := strings.TrimSpace(os.Getenv("WORKSPACE_EGRESS_PROXY_LISTEN")); addr != "" {
+		listener, err = net.Listen("tcp", addr)
+		if err != nil {
+			return nil, nil, fmt.Errorf("workspace egress listen: %w", err)
+		}
+	}
 	if err := cp.Start(ctx); err != nil {
+		if listener != nil {
+			listener.Close()
+		}
 		return nil, nil, err
+	}
+	stopEgress := func() {}
+	if listener != nil {
+		base, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		srv := &http.Server{
+			Handler:           netguard.NewWorkspaceEgressProxy(nil, 30*time.Second),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return base },
+		}
+		go func() {
+			if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
+				logger.Error("workspace egress stopped", "err", err)
+			}
+		}()
+		stopEgress = func() {
+			defer cancel() // Shutdown does not close hijacked CONNECT tunnels.
+			shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
+			defer done()
+			if err := srv.Shutdown(shutdown); err != nil {
+				srv.Close()
+			}
+		}
 	}
 
 	stopReaper := func() {}
@@ -107,7 +143,10 @@ func startControlPlane(
 		"relay_grpc", cp.RelayGRPCAddr(),
 		"self_relay", selfRelay,
 	)
-	return cp, stopReaper, nil
+	return cp, func() {
+		stopEgress()
+		stopReaper()
+	}, nil
 }
 
 // InitProvisioner constructs the configured cloud workspace provisioner backend

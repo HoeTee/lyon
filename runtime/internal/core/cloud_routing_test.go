@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,120 @@ import (
 	"github.com/king-ly01/lyon-core/internal/middleware"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
+
+func TestStaleRunningDesktopWake(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		name := "same workspace"
+		if replacement {
+			name = "replacement workspace"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := setupTestEnv(t, "CLOUD", nil)
+			ctx := t.Context()
+			if err := e.repo.UpdateWorkspaceStatus(ctx, e.wsID, "RUNNING"); err != nil {
+				t.Fatal(err)
+			}
+			th, err := e.repo.GetThread(ctx, e.threadID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc := &toolExecCtx{thread: th, turn: &seams.Turn{TurnID: "turn", ExecutionHint: "CLOUD"}, activeRun: &ActiveRun{RunID: "run"}}
+			calls, wakes := 0, 0
+			e.brain.CloudWaker = func(context.Context, string, string) (*seams.Workspace, error) {
+				wakes++
+				id := e.wsID
+				if replacement {
+					id = "replacement"
+				}
+				return &seams.Workspace{WorkspaceID: id, ExecutionKind: "CLOUD", Status: "RUNNING"}, nil
+			}
+			e.brain.toolChain = func(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
+				calls++
+				if calls == 1 && req.WorkspaceID == e.wsID {
+					return workspaceOfflineNotDispatchedResponse(), nil
+				}
+				if req.WorkspaceID != e.wsID || getToolExecCtx(ctx).workspaceID != e.wsID {
+					t.Fatal("workspace changed on retry")
+				}
+				return &middleware.ToolResp{Output: "ok"}, nil
+			}
+			resp, err := e.brain.dispatchToolCall(ctx, nil, tc, "step", "", 1, "desktop_action", json.RawMessage(`{"action":"click"}`))
+			if replacement {
+				if err != nil || resp == nil || resp.ErrorCode != "WORKSPACE_OFFLINE" || calls != 1 || wakes != 1 {
+					t.Fatalf("calls=%d wakes=%d resp=%v err=%v", calls, wakes, resp, err)
+				}
+				return
+			}
+			if err != nil || resp == nil || resp.Output != "ok" || calls != 2 || wakes != 1 {
+				t.Fatalf("calls=%d wakes=%d resp=%v err=%v", calls, wakes, resp, err)
+			}
+		})
+	}
+}
+
+func TestCloudWakeAfterPreDispatchOffline(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind    string
+		first, second error
+		wakes, calls  int
+	}{
+		{"reconnected", "CLOUD", seams.ErrWorkspaceOfflinePreDispatch, nil, 1, 2},
+		{"still offline", "CLOUD", seams.ErrWorkspaceOfflinePreDispatch, seams.ErrWorkspaceOfflinePreDispatch, 1, 2},
+		{"wrong workspace", "CLOUD", seams.ErrWorkspaceOfflinePreDispatch, nil, 1, 1},
+		{"ambiguous", "CLOUD", seams.ErrWorkspaceOffline, nil, 0, 1},
+		{"daemon offline result", "CLOUD", nil, nil, 0, 1},
+		{"ambiguous after wake", "CLOUD", seams.ErrWorkspaceOfflinePreDispatch, seams.ErrWorkspaceOffline, 1, 2},
+		{"local", "LOCAL", seams.ErrWorkspaceOfflinePreDispatch, nil, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setupTestEnv(t, tc.kind, nil)
+			ctx := t.Context()
+			th, err := e.repo.GetThread(ctx, e.threadID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := &toolExecCtx{thread: th, turn: &seams.Turn{TurnID: "turn"}, activeRun: &ActiveRun{RunID: "run"}}
+			if tc.name == "wrong workspace" {
+				exec.turn.TargetWorkspaceID = e.wsID
+			}
+			wakes := 0
+			e.brain.CloudWaker = func(_ context.Context, user, session string) (*seams.Workspace, error) {
+				wakes++
+				if user != e.userID || session != e.sessionID {
+					t.Fatal("wrong wake scope")
+				}
+				id := e.wsID
+				if tc.name == "wrong workspace" {
+					id = "other"
+				}
+				return &seams.Workspace{WorkspaceID: id, ExecutionKind: "CLOUD", Status: "RUNNING"}, nil
+			}
+			e.execHost.callFn = func(_ context.Context, id string, frame *handsv1.HostFrame) (*seams.DaemonResult, error) {
+				if id != e.wsID || frame.StepID != "step" {
+					t.Fatal("changed dispatch identity")
+				}
+				if e.execHost.CallCount() == 1 {
+					if tc.name == "daemon offline result" {
+						return &seams.DaemonResult{Status: "FAILED", ErrorCode: "WORKSPACE_OFFLINE"}, nil
+					}
+					return nil, tc.first
+				}
+				return nil, tc.second
+			}
+			resp, err := e.brain.dispatchToolCall(ctx, nil, exec, "step", "", 1, "fs_write", json.RawMessage(`{"path":"a","content":"b"}`))
+			if wakes != tc.wakes || e.execHost.CallCount() != tc.calls {
+				t.Fatalf("wakes=%d calls=%d err=%v", wakes, e.execHost.CallCount(), err)
+			}
+			if tc.first == seams.ErrWorkspaceOffline || tc.second == seams.ErrWorkspaceOffline {
+				if !errors.Is(err, middleware.ErrStepOutcomeUnknown) {
+					t.Fatalf("expected UNKNOWN, got %v", err)
+				}
+			} else if err != nil || resp == nil || resp.IsError != (tc.name != "reconnected") {
+				t.Fatalf("response=%+v err=%v", resp, err)
+			}
+		})
+	}
+}
 
 func TestCloudWakeAtToolDispatch(t *testing.T) {
 	for _, tc := range []struct {

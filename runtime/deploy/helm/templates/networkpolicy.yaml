@@ -1,7 +1,7 @@
 # Isolate cloud workspace pods (`app: lyon-workspace`) from internal Control Plane (:8081/:9091),
 # PostgreSQL (:5432), Redis (:6379), and cloud metadata (169.254.169.254).
 # Allow only Control Plane :9090 reverse tunnel, cluster DNS, optional MinIO/extraEgress (dev/k3d),
-# and public internet egress.
+# and public internet egress via the proxy when enabled.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -24,6 +24,15 @@ spec:
       ports:
         - protocol: TCP
           port: 9090
+    {{- if (.Values.workspacePod.egressProxy | default dict).enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: lyon-control-plane
+      ports:
+        - protocol: TCP
+          port: 9092
+    {{- end }}
     # 2. Cluster DNS (CoreDNS / kube-dns)
     - to:
         - namespaceSelector:
@@ -55,6 +64,7 @@ spec:
           port: {{ .port }}
     {{- end }}
     {{- end }}
+    {{- if not (.Values.workspacePod.egressProxy | default dict).enabled }}
     # 4. Public internet only (blocks RFC1918 cluster services, CGNAT, and 169.254.169.254 metadata)
     - to:
         - ipBlock:
@@ -65,3 +75,4 @@ spec:
               - 192.168.0.0/16
               - 169.254.0.0/16
               - 100.64.0.0/10
+    {{- end }}

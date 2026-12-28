@@ -53,6 +53,8 @@ brain:
       memory: 512Mi
 
 workspacePod:
+  egressProxy:
+    enabled: true
   enableDindSidecar: false # toggle true when running Docker builds inside cloud workspaces
   dindImage: docker:27-dind-rootless
   enablePVC: true

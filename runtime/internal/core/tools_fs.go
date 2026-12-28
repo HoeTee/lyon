@@ -230,6 +230,10 @@ func (b *Brain) execWorkspaceTool(ctx context.Context, req *middleware.ToolReq) 
 	}
 
 	res, err := b.ExecHost.Call(ctx, req.WorkspaceID, frame)
+	// A daemon result or an in-flight read failure can also carry WORKSPACE_OFFLINE.
+	if tc != nil {
+		tc.dispatched = !errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch)
+	}
 	if err != nil {
 		if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
 			return workspaceOfflineNotDispatchedResponse(), nil
