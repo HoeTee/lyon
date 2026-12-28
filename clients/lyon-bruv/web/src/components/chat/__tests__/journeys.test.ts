@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../../api/client';
 import type { Bot, BotBundleView, InboxItem } from '../../../api/types';
-import { refreshInbox, useAppStore } from '../../../state/store';
+import { createEmptyThreadProjection, refreshInbox, useAppStore } from '../../../state/store';
 import { RafDeltaBatcher } from '../../../state/rafBatcher';
 import { enqueueDelta, navigateAssistant, VoiceCallHistory } from '../../../views/WorkbenchView';
 import { NeedsYouModal } from '../../../views/NeedsYouModal';
@@ -145,6 +145,23 @@ it('retries the original quoted prompt after reopening a failed turn', async () 
   expect(host.querySelector('[role=alert]')?.textContent).toContain('timeout');
   await click('Retry');
   expect(retry).toHaveBeenCalledWith('answer', reply_to);
+});
+
+it('shows only assistant replies for completed tools and skips tool-only rows', async () => {
+  const thread = createEmptyThreadProjection('chat');
+  const tool = { stepId: '1', toolName: 'exec', status: 'completed' as const, durationMs: 8600 };
+  const reply = { role: 'assistant' as const, tools: [tool] };
+  thread.messages = [
+    { ...reply, id: '1', seq: 1, content: 'First' },
+    { ...reply, id: '2', seq: 2, content: '  ' },
+    { ...reply, id: '3', seq: 3, content: 'Last', tools: [tool, { ...tool, stepId: '2' }] },
+    { ...reply, id: '4', seq: 4, content: '', failed: true },
+  ];
+  await render(h(MessageStream, { bot, thread, threadInboxItems: [],
+    onLoadOlder: vi.fn(), onStarterClick: vi.fn(), onLongPress: vi.fn(), onQuote: vi.fn() }));
+  expect([...host.querySelectorAll('.message-bubble')].map(el => el.textContent?.trim())).toEqual(['First', 'Last', 'Reply interrupted']);
+  expect(host.querySelectorAll('[data-index]')).toHaveLength(3);
+  expect(host.querySelector('button[aria-expanded]:not([title]), .lucide-chevron-right, .lucide-triangle-alert, .lucide-check')).toBeNull();
 });
 
 it('opens the narrow message action sheet from a focusable button', async () => {

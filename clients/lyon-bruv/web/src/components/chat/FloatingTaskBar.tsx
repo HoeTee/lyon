@@ -81,7 +81,7 @@ export function FloatingTaskBar({ bot, thread }: { bot: Bot; thread: ThreadProje
   }
   return (
     <div className="pt-2">
-      <ToolProgressPill tools={thread.activeTools} live={{ bot, ...view }} />
+      <ToolProgressPill live={{ bot, ...view }} />
     </div>
   );
 }

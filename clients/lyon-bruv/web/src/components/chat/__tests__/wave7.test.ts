@@ -9,6 +9,7 @@ import { RafDeltaBatcher } from '../../../state/rafBatcher';
 import { enqueueDelta, resyncHistory, SidebarDivider } from '../../../views/WorkbenchView';
 import { AssistantAvatar } from '../../common/Avatar';
 import { botView, FloatingTaskBar } from '../FloatingTaskBar';
+import { ToolProgressPill } from '../ToolProgressPill';
 
 const state = useAppStore.getState;
 const bot: Bot = { bot_id: 'a', thread_id: 'chat', main_thread_id: 'chat', slug: 'demo', hidden: false,
@@ -108,7 +109,8 @@ it('keeps public previews independent of live phases and suppresses stale termin
   expect(host.querySelector('.grok-live-status')?.textContent).toBe('Putting it together');
   act(() => root.render(h(FloatingTaskBar, { bot: { ...bot, progress_json: { status: 'RUNNING' } }, thread })));
   expect(host.querySelectorAll('.grok-dot')).toHaveLength(3);
-  expect(host.querySelector('.grok-live-status')).toBeNull();
+  expect(host.querySelector('.grok-live-status')?.textContent).toBe('Mulling it over');
+  expect(host.querySelector('button, svg')).toBeNull();
   progress.updated_at = '2026-01-03';
   progress.current_action = 'writing_file';
   expect(botView(live, thread, 'zh-CN')).toMatchObject({ indicator: 'avatar', preview: 'Summary', label: '正在保存文件…' });
@@ -118,6 +120,27 @@ it('keeps public previews independent of live phases and suppresses stale termin
   expect(botView(live, thread, 'en-US')).toMatchObject({ indicator: 'dots', label: 'Waiting for other bots' });
   progress.status = 'IDLE';
   expect(botView(live, thread, 'en-US').indicator).toBe('static');
+});
+
+it('renders no progress line without a live turn', () => {
+  act(() => root.render(h(ToolProgressPill, {})));
+  expect(host.firstChild).toBeNull();
+});
+
+it('shows only the live avatar, phase and cloud badge during tool execution', () => {
+  const thread = createEmptyThreadProjection('chat');
+  thread.activeTurnId = 'current';
+  thread.activeTurnStatus = 'RUNNING';
+  thread.activeTools = [
+    { stepId: '1', toolName: 'search', status: 'failed' },
+    { stepId: '2', toolName: 'exec', status: 'running', executionKind: 'CLOUD' },
+  ];
+  act(() => root.render(h(FloatingTaskBar, { bot, thread })));
+  expect(host.querySelector('svg')).toBeTruthy();
+  expect(host.querySelector('.grok-live-status')?.textContent).toBe('Running a command on cloud computer…');
+  expect(host.querySelector('.grok-cloud-badge')?.textContent).toBe('Cloud');
+  expect(host.textContent).not.toMatch(/\bsteps?\b/i);
+  expect(host.querySelector('button, [aria-expanded], [class*="chevron"], [class*="triangle"]')).toBeNull();
 });
 
 it('keeps body, gaze and blink independent and restarts the switch animation on identity change', () => {

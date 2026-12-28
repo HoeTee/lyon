@@ -10,7 +10,6 @@ import {
   Upload,
   CheckCircle2,
   Loader2,
-  AlertTriangle,
   Plug,
   Puzzle,
 } from 'lucide-react';
@@ -130,7 +129,7 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
     if (up === 'FAILED') {
       return (
         <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-400">
-          <AlertTriangle className="h-2.5 w-2.5" />
+          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current" />
           {t.chat.syncFailed}
         </span>
       );

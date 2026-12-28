@@ -23,7 +23,6 @@ import { messageGrouping } from '../../utils/messageGrouping';
 import { botDisplayName } from '../common/Avatar';
 import { ChunkedMarkdown } from './ChunkedMarkdown';
 import { FloatingTaskBar } from './FloatingTaskBar';
-import { ToolProgressPill } from './ToolProgressPill';
 import { ArtifactCard, InboxItemCard, SwarmProgressCard } from './InteractiveCards';
 
 function ThinkingAccordion({ thinking }: { thinking: string }) {
@@ -225,7 +224,6 @@ export function MessageBubble({
         ) : (
           <>
             {message.thinking && <ThinkingAccordion thinking={message.thinking} />}
-            {message.tools?.length ? <ToolProgressPill tools={message.tools} /> : null}
             {message.content && <ChunkedMarkdown content={message.content} streaming={streaming} />}
           </>
         )}

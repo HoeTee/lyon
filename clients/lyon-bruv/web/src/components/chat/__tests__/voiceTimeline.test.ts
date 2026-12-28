@@ -81,6 +81,21 @@ describe('voice feedback', () => {
 });
 
 describe('voice timeline', () => {
+  it('omits blank assistant rows after history hydration without tool metadata', () => {
+    const { threads, hydrateThreadHistory } = useAppStore.getState();
+    try {
+      hydrateThreadHistory('reload', [
+        { seq: 1, role: 'assistant', content: '' },
+        { seq: 2, role: 'assistant', content: ' \n\t' },
+        { seq: 3, role: 'assistant', content: 'Done' },
+      ], 0);
+      const thread = useAppStore.getState().threads.reload;
+      expect(voiceTimeline(thread).rows.map(row => row.id)).toEqual(['seq-3']);
+    } finally {
+      useAppStore.setState({ threads });
+    }
+  });
+
   it('shows both speakers after a failed hangup and reload, hiding only the local call', async () => {
     const { threads } = useAppStore.getState();
     const session = createVoiceCall('t');
