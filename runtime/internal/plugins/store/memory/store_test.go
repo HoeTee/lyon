@@ -310,3 +310,42 @@ func TestDeliverCrossBotMessageWakesIdleTarget(t *testing.T) {
 		t.Fatalf("expected 1 BOT_MESSAGE in th2 inbox, got %+v", inbox)
 	}
 }
+
+func TestResolutionRacesTurnCancellation(t *testing.T) {
+	ctx := t.Context()
+	for range 100 {
+		s := New()
+		seedSessionAndBot(t, s, "u", "s", "b", "th", "")
+		if err := s.CreateTurn(ctx, nil, seams.Turn{TurnID: "turn", UserID: "u", ThreadID: "th", Status: "WAITING"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateInteraction(ctx, nil, seams.Interaction{InteractionID: "i", UserID: "u", ThreadID: "th", TurnID: "turn", Kind: "DESKTOP_TAKEOVER", Status: "PENDING"}); err != nil {
+			t.Fatal(err)
+		}
+		item, err := s.OpenUserInboxItem(ctx, seams.UserInboxItem{ItemID: "item", UserID: "u", SessionID: "s", ThreadID: "th", Kind: "DESKTOP_TAKEOVER", PayloadJSON: json.RawMessage(`{"turn_id":"turn","interaction_id":"i"}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := seams.InboxResolution{Item: *item, InteractionID: "i", Control: seams.ControlInboxItem{UserID: "u", ThreadID: "th", TurnID: "turn", RequestID: "respond", Kind: "RESPOND", Payload: json.RawMessage(`{"decision":"RESUME"}`)}, Events: []seams.SessionFeedEvent{{Kind: "inbox.resolved", Payload: json.RawMessage(`{}`)}}}
+		start := make(chan struct{})
+		done := make(chan error)
+		go func() { <-start; done <- s.CommitResolution(ctx, res) }()
+		cancelDone := make(chan error)
+		go func() {
+			<-start
+			_, _, err := s.EnqueueControl(ctx, seams.ControlInboxItem{UserID: "u", ThreadID: "th", TurnID: "turn", RequestID: "cancel", Kind: "CANCEL"})
+			cancelDone <- err
+		}()
+		close(start)
+		if err := <-cancelDone; err != nil {
+			t.Fatal(err)
+		}
+		err = <-done
+		inter, _ := s.GetInteraction(ctx, "i")
+		item, _ = s.GetUserInboxItem(ctx, "u", "item")
+		feed, _ := s.ListUserFeed(ctx, "u", 0, 10)
+		if inter.Status != item.Status || (err == nil && (item.Status != "RESOLVED" || len(feed) != 1)) || (err != nil && (!errors.Is(err, seams.ErrConflict) || item.Status != "CANCELLED" || len(feed) != 0)) {
+			t.Fatal(err, inter.Status, item.Status, len(feed))
+		}
+	}
+}

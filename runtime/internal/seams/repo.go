@@ -87,6 +87,58 @@ type Thread struct {
 	CreatedAt           time.Time  `json:"created_at"`
 }
 
+type InboxResolution struct {
+	Item          UserInboxItem
+	InteractionID string
+	Control       ControlInboxItem
+	Bot           *Bot
+	Thread        Thread
+	Routine       *Routine
+	Events        []SessionFeedEvent
+}
+
+type BotProgress struct {
+	TurnID       string    `json:"turn_id"`
+	Status       string    `json:"status"`
+	Action       string    `json:"current_action,omitempty"`
+	Summary      string    `json:"summary"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	LastReplySeq int64     `json:"last_reply_seq,omitempty"`
+	LastReplyAt  string    `json:"last_reply_at,omitempty"`
+}
+
+// PublicReply reports whether an appended event advances the bot-wide unread cursor.
+func (e ThreadEvent) PublicReply() bool {
+	if e.Kind != "assistant_message" || (e.Status != "" && e.Status != "COMMITTED") {
+		return false
+	}
+	var message struct {
+		Private bool
+		Content string
+	}
+	return json.Unmarshal(e.Payload, &message) == nil && !message.Private && strings.TrimSpace(message.Content) != ""
+}
+
+// PreserveReplyCursor applies a client replacement without trusting cursor fields.
+func PreserveReplyCursor(current, replacement json.RawMessage) (json.RawMessage, error) {
+	var old, next map[string]json.RawMessage
+	if json.Unmarshal(replacement, &next) != nil || next == nil {
+		return nil, ErrConflict
+	}
+	_ = json.Unmarshal(current, &old)
+	for key := range next {
+		if strings.EqualFold(key, "last_reply_seq") || strings.EqualFold(key, "last_reply_at") {
+			delete(next, key)
+		}
+	}
+	for _, key := range []string{"last_reply_seq", "last_reply_at"} {
+		if v := old[key]; v != nil {
+			next[key] = v
+		}
+	}
+	return json.Marshal(next)
+}
+
 type Bot struct {
 	Hidden          bool            `json:"hidden"`
 	MainThreadID    string          `json:"main_thread_id"`
@@ -587,6 +639,13 @@ type WorkspaceSnapshot struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+const SupersededTakeover = `{"decision":"SUPERSEDED","reason":"user_steer"}`
+
+func TakeoverClosedPayload(itemID, threadID string) json.RawMessage {
+	payload, _ := json.Marshal(map[string]string{"item_id": itemID, "item_kind": "DESKTOP_TAKEOVER", "thread_id": threadID, "decision": "SUPERSEDED", "status": "CANCELLED"})
+	return payload
+}
+
 // LeaseGuard identifies the caller holding a Thread's distributed lease.
 type LeaseGuard struct {
 	ThreadID   string
@@ -675,7 +734,7 @@ type Repository interface {
 	// NotifySwarmWorkerDone writes deterministic swarm_done:<workerID> into parent control_inbox
 	// and updates parent next_ready_at in the same transaction.
 	NotifySwarmWorkerDone(ctx context.Context, userID, parentThreadID, workerID string, payload json.RawMessage) error
-	ListPendingInbox(ctx context.Context, threadID string, limit int) ([]ControlInboxItem, error)
+	ListPendingInbox(ctx context.Context, threadID string, limit int, prioritizeTurn ...string) ([]ControlInboxItem, error)
 	MarkInboxStatus(ctx context.Context, guard *LeaseGuard, id int64, status string, responseJSON json.RawMessage) error
 
 	CreateTurn(ctx context.Context, guard *LeaseGuard, turn Turn) error
@@ -708,6 +767,7 @@ type Repository interface {
 	GetToolStep(ctx context.Context, stepID string) (*ToolStep, error)
 	GetCodemodeJournalStep(ctx context.Context, parentStepID string, callSeq int) (*ToolStep, error)
 	UpdateToolStep(ctx context.Context, guard *LeaseGuard, step ToolStep) error
+	HasCompletedScreenshot(ctx context.Context, userID, threadID, turnID, workspaceID string) (bool, error)
 	ListPendingStepsForTurn(ctx context.Context, turnID string) ([]ToolStep, error)
 	ListUnknownStepsDue(ctx context.Context, now time.Time, maxProbes, limit int) ([]ToolStep, error)
 	CountUnknownStepsForThread(ctx context.Context, threadID string) (int, error)
@@ -717,6 +777,7 @@ type Repository interface {
 	CreateInteraction(ctx context.Context, guard *LeaseGuard, inter Interaction) error
 	GetInteraction(ctx context.Context, interactionID string) (*Interaction, error)
 	ResolveInteraction(ctx context.Context, interactionID, status, resolvedBy string, decisionJSON json.RawMessage) error
+	SupersedeDesktopTakeover(ctx context.Context, guard *LeaseGuard, steerID int64, interactionID, summary string, result ThreadEvent) error
 	CancelPendingInteractionsForThread(ctx context.Context, threadID string) error
 
 	OpenUserInboxItem(ctx context.Context, item UserInboxItem) (*UserInboxItem, error)
@@ -724,6 +785,7 @@ type Repository interface {
 	ListUserInboxItems(ctx context.Context, userID, status string) ([]UserInboxItem, error)
 	ListUserInboxItemsPage(ctx context.Context, userID, status string, after *InboxCursor, limit int) ([]UserInboxItem, *InboxCursor, error)
 	HasSessionAlwaysAllow(ctx context.Context, userID, sessionID, botID, workspaceID, toolName string) (bool, error)
+	CommitResolution(ctx context.Context, resolution InboxResolution) error
 	ResolveUserInboxItem(ctx context.Context, userID, itemID, status, resolvedBy string) (*UserInboxItem, error)
 	CancelOpenInboxItemsForThread(ctx context.Context, threadID string) error
 

@@ -1120,3 +1120,27 @@ func TestCancelInboxResolveCloudWakeAndSkills(t *testing.T) {
 		t.Fatalf("thread snapshot failed: %d %s", resp.StatusCode, raw)
 	}
 }
+
+func TestPatchBotPreservesReplyCursor(t *testing.T) {
+	e := newTestEnv(t)
+	resp, raw := doJSON(t, "POST", e.pubURL+"/v1/sessions", e.humanToken, map[string]any{"execution_kind": "LOCAL", "local_root_hint": "~/projects/demo"})
+	var sess struct {
+		BotID    string `json:"bot_id"`
+		ThreadID string `json:"thread_id"`
+	}
+	if resp.StatusCode != 201 || json.Unmarshal(raw, &sess) != nil {
+		t.Fatal(resp.StatusCode, string(raw))
+	}
+	at := time.Now().UTC()
+	if _, err := e.repo.AppendThreadEvent(t.Context(), nil, seams.ThreadEvent{ThreadID: sess.ThreadID, Kind: "assistant_message", Payload: json.RawMessage(`{"content":"reply"}`), CreatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	for _, patch := range []map[string]any{{"summary": "changed"}, {"summary": "changed", "last_reply_seq": 999, "last_reply_at": "forged"}} {
+		resp, raw = doJSON(t, "PATCH", e.pubURL+"/v1/bots/"+sess.BotID, e.humanToken, map[string]any{"progress_json": patch})
+		var bot seams.Bot
+		var p seams.BotProgress
+		if resp.StatusCode != 200 || json.Unmarshal(raw, &bot) != nil || json.Unmarshal(bot.ProgressJSON, &p) != nil || p.LastReplySeq != 1 || p.LastReplyAt != at.Format(time.RFC3339Nano) || p.Summary != "changed" {
+			t.Fatal(resp.StatusCode, string(raw))
+		}
+	}
+}

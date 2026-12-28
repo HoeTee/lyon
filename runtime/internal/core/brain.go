@@ -1014,7 +1014,16 @@ func (b *Brain) claimOrResumeTurn(
 	th *seams.Thread,
 	bot *seams.Bot,
 ) (*resumePlan, error) {
-	items, err := b.Repo.ListPendingInbox(ctx, lt.ThreadID, 50)
+	activeTurn, err := b.Repo.GetActiveTurn(ctx, lt.ThreadID)
+	if err != nil && !errors.Is(err, seams.ErrNotFound) {
+		return nil, err
+	}
+
+	activeID := ""
+	if activeTurn != nil {
+		activeID = activeTurn.TurnID
+	}
+	items, err := b.Repo.ListPendingInbox(ctx, lt.ThreadID, 50, activeID)
 	if err != nil {
 		return nil, err
 	}
@@ -1031,15 +1040,6 @@ func (b *Brain) claimOrResumeTurn(
 		remaining = append(remaining, it)
 	}
 
-	activeTurn, err := b.Repo.GetActiveTurn(ctx, lt.ThreadID)
-	if err != nil && !errors.Is(err, seams.ErrNotFound) {
-		return nil, err
-	}
-
-	activeID := ""
-	if activeTurn != nil {
-		activeID = activeTurn.TurnID
-	}
 	remaining, err = b.controlsForTurn(ctx, guard, lt, activeID, remaining)
 	if err != nil {
 		return nil, err
@@ -1152,7 +1152,36 @@ func (b *Brain) claimOrResumeTurn(
 					return nil, err
 				}
 				if inter.Status == "PENDING" {
-					return &resumePlan{stayParked: true}, nil
+					// Only a lone desktop wait is replaceable. Unknown or mixed waits fail closed.
+					if meta.Kind != "DESKTOP_TAKEOVER" || len(pendingSteps) != 1 || activeTurn.Status != string(TurnWaiting) || th.BlockedUnknown {
+						return &resumePlan{stayParked: true}, nil
+					}
+					steerID := desktopRedirect(remaining, activeTurn.TurnID)
+					if steerID == 0 {
+						return &resumePlan{stayParked: true}, nil
+					}
+					const summary = "DESKTOP_TAKEOVER_SKIPPED_BY_USER_MESSAGE: the user sent a new text instruction instead of taking over the desktop; follow the user's new message without re-requesting takeover."
+					payload, _ := json.Marshal(ThreadEventPayload{Role: "tool", ToolCallID: meta.ToolCallID, Name: meta.ToolName, Content: summary})
+					result := seams.ThreadEvent{UserID: lt.UserID, ThreadID: lt.ThreadID, TurnID: activeTurn.TurnID, RunID: st.RunID, StepID: st.StepID, Kind: "tool_result", Status: "COMMITTED", Payload: payload}
+					err = b.Repo.SupersedeDesktopTakeover(ctx, guard, steerID, meta.InteractionID, summary, result)
+					if errors.Is(err, seams.ErrConflict) {
+						return &resumePlan{stayParked: true}, nil
+					}
+					if err != nil {
+						return nil, err
+					}
+					b.publishWake(ctx, seams.WakeFeedChannel(lt.UserID))
+					b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
+					continue
+				}
+				if inter.Status == "CANCELLED" && meta.Kind == "DESKTOP_TAKEOVER" {
+					latest, err := b.Repo.GetTurn(ctx, activeTurn.TurnID)
+					if err != nil {
+						return nil, err
+					}
+					if latest.Terminal() {
+						return &resumePlan{stayParked: true}, nil
+					}
 				}
 				// The gateway owns creation. Journal the human decision, never redispatch it.
 				b.consumeMatchingRespond(ctx, guard, remaining, activeTurn.TurnID)
@@ -1161,6 +1190,10 @@ func (b *Brain) claimOrResumeTurn(
 					st.ResultJSON = json.RawMessage(`{"decision":"CANCELLED"}`)
 				}
 				st.ResultSummary = string(st.ResultJSON)
+				var answer struct{ Decision string }
+				if meta.Kind == "DESKTOP_TAKEOVER" && json.Unmarshal(st.ResultJSON, &answer) == nil && strings.EqualFold(strings.TrimSpace(answer.Decision), "REJECT") {
+					st.ResultSummary = "DESKTOP_TAKEOVER_SKIPPED: the user skipped takeover. Answer using available public or already-gathered information without re-requesting takeover."
+				}
 				if err := b.Repo.UpdateToolStep(ctx, guard, st); err != nil {
 					return nil, err
 				}
@@ -1234,6 +1267,8 @@ func (b *Brain) claimOrResumeTurn(
 
 			case st.Status == "PENDING" && st.IsCodemode && st.ScriptSource != "":
 				plan.codemodeStepsToReplay = append(plan.codemodeStepsToReplay, st)
+			case st.Status == "WAITING_APPROVAL":
+				return &resumePlan{stayParked: true}, nil
 			}
 		}
 
@@ -1485,7 +1520,7 @@ func (b *Brain) drainInboxAtSafePoint(
 	turn *seams.Turn,
 	tc *toolExecCtx,
 ) (stopAction string, err error) {
-	items, err := b.Repo.ListPendingInbox(ctx, lt.ThreadID, 50)
+	items, err := b.Repo.ListPendingInbox(ctx, lt.ThreadID, 50, turn.TurnID)
 	if err != nil {
 		return "", err
 	}
@@ -1522,7 +1557,7 @@ func (b *Brain) drainInboxAtSafePoint(
 					tc.delegated = false
 				}
 			} else {
-				err = b.appendUserMessageEvent(ctx, guard, lt, turn.TurnID, "user_message", formatInboxMessageContent(it), it.HopCount, it.Payload)
+				err = b.appendUserMessageWithID(ctx, guard, lt, turn.TurnID, "user_message", formatInboxMessageContent(it), it.HopCount, it.RequestID, it.Payload)
 				tc.delegated = false
 			}
 			if err != nil {
@@ -1572,7 +1607,7 @@ func (b *Brain) handleSafePointStop(
 }
 
 func (b *Brain) hasPendingSteer(ctx context.Context, threadID, turnID string) bool {
-	items, err := b.Repo.ListPendingInbox(ctx, threadID, 20)
+	items, err := b.Repo.ListPendingInbox(ctx, threadID, 20, turnID)
 	if err != nil {
 		return false
 	}
@@ -1919,7 +1954,7 @@ func (b *Brain) finishTurnSucceeded(
 		return err
 	}
 
-	seq, err := b.appendAssistantEventWithSeq(ctx, guard, lt, turn.TurnID, runID, resp)
+	reply, err := b.commitAssistantEvent(ctx, guard, lt, turn.TurnID, runID, resp)
 	if err != nil {
 		return err
 	}
@@ -1928,6 +1963,13 @@ func (b *Brain) finishTurnSucceeded(
 	if delegatedTurn(ctx) {
 		publicText = ""
 	} else {
+		// Coalesce the final reply with IDLE. A failed projection or turn write
+		// must still publish the already committed message.
+		defer func() {
+			if reply != nil && strings.TrimSpace(publicText) != "" {
+				b.updateProgress(ctx, turn, "RUNNING", "", publicText, false, reply)
+			}
+		}()
 		// Upsert thread projection snapshot.
 		snapBytes, _ := json.Marshal(map[string]any{
 			"last_turn_id": turn.TurnID,
@@ -1938,7 +1980,7 @@ func (b *Brain) finishTurnSucceeded(
 		if err := b.Repo.UpsertProjection(ctx, guard, seams.Projection{
 			ThreadID:     lt.ThreadID,
 			UserID:       lt.UserID,
-			LastSeq:      seq,
+			LastSeq:      reply.Seq,
 			SnapshotJSON: snapBytes,
 			UpdatedAt:    time.Now().UTC(),
 		}); err != nil {
@@ -1981,7 +2023,8 @@ func (b *Brain) finishTurnSucceeded(
 	if delegatedTurn(ctx) {
 		b.progress(ctx, turn, "IDLE", "Delegated task completed")
 	} else {
-		b.progress(ctx, turn, "IDLE", publicText)
+		b.updateProgress(ctx, turn, "IDLE", "", publicText, false, reply)
+		reply = nil
 	}
 	donePayload, _ := json.Marshal(map[string]any{
 		"usage":           usage,
@@ -2056,9 +2099,9 @@ func (b *Brain) parkTurnWaiting(ctx context.Context, guard *seams.LeaseGuard, lt
 		}
 	}
 	if nextReady == nil {
-		if items, err := b.Repo.ListPendingInbox(ctx, lt.ThreadID, 10); err == nil {
+		if items, err := b.Repo.ListPendingInbox(ctx, lt.ThreadID, 10, turn.TurnID); err == nil {
 			for _, it := range items {
-				if it.Kind == "RESPOND" || it.Kind == "CANCEL" || (it.Kind == "SYSTEM_EVENT" && it.SenderKind == "SWARM") {
+				if it.Kind == "RESPOND" || it.Kind == "CANCEL" || it.Kind == "PAUSE" || (it.Kind == "STEER" && it.TurnID == turn.TurnID) || (it.Kind == "SYSTEM_EVENT" && it.SenderKind == "SWARM") {
 					now := time.Now().UTC()
 					nextReady = &now
 					break
@@ -2357,6 +2400,13 @@ func (b *Brain) publishWake(ctx context.Context, channel string) {
 }
 
 func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, kind, content string, hopCount int, submit ...json.RawMessage) error {
+	return b.appendUserMessageWithID(ctx, guard, lt, turnID, kind, content, hopCount, "", submit...)
+}
+
+func (b *Brain) appendUserMessageWithID(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, kind, content string, hopCount int, requestID string, submit ...json.RawMessage) error {
+	if requestID == "" {
+		requestID = b.turnRequestID(ctx, turnID)
+	}
 	var metadata struct {
 		ReplyTo     *seams.ReplyTo `json:"reply_to,omitempty"`
 		RoutineID   string         `json:"routine_id,omitempty"`
@@ -2366,7 +2416,7 @@ func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGu
 		_ = json.Unmarshal(submit[0], &metadata)
 	}
 	payload, _ := json.Marshal(ThreadEventPayload{
-		PeerOrigin:            PeerOrigin{RequestID: b.turnRequestID(ctx, turnID)},
+		PeerOrigin:            PeerOrigin{RequestID: requestID},
 		ReplyTo:               metadata.ReplyTo,
 		RoutineID:             metadata.RoutineID,
 		AttachmentArtifactIDs: metadata.Attachments,
@@ -2389,14 +2439,14 @@ func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGu
 }
 
 func (b *Brain) appendAssistantEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) error {
-	_, err := b.appendAssistantEventWithSeq(ctx, guard, lt, turnID, runID, resp)
-	if err == nil && !delegatedTurn(ctx) && resp.Text != "" {
-		b.progress(ctx, &seams.Turn{TurnID: turnID, ThreadID: lt.ThreadID, UserID: lt.UserID}, "RUNNING", resp.Text)
+	reply, err := b.commitAssistantEvent(ctx, guard, lt, turnID, runID, resp)
+	if err == nil && !delegatedTurn(ctx) && strings.TrimSpace(resp.Text) != "" {
+		b.updateProgress(ctx, &seams.Turn{TurnID: turnID, ThreadID: lt.ThreadID, UserID: lt.UserID}, "RUNNING", "", resp.Text, false, reply)
 	}
 	return err
 }
 
-func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) (int64, error) {
+func (b *Brain) commitAssistantEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) (*seams.ThreadEvent, error) {
 	var deltaCursor string
 	if tc := getToolExecCtx(ctx); tc != nil && !tc.delegated {
 		deltaCursor = tc.lastDeltaID
@@ -2412,19 +2462,23 @@ func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.Le
 		ReasoningSource: resp.ReasoningSource,
 		ToolCalls:       resp.ToolCalls,
 	})
-	seq, err := b.Repo.AppendThreadEvent(ctx, guard, seams.ThreadEvent{
-		ThreadID: lt.ThreadID,
-		UserID:   lt.UserID,
-		TurnID:   turnID,
-		RunID:    runID,
-		Kind:     "assistant_message",
-		Status:   "COMMITTED",
-		Payload:  payload,
-	})
-	if err == nil {
-		b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
+	event := seams.ThreadEvent{
+		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+		ThreadID:  lt.ThreadID,
+		UserID:    lt.UserID,
+		TurnID:    turnID,
+		RunID:     runID,
+		Kind:      "assistant_message",
+		Status:    "COMMITTED",
+		Payload:   payload,
 	}
-	return seq, err
+	seq, err := b.Repo.AppendThreadEvent(ctx, guard, event)
+	if err != nil {
+		return nil, err
+	}
+	event.Seq = seq
+	b.publishWake(ctx, seams.WakeThreadChannel(lt.ThreadID))
+	return &event, nil
 }
 
 func (b *Brain) appendToolResultEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID, stepID, toolCallID, toolName, content string, isError bool, artifactID ...string) error {

@@ -225,18 +225,24 @@ func TestMessageSubmissionIDHistorySnapshotSSE(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, id := range []string{"steer-1", "steer-2"} {
+		if _, err := e.repo.AppendThreadEvent(ctx, nil, seams.ThreadEvent{ThreadID: session.ThreadID, UserID: "u_alice", TurnID: "t", Kind: "user_message", Status: "COMMITTED", Payload: json.RawMessage(`{"content":"text","request_id":"` + id + `"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, url := range []string{base + "/snapshot", e.pubURL + "/v1/bots/" + session.Bot.BotID + "/history"} {
 		_, body := doJSON(t, "GET", url, e.humanToken, nil)
-		if strings.Count(string(body), `"request_id":"original-id"`) < 2 {
+		if strings.Count(string(body), `"request_id":"original-id"`) < 2 || !strings.Contains(string(body), `"request_id":"steer-1"`) || !strings.Contains(string(body), `"request_id":"steer-2"`) {
 			t.Fatal(string(body))
 		}
 	}
-	frames, err := readSSEFrames(ctx, base+"/events", e.humanToken, "0", 2)
-	if err != nil || len(frames) != 2 {
+	frames, err := readSSEFrames(ctx, base+"/events", e.humanToken, "0", 4)
+	if err != nil || len(frames) != 4 {
 		t.Fatal(err, frames)
 	}
-	for _, f := range frames {
-		if !strings.Contains(f.Data, `"request_id":"original-id"`) {
+	for i, f := range frames {
+		id := []string{"original-id", "original-id", "steer-1", "steer-2"}[i]
+		if !strings.Contains(f.Data, `"request_id":"`+id+`"`) {
 			t.Fatal(f)
 		}
 	}

@@ -1,4 +1,10 @@
 # Copy to deploy/helm/values-k3d-local.yaml (gitignored) to inject real upstream LLM/Search keys on 100.99.32.117.
+searxng:
+  enabled: true
+
+controlPlane:
+  proxySecretName: "" # Name of an existing Secret containing HTTP_PROXY and/or HTTPS_PROXY.
+
 workspacePod:
   egressProxy:
     enabled: true
@@ -7,5 +13,5 @@ secrets:
   llmBaseURL: "https://api.openai.com/v1"
   llmApiKey: "sk-replace-me"
   llmDefaultModel: "gpt-4o"
-  webSearchProvider: "tavily"
-  webSearchApiKey: "tvly-replace-me"
+  webSearchProvider: "auto"
+  webSearchApiKey: ""

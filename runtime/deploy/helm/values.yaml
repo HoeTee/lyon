@@ -1,4 +1,14 @@
 # Shared defaults for the k3d and production profiles.
+controlPlane:
+  # Existing Secret with HTTP_PROXY and/or HTTPS_PROXY, shared with SearXNG.
+  proxySecretName: ""
+  # Override the built-in cluster and loopback bypass list.
+  noProxy: ""
+
+searxng:
+  enabled: false
+  image: searxng/searxng:latest
+
 workspace:
   # Empty uses the cluster default. Set kata-fc or runsc after installing its RuntimeClass.
   runtimeClassName: ''

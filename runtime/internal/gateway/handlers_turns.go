@@ -222,7 +222,7 @@ func (s *PublicServer) handleControlTurn(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	receipt := func(t *seams.Turn) {
-		writeJSON(w, 200, map[string]any{"turn_id": t.TurnID, "thread_id": tid, "kind": kind, "status": t.Status, "revision": t.Revision, "serial": t.Serial})
+		writeJSON(w, 200, map[string]any{"request_id": req.RequestID, "turn_id": t.TurnID, "thread_id": tid, "kind": kind, "status": t.Status, "revision": t.Revision, "serial": t.Serial})
 	}
 	if turn.Terminal() {
 		if kind == "CANCEL" {

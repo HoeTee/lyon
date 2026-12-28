@@ -598,6 +598,17 @@ func (s *Store) UpdateBot(ctx context.Context, userID, botID string, profileJSON
 			prof = []byte(profileJSON)
 		}
 		if len(progressJSON) > 0 {
+			if patch.ExpectedProgress == nil {
+				var current json.RawMessage
+				if err := tx.QueryRow(ctx, `SELECT progress_json FROM bots WHERE user_id=$1 AND bot_id=$2 FOR UPDATE`, userID, botID).Scan(&current); err != nil {
+					return mapPGErr(err)
+				}
+				merged, err := seams.PreserveReplyCursor(current, progressJSON)
+				if err != nil {
+					return err
+				}
+				progressJSON = merged
+			}
 			prog = []byte(progressJSON)
 		}
 		return mapPGErr(tx.QueryRow(ctx, `
@@ -949,7 +960,11 @@ func (s *Store) NotifySwarmWorkerDone(ctx context.Context, userID, parentThreadI
 	})
 }
 
-func (s *Store) ListPendingInbox(ctx context.Context, threadID string, limit int) ([]seams.ControlInboxItem, error) {
+func (s *Store) ListPendingInbox(ctx context.Context, threadID string, limit int, prioritizeTurn ...string) ([]seams.ControlInboxItem, error) {
+	var active string
+	if len(prioritizeTurn) > 0 {
+		active = prioritizeTurn[0]
+	}
 	if limit <= 0 {
 		limit = 100
 	}
@@ -960,8 +975,8 @@ SELECT id, user_id, thread_id, request_id, payload_sha, COALESCE(turn_id,''), ki
        sender_kind, COALESCE(sender_id,''), hop_count, payload, response_json, status, created_at
   FROM control_inbox
  WHERE thread_id = $1 AND status = 'PENDING'
- ORDER BY id ASC
- LIMIT $2`, threadID, limit)
+ ORDER BY CASE WHEN $3::text <> '' AND kind <> 'SUBMIT' AND (turn_id=$3 OR (kind='RESPOND' AND turn_id IS NULL)) THEN 0 ELSE 1 END, id ASC
+ LIMIT $2`, threadID, limit, active)
 		if err != nil {
 			return mapPGErr(err)
 		}
@@ -1310,12 +1325,27 @@ UPDATE threads SET last_event_seq = last_event_seq + 1
 	if status == "" {
 		status = "COMMITTED"
 	}
+	publicReply := evt.PublicReply()
+	if evt.CreatedAt.IsZero() && publicReply {
+		evt.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	var createdAt *time.Time
+	if !evt.CreatedAt.IsZero() {
+		createdAt = &evt.CreatedAt
+	}
 	_, err := tx.Exec(ctx, `
-INSERT INTO events (thread_id, seq, user_id, turn_id, run_id, step_id, kind, status, payload)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+INSERT INTO events (thread_id, seq, user_id, turn_id, run_id, step_id, kind, status, payload, created_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::timestamptz,now()))`,
 		evt.ThreadID, seq, userID, nullStr(evt.TurnID), nullStr(evt.RunID), nullStr(evt.StepID),
-		evt.Kind, status, jsonOrEmptyObj(evt.Payload),
+		evt.Kind, status, jsonOrEmptyObj(evt.Payload), createdAt,
 	)
+	if err == nil && publicReply {
+		_, err = tx.Exec(ctx, `UPDATE bots SET progress_json = progress_json || jsonb_build_object(
+          'last_reply_seq', COALESCE((progress_json->>'last_reply_seq')::bigint,0)+1,
+          'last_reply_at', $3::text)
+          WHERE user_id=$2 AND (thread_id=$1 OR main_thread_id=$1 OR bot_id=(
+            SELECT owner_bot_id FROM threads WHERE thread_id=$1 AND kind IN ('BOT_PROJECT','BOT_MAIN')))`, evt.ThreadID, userID, evt.CreatedAt.Format(time.RFC3339Nano))
+	}
 	return seq, mapPGErr(err)
 }
 
@@ -1677,6 +1707,62 @@ SELECT interaction_id, user_id, thread_id, turn_id, COALESCE(step_id,''), kind, 
 	return &in, nil
 }
 
+func (s *Store) SupersedeDesktopTakeover(ctx context.Context, guard *seams.LeaseGuard, steerID int64, interactionID, summary string, ev seams.ThreadEvent) error {
+	if guard == nil || guard.ThreadID != ev.ThreadID {
+		return seams.ErrFenced
+	}
+	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
+		if err := verifyGuardPGX(ctx, tx, guard); err != nil {
+			return err
+		}
+		var itemID, sessionID string
+		err := tx.QueryRow(ctx, `UPDATE user_inbox_items SET status='CANCELLED',resolved_at=now()
+ WHERE user_id=$1 AND thread_id=$2 AND kind='DESKTOP_TAKEOVER' AND status='OPEN'
+ AND dedup_key='DESKTOP_TAKEOVER:' || $3 AND payload_json->>'interaction_id'=$4
+ AND EXISTS (SELECT 1 FROM turns WHERE turn_id=$5 AND thread_id=$2 AND user_id=$1 AND status='WAITING')
+ AND EXISTS (SELECT 1 FROM control_inbox WHERE id=$6 AND thread_id=$2 AND turn_id=$5 AND kind='STEER' AND status='PENDING')
+ AND NOT EXISTS (SELECT 1 FROM tool_steps WHERE thread_id=$2 AND (status='UNKNOWN' OR
+   (turn_id=$5 AND step_id<>$3 AND status IN ('PENDING','WAITING_APPROVAL'))))
+ RETURNING item_id,session_id`, ev.UserID, ev.ThreadID, ev.StepID, interactionID, ev.TurnID, steerID).Scan(&itemID, &sessionID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return seams.ErrConflict
+		}
+		if err != nil {
+			return mapPGErr(err)
+		}
+		tag, err := tx.Exec(ctx, `UPDATE interactions SET status='CANCELLED',resolved_at=now(),decision_json=$1
+ WHERE interaction_id=$2 AND user_id=$3 AND thread_id=$4 AND turn_id=$5 AND step_id=$6
+ AND kind='DESKTOP_TAKEOVER' AND status='PENDING'`, seams.SupersededTakeover, interactionID, ev.UserID, ev.ThreadID, ev.TurnID, ev.StepID)
+		if err != nil {
+			return mapPGErr(err)
+		}
+		if tag.RowsAffected() != 1 {
+			return seams.ErrConflict
+		}
+		tag, err = tx.Exec(ctx, `UPDATE tool_steps SET status='COMPLETED',result_summary=$1,codemode_result_json=$2,updated_at=now()
+ WHERE step_id=$3 AND turn_id=$4 AND thread_id=$5 AND tool_name='desktop_action' AND status='WAITING_APPROVAL'`, summary, seams.SupersededTakeover, ev.StepID, ev.TurnID, ev.ThreadID)
+		if err != nil {
+			return mapPGErr(err)
+		}
+		if tag.RowsAffected() != 1 {
+			return seams.ErrConflict
+		}
+		if _, err := appendThreadEventTx(ctx, tx, ev); err != nil {
+			return err
+		}
+		payload := seams.TakeoverClosedPayload(itemID, ev.ThreadID)
+		var seq int64
+		if err := tx.QueryRow(ctx, sqlNextSessionFeedSeq, sessionID).Scan(&seq); err != nil {
+			return mapPGErr(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO session_feed(session_id,feed_seq,user_id,kind,payload) VALUES($1,$2,$3,'inbox.resolved',$4)`, sessionID, seq, ev.UserID, payload); err != nil {
+			return mapPGErr(err)
+		}
+		_, err = appendUserFeedTx(ctx, tx, ev.UserID, "inbox.resolved", payload)
+		return err
+	})
+}
+
 func (s *Store) ResolveInteraction(ctx context.Context, interactionID, status, resolvedBy string, decisionJSON json.RawMessage) error {
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		var dec any
@@ -1685,7 +1771,7 @@ func (s *Store) ResolveInteraction(ctx context.Context, interactionID, status, r
 		}
 		tag, err := tx.Exec(ctx, `
 UPDATE interactions SET status = $2, resolved_by = $3, decision_json = COALESCE($4::jsonb, decision_json), resolved_at = now()
- WHERE interaction_id = $1`, interactionID, status, resolvedBy, dec)
+ WHERE interaction_id = $1 AND (kind <> 'DESKTOP_TAKEOVER' OR status='PENDING')`, interactionID, status, resolvedBy, dec)
 		if err != nil {
 			return mapPGErr(err)
 		}
@@ -1883,8 +1969,8 @@ func (s *Store) ResolveUserInboxItem(ctx context.Context, userID, itemID, status
 	err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 UPDATE user_inbox_items
-   SET status = $3, resolved_by = $4, resolved_at = now()
- WHERE item_id = $1 AND user_id = $2
+ SET status = $3, resolved_by = $4, resolved_at = now()
+ WHERE item_id = $1 AND user_id = $2 AND (kind <> 'DESKTOP_TAKEOVER' OR status='OPEN')
 RETURNING item_id, user_id, session_id, thread_id, COALESCE(bot_id,''), kind, priority, dedup_key,
           title, payload_json, lineage_json, status, COALESCE(resolved_by,''), created_at, resolved_at`,
 			itemID, userID, status, resolvedBy).Scan(
@@ -2217,4 +2303,12 @@ SELECT snapshot_id, user_id, workspace_id, trigger_kind, COALESCE(parent_id,''),
 		return mapPGErr(rows.Err())
 	})
 	return out, err
+}
+
+func (s *Store) HasCompletedScreenshot(ctx context.Context, userID, threadID, turnID, workspaceID string) (bool, error) {
+	var found bool
+	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tool_steps WHERE user_id=$1 AND thread_id=$2 AND turn_id=$3 AND workspace_id=$4 AND tool_name='desktop_screenshot' AND status='COMPLETED')`, userID, threadID, turnID, workspaceID).Scan(&found)
+	})
+	return found, err
 }

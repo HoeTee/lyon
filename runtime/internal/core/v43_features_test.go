@@ -95,6 +95,7 @@ func TestV43CreateProposalProgressAndUsage(t *testing.T) {
 	}
 	feed, _ := e.repo.ListUserFeed(ctx, e.userID, 0, 50)
 	var statuses []string
+	var final botProgress
 	for _, f := range feed {
 		if f.Kind == "bot.progress" {
 			var v botProgress
@@ -102,10 +103,23 @@ func TestV43CreateProposalProgressAndUsage(t *testing.T) {
 				t.Fatal(f)
 			}
 			statuses = append(statuses, v.Status+":"+v.Action)
+			final = v
 		}
 	}
 	if strings.Join(statuses, ",") != "RUNNING:thinking,RUNNING:dispatching_peers,WAITING:,RUNNING:thinking,IDLE:" {
 		t.Fatal(statuses)
+	}
+	events, err := e.repo.ListThreadEvents(ctx, e.threadID, 0, true, 100)
+	var replies int64
+	var last string
+	for _, event := range events {
+		if event.PublicReply() {
+			replies++
+			last = event.CreatedAt.Format(time.RFC3339Nano)
+		}
+	}
+	if err != nil || replies != 1 || final.LastReplySeq != replies || final.LastReplyAt != last {
+		t.Fatal(err, final)
 	}
 }
 

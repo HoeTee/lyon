@@ -35,6 +35,11 @@ spec:
               containerPort: 9092
             {{- end }}
           env:
+            {{- include "lyon.proxyEnv" . | nindent 12 }}
+            {{- if .Values.searxng.enabled }}
+            - name: SEARXNG_URL
+              value: "http://lyon-searxng:8080"
+            {{- end }}
             {{- if $egress.enabled }}
             - name: WORKSPACE_EGRESS_PROXY_LISTEN
               value: ":9092"

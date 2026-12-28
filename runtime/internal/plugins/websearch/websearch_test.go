@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,6 +20,60 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
+
+func TestInternationalBingDefault(t *testing.T) {
+	if got := NewService(Config{}).cfg.BingURL; got != "https://www.bing.com/search" {
+		t.Fatalf("unexpected Bing endpoint %q", got)
+	}
+}
+
+func TestChartSearxng(t *testing.T) {
+	const endpoint = "http://lyon-searxng:8080"
+	svc := NewService(Config{Provider: "searxng", SearxngURL: endpoint, BingURL: "http://10.0.0.1/"})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "lyon-searxng:8080" || r.URL.Path != "/search" || r.URL.Query().Get("format") != "json" {
+			t.Error("unexpected search request or followed redirect")
+			return
+		}
+		if r.URL.Query().Get("q") == "redirect" {
+			http.Redirect(w, r, "/other", http.StatusFound)
+			return
+		}
+		io.WriteString(w, `{"results":[{"title":"Result","url":"https://example.org"}]}`)
+	}))
+	defer srv.Close()
+	tr, ok := svc.searxngClient.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatal("chart service must use direct transport")
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "lyon-searxng:8080" {
+			t.Error("unexpected destination")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	ctx := context.Background()
+	hits, err := svc.Search(ctx, SearchRequest{Query: "test"})
+	if err != nil || len(hits) != 1 || hits[0].Provider != "searxng" {
+		t.Fatalf("chart search: %v, %v", hits, err)
+	}
+	if _, err := svc.Search(ctx, SearchRequest{Query: "redirect"}); err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("expected redirect rejection, got %v", err)
+	}
+	if _, err := svc.searchBing(ctx, SearchRequest{Query: "test"}, 1); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("Bing lost SSRF protection: %v", err)
+	}
+	for _, other := range []string{endpoint + "/other", "http://lyon-searxng:8081", "http://other:8080", "https://lyon-searxng:8080"} {
+		s := NewService(Config{SearxngURL: other})
+		if s.searxngClient != s.searchClient {
+			t.Errorf("unexpected exception for %s", other)
+		}
+	}
+	private := NewService(Config{Provider: "searxng", SearxngURL: "http://10.0.0.1:8080"})
+	if _, err := private.Search(ctx, SearchRequest{Query: "test"}); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected private address rejection, got %v", err)
+	}
+}
 
 func TestSSRFBlocking(t *testing.T) {
 	svc := NewService(Config{Provider: "mock"})

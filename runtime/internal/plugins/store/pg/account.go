@@ -145,12 +145,20 @@ func (s *Store) GetOrCreateProjectThread(ctx context.Context, u, session, id, ke
 func (s *Store) AppendUserFeed(ctx context.Context, u, kind string, payload []byte) (int64, error) {
 	var seq int64
 	err := s.withUserPGX(ctx, u, func(tx pgx.Tx) error {
-		return mapPGErr(tx.QueryRow(ctx, `WITH cursor_row AS (
- INSERT INTO user_feed_cursors(user_id,last_feed_seq) VALUES ($1,1)
- ON CONFLICT(user_id) DO UPDATE SET last_feed_seq=user_feed_cursors.last_feed_seq+1 RETURNING last_feed_seq)
- INSERT INTO user_feed(user_id,feed_seq,kind,payload) SELECT $1,last_feed_seq,$2,$3 FROM cursor_row RETURNING feed_seq`, u, kind, jsonOrEmptyObj(payload)).Scan(&seq))
+		var err error
+		seq, err = appendUserFeedTx(ctx, tx, u, kind, payload)
+		return err
 	})
 	return seq, err
+}
+
+func appendUserFeedTx(ctx context.Context, tx pgx.Tx, u, kind string, payload []byte) (int64, error) {
+	var seq int64
+	err := tx.QueryRow(ctx, `WITH cursor_row AS (
+ INSERT INTO user_feed_cursors(user_id,last_feed_seq) VALUES ($1,1)
+ ON CONFLICT(user_id) DO UPDATE SET last_feed_seq=user_feed_cursors.last_feed_seq+1 RETURNING last_feed_seq)
+ INSERT INTO user_feed(user_id,feed_seq,kind,payload) SELECT $1,last_feed_seq,$2,$3 FROM cursor_row RETURNING feed_seq`, u, kind, jsonOrEmptyObj(payload)).Scan(&seq)
+	return seq, mapPGErr(err)
 }
 
 func (s *Store) ListUserFeed(ctx context.Context, u string, after int64, limit int) ([]seams.UserFeedEvent, error) {

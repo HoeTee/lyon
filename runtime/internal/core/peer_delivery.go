@@ -110,7 +110,7 @@ func (b *Brain) deliverTask(ctx context.Context, req *middleware.ToolReq, target
 		return err
 	}
 	if d.Status == "QUEUED" {
-		b.setProgressLocked(ctx, &seams.Turn{UserID: req.UserID, ThreadID: target.ThreadID, TurnID: targetTurnID}, "QUEUED", "", "", false)
+		b.setProgressLocked(ctx, &seams.Turn{UserID: req.UserID, ThreadID: target.ThreadID, TurnID: targetTurnID}, "QUEUED", "", "", false, nil)
 	}
 	b.publishWake(ctx, seams.WakeThreadChannel(req.ThreadID))
 	b.publishWake(ctx, seams.WakeFeedChannel(req.UserID))
