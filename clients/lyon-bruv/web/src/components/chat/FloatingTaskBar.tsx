@@ -1,3 +1,6 @@
+import { useState } from 'react';
+import { toast } from 'sonner';
+import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
 import { botActivity, useAppStore, type ThreadProjection } from '../../state/store';
 import { getMessages, type Locale } from '../../i18n';
@@ -73,6 +76,22 @@ export function botView(bot: Bot, thread: ThreadProjection | undefined, locale: 
 
 export function FloatingTaskBar({ bot, thread }: { bot: Bot; thread: ThreadProjection }) {
   const locale = useAppStore((s) => s.locale);
+  const [stopping, setStopping] = useState(false);
+  const t = getMessages(locale);
+  const { activeTurnId, activeTurnRevision, threadId } = thread;
+  async function stop() {
+    if (!activeTurnId) return;
+    const state = useAppStore.getState();
+    setStopping(true);
+    try {
+      const receipt = await api.controlTurn(threadId, activeTurnId, { kind: 'CANCEL', expectedRevision: activeTurnRevision || undefined });
+      if (state.sessionEpoch === useAppStore.getState().sessionEpoch) state.reconcileControl(threadId, activeTurnId, receipt);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t.common.unknownError);
+    } finally {
+      setStopping(false);
+    }
+  }
   const view = botView(bot, thread, locale);
   const phrase = bot.progress_json?.turn_id === thread.activeTurnId && bot.progress_json?.summary?.trim();
   if (view.indicator === 'dots' && (phrase || view.phase !== 'thinking')) {
@@ -80,8 +99,11 @@ export function FloatingTaskBar({ bot, thread }: { bot: Bot; thread: ThreadProje
     if (phrase) view.label = phrase;
   }
   return (
-    <div className="pt-2">
+    <div className="flex items-center gap-3 pt-2">
       <ToolProgressPill live={{ bot, ...view }} />
+      {activeTurnId && thread.activeTurnStatus === 'RUNNING' && <button type="button" disabled={stopping}
+        className="shrink-0 rounded-full px-2 py-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        onClick={stop}>{t.chat.stop}</button>}
     </div>
   );
 }

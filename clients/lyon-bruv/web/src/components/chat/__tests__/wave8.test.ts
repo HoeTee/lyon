@@ -7,6 +7,7 @@ import type { Bot, CapabilitiesResp, InboxItem, InstalledPackage, Workspace } fr
 import { useAppStore } from '../../../state/store';
 import type { Knowledge } from '../../../state/botKnowledge';
 import { MarketplaceModal } from '../../../views/MarketplaceModal';
+import { NeedsYouModal } from '../../../views/NeedsYouModal';
 import { getMessages } from '../../../i18n';
 import { messageGrouping } from '../../../utils/messageGrouping';
 import { MessageActions, MessageBubble } from '../MessageStream';
@@ -178,6 +179,25 @@ it.each(['ADMIN','admin','USER'])('uploads the selected library scope for %s', a
   expect((fetch.mock.calls[0][1].body as FormData).get('scope')).toBe(role.toUpperCase() === 'ADMIN' ? 'GLOBAL' : 'USER');
 });
 
+it('shares the takeover decision between the timeline and Needs You', async () => {
+  useAppStore.setState({ needsYouOpen: true });
+  vi.spyOn(api, 'desktopThumbnail').mockResolvedValue(null);
+  let finish!: () => void;
+  const resolve = vi.spyOn(api, 'resolveInboxItem').mockImplementation(() => new Promise<void>(done => { finish = done; }));
+  await act(async () => root.render(h('div', null, h(InboxItemCard, { item }), h(NeedsYouModal))));
+  const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(b => b.textContent === "I'm done")!;
+  act(() => { button('Skip')!.click(); confirm.click(); });
+  expect(resolve).toHaveBeenCalledTimes(1);
+  await act(async () => finish());
+  expect(state().settledTakeovers[0].decision).toBe('REJECT');
+});
+
+it.each([['en-US', 'Closed'], ['zh-CN', '已处理']] as const)('shows a neutral resolved takeover on reload in %s', async (locale, label) => {
+  await state().setLocale(locale);
+  await act(async () => root.render(h(InboxItemCard, { item: { ...item, status: 'RESOLVED' } })));
+  expect(document.querySelector('h3')?.textContent).toBe(label);
+});
+
 it('never wakes for thumbnails, silently handles 204, refreshes an awake preview and revokes it', async () => {
   vi.useFakeTimers();
   const wake = vi.spyOn(api, 'wakeCloudComputer');
@@ -200,6 +220,36 @@ it('never wakes for thumbnails, silently handles 204, refreshes an awake preview
   expect(wake).not.toHaveBeenCalled();
 });
 
+it.each([
+  ['en-US', 'Computer', 'Action needed', 'Skip', 'REJECT', 'Skipped'],
+  ['zh-CN', '电脑', '需要你操作', '我已完成', 'CONFIRM', '已完成'],
+] as const)('shows a cold preview and settles the three-button takeover in %s', async (locale, computer, heading, label, decision, status) => {
+  vi.useFakeTimers();
+  await state().setLocale(locale);
+  const thumbnail = vi.spyOn(api, 'desktopThumbnail').mockResolvedValue(null);
+  const resolve = vi.spyOn(api, 'resolveInboxItem').mockResolvedValue();
+  const card = { ...item, payload_json: { ...item.payload_json, reason: 'Take control: example.com' } };
+  await act(async () => root.render(h(OpenComputer.Provider, { value: vi.fn() }, h(InboxItemCard, { item: card }))));
+  const section = document.querySelector('section')!;
+  expect(section.textContent).toContain(computer + heading + 'example.com');
+  expect(section.textContent).not.toContain('Take control');
+  expect(section.querySelector('[role=img]')).toBeTruthy();
+  expect(section.querySelector('.lucide-laptop')).toBeTruthy();
+  expect(section.querySelectorAll('button')).toHaveLength(3);
+  expect(section.querySelector('button svg, [class*=triangle]')).toBeNull();
+  expect(thumbnail).toHaveBeenCalledWith('w', 'bot', expect.any(AbortSignal));
+  await act(async () => vi.advanceTimersByTimeAsync(10000));
+  expect(thumbnail).toHaveBeenCalledTimes(2);
+  await click(label);
+  expect(resolve).toHaveBeenCalledWith('need', { decision });
+  expect(state().inboxItems).toHaveLength(0);
+  expect(state().settledTakeovers).toMatchObject([{ item_id: 'need', decision }]);
+  expect(section.querySelector('h3')?.textContent).toBe(status);
+  expect(section.querySelectorAll('button:disabled')).toHaveLength(3);
+  await act(async () => vi.advanceTimersByTimeAsync(10000));
+  expect(thumbnail).toHaveBeenCalledTimes(2);
+});
+
 it.each(['close', 'heartbeat failure', 'hand back', 'release', 'disconnect'])('wakes only on open, fences input and releases on %s', async scenario => {
   vi.useFakeTimers();
   const token = crypto.randomUUID();
@@ -207,6 +257,7 @@ it.each(['close', 'heartbeat failure', 'hand back', 'release', 'disconnect'])('w
   useAppStore.setState({ workspaces: [{ ...cloud, status: 'SLEEPING' }] });
   const wake = vi.spyOn(api, 'wakeCloudComputer').mockResolvedValue(cloud);
   const resolve = vi.spyOn(api, 'resolveInboxItem').mockResolvedValue();
+  vi.spyOn(api, 'desktopThumbnail').mockResolvedValue(null);
   const open = vi.fn();
   const onClose = vi.fn();
   const actions: string[] = [];
@@ -218,7 +269,7 @@ it.each(['close', 'heartbeat failure', 'hand back', 'release', 'disconnect'])('w
   });
   vi.stubGlobal('fetch', fetch);
   await act(async () => root.render(h(OpenComputer.Provider, { value: open }, h(InboxItemCard, { item }))));
-  await click('Open computer');
+  await click('Take over');
   expect(open).toHaveBeenCalledWith(item);
   const modal = () => h(ComputerWatchModal, { bot, workspaceId: 'w', onClose, takeover: scenario === 'hand back' ? item : undefined });
   await act(async () => root.render(modal()));

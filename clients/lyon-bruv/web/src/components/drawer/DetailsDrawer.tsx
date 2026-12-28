@@ -1,3 +1,4 @@
+import { useThumbnail } from '../common/useThumbnail';
 import { useEffect, useRef, useState } from 'react';
 import {
   X,
@@ -804,34 +805,6 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
       ))}
     </div>
   );
-}
-
-function useThumbnail(wid: string | undefined, bot: string) {
-  const [preview, setPreview] = useState<string>();
-  useEffect(() => {
-    setPreview(undefined);
-    if (!wid) return;
-    const run = new AbortController();
-    let url: string | undefined;
-    let timer: number;
-    async function refresh(id: string) {
-      try {
-        const blob = await api.desktopThumbnail(id, bot, run.signal);
-        if (run.signal.aborted) return;
-        if (url) URL.revokeObjectURL(url);
-        url = blob ? URL.createObjectURL(blob) : undefined;
-        setPreview(url);
-      } catch { /* Keep the avatar or last frame on transient read failures. */ }
-      if (!run.signal.aborted) timer = window.setTimeout(() => void refresh(id), 10000);
-    }
-    void refresh(wid);
-    return () => {
-      run.abort();
-      window.clearTimeout(timer);
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [wid, bot]);
-  return wid ? preview : undefined;
 }
 
 export function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) {

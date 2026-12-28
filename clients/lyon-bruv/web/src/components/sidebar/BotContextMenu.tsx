@@ -12,23 +12,9 @@ import { botDisplayName } from '../common/Avatar';
 export type MenuPosition = { x: number; y: number; botId?: string };
 export type OpenBotMenu = (position: MenuPosition) => void;
 
-export function requestsFor(bot: Bot, items: InboxItem[]) {
-  return items.filter(item => item.status === 'OPEN' && (item.bot_id ? item.bot_id === bot.bot_id :
+export function firstRequestFor(bot: Bot, items: InboxItem[]) {
+  return items.find(item => item.status === 'OPEN' && (item.bot_id ? item.bot_id === bot.bot_id :
     !!item.thread_id && item.thread_id === (bot.main_thread_id || bot.thread_id)));
-}
-
-export function RequestBadge({ bot }: { bot: Bot }) {
-  const requests = requestsFor(bot, useAppStore(s => s.inboxItems));
-  const t = getMessages(useAppStore(s => s.locale));
-  if (!requests.length) return null;
-  return <button type="button" title={`${t.sidebar.needsYou} (${requests.length})`}
-    aria-label={`${botDisplayName(bot)} · ${t.sidebar.needsYou} (${requests.length})`}
-    className="absolute left-0 top-0 z-10 flex items-start justify-start"
-    onClick={() => {
-      const state = useAppStore.getState();
-      state.setMobileSidebarOpen(false);
-      state.setNeedsYouOpen(true, requests[0].item_id);
-    }}><span className="min-w-5 rounded-full bg-orange-500 px-1 text-center text-xs font-semibold leading-5 text-black">{requests.length}</span></button>;
 }
 
 export async function changeVisibility(bot: Bot) {
@@ -45,6 +31,7 @@ export function BotContextMenu({ position, close, rename, move }: {
   const ref = useRef<HTMLDivElement>(null);
   const bot = useAppStore(s => s.bots.find(b => b.bot_id === position.botId));
   const unread = useAppStore(s => !!bot && s.unreadByBot[bot.bot_id]);
+  const request = useAppStore(s => bot && firstRequestFor(bot, s.inboxItems));
   const pinned = useAppStore(s => !!bot && s.pinnedBotIds.includes(bot.bot_id));
   const sections = useAppStore(s => s.sidebarSections);
   const locale = useAppStore(s => s.locale);
@@ -146,6 +133,10 @@ export function BotContextMenu({ position, close, rename, move }: {
         {rule}
         {action(FolderPlus, zh ? '新建分组' : 'New section', () => move(bot))}
       </> : bot ? <>
+        {request && action(Bell, t.sidebar.needsYou, () => {
+          state.setMobileSidebarOpen(false);
+          state.setNeedsYouOpen(true, request.item_id);
+        })}
         {!bot.hidden && <>
           {action(pinned ? PinOff : Pin, pinned ? t.sidebar.unpin : zh ? t.sidebar.pin : 'Pin', () => state.togglePinBot(bot.bot_id))}
           {!pinned && (sections.length ? action(FolderPlus, zh ? '移动到' : 'Move to', () => setMoving(true), { stay: true, more: true })

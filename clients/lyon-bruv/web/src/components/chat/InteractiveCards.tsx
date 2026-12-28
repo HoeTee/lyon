@@ -1,6 +1,8 @@
+import { useThumbnail } from '../common/useThumbnail';
 import { ArtifactDownload, useArtifactPreview } from '../common/ArtifactAccess';
 import { createContext, useContext, useState } from 'react';
 import {
+  Laptop,
   ShieldCheck,
   HelpCircle,
   Sparkles,
@@ -17,7 +19,7 @@ import {
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { InboxItem } from '../../api/types';
-import { hydrateInbox, refreshBots, refreshInbox, useAppStore, type ChatArtifactRef, type SwarmWorkerView } from '../../state/store';
+import { hydrateInbox, refreshBots, refreshInbox, resolveTakeover, useAppStore, type ChatArtifactRef, type SwarmWorkerView } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 
 const SAFE_INLINE_MIMES = new Set([
@@ -352,24 +354,52 @@ export const OpenComputer = createContext<((item: InboxItem) => void) | null>(nu
 
 function DesktopTakeoverCard({ item }: { item: InboxItem }) {
   const open = useContext(OpenComputer);
-  const zh = useAppStore(s => s.locale === 'zh-CN');
+  const t = getMessages(useAppStore(s => s.locale));
+  const labels = t.chat.takeover;
   const enabled = useAppStore(s => s.capabilities?.features.cloud_desktop);
-  const reason = item.payload_json?.reason;
-  return <section className="space-y-3 rounded-2xl border border-current/10 p-4 text-sm">
-    <h3 className="font-medium">{zh ? '需要你接管电脑' : 'Desktop takeover requested'}</h3>
-    <p>{typeof reason === 'string' ? reason : item.title}</p>
-    <button disabled={!enabled || !open} className="rounded-full bg-[var(--bot-accent)] px-4 py-2 text-white disabled:opacity-50"
-      onClick={() => open?.(item)}>{zh ? '打开电脑' : 'Open computer'}</button>
+  const [busy, setBusy] = useState(false);
+  const [submitted, setSubmitted] = useState<string>();
+  const decision = submitted || item.decision;
+  const active = item.status === 'OPEN' && !submitted;
+  const { workspace_id, bot_id, reason } = item.payload_json ?? {};
+  const bot = typeof bot_id === 'string' ? bot_id : item.bot_id;
+  const preview = useThumbnail(active && bot && typeof workspace_id === 'string' ? workspace_id : undefined, bot ?? '');
+  const detail = (typeof reason === 'string' && reason.trim() || item.title || '').replace(/^\s*Take control(?:\s*[:：]|$)\s*/i, '');
+  const skipped = ['REJECT', 'SUPERSEDED', 'CANCELLED'].includes(decision || item.status);
+  const status = decision === 'CONFIRM' ? labels.done : skipped ? labels.skipped : labels.closed;
+  async function resolve(decision: 'REJECT' | 'CONFIRM') {
+    setBusy(true);
+    try {
+      if (await resolveTakeover(item.item_id, decision)) setSubmitted(decision);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t.common.unknownError);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const pill = 'rounded-full px-4 py-2 font-medium disabled:opacity-50 enabled:hover:brightness-125';
+  return <section className="my-2 space-y-3 rounded-2xl border border-current/10 p-4 text-sm">
+    <div className="flex items-center gap-2 text-[var(--text-secondary)]"><Laptop size={17} />{labels.computer}</div>
+    <h3 className="text-base font-bold">{active ? labels.action : status}</h3>
+    {detail && <p className="break-words">{detail}</p>}
+    <div className="aspect-video overflow-hidden rounded-xl bg-[#141414]" role="img" aria-label={labels.preview}>
+      {preview && <img src={preview} alt="" className="size-full object-contain" />}
+    </div>
+    <fieldset disabled={busy || !active} className="flex flex-wrap justify-end gap-2">
+      <button className={`${pill} bg-[#292929] text-white`} onClick={() => resolve('REJECT')}>{labels.skip}</button>
+      <button className={`${pill} bg-[#292929] text-white`} onClick={() => resolve('CONFIRM')}>{labels.confirm}</button>
+      <button className={`${pill} bg-white text-black`} disabled={!enabled || !open} onClick={() => open?.(item)}>{labels.open}</button>
+    </fieldset>
   </section>;
 }
 
 export function InboxItemCard({ item }: { item: InboxItem }) {
   const t = getMessages(useAppStore(s => s.locale));
+  if (item.kind === 'DESKTOP_TAKEOVER' && (!item.hydration || item.status !== 'OPEN')) return <DesktopTakeoverCard item={item} />;
   if (item.hydration === 'pending') return <p role="status">{t.common.loading}</p>;
   if (item.hydration || !item.payload_json || (item.kind === 'MCP_TRUST' && !item.payload_json.config_sha256)) {
     return <button onClick={() => void hydrateInbox(item)}>{t.common.retry}</button>;
   }
-  if (item.kind === 'DESKTOP_TAKEOVER') return <DesktopTakeoverCard item={item} />;
   if (item.kind === 'APPROVAL') return <ApprovalCard item={item} />;
   if (item.kind === 'QUESTION') return <QuestionCard item={item} />;
   if (item.kind === 'UNKNOWN_RECONCILE') return <ReconcileCard item={item} />;

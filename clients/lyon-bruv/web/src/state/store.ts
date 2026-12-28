@@ -1,3 +1,4 @@
+import { uuidv7 } from '../api/uuidv7';
 import { api } from '../api/client';
 import { needsCloudComputer } from '../utils/cloudIntent';
 import { stripEnvelopeHeader } from '../utils/messageText';
@@ -357,6 +358,7 @@ export interface AppState {
   workspaces: Workspace[];
   workspacesLoaded: boolean;
   inboxItems: InboxItem[];
+  settledTakeovers: InboxItem[];
   inboxCursor?: string;
   inboxUnavailable: boolean;
   inboxFocus?: string;
@@ -377,6 +379,8 @@ export interface AppState {
   pinnedBotIds: string[];
   pinsCustomized: boolean;
   unreadByBot: Record<string, boolean>;
+  seenReplySeqByBot: Record<string, number>;
+  celebrateNonceByBot: Record<string, number>;
   setSidebarWidth: (width: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   togglePinBot: (botId: string) => void;
@@ -438,7 +442,7 @@ export interface AppState {
   upsertBot: (bot: Bot) => void;
   setWorkspaces: (workspaces: Workspace[]) => void;
   setInboxItems: (items: InboxItem[], cursor?: string) => void;
-  removeInboxItem: (itemId: string) => void;
+  removeInboxItem: (itemId: string, decision?: string) => void;
   setModels: (models: ModelInfo[]) => void;
   setMarketData: (presets: MarketPreset[], packages: InstalledPackage[]) => void;
   setMemories: (memories: UserMemory[]) => void;
@@ -480,7 +484,7 @@ export interface AppState {
 
   // Thread projection actions
   hydrateThreadHistory: (threadId: string, items: HistoryMessage[], nextBeforeSeq: number, prepend?: boolean, requestedAtSeq?: number) => void;
-  appendOptimisticUserMessage: (threadId: string, content: string, turnId?: string, artifacts?: ChatArtifactRef[], reply?: ReplyTo) => void;
+  appendOptimisticUserMessage: (threadId: string, content: string, turnId?: string, artifacts?: ChatArtifactRef[], reply?: ReplyTo, request?: { id: string; preserveTurn: boolean }) => void;
   flushStreamingDelta: (threadId: string, textDelta: string, thinkingDelta: string) => void;
   applyThreadSnapshot: (threadId: string, snap: ThreadSnapshotResp) => void;
   applyPlane2Durable: (frame: Plane2DurableFrame) => void;
@@ -516,6 +520,57 @@ export async function removeBot(bot: Bot) {
   throw new Error('Deletion not confirmed');
 }
 
+// The actionable inbox and the chat timeline have different lifetimes.
+function inboxUpdate(state: AppState, items: InboxItem[]) {
+  const settled = new Map(state.settledTakeovers.map(item => [item.item_id, item]));
+  for (const item of items) {
+    if (item.kind === 'DESKTOP_TAKEOVER' && item.status !== 'OPEN') settled.set(item.item_id, item);
+  }
+  const inboxItems = items.filter(item => item.status === 'OPEN' && !settled.has(item.item_id));
+  const openIds = new Set(inboxItems.map(item => item.item_id));
+  for (const item of state.inboxItems) {
+    if (item.kind === 'DESKTOP_TAKEOVER' && !settled.has(item.item_id) && !openIds.has(item.item_id)) {
+      settled.set(item.item_id, { ...item, status: 'CANCELLED' });
+    }
+  }
+  return { inboxItems, settledTakeovers: [...settled.values()] };
+}
+
+function closeInbox(state: AppState, id: string, status: string, decision?: string) {
+  const item = state.inboxItems.find(i => i.item_id === id) ?? state.settledTakeovers.find(i => i.item_id === id);
+  const items = state.inboxItems.filter(i => i.item_id !== id);
+  if (item?.kind === 'DESKTOP_TAKEOVER') items.push({ ...item, status, decision: decision || item.decision });
+  return inboxUpdate(state, items);
+}
+
+const resolvingTakeovers = new Set<string>();
+
+export async function resolveTakeover(id: string, decision: 'REJECT' | 'CONFIRM') {
+  const state = useAppStore.getState();
+  if (resolvingTakeovers.has(id) || state.settledTakeovers.some(item => item.item_id === id)) return false;
+  resolvingTakeovers.add(id);
+  try {
+    await api.resolveInboxItem(id, { decision });
+    if (state.sessionEpoch !== useAppStore.getState().sessionEpoch) return false;
+    state.removeInboxItem(id, decision);
+    return true;
+  } finally {
+    resolvingTakeovers.delete(id);
+  }
+}
+
+export async function loadTakeoverHistory() {
+  const epoch = useAppStore.getState().sessionEpoch;
+  let cursor: string | undefined;
+  do {
+    const page = await api.listInbox('ALL', cursor).catch(() => null);
+    if (!page || epoch !== useAppStore.getState().sessionEpoch) return;
+    const history = page.items.filter(i => i.kind === 'DESKTOP_TAKEOVER' && i.status !== 'OPEN');
+    if (history.length) useAppStore.setState(state => inboxUpdate(state, [...history, ...state.settledTakeovers, ...state.inboxItems]));
+    cursor = page.next_cursor;
+  } while (cursor);
+}
+
 let inboxVersion = 0;
 export async function refreshInbox(cursor?: string) {
   const version = ++inboxVersion;
@@ -524,7 +579,7 @@ export async function refreshInbox(cursor?: string) {
   const state = useAppStore.getState();
   if (version !== inboxVersion || state.sessionEpoch !== initial.sessionEpoch) return;
   if (!page) return useAppStore.setState({ inboxUnavailable: true });
-  const retained = cursor ? state.inboxItems : state.inboxItems.filter(i => !initial.inboxItems.includes(i));
+  const retained = cursor || page.next_cursor ? state.inboxItems : state.inboxItems.filter(i => !initial.inboxItems.includes(i));
   const merged = new Map(retained.map(i => [i.item_id, i]));
   for (const item of page.items) merged.set(item.item_id, item);
   state.setInboxItems([...merged.values()], page.next_cursor);
@@ -540,7 +595,9 @@ export async function hydrateInbox(summary: InboxItem) {
     }
     const turn = item.turn_id || item.payload_json?.turn_id;
     const closed = item.status !== 'OPEN' || (item.kind !== 'UNKNOWN_RECONCILE' && state.threads[item.thread_id]?.finishedTurns?.some(t => t.id === turn));
-    return { inboxItems: state.inboxItems.flatMap(i => i !== summary ? [i] : closed ? [] : [{ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' }]) };
+    return inboxUpdate(state, state.inboxItems.map(i => i !== summary ? i : {
+      ...item, kind: item.kind || item.item_kind || 'UNKNOWN', status: closed && item.status === 'OPEN' ? 'CANCELLED' : item.status,
+    }));
   });
 }
 
@@ -564,8 +621,10 @@ export function partitionBots(bots: Bot[]) {
 
 function botListState(state: AppState, incoming: Bot[]) {
   const progressByBot = { ...state.progressByBot };
+  const seenReplySeqByBot = { ...state.seenReplySeqByBot };
   const bots = incoming.map(bot => {
     const id = bot.bot_id;
+    seenReplySeqByBot[id] ??= bot.progress_json?.last_reply_seq ?? 0;
     if (bot.progress_json) progressByBot[id] = mergeProgress(progressByBot[id], bot.progress_json);
     const progress = progressByBot[id]?.value;
     return progress && progress !== bot.progress_json ? { ...bot, progress_json: progress } : bot;
@@ -573,7 +632,7 @@ function botListState(state: AppState, incoming: Bot[]) {
   const { visible } = partitionBots(bots);
   const selectedBotId = visible.some(b => b.bot_id === state.selectedBotId) ? state.selectedBotId : visible[0]?.bot_id ?? null;
   return {
-    bots, progressByBot, selectedBotId, pinnedBotIds: pinsFor(state, visible),
+    bots, progressByBot, seenReplySeqByBot, selectedBotId, pinnedBotIds: pinsFor(state, visible),
     manageBotId: visible.some(b => b.bot_id === state.manageBotId) ? state.manageBotId : null,
     delegation: selectedBotId === state.selectedBotId ? state.delegation : null,
   };
@@ -585,7 +644,7 @@ function pinsFor(state: AppState, bots: Bot[]) {
 }
 
 function updateUnread(state: AppState, id: string | undefined, unread: boolean, manual = false) {
-  if (!id || (unread && !manual && (!state.selectedBotId || state.selectedBotId === id)) ||
+  if (!id || (unread && !manual && state.selectedBotId === id) ||
       (state.unreadByBot[id] === true) === unread) return state.unreadByBot;
   const next = { ...state.unreadByBot };
   if (unread) next[id] = true;
@@ -650,7 +709,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   bots: [],
   workspacesLoaded: false,
   workspaces: [],
-  inboxItems: [],
+  inboxItems: [], settledTakeovers: [],
   inboxUnavailable: false,
   inboxFocus: undefined,
   models: [],
@@ -664,6 +723,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectedBotId: null,
   delegation: null,
   progressByBot: {},
+  seenReplySeqByBot: {}, celebrateNonceByBot: {},
   sidebarSections: loadSections(),
   setSidebarSections: (sidebarSections) => {
     writeStorage(`lyon-bruv:sidebarSections:${get().user?.user_id ?? ''}`, sidebarSections);
@@ -769,15 +829,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   setWorkspaces: (workspaces) => set((state) => ({ ...workspaceUpdate(state, workspaces), workspacesLoaded: true })),
   setInboxItems: (items, inboxCursor) => set(state => ({
     inboxCursor,
-    inboxItems: items.filter(item => {
-      if (item.kind === 'UNKNOWN_RECONCILE') return true;
+    ...inboxUpdate(state, items.filter(item => {
+      if (item.kind === 'UNKNOWN_RECONCILE' || item.status !== 'OPEN') return true;
       const id = item.turn_id || item.payload_json?.turn_id;
       return !id || !state.threads[item.thread_id]?.finishedTurns?.some(turn => turn.id === id);
-    }).map(item => item.hydration ? item : ({ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' })),
+    }).map(item => item.hydration ? item : ({ ...item, kind: item.kind || item.item_kind || 'UNKNOWN' }))),
     inboxUnavailable: false,
   })),
-  removeInboxItem: (itemId) =>
-    set((state) => ({ inboxItems: state.inboxItems.filter((i) => i.item_id !== itemId) })),
+  removeInboxItem: (itemId, decision) => set(state => closeInbox(state, itemId, 'RESOLVED', decision)),
   setModels: (models) => set({ models }),
 
   setMarketData: (presets, packages) =>
@@ -893,7 +952,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (peer) return { id: `seq-${m.seq}`, seq: m.seq, turnId: m.turn_id, createdAt: m.created_at,
           role: 'system', content: '', peer };
         return {
-          request_id: m.request_id,
+          request_id: m.client_request_id || m.request_id,
           message_id: m.message_id ?? (m.role === 'tool' ? undefined : String(m.seq)),
           reply_to: m.reply_to, reactions: m.reactions ?? [],
           toolOutput: m.role === 'tool',
@@ -980,10 +1039,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       // Legacy echoes may lack a turn ID. Never pair them across reply targets.
       const echoKey = (m: ChatMessage) => JSON.stringify([m.reply_to?.message_id, m.content.trim()]);
-      const durable = new Map(deduped.filter(m => m.role === 'user').map(m => [echoKey(m), m]));
+      const users = deduped.filter(m => m.role === 'user');
+      const requests = new Map(users.filter(m => m.request_id).map(m => [m.request_id, m]));
+      const durable = new Map(users.map(m => [echoKey(m), m]));
       const pending = optimistic.filter(m => {
-        const match = durable.get(echoKey(m));
-        if (!match || m.role !== 'user' || (m.turnId && match.turnId !== m.turnId)) return true;
+        const exact = m.request_id && requests.get(m.request_id);
+        const match = exact || durable.get(echoKey(m));
+        if (!match || m.role !== 'user') return true;
+        if (!exact && ((m.request_id && match.request_id) || (m.turnId && match.turnId !== m.turnId))) return true;
         durable.delete(echoKey(m));
         if (m.artifacts && !match.artifacts) {
           const index = deduped.indexOf(match);
@@ -991,8 +1054,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         return false;
       });
-      const maxSeq = deduped.length ? deduped[deduped.length - 1]!.seq : existing.appliedSeq;
+      const bot = !existing.historyLoaded && state.bots.find(b => (b.main_thread_id || b.thread_id) === threadId);
+      const replySeq = bot && mapped.reduce((seq, m) => m.role === 'assistant' && !m.toolOutput && !m.failed ? Math.max(seq, m.seq) : seq, 0);
+      const maxSeq = ordered.at(-1)?.seq ?? existing.appliedSeq;
       return {
+        ...(bot && replySeq && replySeq > (state.seenReplySeqByBot[bot.bot_id] ?? 0) && {
+          seenReplySeqByBot: { ...state.seenReplySeqByBot, [bot.bot_id]: replySeq },
+        }),
         threads: {
           ...state.threads,
           [threadId]: {
@@ -1008,10 +1076,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     }),
 
-  appendOptimisticUserMessage: (threadId, content, turnId, artifacts, reply_to) =>
+  appendOptimisticUserMessage: (threadId, content, turnId, artifacts, reply_to, request) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       const msg: ChatMessage = {
+        request_id: request?.id,
         id: `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         turnId,
         seq: 0,
@@ -1023,12 +1092,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         liveAppend: true,
         createdAt: new Date().toISOString(),
       };
+      const messages = [...existing.messages, msg];
+      if (request?.preserveTurn) return { threads: { ...state.threads, [threadId]: { ...existing, messages } } };
       return {
         threads: {
           ...state.threads,
           [threadId]: {
             ...existing,
-            messages: [...existing.messages, msg],
+            messages,
             activeTurnId: turnId ?? existing.activeTurnId,
             activeTurnStatus: 'QUEUED', turnStartedAt: Date.now(),
             activeTurnRevision: 0,
@@ -1064,7 +1135,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       // Snapshot application owns the cursor; resyncHistory owns page insertion.
-      const ids = new Map(snap.messages?.filter(m => m.request_id).map(m => [m.seq, m.request_id]));
+      const ids = new Map(snap.messages?.filter(m => m.client_request_id || m.request_id).map(m => [m.seq, m.client_request_id || m.request_id]));
       const messages = ids.size ? existing.messages.map(m => !m.request_id && ids.has(m.seq)
         ? { ...m, request_id: ids.get(m.seq) } : m) : existing.messages;
       const statusUpper = (snap.turn_status || snap.status || 'IDLE').toUpperCase();
@@ -1081,8 +1152,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const turnId = snap.turn_id || existing.activeTurnId || undefined;
       const nextSeq = typeof snap.applied_seq === 'number' ? snap.applied_seq : snap.last_seq ?? 0;
       return {
-        inboxItems: terminal && turnId ? state.inboxItems.filter(item => item.kind === 'UNKNOWN_RECONCILE' ||
-          (item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id) !== turnId) : state.inboxItems,
+        ...(terminal && turnId && inboxUpdate(state, state.inboxItems.filter(item => item.kind === 'UNKNOWN_RECONCILE' ||
+          (item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id) !== turnId))),
         threads: {
           ...state.threads,
           [threadId]: {
@@ -1158,7 +1229,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (foreign && !startsTurn && !/^(assistant|user)[._]message$/.test(kind)) return advance;
       let inboxItems = state.inboxItems;
       let messages = existing.messages;
-      const request_id = typeof payload.request_id === 'string' && payload.request_id.trim() ? payload.request_id : undefined;
+      const request_id = typeof payload.client_request_id === 'string' && payload.client_request_id ? payload.client_request_id :
+        typeof payload.request_id === 'string' && payload.request_id.trim() ? payload.request_id : undefined;
       if (request_id && frame.seq > 0 && /^(assistant|bot|user)[._]message$/.test(kind)) {
         messages = messages.map(m => m.seq === frame.seq && !m.request_id ? { ...m, request_id } : m);
       }
@@ -1181,20 +1253,22 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         const text = stripEnvelopeHeader(extractText(payload));
         const reply_to = payload.reply_to as ReplyTo | undefined;
-        const pending = messages.find(m => m.optimistic && m.role === 'user' &&
-          (m.turnId && frame.turn_id ? m.turnId === frame.turn_id :
-            m.reply_to?.message_id === reply_to?.message_id && m.content.trim() === text.trim()));
+        const pending = (request_id && messages.find(m => m.seq === 0 && m.optimistic && m.request_id === request_id)) ||
+          messages.find(m => m.seq === 0 && m.optimistic && (!request_id || !m.request_id) && m.role === 'user' &&
+            (!m.turnId || !frame.turn_id || m.turnId === frame.turn_id) &&
+            m.reply_to?.message_id === reply_to?.message_id && m.content.trim() === text.trim());
         const ids = Array.isArray(payload.attachment_artifact_ids) ? payload.attachment_artifact_ids : [];
         const attachments = artifactsFor(payload) ?? pending?.artifacts ?? (ids.length ? ids.filter(id => typeof id === 'string')
           .map(artifactId => ({ artifactId, filename: artifactId })) : undefined);
         const priorCount = messages.length;
+        // Legacy steers can share a turn request ID; only seq identifies a durable row.
         const echoed = messages.find(m => frame.seq > 0 && m.seq === frame.seq);
         if (echoed && frame.turn_id && !echoed.turnId) {
           messages = messages.map(m => m === echoed ? { ...m, turnId: frame.turn_id } : m);
         }
-        if (pending) messages = messages.filter(m => m !== pending);
-        if ((text || attachments) && !messages.some((m) => m.seq === frame.seq && frame.seq > 0)) {
-          messages = [...messages, {
+        if (pending && (text || attachments || echoed)) messages = messages.filter(m => m !== pending);
+        if ((text || attachments) && !echoed) {
+          const row: ChatMessage = {
             id: `seq-${frame.seq}`,
             seq: frame.seq,
             role: 'user',
@@ -1205,7 +1279,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             liveAppend: priorCount === messages.length && frame.seq > existing.appliedSeq,
             content: text,
             createdAt: frame.occurred_at || new Date().toISOString(),
-          }];
+          };
+          const next = messages.findIndex(m => m.optimistic || m.seq > row.seq);
+          messages = next < 0 ? [...messages, row] : [...messages.slice(0, next), row, ...messages.slice(next)];
         }
       } else if (
         kind === 'assistant.message' ||
@@ -1341,7 +1417,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeTools = [];
         const id = frame.turn_id || activeTurnId;
         if (id) {
-          if (!succeeded) inboxItems = inboxItems.filter(item => {
+          inboxItems = inboxItems.filter(item => {
+            if (succeeded && item.kind !== 'DESKTOP_TAKEOVER') return true;
             if (item.kind === 'UNKNOWN_RECONCILE') return true;
             const owner = item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id;
             return owner ? owner !== id : item.thread_id !== tid;
@@ -1357,8 +1434,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       return {
-        inboxItems,
-        unreadByBot: frame.seq > existing.appliedSeq && /^(user|assistant)[._]message$/.test(kind) ? threadActivity(state, tid) : state.unreadByBot,
+        ...(inboxItems !== state.inboxItems && inboxUpdate(state, inboxItems)),
+        unreadByBot: frame.seq > existing.appliedSeq && /^assistant[._]message$/.test(kind) ? threadActivity(state, tid) : state.unreadByBot,
         threads: {
           ...state.threads,
           [tid]: {
@@ -1428,7 +1505,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (kind === 'bot.progress' && typeof p.bot_id === 'string') {
         const id = p.bot_id;
         const previous = state.progressByBot[id];
+        const seq = typeof p.last_reply_seq === 'number' && Number.isSafeInteger(p.last_reply_seq) ? p.last_reply_seq : 0;
+        const advance = seq > (state.seenReplySeqByBot[id] ?? 0);
+        const newReply = advance && state.bots.some(bot => bot.bot_id === id);
         const entry = mergeProgress(previous, {
+          ...(advance && { last_reply_seq: seq, last_reply_at: typeof p.last_reply_at === 'string' ? p.last_reply_at : undefined }),
           updated_at: typeof p.updated_at === 'string' && Number.isFinite(Date.parse(p.updated_at))
             ? p.updated_at : event.occurred_at || event.created_at || new Date().toISOString(),
           turn_id: typeof p.turn_id === 'string' ? p.turn_id : undefined,
@@ -1436,8 +1517,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           summary: typeof p.summary === 'string' ? p.summary : undefined,
           current_action: typeof p.current_action === 'string' ? p.current_action : undefined,
         }, event.feed_seq);
-        if (entry === previous) return state;
-        return { progressByBot: { ...state.progressByBot, [id]: entry },
+        if (entry === previous && !advance) return state;
+        return {
+          ...(advance && { seenReplySeqByBot: { ...state.seenReplySeqByBot, [id]: seq } }),
+          ...(newReply && {
+            celebrateNonceByBot: { ...state.celebrateNonceByBot, [id]: (state.celebrateNonceByBot[id] ?? 0) + 1 },
+            unreadByBot: updateUnread(state, id, true),
+          }),
+          progressByBot: { ...state.progressByBot, [id]: entry },
           bots: state.bots.map(bot => bot.bot_id === id ? { ...bot, progress_json: entry.value } : bot) };
       }
 
@@ -1484,7 +1571,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       if (kind === 'inbox.opened' && typeof p.item_id === 'string') {
-        if (state.inboxItems.some((i) => i.item_id === p.item_id)) return state;
+        if (state.inboxItems.some(i => i.item_id === p.item_id) || state.settledTakeovers.some(i => i.item_id === p.item_id)) return state;
         const item: InboxItem = {
           item_id: p.item_id,
           user_id: typeof p.user_id === 'string' ? p.user_id : state.user?.user_id || '',
@@ -1501,14 +1588,15 @@ export const useAppStore = create<AppState>((set, get) => ({
               ? (p.payload_json as Record<string, unknown>)
               : p,
           status: 'OPEN',
-          created_at: event.created_at || event.occurred_at || new Date().toISOString(),
+          created_at: typeof p.created_at === 'string' ? p.created_at : event.created_at || event.occurred_at || new Date().toISOString(),
+          seq: typeof p.seq === 'number' ? p.seq : undefined,
         };
         void hydrateInbox(item);
-        return { inboxItems: [item, ...state.inboxItems], unreadByBot: updateUnread(state, item.bot_id, true) };
+        return { inboxItems: [item, ...state.inboxItems] };
       }
 
-      if ((kind === 'inbox.resolved' || kind === 'inbox.cancelled') && typeof p.item_id === 'string') {
-        return { inboxItems: state.inboxItems.filter((i) => i.item_id !== p.item_id) };
+      if ((kind === 'inbox.resolved' || kind === 'inbox.cancelled' || kind === 'inbox.superseded') && typeof p.item_id === 'string') {
+        return closeInbox(state, p.item_id, kind === 'inbox.resolved' ? 'RESOLVED' : 'CANCELLED', typeof p.decision === 'string' ? p.decision : undefined);
       }
 
       if (kind === 'swarm.updated') {
@@ -1592,10 +1680,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       settingsOpen: false, createAssistantOpen: false, onboardingDismissed: false, starterPrompts: [],
       user: null,
       session: null,
-      bots: [], progressByBot: {}, sidebarSections: [],
+      bots: [], progressByBot: {}, seenReplySeqByBot: {}, celebrateNonceByBot: {}, sidebarSections: [],
       workspacesLoaded: false,
       workspaces: [],
-      inboxItems: [], inboxCursor: undefined, inboxUnavailable: false, inboxFocus: undefined,
+      inboxItems: [], settledTakeovers: [], inboxCursor: undefined, inboxUnavailable: false, inboxFocus: undefined,
       models: [],
       presets: [],
       packages: [],
@@ -1641,12 +1729,14 @@ function workspaceUpdate(state: AppState, workspaces: Workspace[]) {
 // Keep pre-warming on the send path, never on hydration, navigation or workspace reads.
 export async function submitChatTurn(threadId: string, input: Parameters<typeof api.submitTurn>[1], attachments?: ChatArtifactRef[]) {
   const { session, workspaces, threads, appendOptimisticUserMessage } = useAppStore.getState();
-  if (threads[threadId] && !['IDLE', 'FAILED'].includes(threads[threadId].activeTurnStatus)) throw new Error('Turn already active');
-  appendOptimisticUserMessage(threadId, input.text, undefined, attachments, input.reply_to);
+  const queued = threads[threadId] && !['IDLE', 'FAILED'].includes(threads[threadId].activeTurnStatus);
+  if (queued && input.targetWorkspaceId) throw new Error('Turn already active');
+  const requestId = input.requestId ?? uuidv7();
+  appendOptimisticUserMessage(threadId, input.text, undefined, attachments, input.reply_to, { id: requestId, preserveTurn: !!queued });
   const pending = useAppStore.getState().threads[threadId].messages.at(-1);
   const cloud = workspaces.find((w) => w.execution_kind === 'CLOUD' && w.status !== 'DELETED' &&
     inSession(w, session));
-  if (cloud && ['SLEEPING', 'OFFLINE', 'CREATING', 'WAKING'].includes(cloud.status) && needsCloudComputer(input.text)) {
+  if (!queued && cloud && ['SLEEPING', 'OFFLINE', 'CREATING', 'WAKING'].includes(cloud.status) && needsCloudComputer(input.text)) {
     const alreadyWaking = Object.values(useAppStore.getState().threads).some((thread) => thread.cloudWaking);
     useAppStore.setState(({ threads }) => ({ threads: {
       ...threads, [threadId]: { ...threads[threadId], cloudWaking: true },
@@ -1669,13 +1759,13 @@ export async function submitChatTurn(threadId: string, input: Parameters<typeof 
     }
   }
   try {
-    const receipt = await api.submitTurn(threadId, { ...input, executionHint: 'CLOUD' });
+    const receipt = await api.submitTurn(threadId, { ...input, requestId, executionHint: 'CLOUD' });
     useAppStore.setState(state => {
       const thread = state.threads[threadId];
       if (!thread || state.session !== session || !receipt?.turn_id || !pending || !thread.messages.includes(pending) ||
         thread.finishedTurns?.some(t => t.id === receipt.turn_id)) return state;
       return { threads: { ...state.threads, [threadId]: { ...thread,
-        activeTurnId: thread.activeTurnId || receipt.turn_id,
+        activeTurnId: queued ? thread.activeTurnId : thread.activeTurnId || receipt.turn_id,
         messages: thread.messages.map(m => m === pending ? { ...m, turnId: receipt.turn_id } : m),
       } } };
     });
@@ -1684,7 +1774,7 @@ export async function submitChatTurn(threadId: string, input: Parameters<typeof 
     useAppStore.setState(({ threads }) => {
       const thread = threads[threadId];
       if (!thread || !pending || !thread.messages.includes(pending)) return {};
-      const current = thread.activeTurnStatus === 'QUEUED' && thread.messages.at(-1) === pending;
+      const current = !queued && thread.activeTurnStatus === 'QUEUED';
       return { threads: { ...threads, [threadId]: {
         ...thread, messages: thread.messages.filter(m => m !== pending),
         ...(current && { activeTurnStatus: 'FAILED' as const, cloudWaking: false, livePhase: undefined }),

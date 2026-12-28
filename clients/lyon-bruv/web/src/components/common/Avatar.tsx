@@ -25,23 +25,28 @@ export function botDisplayName(bot: Pick<Bot, 'is_primary' | 'slug' | 'profile_j
   return /^-*$/.test(bot.slug.trim()) ? 'Assistant' : bot.slug;
 }
 
-export function AssistantAvatar({ bot, size = 'md', working = false, switchKey }: {
+export function AssistantAvatar({ bot, size = 'md', working = false, switchKey, mood, celebrateKey }: {
   bot: Pick<Bot, 'is_primary' | 'slug' | 'profile_json'> & Partial<Pick<Bot, 'bot_id'>>;
   size?: keyof typeof sizes;
   working?: boolean;
   switchKey?: string;
+  mood?: 'idle' | 'working' | 'waiting' | 'celebrate';
+  celebrateKey?: number;
 }) {
   const { avatarFill, shape, tiltDeg, blinkDelay } = botAppearance(bot);
   return (
-    <svg key={switchKey} aria-hidden="true" viewBox="0 0 64 64" width={sizes[size]} height={sizes[size]}
-      className={`shrink-0 ${working ? 'bot-working' : ''} ${switchKey ? 'bot-switch' : ''}`} fill={avatarFill}>
+    <svg key={mood === 'celebrate' ? celebrateKey : switchKey} aria-hidden="true" viewBox="0 0 64 64" width={sizes[size]} height={sizes[size]}
+      className={`shrink-0 ${mood ? `bot-mood bot-${mood}` : working ? 'bot-working' : ''} ${switchKey ? 'bot-switch' : ''}`} fill={avatarFill}>
       <g className="bot-body" style={{ '--bot-tilt': `${tiltDeg}deg`, '--blink-delay': `${blinkDelay}ms` } as React.CSSProperties}>
         {silhouettes[shape]}
         <g className="bot-gaze" fill="#090909">
-          <g className="bot-eyes">
+          {mood === 'celebrate' ? <path className="bot-smile" d="M16 35 Q22 22 28 35 M36 35 Q42 22 48 35"
+            fill="none" stroke="#090909" strokeWidth="5" strokeLinecap="round" /> : <g className="bot-eyes">
             <rect x="19" y="24" width="7" height="16" rx="3.5" />
             <rect x="37" y="24" width="7" height="16" rx="3.5" />
-          </g>
+          </g>}
+          {mood === 'waiting' && <path className="bot-squint" d="M19 26 L28 32 19 38 M45 26 L36 32 45 38"
+            fill="none" stroke="#090909" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />}
         </g>
       </g>
     </svg>

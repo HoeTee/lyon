@@ -127,7 +127,7 @@ it('renders no progress line without a live turn', () => {
   expect(host.firstChild).toBeNull();
 });
 
-it('shows only the live avatar, phase and cloud badge during tool execution', () => {
+it('keeps Stop alongside the live avatar, phase and cloud badge during tool execution', () => {
   const thread = createEmptyThreadProjection('chat');
   thread.activeTurnId = 'current';
   thread.activeTurnStatus = 'RUNNING';
@@ -140,7 +140,8 @@ it('shows only the live avatar, phase and cloud badge during tool execution', ()
   expect(host.querySelector('.grok-live-status')?.textContent).toBe('Running a command on cloud computer…');
   expect(host.querySelector('.grok-cloud-badge')?.textContent).toBe('Cloud');
   expect(host.textContent).not.toMatch(/\bsteps?\b/i);
-  expect(host.querySelector('button, [aria-expanded], [class*="chevron"], [class*="triangle"]')).toBeNull();
+  expect(host.querySelector('button')?.textContent).toBe('Stop');
+  expect(host.querySelector('[aria-expanded], [class*="chevron"], [class*="triangle"]')).toBeNull();
 });
 
 it('keeps body, gaze and blink independent and restarts the switch animation on identity change', () => {

@@ -330,6 +330,7 @@ export class LyonClient {
     threadId: string,
     input: {
       text: string;
+      requestId?: string;
       reply_to?: ReplyTo;
       executionHint?: 'AUTO' | 'CLOUD' | 'LOCAL';
       targetWorkspaceId?: string;
@@ -339,7 +340,7 @@ export class LyonClient {
     signal?: AbortSignal,
   ): Promise<CreateTurnResp> {
     const body: Record<string, unknown> = {
-      request_id: uuidv7(),
+      request_id: input.requestId ?? uuidv7(),
       input: input.text,
       execution_hint: input.executionHint || 'CLOUD',
     };
@@ -363,10 +364,10 @@ export class LyonClient {
   async controlTurn(
     threadId: string,
     turnId: string,
-    input: { kind: 'STEER' | 'CANCEL' | 'PAUSE' | 'RESUME'; text?: string; expectedRevision?: number },
+    input: { requestId?: string; kind: 'STEER' | 'CANCEL' | 'PAUSE' | 'RESUME'; text?: string; expectedRevision?: number },
   ): Promise<ControlTurnResp> {
     const body: Record<string, unknown> = {
-      request_id: uuidv7(),
+      request_id: input.requestId ?? uuidv7(),
       kind: input.kind,
     };
     if (input.text !== undefined) body.text = input.text;

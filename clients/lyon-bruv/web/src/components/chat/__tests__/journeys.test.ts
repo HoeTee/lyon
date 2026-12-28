@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../../api/client';
 import type { Bot, BotBundleView, InboxItem } from '../../../api/types';
-import { createEmptyThreadProjection, refreshInbox, useAppStore } from '../../../state/store';
+import { createEmptyThreadProjection, refreshInbox, setReplyTarget, useAppStore } from '../../../state/store';
 import { RafDeltaBatcher } from '../../../state/rafBatcher';
 import { enqueueDelta, navigateAssistant, VoiceCallHistory } from '../../../views/WorkbenchView';
 import { NeedsYouModal } from '../../../views/NeedsYouModal';
@@ -13,6 +13,7 @@ import { FullscreenFileViewer } from '../../../views/FullscreenFileViewer';
 import { SettingsModal } from '../../../views/SettingsModal';
 import { PermissionsSettings } from '../../../views/settings/PermissionsSettings';
 import { vaultItems } from '../../../views/settings/settingsHelpers';
+import { FloatingTaskBar } from '../FloatingTaskBar';
 import { Composer } from '../Composer';
 import { MessageStream } from '../MessageStream';
 import { ArtifactCard, InboxItemCard } from '../InteractiveCards';
@@ -70,14 +71,136 @@ it('routes first-send Guide and Stop to the acknowledged turn, including cancell
   input(editor(), 'go');
   await click('Send');
   await render(composer());
-  expect(button('Stop').disabled).toBe(false);
+  expect(button('Stop')).toBeUndefined();
   input(editor(), 'adjust');
   await click('Guide');
-  await render(composer());
+  await render(h(FloatingTaskBar, { bot, thread: { ...state().threads.chat, activeTurnStatus: 'RUNNING' } }));
   await click('Stop');
   expect(control).toHaveBeenNthCalledWith(1, 'chat', 'id', expect.objectContaining({ kind: 'STEER', text: 'adjust' }));
   expect(control).toHaveBeenNthCalledWith(2, 'chat', 'id', { kind: 'CANCEL', expectedRevision: 3 });
   expect(state().threads.chat.activeTurnId).toBeNull();
+});
+
+it.each(['RUNNING', 'WAITING', 'PAUSED', 'QUEUED'] as const)('echoes repeated %s steers before HTTP without disturbing the stream', async activeTurnStatus => {
+  const thread = { ...createEmptyThreadProjection('chat'), activeTurnStatus, activeTurnId: 'turn',
+    activeTurnRevision: 4, deltaCursor: '9-1', streamingText: 'partial' };
+  useAppStore.setState({ threads: { chat: thread } });
+  const control = vi.spyOn(api, 'controlTurn').mockImplementation(() => new Promise(() => {}));
+  await render(composer());
+  expect(editor().disabled).toBe(false);
+  await click('More actions');
+  expect(button('Attach files')).toBeTruthy();
+  await click('More actions');
+  const slot = host.querySelector('[aria-label="Start voice chat"]');
+  expect(slot?.querySelector('.lucide-audio-lines')).toBeTruthy();
+  for (let i = 1; i <= 2; i++) {
+    input(editor(), 'same');
+    expect(button('Guide')).toBe(slot);
+    expect(slot?.querySelector('.lucide-arrow-up')).toBeTruthy();
+    expect(host.querySelector('.lucide-mic')).toBeTruthy();
+    key('Enter');
+    expect(editor().value).toBe('');
+    expect(state().threads.chat.messages).toHaveLength(i);
+  }
+  const [a, b] = control.mock.calls.map(call => call[2].requestId);
+  expect(a).toBeTruthy();
+  expect(a).not.toBe(b);
+  expect(state().threads.chat).toMatchObject({ activeTurnRevision: 4, deltaCursor: '9-1', streamingText: 'partial',
+    messages: [{ request_id: a, optimistic: true }, { request_id: b, optimistic: true }] });
+  state().applyPlane2Durable({ thread_id: 'chat', turn_id: 'turn', seq: 12, kind: 'user_message', payload: { request_id: b, content: 'same' } });
+  expect(state().threads.chat.messages.find(m => m.optimistic)?.request_id).toBe(a);
+  state().hydrateThreadHistory('chat', [a, b].map((request_id, i) => ({ role: 'user', content: 'same', seq: 11 + i, request_id })), 0);
+  state().applyPlane2Durable({ thread_id: 'chat', turn_id: 'turn', seq: 12, kind: 'user_message', payload: { client_request_id: b, content: 'same' } });
+  expect(state().threads.chat.messages.map(m => m.request_id)).toEqual([a, b]);
+});
+
+it('preserves distinct durable steers sharing a legacy turn request ID across SSE and history', () => {
+  const rows = [1, 2, 3].map(seq => ({ seq, role: 'user', content: `input ${seq}`, request_id: 'legacy' }));
+  for (const payload of rows.slice(0, 2)) {
+    state().applyPlane2Durable({ thread_id: 'chat', turn_id: 'turn', seq: payload.seq, kind: 'user_message', payload });
+  }
+  expect(state().threads.chat.messages.map(m => m.seq)).toEqual([1, 2]);
+  state().hydrateThreadHistory('chat', rows, 0);
+  expect(state().threads.chat.messages.map(m => m.seq)).toEqual([1, 2, 3]);
+});
+
+it.each(['reply', 'steer'])('keeps a newer quote draft intact when an earlier %s fails', async kind => {
+  state().applyPlane2Durable({ seq: 1, kind: 'turn.started', thread_id: 'chat', turn_id: 't', payload: {} });
+  const target = { threadId: 'chat', messageId: 'new', excerpt: 'new quote' };
+  let fail!: () => void;
+  const pending = new Promise<never>((_, reject) => { fail = () => reject(new Error('offline')); });
+  if (kind === 'reply') {
+    setReplyTarget('chat', { ...target, messageId: 'old' });
+    vi.spyOn(api, 'submitTurn').mockReturnValue(pending);
+  } else vi.spyOn(api, 'controlTurn').mockReturnValue(pending);
+  await render(composer());
+  input(editor(), 'first');
+  key('Enter');
+  act(() => setReplyTarget('chat', target));
+  input(editor(), 'second');
+  await act(async () => fail());
+  expect(editor().value).toBe('second');
+  expect(state().threads.chat.replyTarget).toEqual(target);
+});
+
+it('reuses the steer request ID when the turn finishes before control arrives', async () => {
+  state().applyPlane2Durable({ seq: 1, kind: 'turn.started', thread_id: 'chat', turn_id: 't', payload: {} });
+  const control = vi.spyOn(api, 'controlTurn').mockRejectedValue({ status: 409 });
+  vi.spyOn(api, 'getThreadSnapshot').mockResolvedValue({ thread_id: 'chat', session_id: 's', turn_id: 't',
+    status: 'SUCCEEDED', applied_seq: 2, last_seq: 2, delta_cursor: '0-0' });
+  const history = vi.spyOn(api, 'getThreadHistory').mockImplementation(async () => {
+    expect(state().threads.chat.appliedSeq).toBe(1);
+    return { thread_id: 'chat', next_before_seq: 0, items: [{ seq: 2, role: 'assistant', content: 'final' }] };
+  });
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ turn_id: 'new', thread_id: 'chat', status: 'QUEUED', cursor: 2 });
+  await render(composer());
+  input(editor(), 'next');
+  await click('Guide');
+  expect(history).toHaveBeenCalledBefore(submit);
+  expect(submit.mock.calls[0][1]).toMatchObject({ text: 'next', requestId: control.mock.calls[0][2].requestId });
+  expect(state().threads.chat.messages).toMatchObject([{ content: 'final' }, { content: 'next', turnId: 'new' }]);
+});
+
+it('keeps the original takeover before the steer through cancellation and history replay', async () => {
+  const item: InboxItem = { kind: 'DESKTOP_TAKEOVER', item_id: 'need', status: 'OPEN', title: 'Sign in', priority: 0,
+    created_at: '2026-01-01T01:00:00Z', thread_id: 'chat', session_id: 's', user_id: 'u', bot_id: 'a', payload_json: {} };
+  state().setInboxItems([item]);
+  state().hydrateThreadHistory('chat', [{ seq: 1, role: 'user', content: 'initial', created_at: '2026-01-01T00:59:00Z' }], 0);
+  state().applyPlane2Durable({ seq: 2, kind: 'turn.waiting', thread_id: 'chat', turn_id: 't', payload: {} });
+  vi.spyOn(Date.prototype, 'toISOString').mockReturnValueOnce(item.created_at);
+  state().appendOptimisticUserMessage('chat', 'redirect', 't', undefined, undefined, { id: 'steer', preserveTurn: true });
+  const stream = () => h(MessageStream, { bot, thread: state().threads.chat, threadInboxItems: [...state().inboxItems, ...state().settledTakeovers],
+    onLoadOlder: vi.fn(), onStarterClick: vi.fn(), onLongPress: vi.fn(), onQuote: vi.fn() });
+  await render(stream());
+  expect(host.textContent).toMatch(/initial.*Action needed.*redirect/);
+  expect(host.textContent).not.toContain('Waiting for your confirmation');
+  const card = host.querySelector('section');
+  state().applyPlane1Event({ feed_seq: 3, kind: 'inbox.cancelled', payload: { item_id: 'need' } });
+  await render(stream());
+  expect(host.textContent).toMatch(/initial.*Skipped.*redirect/);
+  state().hydrateThreadHistory('chat', [{ seq: 3, role: 'user', content: 'redirect', client_request_id: 'steer', created_at: item.created_at }], 0);
+  await render(stream());
+  expect(host.querySelector('section')).toBe(card);
+  expect(host.textContent).toMatch(/initial.*Skipped.*redirect/);
+  expect(card?.querySelectorAll('button:disabled')).toHaveLength(3);
+});
+
+it('sends the optimistic ID on the control wire and leaves later edits intact on failure', async () => {
+  state().applyPlane2Durable({ seq: 1, kind: 'turn.started', thread_id: 'chat', turn_id: 't', payload: {} });
+  let fail!: () => void;
+  const fetch = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(resolve => {
+    fail = () => resolve(Response.json({ message: 'offline' }, { status: 503 }));
+  }));
+  vi.stubGlobal('fetch', fetch);
+  await render(composer());
+  input(editor(), 'first');
+  key('Enter');
+  const id = state().threads.chat.messages[0].request_id;
+  expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({ kind: 'STEER', text: 'first', request_id: id });
+  input(editor(), 'second');
+  await act(async () => fail());
+  expect(editor().value).toBe('first\nsecond');
+  expect(state().threads.chat.messages).toHaveLength(0);
 });
 
 it('drops duplicate and stale chunks and clears both pending buffers on retry', () => {

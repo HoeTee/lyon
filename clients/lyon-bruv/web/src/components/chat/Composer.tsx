@@ -1,11 +1,12 @@
 import { Blob, mentionQueryAt, tokenStyle, type Mention } from './mentions';
 import { rebaseTokens, serializeDraft, shiftTokens } from './mentionDraft';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUp, Plus, X, Paperclip, CircleDot, Loader2, CornerDownRight, AudioLines, Mic, Square } from 'lucide-react';
+import { ArrowUp, Plus, X, Paperclip, CircleDot, Loader2, AudioLines, Mic, Square } from 'lucide-react';
 import { stopOutput, unlockAudio } from '../../utils/audioOutput';
 import { isDictating, setDictating } from '../../utils/localDictation';
 import { DictationDraft, type Selection } from '../../utils/dictationDraft';
 import { toast } from 'sonner';
+import { uuidv7 } from '../../api/uuidv7';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
 import { setReplyTarget, submitChatTurn, useAppStore } from '../../state/store';
@@ -61,16 +62,12 @@ export function Composer({
   onSent?: () => void;
 }) {
   const [text, setText] = useState('');
-  const [sending, setSending] = useState(false);
-  const [stopping, setStopping] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const dictation = useRef<Run | null>(null);
   const draft = useRef('');
-  const version = useRef(0);
-  const submitting = useRef(false);
   const upload = useRef<symbol | null>(null);
   const composing = useRef(false);
   const restore = useRef<Selection | null>(null);
@@ -114,7 +111,6 @@ export function Composer({
     const run = dictation.current;
     run?.draft.edit(value, caret, previous);
     if (run?.intent === 'send') run.intent = 'keep';
-    version.current++;
     restore.current = null;
     tokens.current = rebaseTokens(tokens.current, draft.current, value, caret);
     draft.current = value;
@@ -228,8 +224,8 @@ export function Composer({
   };
 
   const target = JSON.stringify([threadId, activeTurnId, activeTurnRevision, activeTurnStatus, attachments.map(a => a.artifactId)]);
-  const latest = useRef({ target, submit: handleSubmit });
-  useLayoutEffect(() => { latest.current = { target, submit: handleSubmit }; });
+  const latest = useRef({ target, submit: handleSubmit, threadId, attachments });
+  useLayoutEffect(() => { latest.current = { target, submit: handleSubmit, threadId, attachments }; });
 
   function deadline(run: Run, ms: number) {
     clearTimeout(run.timer);
@@ -262,7 +258,7 @@ export function Composer({
   }
 
   const startVoice = async (held: boolean) => {
-    if (isDictating() || voiceSessionOpen || submitting.current || stopping || upload.current || composing.current) return;
+    if (isDictating() || voiceSessionOpen || upload.current || composing.current) return;
     const range = selection();
     const selected = tokens.current.filter(t => t.start >= range.start && t.end <= range.end);
     const run: Run = { controller: new AbortController(), draft: new DictationDraft(draft.current, range), held,
@@ -335,7 +331,7 @@ export function Composer({
       }
       if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== 'd') return;
       if (dictation.current?.held) return e.preventDefault();
-      if (e.repeat || isDictating() || voiceSessionOpen || submitting.current || uploading || stopping) return;
+      if (e.repeat || isDictating() || voiceSessionOpen || uploading) return;
       e.preventDefault();
       void startVoice(true);
     };
@@ -357,7 +353,7 @@ export function Composer({
   });
 
   const stageFiles = async (files: File[]) => {
-    if (dictation.current || upload.current || isRunning || !files.length) return;
+    if (dictation.current || upload.current || !files.length) return;
     const id = Symbol();
     upload.current = id;
     setUploading(true);
@@ -378,34 +374,57 @@ export function Composer({
     }
   };
 
-  async function control(id: string, input: Parameters<typeof api.controlTurn>[2]) {
-    const epoch = useAppStore.getState().sessionEpoch;
+  async function steer(text: string) {
+    const requestId = uuidv7();
+    const state = useAppStore.getState();
+    const thread = state.threads[threadId];
+    if (!activeTurnId || (thread && ['IDLE', 'FAILED'].includes(thread.activeTurnStatus))) {
+      return submitChatTurn(threadId, { text, requestId });
+    }
+    const current = () => useAppStore.getState().threads[threadId];
+    const pending = () => current()?.messages.some(m => m.optimistic && m.request_id === requestId);
+    const removePending = () => useAppStore.setState(({ threads }) => {
+      const thread = threads[threadId];
+      const messages = thread.messages.filter(m => !m.optimistic || m.request_id !== requestId);
+      return { threads: { ...threads, [threadId]: { ...thread, messages } } };
+    });
+    state.appendOptimisticUserMessage(threadId, text, activeTurnId, undefined, undefined, { id: requestId, preserveTurn: true });
     try {
-      const receipt = await api.controlTurn(threadId, id, input);
-      if (receipt && useAppStore.getState().sessionEpoch === epoch) useAppStore.getState().reconcileControl(threadId, id, receipt);
+      const receipt = await api.controlTurn(threadId, activeTurnId, {
+        kind: 'STEER', text, requestId, expectedRevision: activeTurnRevision || undefined,
+      });
+      if (receipt && useAppStore.getState().sessionEpoch === state.sessionEpoch) state.reconcileControl(threadId, activeTurnId, receipt);
     } catch (error) {
-      if ((error as { status?: number }).status === 409) {
-        const snap = await api.getThreadSnapshot(threadId);
-        if (snap.turn_id === id && useAppStore.getState().sessionEpoch === epoch) useAppStore.getState().reconcileControl(threadId, id, snap);
+      if (!pending()) return;
+      try {
+        if ((error as { status?: number }).status !== 409) throw error;
+        if (current().activeTurnId === activeTurnId) {
+          const snap = await api.getThreadSnapshot(threadId);
+          if (!pending()) return;
+          if (snap.messages?.some(m => m.role === 'user' && (m.client_request_id || m.request_id) === requestId)) {
+            state.hydrateThreadHistory(threadId, snap.messages, current().nextBeforeSeq);
+            return;
+          }
+          if (current().activeTurnId === activeTurnId && (!snap.turn_id || snap.turn_id === activeTurnId)) {
+            if (['RUNNING', 'QUEUED', 'WAITING', 'PAUSED'].includes(snap.turn_status || snap.status)) {
+              state.reconcileControl(threadId, activeTurnId, snap);
+              throw error;
+            }
+            // Recover the final reply before the terminal cursor skips its SSE frame.
+            const page = await api.getThreadHistory(threadId, { limit: 60 });
+            if (!pending()) return;
+            const items = snap.messages ? [...snap.messages, ...page.items] : page.items;
+            state.hydrateThreadHistory(threadId, items, page.next_before_seq, false, snap.applied_seq);
+            if (current().activeTurnId === activeTurnId) state.applyThreadSnapshot(threadId, snap);
+            if (!pending()) return;
+          }
+        }
+      } finally {
+        if (pending()) removePending();
       }
-      throw error;
+      await submitChatTurn(threadId, { text, requestId });
     }
   }
-
-  const handleStop = async () => {
-    if (!activeTurnId) return;
-    setStopping(true);
-    try {
-      await control(activeTurnId, {
-        kind: 'CANCEL',
-        expectedRevision: activeTurnRevision || undefined,
-      });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t.common.unknownError);
-    } finally {
-      setStopping(false);
-    }
-  };
 
   async function handleSubmit(finalized?: string) {
     if (dictation.current) return finish('send');
@@ -413,25 +432,20 @@ export function Composer({
     const serialized = serializeDraft(value, tokens.current, useAppStore.getState().bots ?? [], bot.bot_id);
     const content = finalized === undefined ? serialized.text.trim() : serialized.text;
     if (!content.trim() && (finalized !== undefined || attachments.length === 0)) return;
-    if (submitting.current || stopping || upload.current || (isRunning && (!activeTurnId || !content))) return;
+    if (upload.current) return;
 
-    const submitted = version.current;
-    submitting.current = true;
-    setSending(true);
+    const plainSteer = isRunning && !reply && !attachments.length && !serialized.mentions.length;
+    const sentTokens = tokens.current;
+    const epoch = useAppStore.getState().sessionEpoch;
     setMentionOpen(false);
+    edit('');
+    if (attachments.length) setAttachments([]);
+    if (reply) setReplyTarget(threadId);
     try {
-      if (isRunning && reply) {
-        toast.info(zh ? '请等待当前回复完成后再发送引用。' : 'Wait for this turn to finish before replying.');
-        return;
-      }
-      if (isRunning && activeTurnId) {
-        await control(activeTurnId, {
-          kind: 'STEER',
-          text: content,
-          expectedRevision: activeTurnRevision || undefined,
-        });
+      if (plainSteer) {
+        await steer(content);
       } else {
-        const attachmentIds = attachments.map((a) => a.artifactId);
+        // Control accepts text only. Queue rich messages intact through SUBMIT.
         const options: Record<string, unknown> = {};
         if (serialized.mentions.length) {
           const shift = serialized.text.indexOf(content);
@@ -439,25 +453,27 @@ export function Composer({
         }
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
-        const sentText = content || attachments.map((a) => `[${a.file.name}]`).join(' ');
         await submitChatTurn(threadId, {
-          text: sentText,
+          text: content || attachments.map(a => `[${a.file.name}]`).join(' '),
           ...(reply && { reply_to: { message_id: reply.messageId, excerpt: reply.excerpt } }),
-          attachmentArtifactIds: attachmentIds,
+          attachmentArtifactIds: attachments.map(a => a.artifactId),
           options,
         }, attachments.map(({ artifactId, file }) => ({
           artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size,
         })));
-        if (reply && useAppStore.getState().threads[threadId]?.replyTarget === reply) setReplyTarget(threadId);
-        setAttachments(files => files.filter(file => !attachmentIds.includes(file.artifactId)));
       }
-      if (version.current === submitted) edit('');
       onSent?.();
     } catch (err) {
+      if (epoch !== useAppStore.getState().sessionEpoch) return;
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
-    } finally {
-      submitting.current = false;
-      setSending(false);
+      const currentReply = useAppStore.getState().threads[threadId]?.replyTarget;
+      if (latest.current.threadId !== threadId || currentReply ||
+          (reply && (draft.current || latest.current.attachments.length || upload.current))) return;
+      const prefix = draft.current ? `${value}\n` : value;
+      edit(prefix + draft.current, prefix.length);
+      tokens.current = [...sentTokens, ...tokens.current];
+      if (attachments.length) setAttachments(files => [...attachments, ...files]);
+      if (reply) setReplyTarget(threadId, reply);
     }
   };
 
@@ -512,11 +528,11 @@ export function Composer({
     }
   };
 
-  const hasInput = Boolean(text.trim()) || (!isRunning && attachments.length > 0);
-  const stopTurn = isRunning && !hasInput && !recording && !transcribing;
-  const actionTitle = stopTurn ? t.chat.stop : isRunning ? t.chat.steer : t.chat.send;
-  const circle = 'group relative grid size-[26px] pointer-coarse:size-11 shrink-0 place-items-center rounded-full disabled:opacity-50';
-  const iconButton = `${circle} bg-white/5 hover:text-white`;
+  const hasInput = Boolean(text.trim()) || attachments.length > 0 || recording || transcribing;
+  const actionTitle = !hasInput ? t.chat.startVoiceChat : isRunning ? t.chat.steer : t.chat.send;
+  const icon = (visible: boolean) => `absolute transition-[opacity,scale] duration-100 ease-out motion-reduce:transition-none ${visible ? 'opacity-100 scale-100' : 'opacity-0 scale-70'}`;
+  const circle = 'group relative grid size-[27px] pointer-coarse:size-11 shrink-0 place-items-center rounded-full disabled:opacity-50';
+  const iconButton = `${circle} bg-[#272727] text-[#9c9c9c] hover:text-white`;
   const accentButton = `${circle} bg-[var(--bot-accent)] text-white hover:brightness-110`;
   const tip = 'pointer-events-none absolute right-0 bottom-full z-20 mb-2 hidden whitespace-nowrap rounded-lg bg-neutral-800 px-2 py-1 text-xs text-white shadow-lg group-hover:block group-focus-visible:block';
 
@@ -598,7 +614,7 @@ export function Composer({
           }}
         />
         <div ref={menu.ref} className="relative shrink-0">
-          <button type="button" disabled={uploading || isRunning || recording || transcribing}
+          <button type="button" disabled={uploading || recording || transcribing}
             aria-expanded={menu.open} onClick={() => { setMentionOpen(false); menu.setOpen(!menu.open); }}
             title={zh ? '更多操作' : 'More actions'} className={iconButton}>
             {uploading ? <Loader2 size={16} className="animate-spin" /> : <Plus size={20} />}
@@ -685,22 +701,16 @@ export function Composer({
             {[5, 10, 14, 9, 6].map(height => <i key={height} className="w-0.5 rounded-full bg-white/70" style={{ height: `calc(3px + var(--level, 0) * ${height}px)` }} />)}
           </span>
         </button> : transcribing ? <button type="button" title={t.common.cancel} aria-label={t.common.cancel} className={iconButton} onClick={cancel}><X size={16} /></button>
-          : !voiceSessionOpen && <button type="button" disabled={sending || stopping || uploading} onClick={() => void startVoice(false)}
+          : !voiceSessionOpen && <button type="button" disabled={uploading} onClick={() => void startVoice(false)}
             onMouseDown={e => e.preventDefault()} aria-label={t.chat.voiceStart} aria-keyshortcuts="Control+d" className={iconButton}>
             <Mic size={16} /><span className={tip}>{t.chat.dictateHint} <kbd>Ctrl</kbd>+<kbd>D</kbd>{t.chat.dictateSuffix}</span>
           </button>}
-        {!(isRunning || hasInput || recording || transcribing || sending || stopping) ? !voiceSessionOpen && <button type="button" disabled={uploading}
-            onClick={onOpenVoiceSession} aria-pressed={voiceSessionOpen} aria-label={t.chat.startVoiceChat} className={accentButton}>
-            <AudioLines size={18} />
-            <span className={tip}>{t.chat.startVoiceChat}</span>
-          </button> : <button type="button"
-            disabled={transcribing || sending || stopping || uploading || (isRunning && !activeTurnId)}
-            onMouseDown={e => e.preventDefault()} onClick={() => stopTurn ? void handleStop() : void handleSubmit()}
-            title={transcribing ? t.chat.voiceTranscribing : actionTitle} aria-label={actionTitle} className={accentButton}>
-            {sending || stopping || transcribing ? <Loader2 size={16} className="animate-spin" /> : isRunning && !recording
-              ? (stopTurn ? <Square size={13} className="fill-current" /> : <CornerDownRight size={18} />)
-              : <ArrowUp size={19} />}
-          </button>}
+        {(!voiceSessionOpen || hasInput) && <button type="button" disabled={transcribing || uploading}
+          onMouseDown={e => e.preventDefault()} onClick={hasInput ? () => void handleSubmit() : onOpenVoiceSession}
+          title={transcribing ? t.chat.voiceTranscribing : actionTitle} aria-label={actionTitle} className={accentButton}>
+          <AudioLines aria-hidden size={18} className={icon(!hasInput)} />
+          <ArrowUp aria-hidden size={19} className={icon(hasInput)} />
+        </button>}
       </div>
     </div>
   );
