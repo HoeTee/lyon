@@ -40,6 +40,7 @@ const (
 
 // DaemonConfig configures a ws-daemon instance.
 type DaemonConfig struct {
+	IsolateExec bool   // Linux ws-daemon child with Landlock support
 	Mode        string // CLOUD | LOCAL
 	RootDir     string
 	TunnelAddr  string // gRPC host:port or http(s)://... for HTTP NDJSON fallback
@@ -346,6 +347,7 @@ func (q *SendQueue) signalSpaceLocked() {
 // --- Daemon Core ---
 
 type Daemon struct {
+	desktop       *desktopManager
 	cfg           DaemonConfig
 	mode          string
 	rootDir       string
@@ -394,6 +396,7 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	mcpMgr := newMcpManager(absRoot, mode == ModeCloud, stateDir)
 	mcpMgr.SetSandboxPolicy(mode, cfg.SandboxCmd)
 	return &Daemon{
+		desktop:       newDesktopManager(absRoot),
 		cfg:           cfg,
 		mode:          mode,
 		rootDir:       absRoot,
@@ -539,7 +542,7 @@ func (d *Daemon) requestAndAwaitUploadGrant(
 func (d *Daemon) helloFrame() *handsv1.DaemonFrame {
 	caps := []string{"kept_pty", "git_worktree", "mcp_watch", "retire_approval", "withdraw_presence"}
 	if d.mode == ModeCloud {
-		caps = append(caps, "oss_snapshot", "workspace_pkg")
+		caps = append(caps, "oss_snapshot", "workspace_pkg", "desktop")
 	}
 	return &handsv1.DaemonFrame{
 		Hello: &handsv1.Hello{
@@ -690,7 +693,7 @@ func (d *Daemon) HandleFrame(
 	// Step deduplication for idempotent operations (exclude interactive PTY attach/write/resize
 	// and WorkspacePkg ops so transient download errors retry cleanly).
 	dedupEligible := frame.StepID != "" &&
-		frame.WorkspacePkg == nil &&
+		frame.WorkspacePkg == nil && (frame.Desktop == nil || frame.Desktop.Op == "action") &&
 		(frame.Exec == nil || frame.Exec.Op == handsv1.ExecOpRun || frame.Exec.Op == "")
 	if dedupEligible {
 		if rec, exists := d.steps.Get(frame.StepID); exists {
@@ -730,6 +733,8 @@ func (d *Daemon) HandleFrame(
 		res, err = d.handleWorktree(ctx, frame)
 	case frame.Snapshot != nil:
 		res, err = d.handleSnapshot(ctx, frame)
+	case frame.Desktop != nil:
+		res, err = d.handleDesktop(ctx, frame)
 	case frame.WorkspacePkg != nil:
 		res, err = d.handleWorkspacePkg(ctx, frame)
 	default:
@@ -772,7 +777,7 @@ func (d *Daemon) handleQueryStep(ctx context.Context, req *handsv1.QueryStepReq)
 	if rec.RemoteHandle != "" {
 		if meta, found := d.procs.LookupHolder(rec.RemoteHandle); found {
 			stCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			st, err := holderStatus(stCtx, meta.SocketPath)
+			st, err := holderStatus(stCtx, meta.SocketPath, meta.Key)
 			cancel()
 			if err == nil && st != nil {
 				rec.OutputOffset = st.AbsOffset
@@ -933,6 +938,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return errors.New("tunnel address is required")
 	}
 
+	if d.mode == ModeCloud {
+		defer d.desktop.expire(time.Now(), true)
+		idleCtx, idleCancel := context.WithCancel(ctx)
+		defer idleCancel()
+		go d.desktop.run(idleCtx)
+	}
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	defer watchCancel()
 
@@ -1171,6 +1182,10 @@ func (d *Daemon) connectGRPC(ctx context.Context) error {
 			if rerr != nil {
 				recvDone <- rerr
 				return
+			}
+			if hf.Desktop != nil && hf.Desktop.Op == "attach" && d.mode == ModeCloud && hf.WorkspaceID == d.cfg.WorkspaceID {
+				go d.streamDesktop(workCtx, client, hf.Desktop)
+				continue
 			}
 			frameCopy := hf
 			go d.HandleFrame(workCtx, frameCopy, func(df *handsv1.DaemonFrame, prio uint32) {

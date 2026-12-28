@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -472,4 +473,15 @@ func (s *PublicServer) handleThreadSnapshot(w http.ResponseWriter, r *http.Reque
 		"messages": messages,
 		"snapshot": snapshotJSON, "snapshot_json": snapshotJSON, "delta_cursor": cursor.Delta,
 	})
+}
+
+// Older committed events predate the payload field; consult only their owning turn.
+func (s *PublicServer) originalRequestID(ctx context.Context, e seams.ThreadEvent, id string) string {
+	if id != "" || e.TurnID == "" || s.repo == nil {
+		return id
+	}
+	if t, err := s.repo.GetTurn(ctx, e.TurnID); err == nil && t != nil && t.ThreadID == e.ThreadID && t.UserID == e.UserID {
+		return t.RequestID
+	}
+	return ""
 }

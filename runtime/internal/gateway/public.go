@@ -352,6 +352,9 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("GET /v1/workspaces", s.handleListWorkspaces)
 	authed.HandleFunc("POST /v1/workspaces/local/pair", s.handlePairLocalWorkspace)
 	authed.HandleFunc("POST /v1/sessions/{sid}/workspaces/cloud/wake", s.handleWakeCloudWorkspace)
+	authed.HandleFunc("GET /v1/workspaces/{wid}/desktop/ws", s.handleDesktopWS)
+	authed.HandleFunc("GET /v1/workspaces/{wid}/desktop/thumbnail", s.handleDesktopThumbnail)
+	authed.HandleFunc("POST /v1/workspaces/{wid}/desktop/control", s.handleDesktopControl)
 	authed.HandleFunc("GET /v1/workspaces/{wid}", s.handleGetWorkspace)
 	authed.HandleFunc("GET /v1/workspaces/{wid}/fs/tree", s.handleWorkspaceFSTree)
 	authed.HandleFunc("GET /v1/workspaces/{wid}/fs/read", s.handleWorkspaceFSRead)
@@ -831,7 +834,7 @@ func (s *PublicServer) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		if authHeader == "" && r.URL.Path == realtimePath {
+		if authHeader == "" && (r.URL.Path == realtimePath || strings.HasPrefix(r.URL.Path, "/v1/workspaces/") && strings.HasSuffix(r.URL.Path, "/desktop/ws")) {
 			authHeader = realtimeBearer(r)
 		}
 		viaCookie := false

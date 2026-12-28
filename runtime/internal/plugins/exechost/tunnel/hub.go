@@ -117,6 +117,7 @@ type Callbacks struct {
 }
 
 type connectedDaemon struct {
+	desktop   desktopState
 	info      ConnectedWorkspace
 	ctrlCh    chan *handsv1.HostFrame // Priority 0: Cancel / Ping
 	normalCh  chan *handsv1.HostFrame // Priority 1: normal work
@@ -188,6 +189,20 @@ func (d *connectedDaemon) nextFrame(ctx context.Context) (*handsv1.HostFrame, er
 }
 
 func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
+	var finishAction func()
+	if r := frame.Desktop; r != nil {
+		if d.info.Mode != "CLOUD" || r.Op == "attach" {
+			return nil, seams.ErrForbidden
+		}
+		if r.Op == "action" {
+			end, err := d.beginAction(ctx, r.BotID)
+			if err != nil {
+				return nil, err
+			}
+			finishAction = end
+			defer end()
+		}
+	}
 	// Check the actual connection even if a daemon reconnected after enumeration.
 	if frame.WorkspacePkg != nil && d.info.Mode != "CLOUD" {
 		return nil, seams.ErrForbidden
@@ -221,6 +236,15 @@ func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *han
 
 	select {
 	case <-ctx.Done():
+		// A canceled caller does not imply the X11 action stopped. Keep its
+		// fence until Hands acknowledges completion or disconnects.
+		if finishAction != nil {
+			select {
+			case <-respCh:
+			case <-d.done:
+			case <-time.After(20 * time.Second):
+			}
+		}
 		return nil, ctx.Err()
 	case <-d.done:
 		return nil, seams.ErrWorkspaceOffline
@@ -237,8 +261,8 @@ func (d *connectedDaemon) deliverResponse(frame *handsv1.DaemonFrame) bool {
 		return false
 	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	ch, ok := d.pending[frame.ReqID]
-	d.mu.Unlock()
 	if !ok {
 		return false
 	}
@@ -290,12 +314,12 @@ type Hub struct {
 	tokens  map[string]PairTokenInfo
 	wsAuth  map[string]workspaceAuthInfo
 
-	peerMu        sync.Mutex
-	peers         map[string]*peerConnEntry
-	cleanupOnce   sync.Once
-	closeOnce     sync.Once
-	closeCh       chan struct{}
-	cleanupWG     sync.WaitGroup
+	peerMu      sync.Mutex
+	peers       map[string]*peerConnEntry
+	cleanupOnce sync.Once
+	closeOnce   sync.Once
+	closeCh     chan struct{}
+	cleanupWG   sync.WaitGroup
 }
 
 var (

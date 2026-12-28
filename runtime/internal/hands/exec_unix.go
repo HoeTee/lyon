@@ -57,7 +57,7 @@ func resolveExecArgv(argv []string) []string {
 
 // applySandboxWrapper optionally wraps argv in bwrap (Linux) or sandbox-exec (macOS)
 // when explicitly configured via DaemonConfig.SandboxCmd or LYON_SANDBOX_WRAPPER.
-func applySandboxWrapper(sandboxCmd, cwdAbs string, argv []string) ([]string, error) {
+func applySandboxWrapper(sandboxCmd, cwdAbs string, argv []string, private ...string) ([]string, error) {
 	mode := strings.TrimSpace(sandboxCmd)
 	if mode == "" || len(argv) == 0 {
 		return argv, nil
@@ -74,10 +74,15 @@ func applySandboxWrapper(sandboxCmd, cwdAbs string, argv []string) ([]string, er
 			"--bind", cwdAbs, cwdAbs,
 			"--dev", "/dev",
 			"--proc", "/proc",
-			"--unshare-net",
+			"--unshare-net", "--unshare-pid", "--tmpfs", "/tmp",
 			"--die-with-parent",
-			"--",
 		}
+		for _, dir := range private {
+			if dir != "" {
+				wrapped = append(wrapped, "--tmpfs", dir)
+			}
+		}
+		wrapped = append(wrapped, "--")
 		return append(wrapped, argv...), nil
 
 	case "sandbox-exec":

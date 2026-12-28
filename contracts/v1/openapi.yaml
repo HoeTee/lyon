@@ -43,6 +43,7 @@ components:
                   required: [seq, role, content]
                   properties:
                     seq: { type: integer, format: int64 }
+                    request_id: { type: string, description: Original turn submission request_id when available }
                     message_id: { type: string, description: Decimal event seq within this thread }
                     reply_to: { $ref: '#/components/schemas/ReplyTo' }
                     reactions: { type: array, items: { $ref: '#/components/schemas/Reaction' } }
@@ -71,6 +72,30 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/APIError' }
   schemas:
+    DesktopControl:
+      type: object
+      required: [bot_id, action, session_id]
+      properties:
+        bot_id: { type: string }
+        action: { type: string, enum: [take, release, heartbeat] }
+        session_id: { type: string, description: Unique live desktop WebSocket session identifier }
+        request_id: { type: string, format: uuid }
+    DesktopLease:
+      type: object
+      required: [active, holder_session_id, expires_at]
+      properties:
+        active: { type: boolean }
+        holder_session_id: { type: string }
+        expires_at: { type: string, format: date-time }
+    DesktopTakeover:
+      type: object
+      properties:
+        workspace_id: { type: string }
+        bot_id: { type: string }
+        reason: { type: string }
+        interaction_id: { type: string }
+        turn_id: { type: string }
+        step_id: { type: string }
     ArtifactCard:
       type: object
       required: [artifact_id, filename, mime_type, size_bytes, kind]
@@ -341,6 +366,8 @@ components:
             dedicated_speech: { type: boolean, description: Speech management and audio routing options supported }
             realtime_ws: { type: boolean }
             reply_to: { type: boolean }
+            cloud_desktop: { type: boolean }
+            message_request_id: { type: boolean }
             message_reactions: { type: boolean }
             speech_provider_patch: { type: boolean }
             voice_mode: { type: boolean }
@@ -751,7 +778,7 @@ paths:
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
       responses:
-        "200": { description: Projection snapshot with a separate recent messages array using HistoryPage item shape including reply_to and reactions }
+        "200": { description: Projection snapshot with a separate recent messages array using HistoryPage item shape including request_id, reply_to and reactions }
 
   /v1/threads/{tid}/history:
     get:
@@ -823,7 +850,7 @@ paths:
   /v1/threads/{tid}/events:
     get:
       summary: Plane-2 high-frequency Thread SSE stream (durable + delta w/ delta_id + resync)
-      description: Committed message.reaction frames carry Reaction. Public user and assistant payloads include message_id (decimal seq). Assistant messages may include delta_cursor (last streamed delta ID). Committed user_message payloads may include reply_to (ReplyTo), routine_id (string) and attachment_artifact_ids (string array). Tool results may include artifact_id (string). message_to_bot and message_from_bot carry PeerMarker metadata only.
+      description: Committed message.reaction frames carry Reaction. Public user and assistant payloads include message_id (decimal seq) and optional request_id (original submission ID, never synthesized). Assistant messages may include delta_cursor (last streamed delta ID). Committed user_message payloads may include reply_to (ReplyTo), routine_id (string) and attachment_artifact_ids (string array). Tool results may include artifact_id (string). message_to_bot and message_from_bot carry PeerMarker metadata only.
       parameters:
         - { name: tid, in: path, required: true, schema: { type: string } }
         - { name: cursor, in: query, schema: { type: integer } }
@@ -833,7 +860,7 @@ paths:
 
   /v1/inbox:
     get:
-      summary: List unified Needs You inbox items (APPROVAL, QUESTION, MCP_TRUST, UNKNOWN_RECONCILE, BOT_ESCALATION, BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL)
+      summary: List unified Needs You inbox items (APPROVAL, DESKTOP_TAKEOVER, QUESTION, MCP_TRUST, UNKNOWN_RECONCILE, BOT_ESCALATION, BOT_CREATE_PROPOSAL, ROUTINE_CREATE_PROPOSAL)
       parameters:
         - { name: status, in: query, schema: { type: string, enum: [OPEN, RESOLVED, CANCELLED] } }
         - { name: limit, in: query, description: 'Maximum number of items to return (default 50, max 200)', schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
@@ -986,6 +1013,50 @@ paths:
       responses:
         "200": { description: Cloud workspace ready }
 
+  /v1/workspaces/{wid}/desktop/ws:
+    get:
+      summary: Attach to a CLOUD desktop (explicit wake, binary RFB 3.8, watching by default)
+      description: Requires human workspace owner and allowed Origin. Supports bearer WebSocket subprotocol. Supply a unique session_id to enable take control. Closing releases control.
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+        - { name: bot_id, in: query, schema: { type: string, default: default } }
+        - { name: session_id, in: query, schema: { type: string, maxLength: 128 } }
+      responses:
+        "101": { description: Binary desktop stream }
+        "403": { description: Origin or access denied }
+        "503": { description: Desktop unavailable }
+  /v1/workspaces/{wid}/desktop/control:
+    post:
+      summary: Take, renew or release an exclusive 15 second human control lease
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DesktopControl' }
+      responses:
+        "200":
+          description: Current control lease
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DesktopLease' }
+        "409": { description: Session unavailable or control busy }
+  /v1/workspaces/{wid}/desktop/thumbnail:
+    get:
+      summary: Read a running desktop without waking or starting it
+      parameters:
+        - { name: wid, in: path, required: true, schema: { type: string } }
+        - { name: bot_id, in: query, schema: { type: string, default: default } }
+      responses:
+        "204": { description: No active display }
+        "200":
+          description: Current screenshot, never cached
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+            image/jpeg:
+              schema: { type: string, format: binary }
   /v1/workspaces/{wid}/fs/tree:
     get:
       description: Entries include name, path, is_dir and size. truncated indicates incomplete results.

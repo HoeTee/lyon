@@ -804,8 +804,8 @@ RETURNING id, user_id, thread_id, request_id, payload_sha, COALESCE(turn_id,''),
 			}
 			switch item.Kind {
 			case "CANCEL", "STEER", "PAUSE", "RESUME":
-				if _, err := tx.Exec(ctx, `INSERT INTO turns (turn_id,user_id,thread_id,status,created_at)
- SELECT turn_id,user_id,thread_id,'QUEUED',created_at FROM control_inbox
+				if _, err := tx.Exec(ctx, `INSERT INTO turns (turn_id,user_id,thread_id,status,created_at,request_id)
+ SELECT turn_id,user_id,thread_id,'QUEUED',created_at,request_id FROM control_inbox
  WHERE thread_id=$1 AND turn_id=$2 AND user_id=$3 AND kind='SUBMIT' AND status='PENDING'
  ON CONFLICT (turn_id) DO NOTHING`, item.ThreadID, item.TurnID, item.UserID); err != nil {
 					return mapPGErr(err)
@@ -1016,10 +1016,10 @@ func (s *Store) CreateTurn(ctx context.Context, guard *seams.LeaseGuard, turn se
 		}
 		_, err := tx.Exec(ctx, `
 INSERT INTO turns (turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-                   no_progress_streak, last_error_digest, same_error_streak, retry_at, target_workspace_id, execution_hint, options_json)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+                   no_progress_streak, last_error_digest, same_error_streak, retry_at, target_workspace_id, execution_hint, options_json,request_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 			turn.TurnID, turn.UserID, turn.ThreadID, turn.Status, rev, turn.Serial, turn.Failures, maxRetries,
-			turn.NoProgressStreak, nullStr(turn.LastErrorDigest), turn.SameErrorStreak, turn.RetryAt, nullStr(turn.TargetWorkspaceID), turn.ExecutionHint, jsonOrEmptyObj(turn.OptionsJSON),
+			turn.NoProgressStreak, nullStr(turn.LastErrorDigest), turn.SameErrorStreak, turn.RetryAt, nullStr(turn.TargetWorkspaceID), turn.ExecutionHint, jsonOrEmptyObj(turn.OptionsJSON), turn.RequestID,
 		)
 		return mapPGErr(err)
 	})
@@ -1030,10 +1030,10 @@ func (s *Store) GetTurn(ctx context.Context, turnID string) (*seams.Turn, error)
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json
+       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json, request_id
   FROM turns WHERE turn_id = $1`, turnID).Scan(
 			&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
+			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON, &t.RequestID,
 		))
 	})
 	if err != nil {
@@ -1055,9 +1055,9 @@ func (s *Store) GetTurnOrPending(ctx context.Context, userID, threadID, turnID s
 	}
 	queued := &seams.Turn{TurnID: turnID, ThreadID: threadID, UserID: userID, Status: "QUEUED", Revision: 1, MaxRetries: 3}
 	err = s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
-		return mapPGErr(tx.QueryRow(ctx, `SELECT created_at FROM control_inbox
+		return mapPGErr(tx.QueryRow(ctx, `SELECT created_at,request_id FROM control_inbox
  WHERE thread_id=$1 AND turn_id=$2 AND user_id=$3 AND kind='SUBMIT' AND status='PENDING'
- AND NOT EXISTS (SELECT 1 FROM turns WHERE turn_id=$2) LIMIT 1`, threadID, turnID, userID).Scan(&queued.CreatedAt))
+ AND NOT EXISTS (SELECT 1 FROM turns WHERE turn_id=$2) LIMIT 1`, threadID, turnID, userID).Scan(&queued.CreatedAt, &queued.RequestID))
 	})
 	if errors.Is(err, seams.ErrNotFound) {
 		// Claim or cancellation may have committed between the two reads.
@@ -1079,12 +1079,12 @@ func (s *Store) GetActiveTurn(ctx context.Context, threadID string) (*seams.Turn
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json
+       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json, request_id
   FROM turns
  WHERE thread_id = $1 AND status IN ('RUNNING','WAITING','PAUSED')
  LIMIT 1`, threadID).Scan(
 			&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
+			&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON, &t.RequestID,
 		))
 	})
 	if err != nil {
@@ -1098,7 +1098,7 @@ func (s *Store) ListTurnsByThread(ctx context.Context, threadID string) ([]seams
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retries,
-       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json
+       no_progress_streak, COALESCE(last_error_digest,''), same_error_streak, retry_at, created_at, updated_at, COALESCE(target_workspace_id,''), execution_hint, options_json, request_id
   FROM turns WHERE thread_id = $1 ORDER BY created_at ASC`, threadID)
 		if err != nil {
 			return mapPGErr(err)
@@ -1108,7 +1108,7 @@ SELECT turn_id, user_id, thread_id, status, revision, serial, failures, max_retr
 			var t seams.Turn
 			if err := rows.Scan(
 				&t.TurnID, &t.UserID, &t.ThreadID, &t.Status, &t.Revision, &t.Serial, &t.Failures, &t.MaxRetries,
-				&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON,
+				&t.NoProgressStreak, &t.LastErrorDigest, &t.SameErrorStreak, &t.RetryAt, &t.CreatedAt, &t.UpdatedAt, &t.TargetWorkspaceID, &t.ExecutionHint, &t.OptionsJSON, &t.RequestID,
 			); err != nil {
 				return mapPGErr(err)
 			}

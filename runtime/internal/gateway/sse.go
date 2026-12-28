@@ -339,6 +339,11 @@ func (s *PublicServer) handleThreadEventsSSE(w http.ResponseWriter, r *http.Requ
 			case "assistant_message", "assistant.message", "user_message", "user.message":
 				var fields map[string]json.RawMessage
 				if json.Unmarshal(payload, &fields) == nil && fields != nil {
+					if _, ok := fields["request_id"]; !ok {
+						if id := s.originalRequestID(ctx, evt, ""); id != "" {
+							fields["request_id"], _ = json.Marshal(id)
+						}
+					}
 					fields["message_id"], _ = json.Marshal(strconv.FormatInt(evt.Seq, 10))
 					payload, _ = json.Marshal(fields)
 				}

@@ -4,6 +4,7 @@ option go_package = "github.com/king-ly01/lyon-core/api/proto/handsv1;handsv1";
 
 service WorkspaceTunnel {
   // ws-daemon (CLOUD or LOCAL) connects outbound to Control Plane :9090
+  rpc DesktopStream(stream DesktopFrame) returns (stream DesktopFrame);
   rpc Connect(stream DaemonFrame) returns (stream HostFrame);
 }
 
@@ -35,6 +36,7 @@ message HostFrame {
     WorktreeReq       worktree        = 19;
     RetireApprovalReq retire_approval = 21;
     WorkspacePkgReq   workspace_pkg   = 22;
+    DesktopReq desktop = 23;
   }
   string action_sha    = 20;
 }
@@ -242,4 +244,19 @@ message WorkspacePkgReq {
   bytes               mcp_spec_json  = 9;
   map<string, string> env            = 10;
   bool                read_only      = 11;
+}
+
+message DesktopReq {
+  string bot_id = 1;
+  string op = 2;
+  bytes args = 3;
+  string stream_id = 4;
+}
+message DesktopFrame {
+  string stream_id = 1;
+  string workspace_id = 2;
+  string bot_id = 3;
+  string kind = 4; // OPEN | DATA | CLOSE | PING
+  bytes data = 5;
+  string error = 6;
 }

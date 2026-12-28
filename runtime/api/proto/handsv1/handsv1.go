@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -19,9 +21,19 @@ const (
 
 type jsonCodec struct{}
 
-func (jsonCodec) Marshal(v any) ([]byte, error)   { return json.Marshal(v) }
-func (jsonCodec) Unmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
-func (jsonCodec) Name() string                    { return CodecName }
+func (jsonCodec) Marshal(v any) ([]byte, error) {
+	if f, ok := v.(*DesktopFrame); ok {
+		return f.marshalWire(), nil
+	}
+	return json.Marshal(v)
+}
+func (jsonCodec) Unmarshal(b []byte, v any) error {
+	if f, ok := v.(*DesktopFrame); ok {
+		return f.unmarshalWire(b)
+	}
+	return json.Unmarshal(b, v)
+}
+func (jsonCodec) Name() string { return CodecName }
 
 func init() {
 	encoding.RegisterCodec(jsonCodec{})
@@ -39,23 +51,24 @@ func ServerOptionForceCodec() grpc.ServerOption {
 
 // HostFrame is sent from Control Plane / Brain to ws-daemon.
 type HostFrame struct {
-	ReqID       uint64         `json:"req_id,omitempty"`
-	StepID      string         `json:"step_id,omitempty"`
-	Priority    uint32         `json:"priority,omitempty"`
-	ThreadID    string         `json:"thread_id,omitempty"`
-	LeaseEpoch  int64          `json:"lease_epoch,omitempty"`
-	WorktreeID  string         `json:"worktree_id,omitempty"`
-	ReadOnly    bool           `json:"read_only,omitempty"`
-	WorkspaceID string         `json:"workspace_id,omitempty"`
-	ApprovalID  string         `json:"approval_id,omitempty"`
-	ActionSHA   string         `json:"action_sha,omitempty"`
-	Ping        *Ping          `json:"ping,omitempty"`
-	Fs          *FsRequest     `json:"fs,omitempty"`
-	Exec        *ExecRequest   `json:"exec,omitempty"`
-	McpProxy    *McpProxyReq   `json:"mcp_proxy,omitempty"`
-	Cancel      *CancelRequest `json:"cancel,omitempty"`
-	QueryStep   *QueryStepReq  `json:"query_step,omitempty"`
-	UploadGrant *UploadGrant   `json:"upload_grant,omitempty"`
+	Desktop        *DesktopReq        `json:"desktop,omitempty"`
+	ReqID          uint64             `json:"req_id,omitempty"`
+	StepID         string             `json:"step_id,omitempty"`
+	Priority       uint32             `json:"priority,omitempty"`
+	ThreadID       string             `json:"thread_id,omitempty"`
+	LeaseEpoch     int64              `json:"lease_epoch,omitempty"`
+	WorktreeID     string             `json:"worktree_id,omitempty"`
+	ReadOnly       bool               `json:"read_only,omitempty"`
+	WorkspaceID    string             `json:"workspace_id,omitempty"`
+	ApprovalID     string             `json:"approval_id,omitempty"`
+	ActionSHA      string             `json:"action_sha,omitempty"`
+	Ping           *Ping              `json:"ping,omitempty"`
+	Fs             *FsRequest         `json:"fs,omitempty"`
+	Exec           *ExecRequest       `json:"exec,omitempty"`
+	McpProxy       *McpProxyReq       `json:"mcp_proxy,omitempty"`
+	Cancel         *CancelRequest     `json:"cancel,omitempty"`
+	QueryStep      *QueryStepReq      `json:"query_step,omitempty"`
+	UploadGrant    *UploadGrant       `json:"upload_grant,omitempty"`
 	Snapshot       *SnapshotReq       `json:"snapshot,omitempty"`
 	TrustMcp       *TrustMcpReq       `json:"trust_mcp,omitempty"`
 	Worktree       *WorktreeReq       `json:"worktree,omitempty"`
@@ -324,6 +337,15 @@ func RegisterWorkspaceTunnelServer(s grpc.ServiceRegistrar, srv WorkspaceTunnelS
 		HandlerType: (*WorkspaceTunnelServer)(nil),
 		Streams: []grpc.StreamDesc{
 			{
+				StreamName: "DesktopStream", ServerStreams: true, ClientStreams: true,
+				Handler: func(srv any, stream grpc.ServerStream) error {
+					server, ok := srv.(DesktopServer)
+					if !ok {
+						return status.Error(codes.Unimplemented, "desktop disabled")
+					}
+					return server.DesktopStream(&grpc.GenericServerStream[DesktopFrame, DesktopFrame]{ServerStream: stream})
+				},
+			}, {
 				StreamName: "Connect",
 				Handler: func(srv any, stream grpc.ServerStream) error {
 					return srv.(WorkspaceTunnelServer).Connect(&workspaceTunnelConnectServer{stream})
@@ -336,6 +358,7 @@ func RegisterWorkspaceTunnelServer(s grpc.ServiceRegistrar, srv WorkspaceTunnelS
 }
 
 type WorkspaceTunnelClient interface {
+	DesktopStream(context.Context, ...grpc.CallOption) (DesktopClient, error)
 	Connect(ctx context.Context, opts ...grpc.CallOption) (WorkspaceTunnelConnectClient, error)
 }
 
@@ -466,4 +489,31 @@ func (c *tunnelRelayForwardClient) Recv() (*DaemonFrame, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+type DesktopReq struct {
+	BotID    string          `json:"bot_id"`
+	Op       string          `json:"op"`
+	Args     json.RawMessage `json:"args,omitempty"`
+	StreamID string          `json:"stream_id,omitempty"`
+}
+type DesktopFrame struct {
+	StreamID    string `json:"stream_id"`
+	WorkspaceID string `json:"workspace_id"`
+	BotID       string `json:"bot_id"`
+	Kind        string `json:"kind"`
+	Data        []byte `json:"data,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+type DesktopClient = grpc.BidiStreamingClient[DesktopFrame, DesktopFrame]
+type DesktopServer interface {
+	DesktopStream(grpc.BidiStreamingServer[DesktopFrame, DesktopFrame]) error
+}
+
+func (c *workspaceTunnelClient) DesktopStream(ctx context.Context, opts ...grpc.CallOption) (DesktopClient, error) {
+	stream, err := c.cc.NewStream(ctx, &grpc.StreamDesc{StreamName: "DesktopStream", ServerStreams: true, ClientStreams: true}, "/"+WorkspaceTunnelServiceName+"/DesktopStream", append([]grpc.CallOption{CallOptionForceCodec()}, opts...)...)
+	if err != nil {
+		return nil, err
+	}
+	return &grpc.GenericClientStream[DesktopFrame, DesktopFrame]{ClientStream: stream}, nil
 }

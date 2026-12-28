@@ -3,10 +3,12 @@ package hands
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"sync"
@@ -136,6 +138,7 @@ func (rb *RingBuffer) ReadFrom(offset uint64) (chunk []byte, actualStart, nextOf
 // --- Holder IPC Protocol ---
 
 type HolderOptions struct {
+	Key        string
 	SocketPath string
 	Cwd        string
 	Argv       []string
@@ -146,6 +149,7 @@ type HolderOptions struct {
 }
 
 type holderRequest struct {
+	Key    string `json:"key,omitempty"`
 	Op     string `json:"op"` // attach | write | resize | status | kill
 	Offset uint64 `json:"offset,omitempty"`
 	Data   string `json:"data,omitempty"` // base64 for write
@@ -176,7 +180,7 @@ type HolderStatus struct {
 }
 
 // RunHolder starts the target command inside a PTY (falling back to pipes if PTY unavailable),
-// buffers output in a 4 MiB RingBuffer, and serves attach/write/resize/status/kill over Unix socket.
+// buffers output in a bounded RingBuffer, and serves attach/write/resize/status/kill over Unix socket.
 func RunHolder(ctx context.Context, opts HolderOptions) error {
 	if opts.SocketPath == "" {
 		return errors.New("holder socket path is required")
@@ -205,20 +209,26 @@ func RunHolder(ctx context.Context, opts HolderOptions) error {
 		return err
 	}
 
-	rb := NewRingBuffer(HolderRingBytes)
+	rb := NewRingBuffer(MaxCommandOutputBytes)
 
 	var (
 		writeMu sync.Mutex
 		doneCh  = make(chan struct{})
 	)
 
-	// Pump child output into the 4 MiB ring buffer.
+	// Pump child output into the bounded ring buffer.
 	go func() {
+		remaining := MaxCommandOutputBytes
 		buf := make([]byte, 16*1024)
 		for {
 			n, rerr := child.outputR.Read(buf)
 			if n > 0 {
-				rb.Write(buf[:n])
+				rb.Write(buf[:min(n, remaining)])
+				remaining -= n
+				if remaining < 0 {
+					_ = child.Kill()
+					break
+				}
 			}
 			if rerr != nil {
 				break
@@ -268,7 +278,7 @@ func RunHolder(ctx context.Context, opts HolderOptions) error {
 			}
 			return aerr
 		}
-		go handleHolderConn(holderCtx, conn, rb, child, &writeMu)
+		go handleHolderConn(holderCtx, conn, rb, child, &writeMu, opts.Key)
 	}
 }
 
@@ -277,15 +287,16 @@ func handleHolderConn(
 	conn net.Conn,
 	rb *RingBuffer,
 	child *holderChild,
-	writeMu *sync.Mutex,
+	writeMu *sync.Mutex, key string,
 ) {
 	defer conn.Close()
 
-	dec := json.NewDecoder(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	dec := json.NewDecoder(io.LimitReader(conn, 4<<20))
 	enc := json.NewEncoder(conn)
 
 	var req holderRequest
-	if err := dec.Decode(&req); err != nil {
+	if err := dec.Decode(&req); err != nil || subtle.ConstantTimeCompare([]byte(key), []byte(req.Key)) != 1 {
 		return
 	}
 
@@ -366,7 +377,7 @@ func handleHolderConn(
 
 // --- Holder Client ---
 
-func holderStatus(ctx context.Context, socketPath string) (*HolderStatus, error) {
+func holderStatus(ctx context.Context, socketPath, key string) (*HolderStatus, error) {
 	conn, err := dialHolder(ctx, socketPath)
 	if err != nil {
 		return nil, err
@@ -377,7 +388,7 @@ func holderStatus(ctx context.Context, socketPath string) (*HolderStatus, error)
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	}
-	if err := json.NewEncoder(conn).Encode(holderRequest{Op: "status"}); err != nil {
+	if err := json.NewEncoder(conn).Encode(holderRequest{Key: key, Op: "status"}); err != nil {
 		return nil, err
 	}
 	var resp holderResponse
@@ -397,14 +408,14 @@ func holderStatus(ctx context.Context, socketPath string) (*HolderStatus, error)
 	}, nil
 }
 
-func holderWrite(ctx context.Context, socketPath string, data []byte) error {
+func holderWrite(ctx context.Context, socketPath, key string, data []byte) error {
 	conn, err := dialHolder(ctx, socketPath)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := json.NewEncoder(conn).Encode(holderRequest{
+	if err := json.NewEncoder(conn).Encode(holderRequest{Key: key,
 		Op:   "write",
 		Data: base64.StdEncoding.EncodeToString(data),
 	}); err != nil {
@@ -420,14 +431,14 @@ func holderWrite(ctx context.Context, socketPath string, data []byte) error {
 	return nil
 }
 
-func holderResize(ctx context.Context, socketPath string, cols, rows uint16) error {
+func holderResize(ctx context.Context, socketPath, key string, cols, rows uint16) error {
 	conn, err := dialHolder(ctx, socketPath)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := json.NewEncoder(conn).Encode(holderRequest{
+	if err := json.NewEncoder(conn).Encode(holderRequest{Key: key,
 		Op:   "resize",
 		Cols: cols,
 		Rows: rows,
@@ -444,14 +455,14 @@ func holderResize(ctx context.Context, socketPath string, cols, rows uint16) err
 	return nil
 }
 
-func holderKill(ctx context.Context, socketPath string) error {
+func holderKill(ctx context.Context, socketPath, key string) error {
 	conn, err := dialHolder(ctx, socketPath)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if err := json.NewEncoder(conn).Encode(holderRequest{Op: "kill"}); err != nil {
+	if err := json.NewEncoder(conn).Encode(holderRequest{Key: key, Op: "kill"}); err != nil {
 		return err
 	}
 	var resp holderResponse
@@ -462,7 +473,7 @@ func holderKill(ctx context.Context, socketPath string) error {
 // holderAttach streams ring-buffered and live bytes from offset until EOF or ctx cancellation.
 func holderAttach(
 	ctx context.Context,
-	socketPath string,
+	socketPath, key string,
 	offset uint64,
 	onChunk func(absOffset uint64, data []byte),
 ) (endOffset uint64, exited bool, exitCode int32, err error) {
@@ -478,7 +489,7 @@ func holderAttach(
 	})
 	defer stopClose()
 
-	if err := json.NewEncoder(conn).Encode(holderRequest{Op: "attach", Offset: offset}); err != nil {
+	if err := json.NewEncoder(conn).Encode(holderRequest{Key: key, Op: "attach", Offset: offset}); err != nil {
 		return offset, false, 0, err
 	}
 

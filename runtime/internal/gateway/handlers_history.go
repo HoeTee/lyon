@@ -16,6 +16,7 @@ import (
 )
 
 type historyMessage struct {
+	RequestID string           `json:"request_id,omitempty"`
 	MessageID string           `json:"message_id,omitempty"`
 	ReplyTo   *seams.ReplyTo   `json:"reply_to,omitempty"`
 	Reactions []seams.Reaction `json:"reactions,omitempty"`
@@ -122,6 +123,7 @@ func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seam
 		return historyMessage{}, false
 	}
 	var m struct {
+		RequestID               string         `json:"request_id"`
 		ReplyTo                 *seams.ReplyTo `json:"reply_to"`
 		Role, Text              string
 		Content, Result, Output json.RawMessage
@@ -135,6 +137,7 @@ func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seam
 		msg.CreatedAt = &e.CreatedAt
 	}
 	if role != "tool" {
+		msg.RequestID = s.originalRequestID(ctx, e, m.RequestID)
 		msg.MessageID = strconv.FormatInt(e.Seq, 10)
 		msg.ReplyTo = m.ReplyTo
 		var content string

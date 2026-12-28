@@ -250,6 +250,7 @@ type Reaction struct {
 }
 
 type Turn struct {
+	RequestID         string          `json:"request_id,omitempty"`
 	TargetWorkspaceID string          `json:"target_workspace_id,omitempty"`
 	ExecutionHint     string          `json:"execution_hint,omitempty"`
 	OptionsJSON       json.RawMessage `json:"options_json,omitempty"`
