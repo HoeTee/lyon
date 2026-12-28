@@ -55,6 +55,15 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
   const [renaming, setRenaming] = useState<Bot>();
   const [editing, setEditing] = useState<string>();
   const closeMenu = useCallback(() => setMenu(null), []);
+  const sidebar = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const aside = sidebar.current!;
+    const preventBotMenu = (e: Event) => {
+      if (e.target instanceof Element && e.target.closest('[data-bot-entry]')) e.preventDefault();
+    };
+    aside.addEventListener('contextmenu', preventBotMenu, { capture: true, passive: false });
+    return () => aside.removeEventListener('contextmenu', preventBotMenu, true);
+  }, []);
   const user = useAppStore(s => s.user);
   const bots = useAppStore(s => s.bots);
   const threads = useAppStore(s => s.threads);
@@ -108,7 +117,7 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
   </>;
   const hiddenLabel = zh ? '已隐藏的助手' : 'Hidden Bots';
   return (
-    <aside className={`flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'grok-dialog w-[min(88vw,360px)]' : 'w-full'}`}>
+    <aside ref={sidebar} className={`flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'grok-dialog w-[min(88vw,360px)]' : 'w-full'}`}>
       {!collapsed && <div className="flex h-[60px] shrink-0 items-center gap-2.5 px-4">
         {mobile && <button type="button" className="sidebar-icon" title={t.common.close} onClick={() => setMobileSidebarOpen(false)}><X size={18} /></button>}
         <button className="sidebar-icon ml-auto bg-[var(--bg-elevated)]" title={t.common.search}

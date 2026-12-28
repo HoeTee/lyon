@@ -16,7 +16,12 @@ const select = vi.fn();
 const render = (rail = false) => act(() => root.render(createElement(LeftSidebar, { rail, onSelectAssistant: select })));
 const row = (id: string) => host.querySelector<HTMLButtonElement>(`nav button[aria-label="${id}"]`)!;
 const menu = () => document.querySelector('[role="menu"]')!;
-const open = (id: string) => act(() => { row(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+function rightClick(target: Element) {
+  const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+  act(() => { target.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+}
+const open = (id: string) => rightClick(row(id));
 const labels = () => Array.from(menu().querySelectorAll('button'), b => b.textContent);
 const click = async (label: string) => {
   const button = Array.from(document.querySelectorAll('button')).find(b => b.textContent === label)!;
@@ -42,6 +47,35 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('suppresses native menus on buttons, menu items and row padding when switching bots', async () => {
+  render();
+  open('Alpha');
+  const first = menu();
+  rightClick(first.querySelector('button')!);
+  expect(menu()).toBe(first);
+  rightClick(host.querySelector('[data-bot-entry="Bravo"]')!);
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+  await click('Pin');
+  expect(pins()).toEqual(['Bravo']);
+});
+
+it('opens once after a 500ms touch hold and consumes trailing touchend and contextmenu', () => {
+  vi.useFakeTimers();
+  render();
+  const button = row('Alpha');
+  const down = Object.assign(new MouseEvent('pointerdown', { bubbles: true, clientX: 80 }), { pointerType: 'touch' });
+  act(() => { button.dispatchEvent(down); });
+  act(() => vi.advanceTimersByTime(499));
+  expect(menu()).toBeNull();
+  act(() => vi.advanceTimersByTime(1));
+  expect((menu() as HTMLElement).style.left).toBe('80px');
+  const end = new Event('touchend', { bubbles: true, cancelable: true });
+  act(() => { button.dispatchEvent(end); });
+  expect(end.defaultPrevented).toBe(true);
+  rightClick(button);
+  expect((menu() as HTMLElement).style.left).toBe('80px');
 });
 
 it('centers wrapped pins with constant pitch, preserves append order and stacks each bot once on rail', async () => {

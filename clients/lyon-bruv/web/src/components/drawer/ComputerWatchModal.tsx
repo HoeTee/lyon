@@ -38,6 +38,14 @@ export default function ComputerWatchModal({ bot, workspaceId, takeover, onClose
   const bid = bot.bot_id;
 
   useEffect(() => {
+    const stage = screen.current!;
+    // noVNC handles right-button down/up on its canvas; only cancel the browser menu.
+    const preventMenu = (e: Event) => e.preventDefault();
+    stage.addEventListener('contextmenu', preventMenu, { capture: true, passive: false });
+    return () => stage.removeEventListener('contextmenu', preventMenu, true);
+  }, []);
+
+  useEffect(() => {
     if (!enabled) return;
     const id = uuidv7();
     let disposed = false;
@@ -202,7 +210,7 @@ export default function ComputerWatchModal({ bot, workspaceId, takeover, onClose
       </button>}
       <button autoFocus title={`${t.common.close} (Esc)`} onClick={onClose} className="flex items-center gap-2 rounded-full bg-white/10 px-3 py-2"><Minimize2 size={16} />Esc</button>
     </header>
-    <div className="relative min-h-0 flex-1 overflow-hidden">
+    <div className="relative min-h-0 flex-1 overflow-hidden" onContextMenu={e => { e.preventDefault(); e.stopPropagation(); }}>
       <div ref={screen} className="absolute inset-0 touch-none overflow-hidden" />
       {enabled && status !== 'connected' && <div role="status" className="absolute inset-0 grid place-content-center justify-items-center gap-3">
         <AssistantAvatar bot={bot} size="lg" working={status === 'connecting'} />

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { Bot } from '../../api/types';
 import { getMessages } from '../../i18n';
@@ -25,6 +25,7 @@ export function BotEntry({ bot, rail, pinned = false, view, onSelect, onMenu }: 
   const dwell = useRef<number>(undefined);
   const press = useRef<number>(undefined);
   const held = useRef(false);
+  const row = useRef<HTMLDivElement>(null);
   function dismiss() {
     clearTimeout(dwell.current);
     setAnchor(undefined);
@@ -41,7 +42,26 @@ export function BotEntry({ bot, rail, pinned = false, view, onSelect, onMenu }: 
     dismiss();
     onMenu({ x, y, botId: bot.bot_id });
   }
-  useEffect(() => () => { clearTimeout(dwell.current); clearTimeout(press.current); }, []);
+  function contextMenu(e: MouseEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!held.current) menu(e.clientX, e.clientY);
+  }
+  useEffect(() => {
+    const controller = new AbortController();
+    const options = { capture: true, passive: false, signal: controller.signal };
+    row.current!.addEventListener('contextmenu', e => e.preventDefault(), options);
+    row.current!.addEventListener('touchend', e => {
+      if (!held.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+    }, options);
+    return () => {
+      controller.abort();
+      clearTimeout(dwell.current);
+      clearTimeout(press.current);
+    };
+  }, []);
   useEffect(() => {
     if (!anchor) return;
     window.addEventListener('scroll', dismiss, true);
@@ -51,11 +71,21 @@ export function BotEntry({ bot, rail, pinned = false, view, onSelect, onMenu }: 
       window.removeEventListener('resize', dismiss);
     };
   }, [anchor]);
-  return <div className={`relative ${rail ? 'mx-auto mb-1 size-[52px]' : pinned ? 'w-full' : 'mx-3 mb-1 h-[54px]'}`}>
+  return <div ref={row} data-bot-entry={bot.bot_id} style={{ WebkitTouchCallout: 'none' }}
+    className={`relative select-none touch-manipulation ${rail ? 'mx-auto mb-1 size-[52px]' : pinned ? 'w-full' : 'mx-3 mb-1 h-[54px]'}`}
+    onContextMenuCapture={e => e.preventDefault()} onContextMenu={contextMenu}
+    onPointerDown={e => {
+      held.current = false;
+      dismiss();
+      if (e.pointerType !== 'touch') return;
+      const { clientX, clientY } = e;
+      press.current = window.setTimeout(() => { held.current = true; menu(clientX, clientY); }, 500);
+    }}
+    onPointerUp={() => clearTimeout(press.current)} onPointerCancel={() => clearTimeout(press.current)}
+    onPointerMove={e => { if (e.pointerType === 'touch') clearTimeout(press.current); }}>
     <button type="button" aria-label={name} aria-current={selected} aria-haspopup="menu"
       className={`flex w-full select-none items-center rounded-xl transition-colors ${selected ? 'bg-[var(--bg-active)]' : 'hover:bg-[var(--bg-hover)]'} ${rail ? 'h-full justify-center' : pinned ? 'h-[104px] flex-col gap-1.5 px-1 pt-3' : 'h-full gap-2.5 px-2 text-left'}`}
       onClick={e => { dismiss(); if (!held.current || !e.detail) onSelect(bot); held.current = false; }}
-      onContextMenu={e => { e.preventDefault(); menu(e.clientX, e.clientY); }}
       onKeyDown={e => {
         if (e.key === 'Escape') dismiss();
         if (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10')) return;
@@ -64,16 +94,7 @@ export function BotEntry({ bot, rail, pinned = false, view, onSelect, onMenu }: 
         menu(rect.left + 12, rect.bottom);
       }}
       onFocus={e => show(e.currentTarget)} onBlur={dismiss}
-      onMouseEnter={e => show(e.currentTarget)} onMouseLeave={dismiss}
-      onPointerDown={e => {
-        held.current = false;
-        dismiss();
-        if (e.pointerType !== 'touch') return;
-        const { clientX, clientY } = e;
-        press.current = window.setTimeout(() => { held.current = true; menu(clientX, clientY); }, 500);
-      }}
-      onPointerUp={() => clearTimeout(press.current)} onPointerCancel={() => clearTimeout(press.current)}
-      onPointerMove={e => { if (e.pointerType === 'touch') clearTimeout(press.current); }}>
+      onMouseEnter={e => show(e.currentTarget)} onMouseLeave={dismiss}>
       <span className={`grid shrink-0 place-items-center ${pinned && !rail ? 'size-14 [&>svg]:size-14' : 'size-9'}`}>
         <BotIndicator bot={bot} indicator={indicator} size={pinned && !rail ? 'lg' : 'md'} />
       </span>
