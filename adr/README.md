@@ -15,3 +15,4 @@
 | [0009](./0009-cross-bot-collaboration-and-voice-call-projection.md) | 跨 Bot 协作洁净时间线投影、`@Bot` 身份解析与持久化语音通话记录 | Accepted | 2026-12-27 |
 | [0010](./0010-go-core-cordis-plugin-control-cloud-only-extensions.md) | Go 主控核心 + TS Cordis 专职插件热插拔控制 + 双层容器隔离 + 云端独占扩展边界 | Accepted | 2026-12-27 |
 | [0011](./0011-public-progress-message-identity-and-speech-updates.md) | Bot 公开进度、消息身份与语音服务商原位编辑 | Accepted | 2026-12-28 |
+| [0012](./0012-cloud-multi-display-desktop-and-microvm-isolation.md) | 云端多屏桌面、独占接管与外网多租户隔离 | Accepted | 2026-12-28 |

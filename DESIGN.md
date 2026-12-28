@@ -203,3 +203,29 @@ PATCH 省略的字段保留原值；空对象、未知字段或 `null` 均返回
 ### 8.4 滚动部署时的 SPA 资源恢复
 
 网关对 `index.html` 设置 `Cache-Control: no-cache`，对存在的 `/assets/*` 文件设置 `Cache-Control: public, max-age=31536000, immutable`。缺失的 `/assets/*` 必须返回 HTTP `404`，禁止回退到 `index.html`。这样，旧页面按需加载已移除的分块时能明确识别加载失败，重新加载页面即可重新验证入口并获取新版分块地址。
+
+## 9. Wave 8：云端多屏桌面与多租户隔离
+
+同一用户的 Bot 共享一个云电脑 Pod。`ws-daemon` 按 `bot_id` 分配独立的 X11 `DISPLAY`，首次打开桌面或调用云端工具 `desktop_screenshot`、`desktop_action` 时才启动 Xvfb 和 openbox。纯文本任务无需图形进程。有头 Chromium 按屏幕槽位持久化配置，在 `open_url` 导航前同步同一工作区内活跃浏览器的 Cookie。详见 [ADR-0012](./adr/0012-cloud-multi-display-desktop-and-microvm-isolation.md)。
+
+### 9.1 桌面传输与控制权
+
+`x11vnc` 只监听 Pod 内的回环地址，最后一名观看者离开即停止。`ws-daemon` 为每个观看会话向外建立独立的 `handsv1.DesktopStream` 双向 gRPC 流，桌面数据有独立背压，不占用 `Connect` 的工具和心跳队列。工作区保持 `NetworkPolicy` 入站全禁（Ingress=0）。
+
+以下接口均以 `/v1/workspaces/{wid}/desktop` 为前缀，仅供云工作区的所有者以人类身份访问。客户端按 `cloud_desktop` 能力启用入口。
+
+| 接口 | 服务端行为 |
+| :--- | :--- |
+| `GET /thumbnail?bot_id=…` | 只读已运行的屏幕，返回不可缓存的 PNG 或 JPEG。工作区休眠、离线或目标屏未启动时返回 `204 No Content`，不唤醒、不建屏（[ADR-0005](./adr/0005-lease-fencing-and-cold-start-workspaces.md)）。 |
+| `GET /ws?bot_id=…&session_id=…` | 校验 Origin 后可显式唤醒，升级为二进制 RFB 3.8 WebSocket。默认 `Watching`，网关丢弃键盘、指针和剪贴板输入。接管须提供唯一的 `session_id`。 |
+| `POST /control` | 提交 `bot_id`、`session_id` 和 `action`。`take` 独占该屏，`heartbeat` 续租 15 秒，`release` 主动交还。会话不可用或控制权冲突返回 `409`。 |
+
+`Take control` 期间暂停该 Bot 的桌面操作派发。交还、连接关闭或租约到期后，等待中的操作可继续。遇到登录或人工验证时，Bot 可通过 `desktop_action` 的 `request_takeover` 在 Needs-You 收件箱发起 `DESKTOP_TAKEOVER`；用户仍须显式接管。
+
+### 9.2 外网多租户隔离路线
+
+Helm 的 `workspace.runtimeClassName` 经 `WORKSPACE_RUNTIME_CLASS` 写入新工作区的 `PodSpec.runtimeClassName`。留空沿用集群默认运行时。外网多租户部署需先安装并验证 Kata Containers + Firecracker MicroVM（`kata-fc`）或 gVisor（`runsc`）。Pod 内另以 DSec 限制 Agent Shell 的环境与文件访问，每条命令合并采集的输出上限为 256 KiB。
+
+### 9.3 消息的原始请求标识
+
+`message_request_id` 表示服务端支持透传提交轮次时的 `request_id`。线程历史、快照 `messages` 和 Plane-2 SSE 的已提交 `user_message`、`assistant_message` 均可携带该字段。同一轮的两条消息可共享 `request_id`，但各有自己的 `message_id`（§8.2）。缺少原始值时禁用 `Copy request ID`，不得用消息序号代替。
