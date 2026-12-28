@@ -36,7 +36,7 @@ class Source {
   start = vi.fn();
   stop = vi.fn();
 }
-const notes: Array<{ frequency: { value: number }; stop: ReturnType<typeof vi.fn> }> = [];
+const notes: Array<{ frequency: { value: number }; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }> = [];
 class Context {
   createOscillator() {
     const node = { frequency: { value: 0 }, connect: vi.fn(), start: vi.fn(), stop: vi.fn(), disconnect: vi.fn() };
@@ -227,9 +227,10 @@ it('routes a default native call, keeps playback and conversation alive on mute 
   const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id } as VoiceCall));
   const host = document.createElement('div');
   const root = createRoot(host);
+  const onCollapse = vi.fn(), onClose = vi.fn();
   const click = (n: number) => act(async () => host.querySelectorAll<HTMLButtonElement>('.voice-actions button')[n].click());
   try {
-    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose, onCollapse })));
     expect(socket.protocols).toEqual([]);
     expect(notes).toHaveLength(0);
     await act(async () => { socket.onopen(); socket.receive('session.updated'); });
@@ -262,16 +263,30 @@ it('routes a default native call, keeps playback and conversation alive on mute 
     expect(socket.sent[1].type).toBe('input_audio_buffer.append');
     expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
     expect(notes).toHaveLength(2);
+    vi.useFakeTimers();
     await click(3);
+    await click(3);
+    expect(host.querySelector('.voice-wave .sliding')).toBeTruthy();
+    expect(host.querySelector('.voice-actions[inert]')).toBeTruthy();
+    expect(notes[1].start).toHaveBeenCalledWith(3.09);
+    expect(notes[3].start).toHaveBeenCalledWith(3.09);
+    vi.advanceTimersByTime(224);
+    expect(onCollapse).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onCollapse).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(239);
+    expect(onClose).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onClose).toHaveBeenCalledOnce();
     expect(notes.map(n => n.frequency.value)).toEqual([660, 988, 988, 660]);
-    expect(notes[3].stop.mock.calls[0][0]).toBeCloseTo(3.18);
+    expect(notes[3].stop.mock.calls[0][0]).toBeCloseTo(3.225);
     expect(notes[0].stop).toHaveBeenCalledTimes(2);
     expect(stop).toHaveBeenCalledOnce();
     expect(socket.close).toHaveBeenCalledOnce();
     expect(sources[0].stop).toHaveBeenCalledOnce();
     expect(save).toHaveBeenCalledWith('t', expect.objectContaining({ ended_at: expect.any(String), turn_ids: [], summary: 'user: Question\nassistant: Final answer' }));
     expect(voiceTimeline(useAppStore.getState().threads.t).rows).toHaveLength(1);
-  } finally { await act(async () => root.unmount()); }
+  } finally { vi.useRealTimers(); await act(async () => root.unmount()); }
 });
 
 it('supports 24 kHz Qwen MaaS PCM without input transcription', async () => {

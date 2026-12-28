@@ -89,7 +89,7 @@ describe('inline Composer dictation', () => {
     expect(button('Dictate')!.textContent).toBe('Click or hold Ctrl+D to dictate');
     render({ voiceSessionOpen: true });
     expect(button('Start voice chat')).toBeNull();
-    expect(button('Dictate')!.disabled).toBe(true);
+    expect(button('Dictate')).toBeNull();
     expect(key('d', { ctrlKey: true })).toBe(false);
     edit('typed');
     expect(button('Send')!.disabled).toBe(false);

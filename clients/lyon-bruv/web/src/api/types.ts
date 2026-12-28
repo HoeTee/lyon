@@ -10,6 +10,8 @@ export interface CapabilitiesResp {
   contract_version: string;
   runtime_version?: string;
   features: {
+    cloud_desktop?: boolean;
+    message_request_id?: boolean;
     reply_to?: boolean;
     message_reactions?: boolean;
     speech_provider_patch?: boolean;
@@ -59,6 +61,8 @@ export interface AuthMethodsResp {
 
 export interface UserProfile {
   user_id: string;
+  admin?: boolean;
+  is_admin?: boolean;
   username: string;
   display_name?: string;
   email?: string;
@@ -256,6 +260,7 @@ export interface ReplyTo { message_id: string; excerpt: string }
 export interface Reaction { message_id: string; emoji: string; user_id: string; active: boolean }
 
 export interface HistoryMessage extends Partial<PeerMarker> {
+  request_id?: string;
   message_id?: string;
   reply_to?: ReplyTo;
   reactions?: Reaction[];
@@ -320,6 +325,7 @@ export interface InboxItem {
   thread_id: string;
   bot_id?: string;
   kind:
+    | 'DESKTOP_TAKEOVER'
     | 'APPROVAL'
     | 'QUESTION'
     | 'MCP_TRUST'

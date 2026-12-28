@@ -73,9 +73,15 @@ export function botView(bot: Bot, thread: ThreadProjection | undefined, locale: 
 
 export function FloatingTaskBar({ bot, thread }: { bot: Bot; thread: ThreadProjection }) {
   const locale = useAppStore((s) => s.locale);
+  const view = botView(bot, thread, locale);
+  const phrase = bot.progress_json?.turn_id === thread.activeTurnId && bot.progress_json?.summary?.trim();
+  if (view.indicator === 'dots' && (phrase || view.phase !== 'thinking')) {
+    view.indicator = 'avatar';
+    if (phrase) view.label = phrase;
+  }
   return (
     <div className="pt-2">
-      <ToolProgressPill tools={thread.activeTools} live={{ bot, ...botView(bot, thread, locale) }} />
+      <ToolProgressPill tools={thread.activeTools} live={{ bot, ...view }} />
     </div>
   );
 }

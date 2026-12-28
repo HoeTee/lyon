@@ -1,28 +1,22 @@
 import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/react-dom';
 import { createPortal } from 'react-dom';
 import { InlineMentions, RelayRow } from './mentions';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { hasSpeech } from '../../utils/markdownToSpeech';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import {
   ArrowDown,
   Copy,
-  Reply, Smile, Ellipsis,
+  Reply, Smile, SmilePlus, Ellipsis,
   ChevronDown,
   ChevronRight,
   ArrowUpRight,
-  Volume2,
-  Square,
-  Loader2,
   AudioLines,
   ThumbsUp,
   ThumbsDown,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { speakVoice, voiceError } from './VoiceSession';
 import type { Bot, InboxItem, ReplyTo, VoiceCall } from '../../api/types';
 import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
-import { unlockAudio } from '../../utils/audioOutput';
 import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
 import { messageGrouping } from '../../utils/messageGrouping';
@@ -58,83 +52,34 @@ function ThinkingAccordion({ thinking }: { thinking: string }) {
   );
 }
 
-function SpeakButton({ text, labeled, incomplete }: { text: string; labeled?: boolean; incomplete?: boolean }) {
-  const speakable = useMemo(() => !incomplete && hasSpeech(text), [text, incomplete]);
-  const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
-  const [retry, setRetry] = useState<() => void>();
-  const current = useRef<AbortController | null>(null);
-  const locale = useAppStore((s) => s.locale);
-  const t = getMessages(locale);
-  useLayoutEffect(() => {
-    setState('idle');
-    setRetry(undefined);
-    return () => {
-      current.current?.abort();
-      current.current = null;
-    };
-  }, [text, incomplete]);
-
-  const toggle = async () => {
-    if (retry) return retry();
-    if (current.current) {
-      current.current.abort();
-      current.current = null;
-      setState('idle');
-      return;
-    }
-    if (!speakable) return;
-    const run = new AbortController();
-    current.current = run;
-    setState('loading');
-    try {
-      unlockAudio();
-      await speakVoice(text, run.signal, {
-        ready: () => { if (current.current === run) setState('playing'); },
-        blocked: labeled ? action => setRetry(() => action) : undefined,
-      });
-    } catch (error) {
-      if (!run.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
-        toast.error(t.voiceSession[voiceError(error, 'audio')]);
-      }
-    } finally {
-      if (current.current === run) {
-        current.current = null;
-        setState('idle');
-      }
-    }
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={() => void toggle()}
-      disabled={!speakable}
-      className="disabled:opacity-40"
-      title={!incomplete && !speakable ? t.voiceSession.noSpeech : state !== 'idle' ? t.chat.voiceStopPlay : t.chat.voicePlay}
-    >
-      {retry ? (locale === 'zh-CN' ? '点击播放' : 'Tap to play') : state === 'loading' ? (
-        <Loader2 className="h-3 w-3 animate-spin" />
-      ) : state === 'playing' ? (
-        <Square className="h-3 w-3 fill-current" />
-      ) : (
-        <Volume2 className="h-3 w-3" />
-      )}
-      {labeled && !retry && (state !== 'idle' ? t.chat.voiceStopPlay : t.chat.voicePlay)}
-    </button>
-  );
-}
-
 export interface SheetActions {
   text: string;
-  incomplete?: boolean;
+  requestId?: string;
+  compact?: boolean;
   user: boolean;
   reply?: () => void;
   react?: (emoji: string) => void;
 }
 
-export function MessageActions({ text, reply, react, onClose, incomplete, user }: SheetActions & { onClose: () => void }) {
+function CopyActions({ text, requestId, onClose }: Pick<SheetActions, 'text' | 'requestId'> & { onClose: () => void }) {
+  const locale = useAppStore(s => s.locale);
+  const t = getMessages(locale);
+  function copy(value: string) {
+    void copyMessage(value, t);
+    onClose();
+  }
+  return <>
+    <button type="button" onClick={() => copy(text)}><Copy size={14} />{t.common.copy}</button>
+    <button type="button" disabled={!requestId?.trim()} className="disabled:opacity-40" onClick={() => requestId && copy(requestId)}>
+      <Copy size={14} />{locale === 'zh-CN' ? '复制请求 ID' : 'Copy request ID'}
+    </button>
+  </>;
+}
+
+export function MessageActions({ text, reply, react, onClose, requestId, compact, user }: SheetActions & { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const t = getMessages(useAppStore((s) => s.locale));
+  const locale = useAppStore(s => s.locale);
+  const t = getMessages(locale);
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
@@ -147,14 +92,11 @@ export function MessageActions({ text, reply, react, onClose, incomplete, user }
       }}
       className="fixed inset-x-0 top-auto bottom-[var(--keyboard-offset,0px)] mx-auto mb-3 w-[min(360px,92vw)] rounded-3xl bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/40">
       <div className="pb-safe grid p-2 text-sm [&>button]:flex [&>button]:min-h-11 [&>button]:items-center [&>button]:gap-3 [&>button]:rounded-xl [&>button]:px-4 [&>button:active]:bg-[var(--bg-hover)]">
-        <button type="button" onClick={() => { void copyMessage(text, t); onClose(); }}>
-          <Copy size={16} />{t.common.copy}
-        </button>
-        {!user && <SpeakButton text={text} labeled incomplete={incomplete} />}
-        {reply && <button type="button" onClick={() => { dialog.current?.close(); onClose(); reply(); }}>
+        <CopyActions text={text} requestId={requestId} onClose={onClose} />
+        {!compact && reply && <button type="button" onClick={() => { dialog.current?.close(); onClose(); reply(); }}>
           <Reply size={16} className={user ? '-scale-x-100' : ''} />{t.chat.quote}
         </button>}
-        {react && <div className="grid grid-cols-4 text-lg">{emojis.map(emoji => <button className="p-2" key={emoji} onClick={() => { react(emoji); onClose(); }}>{emoji}</button>)}</div>}
+        {!compact && react && <div className="grid grid-cols-4 text-lg">{emojis.map(emoji => <button className="p-2" key={emoji} onClick={() => { react(emoji); onClose(); }}>{emoji}</button>)}</div>}
       </div>
     </dialog>
   );
@@ -169,6 +111,7 @@ async function copyMessage(text: string, t: ReturnType<typeof getMessages>) {
   }
 }
 
+const EmojiPicker = lazy(() => import('./EmojiPicker'));
 const emojis = ['👍', '❤️', '😂', '😮', '🎉', '🔥', '👀', '🙏'];
 
 export function MessageBubble({
@@ -190,7 +133,6 @@ export function MessageBubble({
 }) {
   // Latch only at mount: a later delta must neither cancel nor restart the entrance.
   const [animate] = useState(entering);
-  const incomplete = streaming || message.failed;
   const user = message.role === 'user';
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
@@ -200,8 +142,8 @@ export function MessageBubble({
   const canReact = !!message.message_id && (!caps || !!caps.message_reactions);
   const canReply = !!message.message_id && (!caps || !!caps.reply_to);
   const id = message.message_id;
-  const [menu, setMenu] = useState<'emoji' | 'more' | null>(null);
-  const { refs, floatingStyles } = useFloating<HTMLDivElement>({ placement: 'top', strategy: 'fixed', whileElementsMounted: autoUpdate,
+  const [menu, setMenu] = useState<'emoji' | 'picker' | 'more' | null>(null);
+  const { refs, floatingStyles } = useFloating<HTMLButtonElement>({ placement: user ? 'bottom-end' : 'bottom-start', strategy: 'fixed', whileElementsMounted: autoUpdate,
     middleware: [offset(6), flip(), shift({ padding: 8, crossAxis: true })] });
   useEffect(() => {
     if (!menu) return;
@@ -227,19 +169,18 @@ export function MessageBubble({
     if (threadId && id) void toggleReaction(threadId, id, emoji).catch(() => toast.error(t.common.unknownError));
   }
   const reactions = visibleReactions(message);
-  const openActions = () => onLongPress({ text: message.content, user, incomplete,
+  const attached = [...new Set(reactions.map(r => r.emoji))];
+  const prior = useRef(attached);
+  useLayoutEffect(() => { prior.current = attached; });
+  const openActions = (compact = false) => onLongPress({ text: message.content, user, compact, requestId: message.request_id,
     reply: canReply ? reply : undefined, react: !user && canReact ? react : undefined });
-  const more = <button title={zh ? '更多' : 'More'} aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis size={14} /></button>;
+  const more = <button title={zh ? '更多' : 'More'} aria-expanded={menu === 'more'} onClick={e => { refs.setReference(e.currentTarget); setMenu(menu === 'more' ? null : 'more'); }}><Ellipsis size={14} /></button>;
   const press = useRef<AbortController | null>(null);
   const cancelPress = () => press.current?.abort();
   useEffect(() => () => press.current?.abort(), []);
   return (
     <div className={`flex flex-col ${user ? 'items-end' : 'items-start'} ${group.gapClass}`}>
-      {message.reply_to && <div className="mb-1 max-w-[80%] truncate rounded-lg border border-current/15 px-2 py-1 text-xs text-[var(--text-muted)]">{message.reply_to.excerpt}</div>}
-      {!!reactions.length && <div className="relative z-[1] -mb-2 flex max-w-[80%] flex-wrap gap-1 px-1">
-        {[...new Set(reactions.map(r => r.emoji))].map(emoji => <button key={emoji} className="rounded-full border border-white/10 bg-[#252525] px-2 py-0.5 text-sm"
-          disabled={!canReact || !reactions.some(r => r.user_id === me && r.emoji === emoji)} onClick={() => react(emoji)}>{emoji}</button>)}
-      </div>}
+      {message.reply_to && <div className="mb-1 max-w-[80%] truncate rounded-full border border-current/15 px-2 py-1 text-xs text-[var(--text-muted)]">{message.reply_to.excerpt}</div>}
       <div
         style={group.corners}
         onTouchStart={(event) => {
@@ -262,12 +203,21 @@ export function MessageBubble({
         onContextMenu={(event) => {
           if (window.matchMedia('(pointer: coarse)').matches) event.preventDefault();
         }}
-        className={`message-bubble ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[1.0rem] leading-[1.6] md:text-[0.96875rem] 2xl:text-[1.03125rem] [overflow-wrap:anywhere] ${
+        className={`message-bubble ${attached.length ? 'mt-5' : ''} ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[1.0rem] leading-[1.6] md:text-[0.96875rem] 2xl:text-[1.03125rem] [overflow-wrap:anywhere] ${
           user
             ? 'bg-[var(--bot-bubble-bg)] text-white'
             : 'bg-[var(--bg-surface)] dark:bg-[#1B1B1B] text-[var(--text-primary)]'
         }`}
       >
+        {!!attached.length && <div className={`absolute bottom-[calc(100%-11px)] z-[1] flex gap-1 ${user ? '-left-4' : '-right-4 flex-row-reverse'}`}>
+          {attached.map(emoji => <button key={emoji} className="reaction-pill rounded-full border border-white/10 bg-[#252525] px-2 py-0.5 text-sm"
+            ref={el => {
+              if (el && !prior.current.includes(emoji) && !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+                el.animate?.([{ transform: 'scale(.15)' }, { transform: 'scale(1.12)' }, { transform: 'scale(1)' }], 170);
+              }
+            }}
+            disabled={!canReact || !reactions.some(r => r.user_id === me && r.emoji === emoji)} onClick={() => react(emoji)}>{emoji}</button>)}
+        </div>}
         {user ? (
           <div className="whitespace-pre-wrap"><InlineMentions text={message.content} /></div>
         ) : (
@@ -281,19 +231,19 @@ export function MessageBubble({
         {message.failed && <p role="status" className="mt-2 text-xs text-rose-500">{locale === 'zh-CN' ? '回复已中断' : 'Reply interrupted'}</p>}
         {message.content && <button type="button" aria-label={zh ? '更多' : 'More'} aria-haspopup="dialog"
           className={`message-compact-actions absolute top-1/2 -translate-y-1/2 place-items-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)] ${user ? 'right-full' : 'left-full'}`}
-          onClick={openActions}><Ellipsis size={18} /></button>}
+          onClick={() => openActions(true)}><Ellipsis size={18} /></button>}
         {message.content && (
-          <div ref={refs.setReference} data-open={!!menu}
+          <div data-open={!!menu}
             className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button:hover]:text-[var(--text-primary)] ${user ? 'right-full pr-1.5' : 'left-full pl-1.5'}`}>
-            {user ? more : canReact && <button title={zh ? '回应' : 'React'} aria-expanded={menu === 'emoji'} onClick={() => setMenu(menu === 'emoji' ? null : 'emoji')}><Smile size={14} /></button>}
+            {user ? more : canReact && <button title={zh ? '回应' : 'React'} aria-expanded={menu === 'emoji' || menu === 'picker'} onClick={e => { refs.setReference(e.currentTarget); setMenu(menu === 'emoji' || menu === 'picker' ? null : 'emoji'); }}><Smile size={14} /></button>}
             <button title={zh ? '回复' : 'Reply'} disabled={!canReply} onClick={reply}><Reply size={14} className={user ? '-scale-x-100' : ''} /></button>
             {!user && more}
             {menu && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
-              className={`z-[100] grid max-h-[90dvh] max-w-[95vw] overflow-auto rounded-xl border border-current/10 bg-[var(--bg-surface)] p-1 text-sm text-[var(--text-primary)] shadow-xl [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-[var(--bg-hover)] ${menu === 'emoji' ? 'grid-cols-4 text-lg' : ''}`}>
-              {menu === 'emoji' ? emojis.map(emoji => <button key={emoji} onClick={() => react(emoji)}>{emoji}</button>) : <>
-                <button onClick={() => { void copyMessage(message.content, t); setMenu(null); }}><Copy size={14} />{t.common.copy}</button>
-                {!user && <SpeakButton text={message.content} incomplete={incomplete} labeled />}
-              </>}
+              className={`z-[100] max-h-[90dvh] max-w-[95vw] overflow-auto border border-white/10 bg-[#202020] text-sm text-white shadow-xl ${menu === 'more' ? 'grid w-[200px] rounded-xl p-1 [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10' : menu === 'emoji' ? 'flex rounded-full p-1 [&>button]:grid [&>button]:size-[30px] [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10' : 'rounded-2xl'}`}>
+              {menu === 'picker' ? <Suspense fallback={<div className="h-[277px] w-[264px]" />}><EmojiPicker choose={react} /></Suspense> : menu === 'emoji' ? <>
+                {['👍', '😀', '👎', '❤️', '😂'].map(emoji => <button className="text-lg" key={emoji} onClick={() => react(emoji)}>{emoji}</button>)}
+                <button aria-label={zh ? '更多表情' : 'More emoji'} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
+              </> : <CopyActions text={message.content} requestId={message.request_id} onClose={() => setMenu(null)} />}
             </div>, document.body)}
           </div>
         )}
@@ -302,8 +252,9 @@ export function MessageBubble({
   );
 }
 
-function VoiceCallRow({ threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
+function VoiceCallRow({ entering, threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
   threadId: string;
+  entering: boolean;
   row: CallRow;
   expanded: boolean;
   toggle: () => void;
@@ -312,17 +263,17 @@ function VoiceCallRow({ threadId, row, expanded, toggle, saving, rate, onQuote, 
 } & Pick<StreamProps, 'onQuote' | 'onLongPress'>) {
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
+  const [animate] = useState(entering);
   const { call, transcript } = row;
   const groups = expanded ? messageGrouping(transcript) : [];
   return (
-    <div className="mt-3">
+    <div className={`mt-2 ${animate ? 'grok-msg-enter' : ''}`}>
       <div className="flex items-center justify-center text-xs text-[var(--text-muted)] [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)]">
         <button type="button" aria-expanded={expanded} onClick={toggle}
           className="flex min-h-8 min-w-0 items-center gap-1.5 px-2">
           <AudioLines size={14} className="shrink-0" />
           <span className="truncate">{call.title.trim() || getMessages(locale).voiceSession.title}</span>
           <span className="shrink-0 tabular-nums">· {call.ended_at ? callDuration(call) : zh ? '通话中' : 'In progress'}</span>
-          <ChevronDown size={13} className={`shrink-0 motion-safe:transition-transform ${expanded ? 'rotate-180' : ''}`} />
         </button>
         {call.ended_at && (['up', 'down'] as const).map(value => {
           const Icon = value === 'up' ? ThumbsUp : ThumbsDown;
@@ -346,6 +297,7 @@ function VoiceCallRow({ threadId, row, expanded, toggle, saving, rate, onQuote, 
 }
 
 interface StreamProps {
+  hiddenCall?: string;
   bot: Bot;
   thread: ThreadProjection;
   threadInboxItems: InboxItem[];
@@ -363,6 +315,7 @@ export function MessageStream(props: StreamProps) {
 }
 
 function ThreadStream({
+  hiddenCall,
   bot,
   thread,
   threadInboxItems,
@@ -401,15 +354,17 @@ function ThreadStream({
       });
     }
   }
-  const { rows: messages, divider } = voiceTimeline(thread, unreadAfter);
-  const streaming = messages.at(-1)?.id === 'stream';
-  // Only the newly appended suffix can enter. History prepends and virtual remounts stay still.
-  const previous = useRef({ messages: thread.messages, streaming });
+  const { rows: messages, divider } = voiceTimeline(thread, unreadAfter, hiddenCall);
+  const previous = useRef(thread.messages);
+  const pendingCall = useRef<string>(undefined);
+  const enteringCall = !hiddenCall && pendingCall.current;
   useLayoutEffect(() => {
-    previous.current = { messages: thread.messages, streaming };
-  }, [thread.messages, streaming]);
-  const appendedFrom = thread.messages === previous.current.messages ? thread.messages.length
-    : previous.current.messages.length ? thread.messages.lastIndexOf(previous.current.messages.at(-1)!) + 1 : 0;
+    if (hiddenCall) pendingCall.current = hiddenCall;
+    else if (messages.some(m => m.id === `call-${pendingCall.current}`)) pendingCall.current = undefined;
+    previous.current = thread.messages;
+  });
+  // ID-based diff also handles an optimistic echo and the final arriving together.
+  const priorIds = thread.messages === previous.current ? undefined : new Set(previous.current.map(m => m.id));
   const hasSwarm = thread.swarmWorkers.length > 0;
   const keys = messages.map((m) => m.id);
   const swarmIndex = hasSwarm ? messages.length : -1;
@@ -417,7 +372,22 @@ function ThreadStream({
   const inboxStartIndex = keys.length;
   keys.push(...threadInboxItems.map((item) => `inbox-${item.item_id}`));
   const { status } = botActivity(bot, thread);
-  const taskIndex = ['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) ? keys.length : -1;
+  const generating = ['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) || !!thread.streamingText || !!thread.streamingThinking;
+  const taskIndex = generating ? keys.length : -1;
+  // Swap the live row for an equally tall gap; its fading copy never changes list height.
+  const lastTask = useRef<{ bot: Bot; thread: ThreadProjection }>(undefined);
+  const [tail, setTail] = useState<typeof lastTask.current>();
+  useLayoutEffect(() => {
+    if (generating) lastTask.current = { bot, thread };
+  }, [generating, bot, thread]);
+  useLayoutEffect(() => {
+    if (generating) { setTail(undefined); return; }
+    if (!lastTask.current) return;
+    setTail(lastTask.current);
+    lastTask.current = undefined;
+    const timer = setTimeout(() => setTail(undefined), 100);
+    return () => clearTimeout(timer);
+  }, [generating]);
   if (taskIndex !== -1) keys.push(`task-${thread.activeTurnId}`);
   const totalVirtualItems = keys.length;
   const groups = messageGrouping(messages, divider);
@@ -425,31 +395,28 @@ function ThreadStream({
     count: totalVirtualItems,
     getItemKey: (index) => keys[index],
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 96,
+    estimateSize: i => i === taskIndex ? 40 : 96,
     overscan: 6,
     paddingStart: thread.nextBeforeSeq > 0 ? 116 : 64,
-    paddingEnd: 16,
+    paddingEnd: generating ? 16 : 56,
     anchorTo: 'end',
     scrollEndThreshold: 32,
     initialOffset: saved?.offset,
     initialMeasurementsCache: saved?.measurements,
   });
 
-  const lastFinal = messages.at(streaming ? -2 : -1)?.id;
+  const lastFinal = messages.at(-1)?.id;
   const lastSeen = useRef(saved?.unreadAfter ?? lastFinal);
   const atBottom = useRef(!saved);
   useLayoutEffect(() => {
     if (!totalVirtualItems) return;
     if (atBottom.current) {
-      // A streaming bubble is inserted before the live task, so the last key may not change.
-      const smooth = lastSeen.current !== undefined && lastSeen.current !== lastFinal && !streaming &&
-        !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       lastSeen.current = lastFinal;
-      virtualizer.scrollToEnd({ behavior: smooth ? 'smooth' : 'auto' });
+      virtualizer.scrollToEnd({ behavior: 'auto' });
     } else if (lastSeen.current && !unreadAfter) {
       setUnreadAfter(lastSeen.current);
     }
-  }, [lastFinal, streaming, totalVirtualItems, unreadAfter, virtualizer]);
+  }, [lastFinal, generating, totalVirtualItems, unreadAfter, virtualizer]);
 
   useLayoutEffect(
     () => () => {
@@ -468,7 +435,10 @@ function ThreadStream({
   useLayoutEffect(() => {
     const el = parentRef.current;
     if (!el) return;
-    const updateJump = () => setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight > 160);
+    const updateJump = () => {
+      if (atBottom.current) el.scrollTop = el.scrollHeight;
+      setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight > 160);
+    };
     const observer = new ResizeObserver(updateJump);
     observer.observe(el);
     observer.observe(el.firstElementChild!);
@@ -564,7 +534,7 @@ function ThreadStream({
                         <span className="h-px flex-1 bg-current opacity-25" />
                       </div>
                     )}
-                    {'call' in message ? <VoiceCallRow threadId={thread.threadId} row={message} expanded={expanded.has(message.id)}
+                    {'call' in message ? <VoiceCallRow entering={enteringCall === message.call.call_id} threadId={thread.threadId} row={message} expanded={expanded.has(message.id)}
                       toggle={() => setExpanded(ids => {
                         const next = new Set(ids);
                         if (!next.delete(message.id)) next.add(message.id);
@@ -584,7 +554,7 @@ function ThreadStream({
                       message={message}
                       group={groups[index]}
                       streaming={message.id === 'stream'}
-                      entering={message.id === 'stream' ? !previous.current.streaming : !!message.liveAppend && thread.messages.includes(message, appendedFrom)}
+                      entering={!!message.liveAppend && !!priorIds && !priorIds.has(message.id)}
                       onQuote={onQuote}
                       onLongPress={onLongPress}
                     />}
@@ -601,14 +571,15 @@ function ThreadStream({
               </div>
             );
           })}
+          {!generating && tail && <div inert className="task-tail absolute inset-x-0 bottom-4 h-10 overflow-hidden"><FloatingTaskBar {...tail} /></div>}
         </div>
       </div>
       {showJump && (
         <button
           type="button"
           title={t.chat.scrollLatest}
-          onClick={() => virtualizer.scrollToEnd()}
-          className="absolute bottom-3 left-1/2 z-20 grid size-8 -translate-x-1/2 place-items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-md"
+          onClick={() => { atBottom.current = true; virtualizer.scrollToEnd(); }}
+          className="jump-latest absolute bottom-2 left-1/2 z-20 grid size-8 -translate-x-1/2 place-items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-md"
         >
           <ArrowDown size={16} />
         </button>

@@ -37,8 +37,8 @@ export function NeedsYouModal() {
   const filteredItems = openItems.filter((i) => {
     if (filter === 'all') return true;
     if (filter === 'approvals') return i.kind === 'APPROVAL' || i.kind === 'MCP_TRUST';
-    if (filter === 'questions') return i.kind === 'QUESTION';
-    return i.kind !== 'APPROVAL' && i.kind !== 'MCP_TRUST' && i.kind !== 'QUESTION';
+    if (filter === 'questions') return i.kind === 'QUESTION' || i.kind === 'DESKTOP_TAKEOVER';
+    return i.kind !== 'DESKTOP_TAKEOVER' && i.kind !== 'APPROVAL' && i.kind !== 'MCP_TRUST' && i.kind !== 'QUESTION';
   });
 
   const filters: Array<{ id: InboxFilter; label: string }> = [

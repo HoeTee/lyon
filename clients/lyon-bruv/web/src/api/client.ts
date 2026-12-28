@@ -736,6 +736,29 @@ export class LyonClient {
     return this.request<{ providers: SpeechProvider[] }>('GET', '/v1/speech/providers', { signal });
   }
 
+  desktopConnection(wid: string, bot_id: string, session_id: string) {
+    const url = new URL(this.buildUrl(`/v1/workspaces/${encodeURIComponent(wid)}/desktop/ws`), location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.search = new URLSearchParams({ bot_id, session_id }).toString();
+    return { url: url.href, wsProtocols: this.bearerToken ? ['bearer', this.bearerToken] : [] };
+  }
+
+  desktopControl(wid: string, bot_id: string, session_id: string, action: 'take' | 'release' | 'heartbeat') {
+    return this.request<{ active: boolean; holder_session_id: string; expires_at: string }>(
+      'POST', `/v1/workspaces/${encodeURIComponent(wid)}/desktop/control`, {
+        body: { bot_id, session_id, action }, keepalive: action === 'release',
+        signal: AbortSignal.timeout(5000),
+      });
+  }
+
+  async desktopThumbnail(wid: string, bot_id: string, signal: AbortSignal) {
+    const path = `/v1/workspaces/${encodeURIComponent(wid)}/desktop/thumbnail?${new URLSearchParams({ bot_id })}`;
+    const res = await fetch(this.buildUrl(path), { headers: this.buildAuthHeaders(), credentials: 'include', cache: 'no-store', signal });
+    if (res.status === 204) return null;
+    if (!res.ok) throw new Error('Thumbnail unavailable');
+    return res.blob();
+  }
+
   realtimeSocket(providerId: string) {
     const url = new URL(this.buildUrl('/v1/audio/realtime'), location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -873,10 +896,10 @@ export class LyonClient {
     });
   }
 
-  async uploadMarketPackage(file: File, displayName?: string): Promise<void> {
+  async uploadMarketPackage(file: File, displayName?: string, scope: 'USER' | 'GLOBAL' = 'USER'): Promise<void> {
     const formData = new FormData();
     formData.append('request_id', uuidv7());
-    formData.append('scope', 'USER');
+    formData.append('scope', scope);
     if (displayName?.trim()) {
       formData.append('display_name', displayName.trim());
     }

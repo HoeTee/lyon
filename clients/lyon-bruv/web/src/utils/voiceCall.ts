@@ -70,6 +70,7 @@ export function createVoiceCall(threadId: string) {
   }
 
   return {
+    id: call_id,
     summarize(text: string) {
       // The gateway caps summary at 32 KiB, including multibyte scripts.
       const bytes = new TextEncoder().encode(text);

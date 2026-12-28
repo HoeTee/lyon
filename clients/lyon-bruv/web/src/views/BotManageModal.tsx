@@ -135,11 +135,11 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
       {!data && !failed && <p role="status">{t.common.loading}</p>}
       <div hidden={skills} className="space-y-3">
         <div className="flex justify-between px-3 text-[13px]"><span className="text-white/65">{zh ? '助手的连接器' : "Bot's connectors"}</span>
-          <button disabled={busy || saving} onClick={() => store.setMarketplaceOpen(true, bot.bot_id)}>{zh ? '连接应用' : 'Connect apps'}</button>
+          <button disabled={busy || saving} onClick={() => store.setMarketplaceOpen(true, bot.bot_id)}>{t.marketplace.title}</button>
         </div>
         {data && !failed && <div className={`${card} space-y-2 text-[13px]`}>
           {connectors.map(item => <div className="flex items-center gap-2" key={item.id}><Plug size={15} />{item.display_name}</div>)}
-          {!connectors.length && <p className="flex items-center gap-2 text-white/75"><Plug className="shrink-0" size={15} />{zh ? '从账号库选择连接器，挂载后此助手即可使用。' : 'Connect apps from your library to use them with this Bot.'}</p>}
+          {!connectors.length && <p className="flex items-center gap-2 text-white/75"><Plug className="shrink-0" size={15} />{zh ? '从账号库安装插件，挂载后此助手即可使用。' : 'Install plugins from your library to use them with this Bot.'}</p>}
         </div>}
         <details className="space-y-3">
           <summary className="cursor-pointer px-3 py-2 text-xs text-white/55">{zh ? '高级设置 · 模型与外观' : 'Advanced settings · Model & Appearance'}</summary>

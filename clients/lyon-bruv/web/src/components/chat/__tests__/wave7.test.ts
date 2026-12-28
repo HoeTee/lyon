@@ -103,8 +103,12 @@ it('keeps public previews independent of live phases and suppresses stale termin
   const live = { ...bot, progress_json: progress };
   expect(botView(live, thread, 'en-US')).toMatchObject({ indicator: 'dots', preview: 'Done report' });
   act(() => root.render(h(FloatingTaskBar, { bot: live, thread })));
-  expect(host.querySelectorAll('.grok-dot')).toHaveLength(3);
+  expect(host.querySelectorAll('.grok-dot')).toHaveLength(0);
+  expect(host.querySelector('svg')).toBeTruthy();
   expect(host.querySelector('.grok-live-status')?.textContent).toBe('Putting it together');
+  act(() => root.render(h(FloatingTaskBar, { bot: { ...bot, progress_json: { status: 'RUNNING' } }, thread })));
+  expect(host.querySelectorAll('.grok-dot')).toHaveLength(3);
+  expect(host.querySelector('.grok-live-status')).toBeNull();
   progress.updated_at = '2026-01-03';
   progress.current_action = 'writing_file';
   expect(botView(live, thread, 'zh-CN')).toMatchObject({ indicator: 'avatar', preview: 'Summary', label: '正在保存文件…' });

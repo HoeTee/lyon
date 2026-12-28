@@ -107,8 +107,8 @@ describe('voice timeline', () => {
     const { rows } = voiceTimeline(live);
     expect(rows.map(row => row.id)).toEqual(['m1', 'call-abc', 'm20']);
     expect(rows[1]).toMatchObject({ transcript: expect.arrayContaining([expect.objectContaining({ id: 'stream', content: 'partial' })]) });
-    expect(voiceTimeline({ ...live, activeTurnId: 'typed' }).rows.at(-1)?.id).toBe('stream');
-    expect(voiceTimeline({ ...live, activeTurnId: null, streamingText: '', streamingThinking: '…' }).rows.at(-1)?.id).toBe('stream');
+    expect(voiceTimeline({ ...live, activeTurnId: 'typed' }).rows.at(-1)?.id).not.toBe('stream');
+    expect(voiceTimeline({ ...live, activeTurnId: null, streamingText: '', streamingThinking: '…' }).rows.at(-1)?.id).not.toBe('stream');
     expect(voiceTimeline(source).rows[1]).toMatchObject({ id: rows[1].id, transcript: expect.not.arrayContaining([expect.objectContaining({ id: 'stream' })]) });
   });
 

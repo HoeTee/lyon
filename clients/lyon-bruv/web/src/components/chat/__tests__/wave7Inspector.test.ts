@@ -187,6 +187,8 @@ it('retains the quoted target and clean draft on failure; clears on success', as
   await act(async () => root.render(h(Composer, { threadId: 'a', bot, activeTurnId: null, activeTurnRevision: 0, activeTurnStatus: 'IDLE', onOpenVoiceSession: vi.fn(), voiceSessionOpen: false })));
   const input = document.querySelector('textarea')!;
   expect(input.value).toBe('');
+  expect(input.placeholder).toBe('Reply...');
+  expect(input.closest('.composer-shell')?.querySelector('.reply-preview')?.textContent).toBe('same');
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Answer');
     input.dispatchEvent(new Event('input', { bubbles: true }));

@@ -311,6 +311,10 @@
   grid-template-rows: minmax(0, 1fr);
 }
 
+.composer-shell[data-reply="true"] { flex-wrap: wrap; }
+.reply-preview { order: -2; width: 100%; }
+.composer-shell[data-reply="true"] > div:has(textarea) { order: -1; flex: 0 0 100%; border-inline: 6px solid transparent; }
+.composer-shell[data-reply="true"] > div:has(> button[aria-expanded]) { margin-right: auto; }
 .grok-composer.pb-safe {
   padding-bottom: max(16px, env(safe-area-inset-bottom));
 }
@@ -487,8 +491,10 @@
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
 }
+@keyframes jump-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes task-out { to { opacity: 0; } }
 @keyframes grok-msg-enter {
-  from { opacity: 0; transform: translateY(8px); }
+  from { opacity: 1; transform: translateY(12px); }
   to { opacity: 1; transform: translateY(0); }
 }
 @keyframes grok-pulse { 50% { opacity: .5; } }
@@ -513,7 +519,9 @@
       color: transparent;
     }
   }
-  .grok-msg-enter { animation: grok-msg-enter 220ms cubic-bezier(0.22, 1, 0.36, 1); }
+  .grok-msg-enter { animation: grok-msg-enter 160ms ease-out; }
+  .jump-latest { animation: jump-in 120ms ease-out; }
+  .task-tail { animation: task-out 100ms ease-out forwards; }
   .grok-stream-tail { animation: grok-reveal 160ms ease-out; }
 }
 
@@ -527,12 +535,12 @@
 .voice-island {
   position: absolute; left: 50%; translate: -50% 0; pointer-events: auto;
   display: flex; align-items: center; gap: 8px; padding: 0 12px 0 8px;
-  width: var(--name-width, max-content); max-width: 46%; height: 40px; border-radius: 999px;
+  width: var(--name-width, max-content); max-width: 46%; height: 43px; border-radius: 999px;
   color: white; background: #1c1c1c; border: 1px solid rgb(255 255 255 / 10%);
 }
 .island-name { padding-left: 48px; padding-right: 12px; margin-inline: -48px -12px; height: 100%; }
 .voice-island[data-active="true"] {
-  z-index: 1; width: 293px; max-width: calc(100% - 12px); height: 50px; padding: 0 9px 0 12px;
+  z-index: 1; width: 313px; max-width: calc(100% - 12px); height: 53px; padding: 0 9px 0 12px;
   box-shadow: 0 8px 24px #0004, inset 0 1px #ffffff06;
 }
 .voice-island[data-active="true"] > svg { width: 24px; height: 24px; }
@@ -550,7 +558,8 @@
 .island-name:is(:hover,:focus-visible)::after { width: 16px; opacity: 1; text-align: right; }
 @media (prefers-reduced-motion: no-preference) {
   .island-name, .island-name::after { transition: opacity 160ms, width 200ms; }
-  .voice-island[data-active="false"] .island-name { transition-delay: 70ms; }
+  .voice-island[data-collapse="true"] .island-name { transition: opacity 90ms 150ms; }
+  .voice-island[data-collapse="true"] :is(.voice-wave,.voice-actions) { animation: task-out 100ms forwards; }
   @media (width < 64rem) {
     .inspector-clip { transition: background-color 220ms; }
     .inspector-clip[data-open="false"] { background-color: transparent; }
@@ -559,6 +568,13 @@
     @starting-style { .inspector-clip[data-open="true"] .inspector-panel { transform: translateX(100%); } }
   }
 }
+.voice-island[data-collapse="true"] { overflow: hidden; pointer-events: none; }
+.voice-island[data-collapse="true"] .voice-wave { position: absolute; left: calc(50% - 112px); width: 116px; }
+.voice-island[data-collapse="true"] .voice-actions { position: absolute; left: calc(50% + 12px); }
+@media (prefers-reduced-motion: reduce) {
+  .voice-island[data-collapse="true"] :is(.voice-wave,.voice-actions) { visibility: hidden; }
+}
+.voice-actions[inert] button:last-child { opacity: .45; }
 .voice-actions { display: flex; gap: 2px; }
 .voice-actions button {
   width: 32px; height: 32px; display: grid; place-items: center;
@@ -576,7 +592,7 @@
 @media (prefers-reduced-motion: no-preference) {
   dialog[open]::backdrop, .grok-backdrop { animation: grok-backdrop-in 160ms ease-out; }
   dialog[open], .grok-dialog { animation: grok-dialog-in 200ms var(--panel-ease-out); }
-  .voice-island, .voice-island > svg { transition: background-color 160ms, width 240ms var(--panel-ease-out), max-width 240ms var(--panel-ease-out), height 240ms var(--panel-ease-out), box-shadow 220ms var(--panel-ease-out); }
+  .voice-island, .voice-island > svg { transition: padding 240ms var(--panel-ease-out), background-color 160ms, width 240ms var(--panel-ease-out), max-width 240ms var(--panel-ease-out), height 240ms var(--panel-ease-out), box-shadow 220ms var(--panel-ease-out); }
   .voice-actions, .voice-wave { animation: grok-backdrop-in 140ms 70ms ease-out backwards; }
   .voice-wave .sliding::after { animation: voice-slide 1.25s ease-in-out infinite; }
   .voice-wave i { transition: transform 85ms linear, opacity 85ms linear; }

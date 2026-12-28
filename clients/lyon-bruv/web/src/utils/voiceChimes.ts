@@ -9,8 +9,8 @@ function play(notes: number[], duration: number, signal?: AbortSignal) {
     for (const [i, frequency] of notes.entries()) {
       const oscillator = ctx.createOscillator();
       const gain = ctx.createGain();
-      const at = start + i * duration * .42;
-      const end = at + duration * .58;
+      const at = start + i * .09;
+      const end = start + (i ? duration : .125);
       oscillator.frequency.value = frequency;
       gain.gain.setValueAtTime(0, at);
       gain.gain.linearRampToValueAtTime(.055, at + .012);
@@ -42,7 +42,7 @@ export function voiceChimes() {
     hangup() {
       if (ended) return;
       ended = true;
-      play([988, 660], .18);
+      play([988, 660], .225);
     },
   };
 }
