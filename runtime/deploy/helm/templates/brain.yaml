@@ -60,6 +60,12 @@ spec:
               value: "http://lyon-control-internal:8081"
             - name: CONTROL_RELAY_DEFAULT
               value: "lyon-control-relay:9091"
+            - name: WORKSPACE_RUNTIME_CLASS
+              value: {{ .Values.workspace.runtimeClassName | quote }}
+            - name: WORKSPACE_DESKTOP_ENABLED
+              value: {{ .Values.workspace.desktopEnabled | quote }}
+            - name: WORKSPACE_DESKTOP_MAX_DISPLAYS
+              value: {{ .Values.workspace.desktopMaxDisplays | quote }}
             - name: MAX_CODEMODE_WORKERS
               value: {{ .Values.brain.maxCodemodeWorkers | quote }}
             - name: BRAIN_MAX_CONCURRENT_RUNS

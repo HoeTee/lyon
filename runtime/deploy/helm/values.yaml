@@ -1,0 +1,6 @@
+# Shared defaults for the k3d and production profiles.
+workspace:
+  # Empty uses the cluster default. Set kata-fc or runsc after installing its RuntimeClass.
+  runtimeClassName: ''
+  desktopEnabled: true
+  desktopMaxDisplays: 4 # Maximum concurrent displays per workspace pod.

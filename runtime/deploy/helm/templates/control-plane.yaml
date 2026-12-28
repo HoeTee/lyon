@@ -54,6 +54,12 @@ spec:
               value: {{ .Values.controlPlane.provisionerBackend | default "k8s" | quote }}
             - name: WORKSPACE_IMAGE
               value: "{{ .Values.images.workspace.repository }}:{{ .Values.images.workspace.tag }}"
+            - name: WORKSPACE_RUNTIME_CLASS
+              value: {{ .Values.workspace.runtimeClassName | quote }}
+            - name: WORKSPACE_DESKTOP_ENABLED
+              value: {{ .Values.workspace.desktopEnabled | quote }}
+            - name: WORKSPACE_DESKTOP_MAX_DISPLAYS
+              value: {{ .Values.workspace.desktopMaxDisplays | quote }}
             - name: WORKSPACE_DIND_ENABLED
               value: {{ .Values.workspacePod.enableDindSidecar | quote }}
             - name: WORKSPACE_DIND_IMAGE
