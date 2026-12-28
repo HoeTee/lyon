@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
@@ -10,6 +11,7 @@ import (
 // ActiveRun tracks a live per-thread execution inside a Brain process (L1 volatile state).
 // Losing this map on pod crash has zero correctness impact because PG holds authoritative state.
 type ActiveRun struct {
+	screenshot atomic.Pointer[string]
 	ThreadID   string
 	TurnID     string
 	RunID      string

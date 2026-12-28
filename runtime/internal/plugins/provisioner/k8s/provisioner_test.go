@@ -354,3 +354,14 @@ func TestProvisioner_SATokenRotationTTLAnd401Retry(t *testing.T) {
 		t.Fatalf("unexpected auth rotation sequence: %v", seenAuths)
 	}
 }
+func TestWorkspaceRuntimeClass(t *testing.T) {
+	p := &Provisioner{}
+	for _, name := range []string{"", "kata-fc", "runsc"} {
+		t.Setenv("WORKSPACE_RUNTIME_CLASS", " "+name+" ")
+		spec := p.BuildPodManifest(seams.WorkspaceSpec{}).Spec
+		raw, _ := json.Marshal(spec)
+		if spec.RuntimeClassName != name || strings.Contains(string(raw), "runtimeClassName") != (name != "") {
+			t.Fatal(name, spec.RuntimeClassName)
+		}
+	}
+}

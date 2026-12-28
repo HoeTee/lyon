@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	MaxInlineOutputBytes = 64 * 1024 // 64 KiB
-	previewHeadBytes     = 16 * 1024
-	previewTailBytes     = 16 * 1024
+	MaxCommandOutputBytes = 256 << 10
+	MaxInlineOutputBytes  = 64 * 1024 // 64 KiB
+	previewHeadBytes      = 16 * 1024
+	previewTailBytes      = 16 * 1024
 )
 
 type activeProcess struct {
@@ -33,11 +34,13 @@ type activeProcess struct {
 	StepID     string
 	PGID       int
 	Tree       *procTreeHandle
+	HolderKey  string
 	HolderSock string
 	Cancel     context.CancelFunc
 }
 
 type holderMeta struct {
+	Key        string `json:"key,omitempty"`
 	TerminalID string `json:"terminal_id"`
 	SocketPath string `json:"socket_path"`
 	HolderPID  int    `json:"holder_pid"`
@@ -100,7 +103,7 @@ func (r *ProcessRegistry) LookupHolder(terminalID string) (*holderMeta, bool) {
 	if ok {
 		return m, true
 	}
-	if r.stateDir != "" {
+	if r.stateDir != "" && filepath.Base(terminalID) == terminalID && strings.HasPrefix(terminalID, "pty-") {
 		p := filepath.Join(r.stateDir, "pty", terminalID+".json")
 		if data, err := os.ReadFile(p); err == nil {
 			var diskMeta holderMeta
@@ -141,7 +144,7 @@ func (r *ProcessRegistry) CancelPrecise(targetThreadID, targetStepID string) int
 		}
 		if p.HolderSock != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = holderKill(ctx, p.HolderSock)
+			_ = holderKill(ctx, p.HolderSock, p.HolderKey)
 			cancel()
 			killed++
 		} else if p.Tree != nil {
@@ -236,18 +239,35 @@ func (d *Daemon) handleExecRun(
 		cwdAbs = filepath.Join(scopeAbs, filepath.FromSlash(cwdRel))
 	}
 
-	envExtra := req.EnvExtra
-	if d.stateDir != "" {
-		merged := make(map[string]string, len(req.EnvExtra)+2)
-		merged["LYON_STATE_DIR"] = d.stateDir
-		merged["LYON_PKGS_DIR"] = filepath.Join(d.stateDir, "pkgs")
-		for k, v := range req.EnvExtra {
-			merged[k] = v
+	env := buildExecEnv(req.EnvExtra)
+	if d.mode == ModeCloud {
+		for _, arg := range req.Argv {
+			if d.stateDir != "" && strings.Contains(arg, d.stateDir) || strings.Contains(arg, "/var/lib/ws-daemon") || strings.Contains(arg, "/proc/1/environ") || strings.Contains(arg, ".sock") && strings.Contains(arg, "lyon-pty-") {
+				return nil, newHandsError(CodeEACCES, "daemon control path denied", nil)
+			}
 		}
-		envExtra = merged
 	}
-	env := buildExecEnv(envExtra)
-
+	if sandbox := d.effectiveSandboxCmd(); sandbox != "" {
+		wrapped, err := applySandboxWrapper(sandbox, cwdAbs, resolveExecArgv(req.Argv), d.stateDir)
+		if err != nil {
+			return nil, err
+		}
+		copyReq := *req
+		copyReq.Argv = wrapped
+		req = &copyReq
+	}
+	if d.cfg.IsolateExec {
+		self, err := os.Executable()
+		if err != nil {
+			return nil, err
+		}
+		if d.selfBin != "" {
+			self = d.selfBin
+		}
+		copyReq := *req
+		copyReq.Argv = append([]string{self, "isolated-exec", d.stateDir}, req.Argv...)
+		req = &copyReq
+	}
 	if req.KeepPty {
 		return d.startKeptPty(ctx, frame, req, cwdAbs, env)
 	}
@@ -308,7 +328,7 @@ func isSensitiveEnvKey(key string) bool {
 			return true
 		}
 	}
-	for _, pre := range []string{"AWS_", "OPENAI_", "ANTHROPIC_", "GEMINI_"} {
+	for _, pre := range []string{"LD_", "DYLD_", "LYON_", "TUNNEL_", "WS_", "AWS_", "OPENAI_", "ANTHROPIC_", "GEMINI_"} {
 		if strings.HasPrefix(k, pre) {
 			return true
 		}
@@ -361,7 +381,7 @@ func filterExecEnv(hostEnv []string, extra map[string]string) []string {
 		if !ok || k == "" {
 			continue
 		}
-		if isSensitiveEnvKey(k) {
+		if strings.Contains(k, "=") || isSensitiveEnvKey(k) {
 			continue
 		}
 		up := strings.ToUpper(k)
@@ -380,7 +400,7 @@ func filterExecEnv(hostEnv []string, extra map[string]string) []string {
 		if strings.TrimSpace(k) == "" {
 			continue
 		}
-		if isSensitiveEnvKey(k) {
+		if strings.Contains(k, "=") || isSensitiveEnvKey(k) {
 			continue
 		}
 		up := strings.ToUpper(k)
@@ -431,6 +451,7 @@ func (d *Daemon) startKeptPty(
 
 	termID := "pty-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	sockPath := d.chooseHolderSocketPath(termID)
+	key := randomHex(32)
 
 	cols := req.Cols
 	if cols == 0 {
@@ -442,7 +463,7 @@ func (d *Daemon) startKeptPty(
 	}
 
 	args := []string{
-		"hold",
+		"hold", "--auth-stdin",
 		"--socket", sockPath,
 		"--cwd", cwdAbs,
 		"--cols", strconv.FormatUint(uint64(cols), 10),
@@ -455,6 +476,7 @@ func (d *Daemon) startKeptPty(
 	cmd := exec.Command(selfBin, args...)
 	cmd.Dir = cwdAbs
 	cmd.Env = env
+	cmd.Stdin = strings.NewReader(key)
 	configureDetachedHolderProc(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, newHandsError(CodeInternal, "start keptPty holder process", err)
@@ -473,7 +495,7 @@ func (d *Daemon) startKeptPty(
 			break
 		}
 		stCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-		st, err := holderStatus(stCtx, sockPath)
+		st, err := holderStatus(stCtx, sockPath, key)
 		cancel()
 		if err == nil && st != nil {
 			ready = true
@@ -486,7 +508,7 @@ func (d *Daemon) startKeptPty(
 		return nil, newHandsError(CodeInternal, "keptPty holder did not become ready in time", nil)
 	}
 
-	meta := &holderMeta{
+	meta := &holderMeta{Key: key,
 		TerminalID: termID,
 		SocketPath: sockPath,
 		HolderPID:  holderPID,
@@ -498,7 +520,7 @@ func (d *Daemon) startKeptPty(
 		ThreadID:   frame.ThreadID,
 		StepID:     frame.StepID,
 		PGID:       holderPID,
-		HolderSock: sockPath,
+		HolderSock: sockPath, HolderKey: key,
 	})
 
 	res := &handsv1.ResultFrame{
@@ -543,15 +565,6 @@ func (d *Daemon) runDirectExec(
 	}
 
 	execArgv := resolveExecArgv(req.Argv)
-	sandboxCmd := d.effectiveSandboxCmd()
-	if sandboxCmd != "" {
-		var sErr error
-		execArgv, sErr = applySandboxWrapper(sandboxCmd, cwdAbs, execArgv)
-		if sErr != nil {
-			return nil, sErr
-		}
-	}
-
 	cmd := exec.Command(execArgv[0], execArgv[1:]...)
 	cmd.Dir = cwdAbs
 	cmd.Env = env
@@ -629,10 +642,21 @@ func (d *Daemon) runDirectExec(
 			if n > 0 {
 				redacted := redact.Bytes(buf[:n])
 				outMu.Lock()
+				remaining := MaxCommandOutputBytes - combined.Len()
+				overflow := len(redacted) > remaining
+				if overflow {
+					redacted = redacted[:remaining]
+				}
 				startOff := absOffset
 				absOffset += uint64(len(redacted))
 				combined.Write(redacted)
 				outMu.Unlock()
+				if overflow {
+					_ = tree.Kill()
+				}
+				if len(redacted) == 0 {
+					return
+				}
 
 				if emit != nil {
 					emit(&handsv1.DaemonFrame{
@@ -707,6 +731,7 @@ func (d *Daemon) runDirectExec(
 	}
 
 	fullOutput := redact.Bytes(combined.Bytes())
+	fullOutput = fullOutput[:min(len(fullOutput), MaxCommandOutputBytes)]
 	grant := frame.UploadGrant
 	if grant == nil && frame.StepID != "" {
 		grant = d.takeUploadGrant(frame.StepID)
@@ -800,8 +825,9 @@ func (d *Daemon) handlePtyAttach(
 	}
 
 	var collected bytes.Buffer
-	endOffset, exited, exitCode, err := holderAttach(attachCtx, meta.SocketPath, req.OutputOffset, func(absOff uint64, data []byte) {
+	endOffset, exited, exitCode, err := holderAttach(attachCtx, meta.SocketPath, meta.Key, req.OutputOffset, func(absOff uint64, data []byte) {
 		redacted := redact.Bytes(data)
+		redacted = redacted[:min(len(redacted), MaxCommandOutputBytes-collected.Len())]
 		collected.Write(redacted)
 		if emit != nil {
 			emit(&handsv1.DaemonFrame{
@@ -861,7 +887,7 @@ func (d *Daemon) handlePtyWrite(ctx context.Context, req *handsv1.ExecRequest) (
 	if !ok {
 		return nil, newHandsError(CodeNotFound, fmt.Sprintf("terminal %q not found", req.TerminalID), nil)
 	}
-	if err := holderWrite(ctx, meta.SocketPath, req.StdinData); err != nil {
+	if err := holderWrite(ctx, meta.SocketPath, meta.Key, req.StdinData); err != nil {
 		return nil, newHandsError(CodeInternal, "pty write failed", err)
 	}
 	return &handsv1.ResultFrame{
@@ -878,7 +904,7 @@ func (d *Daemon) handlePtyResize(ctx context.Context, req *handsv1.ExecRequest) 
 	if !ok {
 		return nil, newHandsError(CodeNotFound, fmt.Sprintf("terminal %q not found", req.TerminalID), nil)
 	}
-	if err := holderResize(ctx, meta.SocketPath, uint16(req.Cols), uint16(req.Rows)); err != nil {
+	if err := holderResize(ctx, meta.SocketPath, meta.Key, uint16(req.Cols), uint16(req.Rows)); err != nil {
 		return nil, newHandsError(CodeInternal, "pty resize failed", err)
 	}
 	return &handsv1.ResultFrame{

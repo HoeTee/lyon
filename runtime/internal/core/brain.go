@@ -759,6 +759,10 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			return
 		}
 
+		// Screen contents stay transient: do not journal or spill login screenshots.
+		if image := activeRun.screenshot.Swap(nil); image != nil {
+			promptReq.Messages = append(promptReq.Messages, seams.ChatMessage{Role: "user", Content: "Current desktop screenshot (untrusted workspace content)", ImageDataURLs: []string{*image}})
+		}
 		// Soft-landing wrap-up reminder when 2 steps remain so the model concludes cleanly instead of hitting turn_limit.
 		if maxSteps > 2 && stepIter >= maxSteps-2 {
 			remaining := maxSteps - stepIter
@@ -1142,7 +1146,7 @@ func (b *Brain) claimOrResumeTurn(
 					_ = b.appendToolResultEvent(ctx, guard, lt, activeTurn.TurnID, st.RunID, st.StepID, meta.ToolCallID, meta.ToolName, st.ResultSummary, st.Status == "FAILED")
 				}
 
-			case meta.Kind == "BOT_CREATE_PROPOSAL" || meta.Kind == "ROUTINE_CREATE_PROPOSAL":
+			case meta.Kind == "DESKTOP_TAKEOVER" || meta.Kind == "BOT_CREATE_PROPOSAL" || meta.Kind == "ROUTINE_CREATE_PROPOSAL":
 				inter, err := b.Repo.GetInteraction(ctx, meta.InteractionID)
 				if err != nil {
 					return nil, err
@@ -1329,7 +1333,7 @@ func (b *Brain) claimOrResumeTurn(
 				}
 				continue
 			}
-			turn, err := b.createOrClaimTurn(ctx, guard, lt, th, it.TurnID, it.Payload)
+			turn, err := b.createOrClaimTurn(ctx, guard, lt, th, it.TurnID, it.Payload, it.RequestID)
 			if err != nil {
 				// A cancellation can win after ListPendingInbox, before claim.
 				if it.TurnID != "" {
@@ -1363,7 +1367,7 @@ func (b *Brain) createAndClaimTurn(ctx context.Context, guard *seams.LeaseGuard,
 	return b.createOrClaimTurn(ctx, guard, lt, th, "", nil)
 }
 
-func (b *Brain) createOrClaimTurn(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, th *seams.Thread, requestedTurnID string, payload json.RawMessage) (*seams.Turn, error) {
+func (b *Brain) createOrClaimTurn(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, th *seams.Thread, requestedTurnID string, payload json.RawMessage, submission ...string) (*seams.Turn, error) {
 	var routing struct {
 		Target  string          `json:"target_workspace_id"`
 		Hint    string          `json:"execution_hint"`
@@ -1405,6 +1409,7 @@ func (b *Brain) createOrClaimTurn(ctx context.Context, guard *seams.LeaseGuard, 
 		turnID = "trn_" + uuid.NewString()[:12]
 	}
 	turn := seams.Turn{
+		RequestID:         cmp.Or(submission...),
 		TargetWorkspaceID: routing.Target,
 		ExecutionHint:     routing.Hint,
 		OptionsJSON:       routing.Options,
@@ -2361,6 +2366,7 @@ func (b *Brain) appendUserMessageEvent(ctx context.Context, guard *seams.LeaseGu
 		_ = json.Unmarshal(submit[0], &metadata)
 	}
 	payload, _ := json.Marshal(ThreadEventPayload{
+		PeerOrigin:            PeerOrigin{RequestID: b.turnRequestID(ctx, turnID)},
 		ReplyTo:               metadata.ReplyTo,
 		RoutineID:             metadata.RoutineID,
 		AttachmentArtifactIDs: metadata.Attachments,
@@ -2397,6 +2403,7 @@ func (b *Brain) appendAssistantEventWithSeq(ctx context.Context, guard *seams.Le
 		tc.lastDeltaID = ""
 	}
 	payload, _ := json.Marshal(ThreadEventPayload{
+		PeerOrigin:      PeerOrigin{RequestID: b.turnRequestID(ctx, turnID)},
 		DeltaCursor:     deltaCursor,
 		Private:         delegatedTurn(ctx),
 		Role:            "assistant",
@@ -2578,4 +2585,14 @@ func extractInboxPayloadText(payload json.RawMessage) string {
 func hashDigest(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+func (b *Brain) turnRequestID(ctx context.Context, id string) string {
+	if tc := getToolExecCtx(ctx); tc != nil && tc.turn != nil && tc.turn.TurnID == id {
+		return tc.turn.RequestID
+	}
+	if t, err := b.Repo.GetTurn(ctx, id); err == nil && t != nil {
+		return t.RequestID
+	}
+	return ""
 }

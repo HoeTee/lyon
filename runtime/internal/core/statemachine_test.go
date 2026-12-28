@@ -145,8 +145,8 @@ func TestProvenanceAntiSpoofI10(t *testing.T) {
 
 func TestFixedBuiltinToolCount(t *testing.T) {
 	defs := FixedBuiltinToolDefs()
-	if len(defs) != 24 || len(FixedBuiltinToolNames) != 24 {
-		t.Fatalf("expected exactly 24 fixed builtin tools, got defs=%d names=%d", len(defs), len(FixedBuiltinToolNames))
+	if len(defs) != 26 || len(FixedBuiltinToolNames) != 26 {
+		t.Fatalf("expected exactly 26 fixed builtin tools, got defs=%d names=%d", len(defs), len(FixedBuiltinToolNames))
 	}
 	for i, d := range defs {
 		if d.Name != FixedBuiltinToolNames[i] {
@@ -154,7 +154,7 @@ func TestFixedBuiltinToolCount(t *testing.T) {
 		}
 	}
 	if FixedBuiltinToolNames[23] != "plugin_invoke" {
-		t.Fatalf("expected plugin_invoke at tail index 23, got %q", FixedBuiltinToolNames[23])
+		t.Fatalf("expected plugin_invoke at prefix index 23, got %q", FixedBuiltinToolNames[23])
 	}
 }
 

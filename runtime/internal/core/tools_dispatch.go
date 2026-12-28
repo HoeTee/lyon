@@ -65,6 +65,7 @@ func coreToolSchemas() map[string]middleware.RequiredFields {
 	return map[string]middleware.RequiredFields{
 		"fs_read":        {Required: []string{"path"}},
 		"fs_tree":        {},
+		"desktop_action": {Required: []string{"action"}}, "desktop_screenshot": {},
 		"fs_search":      {}, // accepts either "pattern" or "query" (checked in executor)
 		"fs_write":       {Required: []string{"path", "content"}},
 		"apply_patch":    {Required: []string{"patch"}},
@@ -261,7 +262,7 @@ func (b *Brain) onApprovalPark(ctx context.Context, req *middleware.ToolReq, _ s
 
 func needsCloudWake(tool string, turn *seams.Turn, ws *seams.Workspace, err error) bool {
 	switch tool {
-	case "fs_read", "fs_tree", "fs_search", "fs_write", "apply_patch", "exec", "exec_pty":
+	case "fs_read", "fs_tree", "fs_search", "fs_write", "apply_patch", "exec", "exec_pty", "desktop_action", "desktop_screenshot":
 	default:
 		return false
 	}
@@ -298,7 +299,17 @@ func (b *Brain) dispatchToolCall(
 		return &middleware.ToolResp{IsError: true, ErrorCode: "TOOL_DISABLED", Output: "Tool unavailable for this bot"}, nil
 	}
 	ctx = context.WithValue(ctx, bundleSnapshotKey{}, snapshot)
-	ws, err := b.resolveWorkspaceForArgs(ctx, tc.thread.UserID, tc.thread.SessionID, argsJSON)
+	routing := argsJSON
+	if toolName == "desktop_screenshot" || toolName == "desktop_action" {
+		if strings.EqualFold(tc.turn.ExecutionHint, "LOCAL") {
+			return &middleware.ToolResp{IsError: true, ErrorCode: "CLOUD_ONLY", Output: "Desktop requires a cloud workspace"}, nil
+		}
+		routing = json.RawMessage(`{}`)
+		if tc.turn.TargetWorkspaceID == "" {
+			routing = json.RawMessage(`{"workspace":"CLOUD"}`)
+		}
+	}
+	ws, err := b.resolveWorkspaceForArgs(ctx, tc.thread.UserID, tc.thread.SessionID, routing)
 	var pref struct {
 		Workspace string `json:"workspace"`
 	}
@@ -408,6 +419,8 @@ func workspaceOfflineNotDispatchedResponse() *middleware.ToolResp {
 
 func (b *Brain) executeToolFinal(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
 	switch req.ToolName {
+	case "desktop_screenshot", "desktop_action":
+		return b.execDesktop(ctx, req)
 	case "fs_read", "fs_tree", "fs_search", "fs_write", "apply_patch", "exec":
 		return b.execWorkspaceTool(ctx, req)
 	case "exec_pty":

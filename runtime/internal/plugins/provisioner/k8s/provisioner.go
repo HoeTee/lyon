@@ -323,6 +323,7 @@ type ObjectMeta struct {
 }
 
 type PodSpec struct {
+	RuntimeClassName              string              `json:"runtimeClassName,omitempty"`
 	RestartPolicy                 string              `json:"restartPolicy"`
 	ServiceAccountName            string              `json:"serviceAccountName,omitempty"`
 	AutomountServiceAccountToken  *bool               `json:"automountServiceAccountToken,omitempty"`
@@ -548,6 +549,7 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 			},
 		},
 		Spec: PodSpec{
+			RuntimeClassName:              strings.TrimSpace(os.Getenv("WORKSPACE_RUNTIME_CLASS")),
 			RestartPolicy:                 "Never",
 			ServiceAccountName:            p.serviceAccountName,
 			AutomountServiceAccountToken:  &automountFalse,

@@ -140,6 +140,11 @@ func (p *PolicyEngine) Evaluate(ctx context.Context, req seams.PolicyEvalReq) (s
 	case "brain.bot_read_history", "brain.recall_memory", "brain.load_skill",
 		"bot_read_history", "memory_recall", "skill_load":
 		return seams.PolicyAllow, nil
+	case "desktop_action", "desktop_screenshot":
+		if req.ExecutionKind != "CLOUD" || req.ThreadKind == "SWARM_WORKER" {
+			return seams.PolicyDeny, nil
+		}
+		return seams.PolicyAllow, nil
 	case "ask_question", "brain.schedule", "brain.remember", "memory_save", "skill_propose":
 		if req.ThreadKind == "SWARM_WORKER" {
 			return seams.PolicyFailClosedWorker, nil

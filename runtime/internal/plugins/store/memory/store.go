@@ -1457,7 +1457,7 @@ func (s *Store) turnOrPendingLocked(userID, threadID, turnID string) *seams.Turn
 	}
 	for _, it := range s.inbox {
 		if it.Kind == "SUBMIT" && it.Status == "PENDING" && it.UserID == userID && it.ThreadID == threadID && it.TurnID == turnID {
-			return &seams.Turn{UserID: userID, ThreadID: threadID, TurnID: turnID, Status: "QUEUED", Revision: 1, MaxRetries: 3, CreatedAt: it.CreatedAt, UpdatedAt: it.CreatedAt}
+			return &seams.Turn{RequestID: it.RequestID, UserID: userID, ThreadID: threadID, TurnID: turnID, Status: "QUEUED", Revision: 1, MaxRetries: 3, CreatedAt: it.CreatedAt, UpdatedAt: it.CreatedAt}
 		}
 	}
 	return nil
@@ -1537,6 +1537,7 @@ func (s *Store) UpdateTurn(ctx context.Context, guard *seams.LeaseGuard, turn se
 		}
 	}
 	cp := cloneTurn(turn)
+	cp.RequestID = ex.RequestID
 	cp.CreatedAt = ex.CreatedAt
 	cp.UpdatedAt = s.currentTime()
 	s.turns[turn.TurnID] = &cp

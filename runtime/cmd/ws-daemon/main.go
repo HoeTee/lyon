@@ -4,9 +4,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -15,6 +17,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 4 && os.Args[1] == "isolated-exec" {
+		if err := isolatedExec(os.Args[2], os.Args[3:]); err != nil {
+			log.Fatal("cloud exec isolation failed: ", err)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "hold" {
 		if err := runHoldCmd(os.Args[2:]); err != nil {
 			log.Fatalf("ws-daemon hold: %v", err)
@@ -28,6 +36,7 @@ func main() {
 
 func runHoldCmd(args []string) error {
 	fs := flag.NewFlagSet("hold", flag.ContinueOnError)
+	auth := fs.Bool("auth-stdin", false, "read holder IPC capability from stdin")
 	socketPath := fs.String("socket", "", "Unix domain socket path for holder control/attach")
 	cwd := fs.String("cwd", "", "Working directory for child process")
 	cols := fs.Uint("cols", 120, "Initial PTY columns")
@@ -48,7 +57,15 @@ func runHoldCmd(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return hands.RunHolder(ctx, hands.HolderOptions{
+	var key string
+	if *auth {
+		buf := make([]byte, 64)
+		if _, err := io.ReadFull(os.Stdin, buf); err != nil {
+			return err
+		}
+		key = string(buf)
+	}
+	return hands.RunHolder(ctx, hands.HolderOptions{Key: key,
 		SocketPath: *socketPath,
 		Cwd:        *cwd,
 		Argv:       argv,
@@ -90,6 +107,7 @@ func runDaemonCmd(args []string) error {
 
 	d, err := hands.NewDaemon(hands.DaemonConfig{
 		Mode:        *mode,
+		IsolateExec: runtime.GOOS == "linux" && hands.NormalizeMode(*mode) == hands.ModeCloud && !strings.EqualFold(strings.TrimSpace(*sandboxCmd), "bwrap"),
 		RootDir:     *root,
 		TunnelAddr:  *tunnel,
 		WorkspaceID: *workspaceID,

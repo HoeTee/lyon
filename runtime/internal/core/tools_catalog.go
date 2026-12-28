@@ -33,6 +33,7 @@ var FixedBuiltinToolNames = []string{
 	"skill_load",
 	"skill_propose",
 	"plugin_invoke",
+	"desktop_screenshot", "desktop_action",
 }
 
 // FixedBuiltinToolDefs returns the immutable built-in tool schemas placed in the prompt prefix.
@@ -158,13 +159,15 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 			Description: "Invoke a registered MCP or out-of-process plugin capability through the unified schema-validated plugin bus.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"},"arguments":{"type":"object"},"workspace":{"type":"string","enum":["AUTO","LOCAL","CLOUD"]}},"required":["target"]}`),
 		},
+		{Name: "desktop_screenshot", Description: "Observe this bot's CLOUD desktop (1280x800). A screenshot is attached to the next model request.", Parameters: json.RawMessage(`{"type":"object","properties":{}}`)},
+		{Name: "desktop_action", Description: "Operate this bot's CLOUD desktop. Use request_takeover with a reason for login, 2FA or CAPTCHA. Positive scroll delta moves down.", Parameters: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"enum":["open_url","click","double_click","type","key","scroll","wait","request_takeover"]},"url":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"},"text":{"type":"string"},"key":{"type":"string"},"delta":{"type":"integer"},"duration_ms":{"type":"integer"},"reason":{"type":"string"}}}`)},
 	}
 }
 
 // IsIdempotentTool reports whether a built-in tool has no irreversible external write side effects.
 func IsIdempotentTool(name string) bool {
 	switch name {
-	case "fs_read", "fs_tree", "fs_search", "artifact_read", "web_search", "web_fetch",
+	case "desktop_screenshot", "fs_read", "fs_tree", "fs_search", "artifact_read", "web_search", "web_fetch",
 		"tools_search", "tools_describe", "ask_question", "swarm_wait",
 		"bot_read_history", "memory_recall", "skill_load":
 		return true

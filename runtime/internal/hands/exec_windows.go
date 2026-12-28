@@ -145,7 +145,7 @@ func resolveExecArgv(argv []string) []string {
 	return argv
 }
 
-func applySandboxWrapper(sandboxCmd, _ string, argv []string) ([]string, error) {
+func applySandboxWrapper(sandboxCmd, _ string, argv []string, private ...string) ([]string, error) {
 	mode := strings.TrimSpace(sandboxCmd)
 	if mode == "" || len(argv) == 0 {
 		return argv, nil
