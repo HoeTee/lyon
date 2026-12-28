@@ -14,6 +14,31 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestWorkspaceEgressProxyEnv(t *testing.T) {
+	p, err := New(Config{APIServer: "https://k8s.local", BearerToken: "test", ExtraEnv: map[string]string{"http_proxy": "http://override"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, proxy := range []string{"", "http://user@egress:9092", "socks5://egress", "https:///", "http://egress:9092", "https://egress"} {
+		t.Setenv("WORKSPACE_EGRESS_PROXY_URL", proxy)
+		want := map[string]string{}
+		if proxy == "http://egress:9092" || proxy == "https://egress" {
+			want = map[string]string{"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "NO_PROXY": "127.0.0.1,localhost,.svc,.cluster.local,172.18.0.2"}
+		}
+		for _, v := range p.BuildPodManifest(seams.WorkspaceSpec{}).Spec.Containers[0].Env {
+			if strings.HasSuffix(strings.ToUpper(v.Name), "_PROXY") {
+				if value, ok := want[v.Name]; !ok || value != v.Value {
+					t.Errorf("unexpected %s", v.Name)
+				}
+				delete(want, v.Name)
+			}
+		}
+		if len(want) != 0 {
+			t.Error("missing proxy configuration")
+		}
+	}
+}
+
 func TestBuildPodManifestCompliance(t *testing.T) {
 	t.Setenv("WORKSPACE_DESKTOP_ENABLED", "false")
 	t.Setenv("WORKSPACE_DESKTOP_MAX_DISPLAYS", "1")

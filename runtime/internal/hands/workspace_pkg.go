@@ -481,7 +481,7 @@ func newPackageDownloadClient(timeout time.Duration, resolver *net.Resolver, tru
 	}
 	if len(trusted) == 0 {
 		cl := netguard.NewSSRFProtectedClient(timeout, resolver)
-		if tr, ok := cl.Transport.(*http.Transport); ok && baseTLS != nil && baseTLS.TLSClientConfig != nil {
+		if tr, ok := cl.Transport.(*netguard.ProtectedTransport); ok && baseTLS != nil && baseTLS.TLSClientConfig != nil {
 			tr.TLSClientConfig = baseTLS.TLSClientConfig.Clone()
 		}
 		return cl

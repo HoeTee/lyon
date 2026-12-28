@@ -9,6 +9,9 @@ func TestFilterExecEnvPreservesRuntimeVarsAndStripsSecrets(t *testing.T) {
 	hostEnv := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"HOME=/home/workspace",
+		"HTTP_PROXY=http://egress:9092",
+		"HTTPS_PROXY=http://user@egress:9092",
+		"NO_PROXY=localhost",
 		"PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers",
 		"NODE_PATH=/opt/playwright/node_modules",
 		"CHROMIUM_FLAGS=--no-sandbox --disable-dev-shm-usage",
@@ -25,6 +28,7 @@ func TestFilterExecEnvPreservesRuntimeVarsAndStripsSecrets(t *testing.T) {
 
 	got := filterExecEnv(hostEnv, map[string]string{
 		"CUSTOM_OK":   "yes",
+		"http_proxy":  "http://user@other",
 		"LLM_API_KEY": "should-be-stripped",
 	})
 	envMap := make(map[string]string, len(got))
@@ -42,6 +46,8 @@ func TestFilterExecEnvPreservesRuntimeVarsAndStripsSecrets(t *testing.T) {
 		"DOCKER_HOST":              "unix:///var/run/dind/docker.sock",
 		"XDG_CACHE_HOME":           "/home/workspace/.cache",
 		"CUSTOM_OK":                "yes",
+		"HTTP_PROXY":               "http://egress:9092",
+		"NO_PROXY":                 "localhost",
 	} {
 		if envMap[key] != want {
 			t.Errorf("expected %s=%q preserved, got %q", key, want, envMap[key])
@@ -49,6 +55,7 @@ func TestFilterExecEnvPreservesRuntimeVarsAndStripsSecrets(t *testing.T) {
 	}
 
 	for _, secretKey := range []string{
+		"HTTPS_PROXY", "http_proxy",
 		"OPENAI_API_KEY",
 		"PAIR_TOKEN",
 		"GITHUB_TOKEN",

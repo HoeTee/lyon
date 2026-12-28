@@ -26,6 +26,7 @@ const mcpSecretEnvPrefix = "LYON_MCP_SECRET_"
 // InternalAIConfig configures the :8081 Internal AI Gateway, WebSearch, and Remote MCP proxy server.
 // Only this server holds upstream LLM, web search, and remote MCP credentials (Brain holds zero keys).
 type InternalAIConfig struct {
+	WakeCloud      func(context.Context, string, string) (*seams.Workspace, error)
 	Models         seams.ModelProvider
 	WebSearch      seams.WebSearchProvider
 	Repo           seams.Repository
@@ -40,6 +41,7 @@ type InternalAIConfig struct {
 // InternalAIServer implements the :8081 internal endpoints called by Brain's
 // openai.GatewayClient, websearch.GatewayClient, and remote MCP D6 proxy.
 type InternalAIServer struct {
+	wakeCloud      func(context.Context, string, string) (*seams.Workspace, error)
 	models         seams.ModelProvider
 	webSearch      seams.WebSearchProvider
 	repo           seams.Repository
@@ -61,6 +63,7 @@ func NewInternalAIServer(cfg InternalAIConfig) *InternalAIServer {
 		pool = mcpclient.NewPool(mcpclient.PoolConfig{})
 	}
 	return &InternalAIServer{
+		wakeCloud:      cfg.WakeCloud,
 		models:         cfg.Models,
 		webSearch:      cfg.WebSearch,
 		repo:           cfg.Repo,
@@ -97,6 +100,7 @@ func (s *InternalAIServer) Handler() http.Handler {
 	})
 
 	internal := http.NewServeMux()
+	internal.HandleFunc("POST /internal/workspaces/wake-cloud", s.handleWakeCloud)
 	internal.HandleFunc("GET /internal/v1/models", s.handleListModels)
 	internal.HandleFunc("POST /internal/v1/chat/stream", s.handleChatStream)
 	internal.HandleFunc("POST /internal/v1/web/search", s.handleWebSearch)
@@ -123,6 +127,31 @@ func (s *InternalAIServer) internalTokenMiddleware(next http.Handler) http.Handl
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *InternalAIServer) handleWakeCloud(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UserID    string `json:"user_id"`
+		SessionID string `json:"session_id"`
+	}
+	if err := decodeStrictJSON(r, &req, false); err != nil || strings.TrimSpace(req.UserID) == "" || strings.TrimSpace(req.SessionID) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID", "user_id and session_id required")
+		return
+	}
+	if s.wakeCloud == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "WORKSPACE_OFFLINE", "cloud wake unavailable")
+		return
+	}
+	ws, err := s.wakeCloud(r.Context(), strings.TrimSpace(req.UserID), strings.TrimSpace(req.SessionID))
+	if errors.Is(err, seams.ErrWorkspaceOffline) || errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, r, http.StatusServiceUnavailable, "WORKSPACE_OFFLINE", "cloud workspace unavailable")
+		return
+	}
+	if err != nil || ws == nil {
+		writeError(w, r, http.StatusInternalServerError, "INTERNAL", "cloud wake failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, ws)
 }
 
 func (s *InternalAIServer) handleListModels(w http.ResponseWriter, r *http.Request) {

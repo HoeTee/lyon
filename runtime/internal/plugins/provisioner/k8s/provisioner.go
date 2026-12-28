@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -423,7 +424,21 @@ func (p *Provisioner) BuildPodManifest(ws seams.WorkspaceSpec) *PodManifest {
 	if p.enableDinD {
 		env = append(env, EnvVar{Name: "DOCKER_HOST", Value: "unix:///var/run/dind/docker.sock"})
 	}
+	proxy := strings.TrimSpace(os.Getenv("WORKSPACE_EGRESS_PROXY_URL"))
+	if u, err := url.Parse(proxy); err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
+		u.Hostname() != "" && u.User == nil && !strings.ContainsAny(proxy, "@$") &&
+		(u.Path == "" || u.Path == "/") && u.RawQuery == "" && u.Fragment == "" {
+		env = append(env,
+			EnvVar{Name: "HTTP_PROXY", Value: proxy},
+			EnvVar{Name: "HTTPS_PROXY", Value: proxy},
+			EnvVar{Name: "NO_PROXY", Value: "127.0.0.1,localhost,.svc,.cluster.local,172.18.0.2"},
+		)
+	}
 	for k, v := range p.extraEnv {
+		switch strings.ToUpper(k) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "WORKSPACE_EGRESS_PROXY_URL":
+			continue
+		}
 		if ForbiddenEnvKeys[k] || k == desktopconfig.EnabledEnv || k == desktopconfig.MaxEnv || k == desktopconfig.LegacyEnv {
 			continue
 		}

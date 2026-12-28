@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -162,6 +163,12 @@ func (b *Brain) execPtyTool(ctx context.Context, req *middleware.ToolReq) (*midd
 		return &middleware.ToolResp{IsError: true, ErrorCode: "INVALID_ARGS", Output: fmt.Sprintf("unsupported exec_pty op %q (use poll|write|resize|kill)", op)}, nil
 	}
 	res, err := b.ExecHost.Call(ctx, req.WorkspaceID, frame)
+	if errors.Is(err, seams.ErrWorkspaceOfflinePreDispatch) {
+		return workspaceOfflineNotDispatchedResponse(), nil
+	}
+	if tc := getToolExecCtx(ctx); tc != nil {
+		tc.dispatched = true
+	}
 	if err != nil {
 		return nil, err
 	}

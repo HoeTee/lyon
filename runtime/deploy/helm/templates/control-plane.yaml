@@ -1,3 +1,4 @@
+{{- $egress := .Values.workspacePod.egressProxy | default dict -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,7 +30,17 @@ spec:
               containerPort: 9090
             - name: relay
               containerPort: 9091
+            {{- if $egress.enabled }}
+            - name: egress
+              containerPort: 9092
+            {{- end }}
           env:
+            {{- if $egress.enabled }}
+            - name: WORKSPACE_EGRESS_PROXY_LISTEN
+              value: ":9092"
+            - name: WORKSPACE_EGRESS_PROXY_URL
+              value: "http://lyon-control-egress.{{ .Release.Namespace }}.svc.cluster.local:9092"
+            {{- end }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -168,3 +179,20 @@ spec:
     - name: relay
       port: 9091
       targetPort: 9091
+{{- if $egress.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lyon-control-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app: lyon-control-plane
+  ports:
+    - name: egress
+      protocol: TCP
+      port: 9092
+      targetPort: 9092
+{{- end }}

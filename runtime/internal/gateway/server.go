@@ -176,7 +176,14 @@ func NewControlPlane(cfg Config) *ControlPlane {
 	}
 	pub.SetHub(hub)
 
-	ai := NewInternalAIServer(InternalAIConfig{
+	cp := &ControlPlane{
+		cfg:            cfg,
+		Public:         pub,
+		Hub:            hub,
+		PluginRegistry: pluginReg,
+	}
+	cp.InternalAI = NewInternalAIServer(InternalAIConfig{
+		WakeCloud:      cp.WakeCloudForTool,
 		Models:         modelsProv,
 		WebSearch:      cfg.WebSearch,
 		Repo:           cfg.Repo,
@@ -187,13 +194,7 @@ func NewControlPlane(cfg Config) *ControlPlane {
 		PluginRegistry: pluginReg,
 	})
 
-	return &ControlPlane{
-		cfg:            cfg,
-		Public:         pub,
-		InternalAI:     ai,
-		Hub:            hub,
-		PluginRegistry: pluginReg,
-	}
+	return cp
 }
 
 // Start binds all enabled listeners and starts serving asynchronously until Shutdown is called.

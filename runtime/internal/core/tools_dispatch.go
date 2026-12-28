@@ -40,6 +40,7 @@ type toolExecCtx struct {
 	lastDeltaID   string
 	delegated     bool
 	workspaceID   string
+	dispatched    bool
 	thread        *seams.Thread
 	bot           *seams.Bot
 	turn          *seams.Turn
@@ -260,10 +261,17 @@ func (b *Brain) onApprovalPark(ctx context.Context, req *middleware.ToolReq, _ s
 	return nil
 }
 
-func needsCloudWake(tool string, turn *seams.Turn, ws *seams.Workspace, err error) bool {
+func cloudWorkspaceTool(tool string) bool {
 	switch tool {
 	case "fs_read", "fs_tree", "fs_search", "fs_write", "apply_patch", "exec", "exec_pty", "desktop_action", "desktop_screenshot":
+		return true
 	default:
+		return false
+	}
+}
+
+func needsCloudWake(tool string, turn *seams.Turn, ws *seams.Workspace, err error) bool {
+	if !cloudWorkspaceTool(tool) {
 		return false
 	}
 	if err != nil {
@@ -277,6 +285,14 @@ func needsCloudWake(tool string, turn *seams.Turn, ws *seams.Workspace, err erro
 	}
 	// AUTO can fall back to an offline local default when no cloud exists.
 	return ws.ExecutionKind == "CLOUD" || (ws.ExecutionKind == "LOCAL" && turn.TargetWorkspaceID == "")
+}
+
+func (b *Brain) wakeCloud(ctx context.Context, user, session, target string) *seams.Workspace {
+	ws, err := b.CloudWaker(ctx, user, session)
+	if err != nil || ws == nil || ws.ExecutionKind != "CLOUD" || ws.WorkspaceID == "" || (target != "" && ws.WorkspaceID != target) {
+		return nil
+	}
+	return ws
 }
 
 // dispatchToolCall resolves workspace metadata and invokes the full tool onion chain.
@@ -349,13 +365,11 @@ func (b *Brain) dispatchToolCall(
 	b.publishWake(ctx, seams.WakeThreadChannel(tc.thread.ThreadID))
 
 	if wake {
-		ws, err = b.CloudWaker(ctx, tc.thread.UserID, tc.thread.SessionID)
-		if err != nil || ws == nil || ws.ExecutionKind != "CLOUD" || ws.WorkspaceID == "" {
+		ws = b.wakeCloud(ctx, tc.thread.UserID, tc.thread.SessionID, tc.turn.TargetWorkspaceID)
+		if ws == nil {
 			return workspaceOfflineNotDispatchedResponse(), nil
 		}
-		if target := tc.turn.TargetWorkspaceID; target != "" && ws.WorkspaceID != target {
-			return workspaceOfflineNotDispatchedResponse(), nil
-		}
+		err = nil
 	}
 	wsID := ""
 	policyProfile := "default"
@@ -386,7 +400,18 @@ func (b *Brain) dispatchToolCall(
 
 	scoped := *tc
 	scoped.workspaceID = wsID
+	scoped.dispatched = false
 	resp, callErr := b.toolChain(withToolExecCtx(ctx, &scoped), req)
+	if !wake && !local && argsErr == nil && execKind == "CLOUD" && b.CloudWaker != nil && cloudWorkspaceTool(toolName) &&
+		!scoped.dispatched && callErr == nil && resp != nil && resp.IsError && resp.ErrorCode == "WORKSPACE_OFFLINE" && ctx.Err() == nil {
+		awake := b.wakeCloud(ctx, tc.thread.UserID, tc.thread.SessionID, tc.turn.TargetWorkspaceID)
+		// The effect journal may already bind this step to the original workspace.
+		if awake != nil && (wsID == "" || awake.WorkspaceID == wsID) && ctx.Err() == nil {
+			req.WorkspaceID, req.PolicyProfile = awake.WorkspaceID, awake.PolicyProfile
+			scoped.workspaceID = awake.WorkspaceID
+			resp, callErr = b.toolChain(withToolExecCtx(ctx, &scoped), req)
+		}
+	}
 	if callErr != nil && !req.Idempotent && isUnknownOutcomeErr(callErr) {
 		_ = b.Repo.SetThreadBlockedUnknown(ctx, req.ThreadID, true)
 	}

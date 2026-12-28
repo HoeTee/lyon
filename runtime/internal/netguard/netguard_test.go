@@ -3,14 +3,92 @@ package netguard
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/king-ly01/lyon-core/internal/seams"
+	"golang.org/x/net/dns/dnsmessage"
 )
+
+// ProxyFromEnvironment caches its first lookup for the lifetime of the process.
+func isolatedProxyTest(t *testing.T) bool {
+	if os.Getenv("NETGUARD_CHILD") == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "NETGUARD_CHILD="+t.Name(), "NO_PROXY=10.0.0.2", "REQUEST_METHOD=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	return false
+}
+
+func publicResolver() *net.Resolver {
+	return &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			var size [2]byte
+			if _, err := io.ReadFull(s, size[:]); err != nil {
+				return
+			}
+			buf := make([]byte, int(size[0])*256+int(size[1]))
+			var m dnsmessage.Message
+			if _, err := io.ReadFull(s, buf); err != nil || m.Unpack(buf) != nil {
+				return
+			}
+			m.Response = true
+			q := m.Questions[0]
+			if q.Type == dnsmessage.TypeA {
+				m.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, Type: q.Type}, Body: &dnsmessage.AResource{A: [4]byte{8, 8, 8, 8}}}}
+			}
+			buf, _ = m.Pack()
+			s.Write(append([]byte{byte(len(buf) >> 8), byte(len(buf))}, buf...))
+		}()
+		return c, nil
+	}}
+}
+
+func TestOperatorProxy(t *testing.T) {
+	if !isolatedProxyTest(t) {
+		return
+	}
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.String() != "http://public.example/test" {
+			t.Error("wrong target")
+		}
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	t.Setenv("HTTP_PROXY", srv.URL)
+	client := NewSSRFProtectedClient(2*time.Second, publicResolver())
+	for _, target := range []string{srv.URL, "http://127.0.0.1", "http://localhost", "http://169.254.169.254", "http://10.0.0.1", "http://10.0.0.2", "http://app.svc", "http://app.local", "http://app.internal"} {
+		if _, err := client.Get(target); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("%s: %v", target, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatal("proxy received blocked request")
+	}
+	resp, err := client.Get("http://public.example/test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 204 || hits.Load() != 1 {
+		t.Fatal("expected one proxied request")
+	}
+}
 
 func TestValidatePublicURLAndBlockedTargets(t *testing.T) {
 	ctx := context.Background()

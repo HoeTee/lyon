@@ -276,6 +276,9 @@ func (d *Daemon) handleExecRun(
 }
 
 var allowedExecEnvKeys = map[string]bool{
+	"HTTP_PROXY":               true,
+	"HTTPS_PROXY":              true,
+	"NO_PROXY":                 true,
 	"PATH":                     true,
 	"HOME":                     true,
 	"USER":                     true,
@@ -385,7 +388,7 @@ func filterExecEnv(hostEnv []string, extra map[string]string) []string {
 			continue
 		}
 		up := strings.ToUpper(k)
-		if !allowedExecEnvKeys[up] {
+		if !allowedExecEnvKeys[up] || (strings.HasSuffix(up, "_PROXY") && strings.Contains(kv, "@")) {
 			continue
 		}
 		if idx, exists := idxByUpper[up]; exists {
@@ -404,6 +407,9 @@ func filterExecEnv(hostEnv []string, extra map[string]string) []string {
 			continue
 		}
 		up := strings.ToUpper(k)
+		if strings.HasSuffix(up, "_PROXY") && strings.Contains(v, "@") {
+			continue
+		}
 		entry := k + "=" + v
 		if idx, exists := idxByUpper[up]; exists {
 			out[idx] = entry

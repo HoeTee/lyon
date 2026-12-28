@@ -9,6 +9,50 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestCloudExecPolicy(t *testing.T) {
+	p := NewPolicyEngine(nil, nil)
+	for _, kind := range []string{"LOCAL", "CLOUD"} {
+		got, err := p.Evaluate(t.Context(), seams.PolicyEvalReq{ToolName: "exec_pty", ExecutionKind: kind, ArgsJSON: json.RawMessage(`{"op":"poll","handle":"tty"}`)})
+		if err != nil || got != seams.PolicyAllow {
+			t.Fatalf("%s exec_pty: %s, %v", kind, got, err)
+		}
+	}
+	got, err := p.Evaluate(t.Context(), seams.PolicyEvalReq{
+		ToolName: "exec", ExecutionKind: "CLOUD",
+		ArgsJSON: json.RawMessage(`{"command":"pwd","argv":["rm","-rf","/"]}`),
+	})
+	if err != nil || got != seams.PolicyDeny {
+		t.Fatalf("expected DENY for effective argv, got %s, %v", got, err)
+	}
+	for _, tc := range []struct {
+		cmd          string
+		cloud, local seams.PolicyDecision
+	}{
+		{"curl https://example.org", seams.PolicyAllow, seams.PolicyAsk},
+		{"wget https://example.org", seams.PolicyAllow, seams.PolicyAsk},
+		{"chmod -R 755 /workspace/tmp", seams.PolicyAllow, seams.PolicyAsk},
+		{"rm -rf /workspace/tmp", seams.PolicyAllow, seams.PolicyAsk},
+		{"rm -rf /", seams.PolicyDeny, seams.PolicyDeny},
+		{"sudo git push", seams.PolicyAllow, seams.PolicyAsk},
+		{"rm -rf /tmp/build", seams.PolicyAllow, seams.PolicyAsk},
+		{"rm -fr /workspace/cache", seams.PolicyAllow, seams.PolicyAsk},
+		{"rm -rf /tmp/cache && rm -rf /; echo done", seams.PolicyDeny, seams.PolicyDeny},
+		{"rm -fr /*", seams.PolicyDeny, seams.PolicyDeny},
+		{"rm -rf /tmp/..", seams.PolicyDeny, seams.PolicyDeny},
+		{"rm -rf /tmp/build /", seams.PolicyDeny, seams.PolicyDeny},
+		{`rm -rf "/"`, seams.PolicyDeny, seams.PolicyDeny},
+		{"mkfs.ext4 /dev/sda", seams.PolicyDeny, seams.PolicyDeny},
+	} {
+		args, _ := json.Marshal(map[string]string{"command": tc.cmd})
+		for kind, want := range map[string]seams.PolicyDecision{"CLOUD": tc.cloud, "LOCAL": tc.local} {
+			got, err := p.Evaluate(t.Context(), seams.PolicyEvalReq{ToolName: "exec", ExecutionKind: kind, ArgsJSON: args})
+			if err != nil || got != want {
+				t.Errorf("%s %q: got %s, %v; want %s", kind, tc.cmd, got, err, want)
+			}
+		}
+	}
+}
+
 func TestPolicyEvalExecSafeLocalCompoundCommands(t *testing.T) {
 	pe := NewPolicyEngine(nil, nil)
 	ctx := context.Background()
