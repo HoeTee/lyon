@@ -175,6 +175,8 @@ export function MessageBubble({
   const openActions = (compact = false) => onLongPress({ text: message.content, user, compact, requestId: message.request_id,
     reply: canReply ? reply : undefined, react: !user && canReact ? react : undefined });
   const more = <button title={zh ? '更多' : 'More'} aria-expanded={menu === 'more'} onClick={e => { refs.setReference(e.currentTarget); setMenu(menu === 'more' ? null : 'more'); }}><Ellipsis size={14} /></button>;
+  const reactButton = !user && canReact && <button title={zh ? '回应' : 'React'} aria-expanded={menu === 'emoji' || menu === 'picker'} onClick={e => { refs.setReference(e.currentTarget); setMenu(menu === 'emoji' || menu === 'picker' ? null : 'emoji'); }}><Smile size={14} /></button>;
+  const replyButton = <button title={zh ? '回复' : 'Reply'} disabled={!canReply} onClick={reply}><Reply size={14} className={user ? '-scale-x-100' : ''} /></button>;
   const press = useRef<AbortController | null>(null);
   const cancelPress = () => press.current?.abort();
   useEffect(() => () => press.current?.abort(), []);
@@ -229,14 +231,17 @@ export function MessageBubble({
         )}
         {message.artifacts?.map(art => <ArtifactCard key={art.artifactId} artifact={art} />)}
         {message.failed && <p role="status" className="mt-2 text-xs text-rose-500">{locale === 'zh-CN' ? '回复已中断' : 'Reply interrupted'}</p>}
-        {message.content && <button type="button" aria-label={zh ? '更多' : 'More'} aria-haspopup="dialog"
-          className={`message-compact-actions absolute top-1/2 -translate-y-1/2 place-items-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)] ${user ? 'right-full' : 'left-full'}`}
-          onClick={() => openActions(true)}><Ellipsis size={18} /></button>}
+        {message.content && <div className={`message-compact-actions absolute top-1/2 -translate-y-1/2 text-[var(--text-muted)] [&>button]:grid [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] ${user ? 'right-full' : 'left-full'}`}>
+          {reactButton}
+          {canReply && replyButton}
+          <button type="button" aria-label={zh ? '更多' : 'More'} aria-haspopup="dialog"
+            onClick={() => { setMenu(null); openActions(true); }}><Ellipsis size={18} /></button>
+        </div>}
         {message.content && (
           <div data-open={!!menu}
             className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button:hover]:text-[var(--text-primary)] ${user ? 'right-full pr-1.5' : 'left-full pl-1.5'}`}>
-            {user ? more : canReact && <button title={zh ? '回应' : 'React'} aria-expanded={menu === 'emoji' || menu === 'picker'} onClick={e => { refs.setReference(e.currentTarget); setMenu(menu === 'emoji' || menu === 'picker' ? null : 'emoji'); }}><Smile size={14} /></button>}
-            <button title={zh ? '回复' : 'Reply'} disabled={!canReply} onClick={reply}><Reply size={14} className={user ? '-scale-x-100' : ''} /></button>
+            {user ? more : reactButton}
+            {replyButton}
             {!user && more}
             {menu && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
               className={`z-[100] max-h-[90dvh] max-w-[95vw] overflow-auto border border-white/10 bg-[#202020] text-sm text-white shadow-xl ${menu === 'more' ? 'grid w-[200px] rounded-xl p-1 [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10' : menu === 'emoji' ? 'flex rounded-full p-1 [&>button]:grid [&>button]:size-[30px] [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10' : 'rounded-2xl'}`}>

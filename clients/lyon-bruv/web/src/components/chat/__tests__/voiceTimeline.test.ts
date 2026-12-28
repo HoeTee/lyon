@@ -81,6 +81,26 @@ describe('voice feedback', () => {
 });
 
 describe('voice timeline', () => {
+  it('shows both speakers after a failed hangup and reload, hiding only the local call', async () => {
+    const { threads } = useAppStore.getState();
+    const session = createVoiceCall('t');
+    const orphan = { ...call, call_id: session.id, ended_at: null, status: 'active', turn_ids: ['a'] };
+    const save = vi.spyOn(api, 'saveVoiceCall').mockResolvedValueOnce(orphan).mockRejectedValueOnce(new Error('offline'));
+    try {
+      await session.member('a');
+      await session.finish();
+      const messages = source.messages.slice(1, 3);
+      const thread = { ...source, messages, voiceCalls: useAppStore.getState().threads.t.voiceCalls };
+      expect(voiceTimeline(thread, undefined, session.id).rows).toEqual([]);
+      expect(voiceTimeline(thread).rows).toMatchObject([{ transcript: messages }]);
+      const reloaded = { ...thread, voiceCalls: [orphan, { ...call, turn_ids: ['b'] }] };
+      expect(voiceTimeline(reloaded, undefined, call.call_id).rows).toMatchObject([{ transcript: messages }]);
+    } finally {
+      save.mockRestore();
+      useAppStore.setState({ threads });
+    }
+  });
+
   it('folds only identified members, leaves typed rows in order and breaks adjacent bubble groups', () => {
     const { rows } = voiceTimeline(source);
     expect(rows.map(row => row.id)).toEqual(['m1', 'call-abc', 'm20', 'm50']);

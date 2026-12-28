@@ -27,7 +27,7 @@ export function callDuration(call: VoiceCall) {
 type TimelineSource = Pick<ThreadProjection, 'threadId' | 'messages' | 'voiceCalls' | 'activeTurnId' |
   'streamingText' | 'streamingThinking' | 'nextBeforeSeq'>;
 
-export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hiddenCall?: string) {
+export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hiddenCallId?: string) {
   const calls = new Map<string, CallRow>();
   for (const call of thread.voiceCalls ?? []) {
     if (call.thread_id !== thread.threadId || (!call.turn_ids.length && !call.summary)) continue;
@@ -67,7 +67,8 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
     const index = rows.findIndex(m => Date.parse(m.createdAt ?? '') > started);
     rows.splice(index < 0 ? rows.length : index, 0, row);
   }
-  const visible = rows.filter(row => !('call' in row) || (row.call.ended_at && row.call.call_id !== hiddenCall));
+  // A failed hangup can leave ended_at null indefinitely, including after reload.
+  const visible = rows.filter(row => !('call' in row) || row.call.call_id !== hiddenCallId);
   const previousIndex = visible.findIndex(row => row.id === anchor);
   return { rows: visible, divider: previousIndex < 0 ? -1 : previousIndex + 1 };
 }
