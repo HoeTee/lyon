@@ -99,9 +99,9 @@ export function ToolProgressPill({
         ) : (
           <Check size={14} />
         )}
-        <span aria-live={live ? 'polite' : undefined} className="min-w-0 truncate">
+        {live?.indicator === 'dots' ? <span className="sr-only" role="status">{headline}</span> : <span aria-live={live ? 'polite' : undefined} className="min-w-0 truncate">
           <span key={headline} className={live && live.indicator !== 'static' ? 'grok-live-status' : undefined}>{headline}</span>
-        </span>
+        </span>}
         {live?.badge && <span className="grok-cloud-badge">{live.badge}</span>}
         {!live && totalLabel && <span className="text-[11px]">{totalLabel}</span>}
         {expanded ? <ChevronDown size={14} /> : tools.length > 0 && <ChevronRight size={14} />}

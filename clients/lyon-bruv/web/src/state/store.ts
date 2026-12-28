@@ -76,6 +76,7 @@ export interface ToolStepView {
 export interface ReplyTarget { threadId: string; messageId: string; excerpt: string }
 
 export interface ChatMessage {
+  request_id?: string;
   message_id?: string;
   reply_to?: ReplyTo;
   reactions?: Reaction[];
@@ -325,7 +326,7 @@ function flushTurn(thread: ThreadProjection, seq: number, failed: boolean, turnI
   }
   return [...messages, {
     id: `seq-${seq}-flush`, seq, turnId, createdAt: createdAt || new Date().toISOString(),
-    failed, role: 'assistant', content: streamingText,
+    liveAppend: !failed, failed, role: 'assistant', content: streamingText,
     thinking: streamingThinking || undefined, artifacts,
     tools: activeTools.map(tool => tool.status === 'running'
       ? { ...tool, status: failed ? 'failed' : 'completed' } : tool),
@@ -892,6 +893,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (peer) return { id: `seq-${m.seq}`, seq: m.seq, turnId: m.turn_id, createdAt: m.created_at,
           role: 'system', content: '', peer };
         return {
+          request_id: m.request_id,
           message_id: m.message_id ?? (m.role === 'tool' ? undefined : String(m.seq)),
           reply_to: m.reply_to, reactions: m.reactions ?? [],
           toolOutput: m.role === 'tool',
@@ -916,6 +918,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           const prior = bySeq.get(msg.seq);
           bySeq.set(msg.seq, prior ? {
             ...msg,
+            request_id: prior.request_id ?? msg.request_id,
             message_id: prior.message_id ?? msg.message_id,
             reply_to: prior.reply_to ?? msg.reply_to,
             reactions: msg.reactionSeq && requestedAtSeq !== undefined && msg.reactionSeq > requestedAtSeq
@@ -1060,6 +1063,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyThreadSnapshot: (threadId, snap) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      // Snapshot application owns the cursor; resyncHistory owns page insertion.
+      const ids = new Map(snap.messages?.filter(m => m.request_id).map(m => [m.seq, m.request_id]));
+      const messages = ids.size ? existing.messages.map(m => !m.request_id && ids.has(m.seq)
+        ? { ...m, request_id: ids.get(m.seq) } : m) : existing.messages;
       const statusUpper = (snap.turn_status || snap.status || 'IDLE').toUpperCase();
       const mappedStatus: ThreadProjection['activeTurnStatus'] =
         statusUpper === 'RUNNING' || statusUpper === 'QUEUED' || statusUpper === 'WAITING' || statusUpper === 'PAUSED'
@@ -1080,6 +1087,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...state.threads,
           [threadId]: {
             ...existing,
+            messages,
             // Rule 5: unconditionally replace cursor with applied_seq (even downward!)
             appliedSeq: nextSeq,
             retiredTurns: terminal ? retire(existing.retiredTurns, turnId)
@@ -1094,7 +1102,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...(terminal && {
               cloudWaking: false, livePhase: undefined, activeTools: [], swarmWorkers: [], swarmRunId: undefined,
               streamingText: '', streamingThinking: '',
-              messages: interrupted && (!snap.turn_id || sameTurn) ? flushTurn(existing, nextSeq, true, turnId) : existing.messages,
+              messages: interrupted && (!snap.turn_id || sameTurn) ? flushTurn({ ...existing, messages }, nextSeq, true, turnId) : messages,
               ...(interrupted && turnId && { lastFinishedTurn: { id: turnId, reply: null }, finishedAt: Date.now() }),
             }),
           },
@@ -1150,6 +1158,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (foreign && !startsTurn && !/^(assistant|user)[._]message$/.test(kind)) return advance;
       let inboxItems = state.inboxItems;
       let messages = existing.messages;
+      const request_id = typeof payload.request_id === 'string' && payload.request_id.trim() ? payload.request_id : undefined;
+      if (request_id && frame.seq > 0 && /^(assistant|bot|user)[._]message$/.test(kind)) {
+        messages = messages.map(m => m.seq === frame.seq && !m.request_id ? { ...m, request_id } : m);
+      }
       let streamingText = existing.streamingText;
       let streamingThinking = existing.streamingThinking;
       let activeTurnId = existing.activeTurnId;
@@ -1186,7 +1198,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             id: `seq-${frame.seq}`,
             seq: frame.seq,
             role: 'user',
-            message_id: String(payload.message_id ?? frame.seq),
+            request_id, message_id: String(payload.message_id ?? frame.seq),
             reply_to,
             turnId: frame.turn_id || pending?.turnId,
             artifacts: attachments,
@@ -1220,10 +1232,10 @@ export const useAppStore = create<AppState>((set, get) => ({
               id: `seq-${frame.seq}`,
               seq: frame.seq,
               role: 'assistant',
-              message_id: String(payload.message_id ?? frame.seq),
+              request_id, message_id: String(payload.message_id ?? frame.seq),
               turnId: frame.turn_id || activeTurnId || undefined,
               content: text,
-              liveAppend: !streamingText && !streamingThinking && frame.seq > existing.appliedSeq,
+              liveAppend: !historical && frame.seq > existing.appliedSeq,
               thinking,
               createdAt: frame.occurred_at || new Date().toISOString(),
               tools: finished.length ? finished : undefined,

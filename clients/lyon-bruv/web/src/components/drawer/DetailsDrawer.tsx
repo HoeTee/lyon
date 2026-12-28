@@ -806,7 +806,35 @@ function SchedulesTab({ bot, builder = false }: { bot: Bot; builder?: boolean })
   );
 }
 
-function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) {
+function useThumbnail(wid: string | undefined, bot: string) {
+  const [preview, setPreview] = useState<string>();
+  useEffect(() => {
+    setPreview(undefined);
+    if (!wid) return;
+    const run = new AbortController();
+    let url: string | undefined;
+    let timer: number;
+    async function refresh(id: string) {
+      try {
+        const blob = await api.desktopThumbnail(id, bot, run.signal);
+        if (run.signal.aborted) return;
+        if (url) URL.revokeObjectURL(url);
+        url = blob ? URL.createObjectURL(blob) : undefined;
+        setPreview(url);
+      } catch { /* Keep the avatar or last frame on transient read failures. */ }
+      if (!run.signal.aborted) timer = window.setTimeout(() => void refresh(id), 10000);
+    }
+    void refresh(wid);
+    return () => {
+      run.abort();
+      window.clearTimeout(timer);
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [wid, bot]);
+  return wid ? preview : undefined;
+}
+
+export function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) {
   const autoWaking = useAppStore((s) => s.threads[bot.main_thread_id || bot.thread_id]?.cloudWaking);
   const workspaces = useSessionWorkspaces();
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
@@ -827,6 +855,8 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) 
     ?? clouds.find(w => w.workspace_id === session?.default_workspace_id)
     ?? clouds.find(w => w.session_id === bot.session_id) ?? clouds[0];
   const cloudOnline = cloudWs?.status === 'RUNNING' || cloudWs?.status === 'AWAKE';
+  const desktop = useAppStore(s => s.capabilities?.features.cloud_desktop);
+  const thumbnail = useThumbnail(desktop && cloudOnline ? cloudWs.workspace_id : undefined, bot.bot_id);
   const starting = waking || autoWaking || cloudWs?.status === 'CREATING' || cloudWs?.status === 'WAKING';
   const cloudStatus = cloudOnline
     ? t.inspector.awake
@@ -856,7 +886,7 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) 
     <div className="p-3 text-[14px]">
       <div className="flex items-center gap-2">
         <div className="min-w-0 flex-1">
-          <button className="block w-full text-left" disabled={!cloudOnline && !starting} onClick={() => onPreview(cloudWs?.workspace_id)}>
+          <button className="block w-full text-left" disabled={!desktop && !cloudOnline && !starting} onClick={() => onPreview(cloudWs?.workspace_id)}>
             {locale === 'zh-CN' ? '助手的电脑' : "Bot's computer"}
             <span className="block text-[13px] text-[var(--text-secondary)]">{cloudStatus}</span>
           </button>
@@ -868,11 +898,12 @@ function ComputerTab({ bot, onPreview }: { bot: Bot; onPreview: WatchHandler }) 
             )}
           </div>
         </div>
-        <button type="button" className="grok-computer-preview" disabled={!cloudOnline && !starting}
+        <button type="button" className="grok-computer-preview" disabled={!desktop && !cloudOnline && !starting}
           aria-label={t.drawer.tabs.computer}
           data-state={cloudOnline ? 'awake' : starting ? 'waking' : 'asleep'}
           onClick={() => onPreview(cloudWs?.workspace_id)}>
-          <AssistantAvatar bot={bot} size="sm" working={!cloudOnline && starting} />
+          {thumbnail ? <img className="absolute inset-0 size-full rounded-lg object-cover" alt="" src={thumbnail} />
+            : <AssistantAvatar bot={bot} size="sm" working={!cloudOnline && starting} />}
           {!cloudOnline && !starting && <span aria-hidden="true">z</span>}
         </button>
       </div>

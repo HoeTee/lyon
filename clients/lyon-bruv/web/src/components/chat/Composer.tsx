@@ -191,7 +191,7 @@ export function Composer({
       el.setSelectionRange(start, end, direction);
       restore.current = null;
     }
-  }, [text, recording]);
+  }, [text, recording, reply]);
 
   const updateMentionState = (val: string, caret: number) => {
     const match = !composing.current && mentionQueryAt(val, caret);
@@ -582,11 +582,11 @@ export function Composer({
         </div>
       )}
 
-      {reply && <div className="mx-auto mb-1 flex max-w-[720px] items-center gap-2 rounded-xl border border-current/10 px-3 py-1 text-xs text-[var(--text-muted)]">
-        <span className="flex-1 truncate">{reply.excerpt}</span>
-        <button aria-label={zh ? '取消回复' : 'Cancel reply'} onClick={() => setReplyTarget(threadId)}><X size={16} /></button>
-      </div>}
-      <div className="mx-auto flex min-h-[42px] max-w-[720px] items-center gap-2 rounded-[21px] bg-[#202020] p-2 text-[#a0a0a0] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]">
+      <div data-reply={!!reply} className="composer-shell mx-auto flex min-h-[42px] max-w-[720px] items-center gap-2 rounded-[21px] bg-[#202020] p-2 text-[#a0a0a0] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]">
+        {reply && <div className="reply-preview flex items-center gap-2 rounded-xl border border-current/10 px-3 py-1 text-xs text-[var(--text-muted)]">
+          <span className="flex-1 truncate">{reply.excerpt}</span>
+          <button aria-label={zh ? '取消回复' : 'Cancel reply'} onClick={() => setReplyTarget(threadId)}><X size={16} /></button>
+        </div>}
         <input
           ref={fileInputRef}
           type="file"
@@ -672,7 +672,7 @@ export function Composer({
             updateMentionState(e.target.value, e.target.selectionStart);
           }}
           onKeyDown={handleKeyDown}
-          placeholder={recording ? t.voiceSession.listening : formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
+          placeholder={recording ? t.voiceSession.listening : reply ? (zh ? '回复…' : 'Reply...') : formatMsg(t.chat.placeholder, { name: botDisplayName(bot) })}
           className="relative block w-full resize-none bg-transparent text-transparent caret-white outline-none placeholder:text-[#898989] [scrollbar-width:none]"
         />
         </div>
@@ -685,7 +685,7 @@ export function Composer({
             {[5, 10, 14, 9, 6].map(height => <i key={height} className="w-0.5 rounded-full bg-white/70" style={{ height: `calc(3px + var(--level, 0) * ${height}px)` }} />)}
           </span>
         </button> : transcribing ? <button type="button" title={t.common.cancel} aria-label={t.common.cancel} className={iconButton} onClick={cancel}><X size={16} /></button>
-          : <button type="button" disabled={voiceSessionOpen || sending || stopping || uploading} onClick={() => void startVoice(false)}
+          : !voiceSessionOpen && <button type="button" disabled={sending || stopping || uploading} onClick={() => void startVoice(false)}
             onMouseDown={e => e.preventDefault()} aria-label={t.chat.voiceStart} aria-keyshortcuts="Control+d" className={iconButton}>
             <Mic size={16} /><span className={tip}>{t.chat.dictateHint} <kbd>Ctrl</kbd>+<kbd>D</kbd>{t.chat.dictateSuffix}</span>
           </button>}

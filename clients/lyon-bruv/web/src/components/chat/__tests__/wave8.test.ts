@@ -1,0 +1,256 @@
+// @vitest-environment jsdom
+import { act, createElement as h } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { api } from '../../../api/client';
+import type { Bot, CapabilitiesResp, InboxItem, Workspace } from '../../../api/types';
+import { useAppStore } from '../../../state/store';
+import type { Knowledge } from '../../../state/botKnowledge';
+import { MarketplaceModal } from '../../../views/MarketplaceModal';
+import { getMessages } from '../../../i18n';
+import { messageGrouping } from '../../../utils/messageGrouping';
+import { MessageBubble } from '../MessageStream';
+import { voiceTimeline } from '../voiceTimeline';
+import { InboxItemCard, OpenComputer } from '../InteractiveCards';
+import ComputerWatchModal from '../../drawer/ComputerWatchModal';
+import { ComputerTab } from '../../drawer/DetailsDrawer';
+
+const viewers: Viewer[] = [];
+class Viewer extends EventTarget {
+  viewOnly = false;
+  scaleViewport = false;
+  disconnect = vi.fn();
+  focus = vi.fn();
+  constructor(public screen: HTMLElement, public url: string, public options: { wsProtocols: string[] }) {
+    super();
+    viewers.push(this);
+  }
+}
+vi.mock('@novnc/novnc', () => ({ get default() { return Viewer; } }));
+const bot = { slug: 'demo', bot_id: 'bot', thread_id: 't', session_id: 's' } as Bot;
+const cloud = { workspace_id: 'w', session_id: '', execution_kind: 'CLOUD', status: 'RUNNING' } as Workspace;
+const item: InboxItem = { priority: 1, title: 'Take control', created_at: new Date().toISOString(), kind: 'DESKTOP_TAKEOVER', item_id: 'need', thread_id: 't', user_id: 'me', session_id: 's', status: 'OPEN', payload_json: { workspace_id: 'w', bot_id: 'bot', reason: 'Sign in' } };
+const state = useAppStore.getState;
+const initial = state();
+let root: Root;
+const button = (text: string) => [...document.querySelectorAll('button')].find(b => b.title === text || b.textContent === text || b.ariaLabel === text);
+const click = (text: string) => act(async () => button(text)!.click());
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  useAppStore.setState({ threads: {}, locale: 'en-US', bots: [bot], workspaces: [cloud], inboxItems: [item],
+    capabilities: { features: { cloud_desktop: true, message_request_id: true, message_reactions: true } } as CapabilitiesResp });
+  root = createRoot(document.body.appendChild(document.createElement('div')));
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  vi.useRealTimers();
+  api.setBearerToken(null);
+  useAppStore.setState(initial);
+  viewers.length = 0;
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it('keeps voice deltas, commits the answer once and copies authoritative history, snapshot and SSE IDs', async () => {
+  const writeText = vi.fn();
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+  state().hydrateThreadHistory('t', [{ role: 'user', seq: 1, content: 'first', request_id: 'history' },
+    { role: 'assistant', seq: 2, content: 'second' }], 0);
+  state().applyThreadSnapshot('t', { thread_id: 't', session_id: 's', applied_seq: 2, last_seq: 2, status: 'IDLE', delta_cursor: '0-0',
+    messages: [{ seq: 2, role: 'assistant', content: 'second', request_id: 'snapshot' }] });
+  state().applyPlane2Durable({ thread_id: 't', turn_id: 'turn', kind: 'user_message', seq: 3, payload: { content: 'prompt', request_id: 'user' } });
+  state().flushStreamingDelta('t', 'draft', 'thinking');
+  expect(voiceTimeline(state().threads.t).rows).toHaveLength(3);
+  expect(state().threads.t.streamingText).toBe('draft');
+  const final = { thread_id: 't', turn_id: 'turn', kind: 'assistant_message', seq: 4, payload: { content: 'whole', request_id: 'assistant' } };
+  state().applyPlane2Durable(final);
+  state().applyPlane2Durable(final);
+  const { messages } = state().threads.t;
+  expect(messages.map(m => m.request_id)).toEqual(['history', 'snapshot', 'user', 'assistant']);
+  expect(messages[3]).toMatchObject({ content: 'whole', liveAppend: true });
+  for (const message of messages) {
+    await act(async () => root.render(h(MessageBubble, { key: message.id, message, threadId: 't', streaming: false,
+      entering: false, group: messageGrouping([message])[0], onQuote: vi.fn(), onLongPress: vi.fn() })));
+    const more = document.querySelector<HTMLButtonElement>('.message-hover-actions [title=More]')!;
+    await act(async () => more.click());
+    expect([...document.querySelectorAll('[data-popover] button')].map(b => b.textContent)).toEqual(['Copy', 'Copy request ID']);
+    await click('Copy request ID');
+    expect(writeText).toHaveBeenLastCalledWith(message.request_id);
+    await act(async () => more.click());
+    await click('Copy');
+    expect(writeText).toHaveBeenLastCalledWith(message.content);
+  }
+});
+
+it('replaces the quick strip with seven rows of eight smileys and searches across groups', async () => {
+  await import('../EmojiPicker');
+  const message = { id: 'm', seq: 1, role: 'assistant' as const, message_id: '1', content: 'hello' };
+  await act(async () => root.render(h(MessageBubble, { message, threadId: 't', streaming: false,
+    entering: false, group: messageGrouping([message])[0], onQuote: vi.fn(), onLongPress: vi.fn() })));
+  await click('React');
+  expect([...document.querySelectorAll('[data-popover] button')].map(b => b.textContent)).toEqual(['👍','😀','👎','❤️','😂','']);
+  await click('More emoji');
+  const input = document.querySelector<HTMLInputElement>('[placeholder="Search emoji"]')!;
+  expect(document.activeElement).toBe(input);
+  const grid = document.querySelector('[data-popover] section .grid')!;
+  expect(grid.classList.contains('grid-cols-8')).toBe(true);
+  expect(grid.children[55].textContent).toBe('🤤');
+  expect(grid.previousElementSibling?.textContent).toBe('Smileys & emotion');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'rocket');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(button('🚀')).toBeTruthy();
+  expect(button('😀')).toBeUndefined();
+});
+
+it.each(['ADMIN','admin','USER'])('uploads the selected library scope for %s', async role => {
+  useAppStore.setState({ user: { user_id: 'me', username: 'me', role } });
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'));
+  vi.stubGlobal('fetch', fetch);
+  const knowledge = { refresh: vi.fn().mockResolvedValue(true) } as unknown as Knowledge;
+  await act(async () => root.render(h(MarketplaceModal, { knowledge })));
+  expect(document.querySelector('[role=dialog]')?.ariaLabel).toBe('Install plugins');
+  expect(getMessages('zh-CN').marketplace.title).toBe('安装插件');
+  await click('Upload package');
+  const global = 'Global public library (all users)';
+  if (role.toUpperCase() === 'ADMIN') {
+    expect(button('Personal library (this account)')?.getAttribute('aria-pressed')).toBe('true');
+    await click(global);
+  } else expect(button(global)).toBeUndefined();
+  const input = document.querySelector('input[type=file]')!;
+  Object.defineProperty(input, 'files', { value: [new File(['plugin'], 'plugin.md')] });
+  await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+  await click('Upload & install');
+  expect((fetch.mock.calls[0][1].body as FormData).get('scope')).toBe(role.toUpperCase() === 'ADMIN' ? 'GLOBAL' : 'USER');
+});
+
+it('never wakes for thumbnails, silently handles 204, refreshes an awake preview and revokes it', async () => {
+  vi.useFakeTimers();
+  const wake = vi.spyOn(api, 'wakeCloudComputer');
+  const sleeping = { ...cloud, status: 'SLEEPING' };
+  useAppStore.setState({ workspaces: [sleeping] });
+  vi.spyOn(api, 'listWorkspaces').mockResolvedValue([sleeping]);
+  const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(new Response('image'));
+  vi.stubGlobal('fetch', fetch);
+  const revoke = vi.fn();
+  vi.stubGlobal('URL', class extends URL { static createObjectURL = () => 'blob:frame'; static revokeObjectURL = revoke; });
+  await act(async () => root.render(h(ComputerTab, { bot, onPreview: vi.fn() })));
+  expect(fetch).not.toHaveBeenCalled();
+  await act(async () => state().setWorkspaces([cloud]));
+  expect(fetch).toHaveBeenCalledWith('/v1/workspaces/w/desktop/thumbnail?bot_id=bot', expect.objectContaining({ cache: 'no-store' }));
+  expect(document.querySelector('img')).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(10000).then(() => {}));
+  expect(document.querySelector('img')?.src).toBe('blob:frame');
+  await act(async () => root.render(null));
+  expect(revoke).toHaveBeenCalledWith('blob:frame');
+  expect(wake).not.toHaveBeenCalled();
+});
+
+it.each(['close', 'heartbeat failure', 'hand back', 'release', 'disconnect'])('wakes only on open, fences input and releases on %s', async scenario => {
+  vi.useFakeTimers();
+  const token = crypto.randomUUID();
+  api.setBearerToken(token);
+  useAppStore.setState({ workspaces: [{ ...cloud, status: 'SLEEPING' }] });
+  const wake = vi.spyOn(api, 'wakeCloudComputer').mockResolvedValue(cloud);
+  const resolve = vi.spyOn(api, 'resolveInboxItem').mockResolvedValue();
+  const open = vi.fn();
+  const onClose = vi.fn();
+  const actions: string[] = [];
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    actions.push(body.action);
+    if (scenario === 'heartbeat failure' && body.action === 'heartbeat') return new Response('{}', { status: 409 });
+    return Response.json({ active: body.action !== 'release', holder_session_id: body.session_id, expires_at: new Date(Date.now() + 15000).toISOString(), url });
+  });
+  vi.stubGlobal('fetch', fetch);
+  await act(async () => root.render(h(OpenComputer.Provider, { value: open }, h(InboxItemCard, { item }))));
+  await click('Open computer');
+  expect(open).toHaveBeenCalledWith(item);
+  const modal = () => h(ComputerWatchModal, { bot, workspaceId: 'w', onClose, takeover: scenario === 'hand back' ? item : undefined });
+  await act(async () => root.render(modal()));
+  expect(wake).toHaveBeenCalledOnce();
+  expect(document.body.textContent).toContain('Connecting');
+  const viewer = viewers[0];
+  const url = new URL(viewer.url);
+  const session_id = url.searchParams.get('session_id');
+  expect(session_id).toBeTruthy();
+  expect(url.pathname).toBe('/v1/workspaces/w/desktop/ws');
+  expect(url.searchParams.get('bot_id')).toBe('bot');
+  expect(viewer.url).not.toContain(token);
+  expect(viewer.options.wsProtocols).toEqual(['bearer', token]);
+  expect(viewer.viewOnly && viewer.scaleViewport).toBe(true);
+  act(() => { viewer.dispatchEvent(new Event('connect')); });
+  expect(document.body.textContent).toContain('Watching');
+  await click('Take control');
+  expect(fetch.mock.calls[0][0]).toBe('/v1/workspaces/w/desktop/control');
+  expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({ bot_id: 'bot', session_id, action: 'take' });
+  expect(viewer.viewOnly).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  if (scenario === 'hand back') {
+    await click('Done & hand back');
+    expect(resolve).toHaveBeenCalledWith('need', { decision: 'CONFIRM' });
+    expect(resolve.mock.invocationCallOrder[0]).toBeGreaterThan(fetch.mock.invocationCallOrder[2]);
+    expect(state().inboxItems).toHaveLength(0);
+    expect(onClose).toHaveBeenCalledOnce();
+  } else expect(resolve).not.toHaveBeenCalled();
+  if (scenario === 'release') {
+    await click('Release control');
+    expect(document.body.textContent).toContain('Watching');
+  }
+  if (scenario === 'disconnect') act(() => { viewer.dispatchEvent(new Event('disconnect')); });
+  if (scenario !== 'close') expect(viewer.viewOnly).toBe(true);
+  await act(async () => root.render(null));
+  expect(viewer.disconnect).toHaveBeenCalledOnce();
+  expect(viewer.viewOnly).toBe(true);
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(actions).toEqual(['take','heartbeat','release']);
+  await act(async () => root.render(modal()));
+  expect(new URL(viewers[1].url).searchParams.get('session_id')).not.toBe(session_id);
+});
+
+
+it('keeps watching on a busy lease and releases a late grant after close', async () => {
+  type Lease = Awaited<ReturnType<typeof api.desktopControl>>;
+  let grant!: (lease: Lease) => void;
+  const pending = new Promise<Lease>(resolve => { grant = resolve; });
+  const control = vi.spyOn(api, 'desktopControl')
+    .mockResolvedValueOnce({ active: true, holder_session_id: 'someone-else', expires_at: '' })
+    .mockImplementationOnce(() => pending)
+    .mockResolvedValue({ active: false, holder_session_id: '', expires_at: '' });
+  await act(async () => root.render(h(ComputerWatchModal, { bot, workspaceId: 'w', onClose: vi.fn() })));
+  const viewer = viewers[0];
+  act(() => { viewer.dispatchEvent(new Event('connect')); });
+  await click('Take control');
+  expect(viewer.viewOnly).toBe(true);
+  await click('Take control');
+  await act(async () => root.render(null));
+  const id = control.mock.calls[1][2];
+  await act(async () => grant({ active: true, holder_session_id: id, expires_at: '' }));
+  expect(control).toHaveBeenLastCalledWith('w', 'bot', id, 'release');
+  expect(viewer.focus).not.toHaveBeenCalled();
+});
+
+
+it.each(['assistant', 'user'] as const)('animates a new %s reaction once, never on history mount', async role => {
+  const animate = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, 'animate', { configurable: true, value: animate });
+  const reaction = { user_id: 'me', active: true, message_id: '1', emoji: '👍' };
+  function bubble(added: boolean) {
+    const message = { id: 'm', seq: 1, role, message_id: '1', content: 'hello',
+      reactions: added ? [reaction, { ...reaction, emoji: '😀' }] : [reaction] };
+    return h(MessageBubble, { message, threadId: 't', streaming: false, entering: false,
+      group: messageGrouping([message])[0], onQuote: vi.fn(), onLongPress: vi.fn() });
+  }
+  try {
+    await act(async () => root.render(bubble(false)));
+    const pills = document.querySelector('.message-bubble .reaction-pill')!.parentElement!;
+    expect(pills.classList.contains(role === 'user' ? '-left-4' : '-right-4')).toBe(true);
+    expect(animate).not.toHaveBeenCalled();
+    await act(async () => root.render(bubble(true)));
+    await act(async () => root.render(bubble(true)));
+    expect(animate).toHaveBeenCalledOnce();
+  } finally { Reflect.deleteProperty(HTMLElement.prototype, 'animate'); }
+});

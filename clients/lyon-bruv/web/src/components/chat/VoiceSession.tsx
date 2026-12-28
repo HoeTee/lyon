@@ -1,6 +1,6 @@
 import { voiceChimes } from '../../utils/voiceChimes';
 import { useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
-import { Mic, MicOff, Phone, Settings, MessageSquareText } from 'lucide-react';
+import { Mic, MicOff, Phone, Settings, MessageCircleMore } from 'lucide-react';
 import { api, APIError } from '../../api/client';
 import { toast } from 'sonner';
 import { getMessages } from '../../i18n';
@@ -319,7 +319,7 @@ export function SpeechRecovery({ onSwitch }: { onSwitch: () => void }) {
   </>;
 }
 
-export function VoiceSession({ threadId, onClose }: { threadId: string; onClose: () => void }) {
+export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { threadId: string; onCall?: (id: string) => void; onCollapse?: () => void; onClose: () => void }) {
   const [state, dispatch] = useReducer(transition, { phase: 'idle' });
   const [leg, setLeg] = useState<'recognition' | 'thinking' | 'playback'>('recognition');
   const [muted, setMuted] = useState(false);
@@ -338,6 +338,23 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
   const wave = useRef<HTMLButtonElement>(null);
   const stop = useRef<() => void>(undefined);
   const current = useRef<AbortController | null>(null);
+  const [closing, setClosing] = useState(false);
+  const exit = useRef<number>(undefined);
+  useLayoutEffect(() => { onCall?.(call.id); }, [call, onCall]);
+  useLayoutEffect(() => () => window.clearTimeout(exit.current), []);
+  function hangup() {
+    if (exit.current !== undefined) return;
+    current.current?.abort();
+    playback.current?.abort();
+    chimes.hangup();
+    void call.finish();
+    setPanel(null);
+    setClosing(true);
+    exit.current = window.setTimeout(() => {
+      onCollapse?.();
+      exit.current = window.setTimeout(onClose, 240);
+    }, 225);
+  }
   const status = useAppStore((s) => s.threads[threadId]?.activeTurnStatus);
   const busy = !!status && status !== 'IDLE' && status !== 'FAILED';
   const locale = useAppStore((s) => s.locale);
@@ -403,7 +420,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
     [call],
   );
   useLayoutEffect(() => {
-    if (!speaking || muted || settings || native.current || !navigator.mediaDevices?.getUserMedia) return;
+    if (closing || !speaking || muted || settings || native.current || !navigator.mediaDevices?.getUserMedia) return;
     const run = new AbortController();
     const owner = current.current;
     owner?.signal.addEventListener('abort', cancel, { once: true });
@@ -424,8 +441,9 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
       owner?.signal.removeEventListener('abort', cancel);
       cancel();
     };
-  }, [speaking, muted, settings]);
+  }, [closing, speaking, muted, settings]);
   useLayoutEffect(() => {
+    if (closing) return;
     native.current?.mute(muted);
     if (((muted && !native.current) || settings || busy || output) && (capturing || native.current) && !playback.current) {
       current.current?.abort();
@@ -556,7 +574,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         run.abort();
       }
     })();
-  }, [muted, settings, busy, state, threadId, capturing, output, call]);
+  }, [closing, muted, settings, busy, state, threadId, capturing, output, call]);
 
   const statusText = state.error
     ? `${labels[leg]} · ${labels[state.error]}`
@@ -569,20 +587,20 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         ref={wave}
         className="voice-wave"
         title={speaking ? (locale === 'zh-CN' ? '停止播放' : 'Stop speaking') : listening ? labels.send : statusText}
-        disabled={(!listening || !!native.current) && !speaking && !state.error}
+        disabled={closing || ((!listening || !!native.current) && !speaking && !state.error)}
         onClick={() => {
           if (speaking) interrupt();
           else if (listening) stop.current?.();
           else dispatch('cancel');
         }}
       >
-        {listening || speaking || muted ? (
+        {!closing && (listening || speaking || muted) ? (
           Array.from({ length: 14 }, (_, i) => <i key={i} />)
         ) : (
-          <span className={muted || state.error ? '' : 'sliding'} />
+          <span className={!closing && (muted || state.error) ? '' : 'sliding'} />
         )}
       </button>
-      <div className="voice-actions">
+      <div inert={closing} className="voice-actions">
         <button
           ref={gear}
           title={t.settings.tabVoice}
@@ -592,7 +610,7 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
           <Settings />
         </button>
         <button title={labels.transcript} aria-expanded={panel === 'transcript'} onClick={() => setPanel(panel === 'transcript' ? null : 'transcript')}>
-          <MessageSquareText />
+          <MessageCircleMore />
         </button>
         <button
           title={muted ? labels.unmute : labels.mute}
@@ -604,8 +622,8 @@ export function VoiceSession({ threadId, onClose }: { threadId: string; onClose:
         >
           {muted ? <MicOff /> : <Mic />}
         </button>
-        <button title={labels.hangup} onClick={() => { current.current?.abort(); chimes.hangup(); void call.finish(); onClose(); }}>
-          <Phone className="rotate-[135deg] fill-current" />
+        <button title={labels.hangup} disabled={closing} onClick={hangup}>
+          <Phone className="rotate-[135deg]" />
         </button>
       </div>
       {panel === 'voice' && <div className="voice-panel" data-popover><VoiceSpeedPicker /></div>}

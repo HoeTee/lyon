@@ -13,9 +13,11 @@
   },
   "dependencies": {
     "@floating-ui/react-dom": "^2.1.2",
+    "@novnc/novnc": "^1.7.0",
     "@tanstack/react-virtual": "^3.13.0",
     "cronstrue": "^2.59.0",
     "dompurify": "^3.2.4",
+    "emoji-picker-element-data": "^1.9.0",
     "lucide-react": "^0.475.0",
     "marked": "^15.0.7",
     "react": "^19.0.0",

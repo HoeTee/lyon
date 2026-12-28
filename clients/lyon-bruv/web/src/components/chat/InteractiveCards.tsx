@@ -1,5 +1,5 @@
 import { ArtifactDownload, useArtifactPreview } from '../common/ArtifactAccess';
-import { useState } from 'react';
+import { createContext, useContext, useState } from 'react';
 import {
   ShieldCheck,
   HelpCircle,
@@ -348,12 +348,28 @@ function ReconcileCard({ item }: { item: InboxItem }) {
   </section>;
 }
 
+export const OpenComputer = createContext<((item: InboxItem) => void) | null>(null);
+
+function DesktopTakeoverCard({ item }: { item: InboxItem }) {
+  const open = useContext(OpenComputer);
+  const zh = useAppStore(s => s.locale === 'zh-CN');
+  const enabled = useAppStore(s => s.capabilities?.features.cloud_desktop);
+  const reason = item.payload_json?.reason;
+  return <section className="space-y-3 rounded-2xl border border-current/10 p-4 text-sm">
+    <h3 className="font-medium">{zh ? '需要你接管电脑' : 'Desktop takeover requested'}</h3>
+    <p>{typeof reason === 'string' ? reason : item.title}</p>
+    <button disabled={!enabled || !open} className="rounded-full bg-[var(--bot-accent)] px-4 py-2 text-white disabled:opacity-50"
+      onClick={() => open?.(item)}>{zh ? '打开电脑' : 'Open computer'}</button>
+  </section>;
+}
+
 export function InboxItemCard({ item }: { item: InboxItem }) {
   const t = getMessages(useAppStore(s => s.locale));
   if (item.hydration === 'pending') return <p role="status">{t.common.loading}</p>;
   if (item.hydration || !item.payload_json || (item.kind === 'MCP_TRUST' && !item.payload_json.config_sha256)) {
     return <button onClick={() => void hydrateInbox(item)}>{t.common.retry}</button>;
   }
+  if (item.kind === 'DESKTOP_TAKEOVER') return <DesktopTakeoverCard item={item} />;
   if (item.kind === 'APPROVAL') return <ApprovalCard item={item} />;
   if (item.kind === 'QUESTION') return <QuestionCard item={item} />;
   if (item.kind === 'UNKNOWN_RECONCILE') return <ReconcileCard item={item} />;

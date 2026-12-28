@@ -27,7 +27,7 @@ export function callDuration(call: VoiceCall) {
 type TimelineSource = Pick<ThreadProjection, 'threadId' | 'messages' | 'voiceCalls' | 'activeTurnId' |
   'streamingText' | 'streamingThinking' | 'nextBeforeSeq'>;
 
-export function voiceTimeline(thread: TimelineSource, unreadAfter?: string) {
+export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hiddenCall?: string) {
   const calls = new Map<string, CallRow>();
   for (const call of thread.voiceCalls ?? []) {
     if (call.thread_id !== thread.threadId || (!call.turn_ids.length && !call.summary)) continue;
@@ -53,7 +53,7 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string) {
     if (message.id === unreadAfter) anchor = row.id;
   }
   thread.messages.forEach(append);
-  if (thread.streamingText || thread.streamingThinking) {
+  if (thread.activeTurnId && byTurn.has(thread.activeTurnId) && (thread.streamingText || thread.streamingThinking)) {
     append({ id: 'stream', seq: 0, role: 'assistant', turnId: thread.activeTurnId ?? undefined,
       content: thread.streamingText, thinking: thread.streamingThinking });
   }
@@ -64,9 +64,10 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string) {
     if (row.transcript.length) continue;
     const started = Date.parse(row.createdAt);
     if (thread.nextBeforeSeq > 0 && !(started >= oldest)) continue;
-    const index = rows.findIndex(m => m.id === 'stream' || Date.parse(m.createdAt ?? '') > started);
+    const index = rows.findIndex(m => Date.parse(m.createdAt ?? '') > started);
     rows.splice(index < 0 ? rows.length : index, 0, row);
   }
-  const previousIndex = rows.findIndex(row => row.id === anchor);
-  return { rows, divider: previousIndex < 0 ? -1 : previousIndex + 1 };
+  const visible = rows.filter(row => !('call' in row) || (row.call.ended_at && row.call.call_id !== hiddenCall));
+  const previousIndex = visible.findIndex(row => row.id === anchor);
+  return { rows: visible, divider: previousIndex < 0 ? -1 : previousIndex + 1 };
 }

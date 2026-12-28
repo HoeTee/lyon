@@ -35,12 +35,14 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
   const [busyId, setBusyId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const admin = useAppStore(s => s.user?.role?.toUpperCase() === 'ADMIN' || s.user?.admin === true || s.user?.is_admin === true);
+  const [scope, setScope] = useState<'USER' | 'GLOBAL'>('USER');
   const [displayName, setDisplayName] = useState('');
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const zh = locale === 'zh-CN';
-  const title = zh ? '连接应用' : 'Connect apps';
+  const title = t.marketplace.title;
   const tags = [...new Set(presets.flatMap(p => p.tags ?? []).filter(Boolean))];
   const q = query.trim().toLowerCase();
   const results = data?.catalog.filter(item => (!category || item.preset?.tags?.includes(category)) &&
@@ -92,7 +94,8 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
     if (!selectedFile) return;
     setUploading(true);
     try {
-      await api.uploadMarketPackage(selectedFile, displayName);
+      await api.uploadMarketPackage(selectedFile, displayName, admin ? scope : 'USER');
+      setScope('USER');
       setSelectedFile(null);
       setDisplayName('');
       if (!await refresh()) return;
@@ -320,6 +323,13 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
                 <p className="text-xs text-[var(--text-muted)]">{t.marketplace.dropHint}</p>
               </div>
 
+              {admin && <div className="flex gap-1 rounded-2xl bg-[var(--bg-subtle)] p-1">
+                {(['USER', 'GLOBAL'] as const).map(value => <button key={value} type="button" disabled={busy}
+                  aria-pressed={scope === value} onClick={() => setScope(value)}
+                  className="flex-1 rounded-xl p-2 text-xs aria-pressed:bg-[var(--bg-surface)] aria-pressed:shadow">
+                  {value === 'USER' ? t.marketplace.personal : t.marketplace.global}
+                </button>)}
+              </div>}
               <input
                 type="text"
                 value={displayName}

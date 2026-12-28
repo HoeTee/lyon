@@ -9,7 +9,8 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../api/client';
-import type { Bot, Plane2DeltaFrame, Plane2DurableFrame, ReplyTo, ThreadSnapshotResp } from '../api/types';
+import { OpenComputer } from '../components/chat/InteractiveCards';
+import type { Bot, InboxItem, Plane2DeltaFrame, Plane2DurableFrame, ReplyTo, ThreadSnapshotResp } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
 import { clampSidebarWidth, setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
@@ -71,7 +72,8 @@ export function enqueueDelta(batcher: RafDeltaBatcher, threadId: string, delta: 
 export async function resyncHistory(threadId: string, snap: ThreadSnapshotResp, disposed: () => boolean) {
   const page = await api.getThreadHistory(threadId, { limit: 60 }).catch(() => undefined);
   if (disposed()) return;
-  const items = page?.items ?? snap.messages;
+  const ids = new Map(snap.messages?.map(m => [m.seq, m.request_id]));
+  const items = page?.items?.map(m => ({ ...m, request_id: m.request_id ?? ids.get(m.seq) })) ?? snap.messages;
   if (!Array.isArray(items)) return;
   const state = useAppStore.getState();
   const before = page ? page.next_before_seq : state.threads[threadId]?.nextBeforeSeq;
@@ -302,7 +304,7 @@ export function WorkbenchView() {
     if (!bootstrapping && selectedBotId) markBotRead(selectedBotId);
   }, [bootstrapping, selectedBotId, markBotRead]);
   const activeThreadId = activeBot ? activeBot.main_thread_id || activeBot.thread_id : '';
-  const [watch, setWatch] = useState<{ threadId: string; workspaceId?: string }>();
+  const [watch, setWatch] = useState<{ threadId: string; workspaceId?: string; bot: Bot; takeover?: InboxItem }>();
   useEffect(() => setWatch(undefined), [activeThreadId]);
   useEffect(() => {
     function scaleShortcut(e: KeyboardEvent) {
@@ -323,11 +325,16 @@ export function WorkbenchView() {
   }, [locale]);
   const [drawerWidth, setDrawerWidth] = useState(320);
   const [voiceThread, setVoiceThread] = useState<string | null>(null);
+  const [voiceCall, setVoiceCall] = useState<string>();
+  const [collapsing, setCollapsing] = useState(false);
   useEffect(() => setVoiceThread(null), [activeBot?.bot_id, activeThreadId]);
   const island = useRef<HTMLDivElement>(null);
   const [resizing, setResizing] = useState(false);
   const voiceActive = !!voiceThread && voiceThread === activeThreadId;
   const openVoice = () => {
+    if (voiceActive) return;
+    setCollapsing(false);
+    setVoiceCall(undefined);
     if (isDictating()) {
       toast.info(locale === 'zh-CN' ? '请先结束听写' : 'Finish dictation first');
       return;
@@ -539,7 +546,7 @@ export function WorkbenchView() {
         case 'marketplace': store.setMarketplaceOpen(false); break;
         case 'onboarding': store.dismissOnboarding(); break;
         case 'watch': setWatch(undefined); break;
-        case 'voice': setVoiceThread(null); break;
+        case 'voice': island.current?.querySelector<HTMLButtonElement>('.voice-actions button:last-child')?.click(); break;
         case 'inspector': store.setDrawerOpen(false); break;
         case 'sidebar': store.setMobileSidebarOpen(false); break;
       }
@@ -643,6 +650,14 @@ export function WorkbenchView() {
   const appearance = botAppearance(activeBot);
   const custom = accent !== 'bot_color';
   return (
+    <OpenComputer.Provider value={item => {
+      const workspaceId = item.payload_json?.workspace_id;
+      const botId = item.payload_json?.bot_id || item.bot_id;
+      const bot = bots.find(b => b.bot_id === botId);
+      if (!bot || typeof workspaceId !== 'string' || !workspaceId) return toast.error(t.common.unknownError);
+      useAppStore.getState().setNeedsYouOpen(false);
+      setWatch({ threadId: activeThreadId, bot, workspaceId, takeover: item });
+    }}>
     <div
       onTransitionEnd={event => {
         if (!drawerOpen && event.target === event.currentTarget && event.propertyName === 'grid-template-columns') setRetainDrawer(false);
@@ -708,9 +723,9 @@ export function WorkbenchView() {
           </div>
 
           {activeBot && (
-            <div ref={island} className="voice-island" data-active={voiceActive}
+            <div ref={island} className="voice-island" data-active={voiceActive && !collapsing} data-collapse={voiceActive && collapsing}
               onTransitionEnd={(e) => {
-                if (!voiceActive && e.target === e.currentTarget && e.propertyName === 'width') {
+                if ((!voiceActive || collapsing) && e.target === e.currentTarget && e.propertyName === 'width') {
                   e.currentTarget.style.removeProperty('--name-width');
                 }
               }}>
@@ -722,7 +737,7 @@ export function WorkbenchView() {
                   <span title={activeThread.cloudWaking ? t.inspector.waking : t.inspector.awake} className="mr-2 inline-block size-2 animate-pulse rounded-full bg-cyan-400" />}
                 {botDisplayName(activeBot)}
               </button>
-              {voiceActive && <VoiceSession key={activeThreadId} threadId={activeThreadId} onClose={() => setVoiceThread(null)} />}
+              {voiceActive && <VoiceSession onCall={setVoiceCall} onCollapse={() => setCollapsing(true)} key={activeThreadId} threadId={activeThreadId} onClose={() => setVoiceThread(null)} />}
             </div>
           )}
           <div ref={share.ref} className="pointer-events-auto relative hidden md:block">
@@ -751,7 +766,7 @@ export function WorkbenchView() {
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-linear-to-b from-[var(--bg-pane)] via-[var(--bg-pane)] to-transparent" />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />
                 <NavigatePeer.Provider value={handleSelectAssistant}>
-                <MessageStream
+                <MessageStream hiddenCall={voiceActive ? voiceCall : undefined}
                   bot={activeBot}
                   thread={activeThread}
                   threadInboxItems={threadInboxItems}
@@ -764,7 +779,7 @@ export function WorkbenchView() {
               </div>
               <Composer
                 key={activeThreadId}
-                voiceSessionOpen={voiceThread === activeThreadId}
+                voiceSessionOpen={voiceActive && !collapsing}
                 onOpenVoiceSession={openVoice}
                 bot={activeBot}
                 threadId={activeThreadId}
@@ -805,7 +820,7 @@ export function WorkbenchView() {
             <ErrorBoundary key={`drawer:${region}`} regionName="drawer" onDismiss={() => setDrawerOpen(false)}>
               <Suspense fallback={<button className="float-right p-4" onClick={() => setDrawerOpen(false)}>{t.common.close}</button>}>
                 <DetailsDrawer key={activeBot.bot_id} bot={activeBot} onVoice={openVoice}
-                  onWatch={workspaceId => setWatch({ threadId: activeThreadId, workspaceId })} />
+                  onWatch={workspaceId => setWatch({ threadId: activeThreadId, bot: activeBot, workspaceId })} />
               </Suspense>
             </ErrorBoundary>
           </div>
@@ -814,9 +829,9 @@ export function WorkbenchView() {
       {actions && <MessageActions {...actions} onClose={() => setActions(undefined)} />}
       {/* Modals & Viewers */}
       {showOnboarding && <OnboardingModal onCompleted={() => {}} />}
-      {activeBot && watch?.threadId === activeThreadId &&
+      {watch?.threadId === activeThreadId &&
         <ErrorBoundary modal regionName="watch" key={`watch:${region}`} onDismiss={() => setWatch(undefined)}>
-          <Suspense fallback={null}><ComputerWatchModal bot={activeBot} workspaceId={watch.workspaceId} onClose={() => setWatch(undefined)} /></Suspense>
+          <Suspense fallback={null}><ComputerWatchModal bot={watch.bot} takeover={watch.takeover} workspaceId={watch.workspaceId} onClose={() => setWatch(undefined)} /></Suspense>
         </ErrorBoundary>}
       {managed && <div hidden={marketOpen} inert={marketOpen} className={marketOpen ? 'hidden' : 'contents'}>
         <ErrorBoundary modal regionName="manage" key={`manage:${managed.bot_id}:${region}`} onDismiss={() => useAppStore.getState().setManageBotId(null)}>
@@ -835,5 +850,6 @@ export function WorkbenchView() {
       <NeedsYouModal />
       <CreateAssistantModal select={handleSelectAssistant} />
     </div>
+    </OpenComputer.Provider>
   );
 }

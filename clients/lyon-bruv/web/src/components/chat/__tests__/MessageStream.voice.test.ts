@@ -8,13 +8,12 @@ import { createEmptyThreadProjection, useAppStore } from '../../../state/store';
 import { getMessages } from '../../../i18n';
 import { MessageStream } from '../MessageStream';
 
-vi.mock('../VoiceSession', () => ({ speakVoice: vi.fn(), voiceError: vi.fn() }));
-vi.mock('../../../utils/audioOutput', () => ({ unlockAudio: vi.fn() }));
 vi.mock('../ChunkedMarkdown', () => ({ ChunkedMarkdown: ({ content }: { content: string }) => content }));
+const scrollToEnd = vi.fn();
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: ({ count, getItemKey }: { count: number; getItemKey: (index: number) => string }) => ({
     getTotalSize: () => count * 96,
-    scrollToEnd: vi.fn(),
+    scrollToEnd, takeSnapshot: () => [],
     getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: getItemKey(index), start: index * 96 })),
   }),
 }));
@@ -42,20 +41,24 @@ function stream(activeTurnId: string, title = call.title) {
 const render = (activeTurnId: string) => renderToStaticMarkup(stream(activeTurnId));
 
 describe('voice rows in MessageStream', () => {
-  it.each([false, true])('explains disabled read aloud under More (streaming: %s)', async streaming => {
+  it.each([false, true])('offers only Copy and disabled Copy request ID without an ID (user: %s)', async user => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
-    const node = stream(streaming ? 'typed' : '');
-    if (!streaming) node.props.thread.messages.push({ id: 'code', seq: 3, role: 'assistant', content: '```ts\nx()\n```' });
+    const node = stream(user ? 'typed' : '');
+    if (!user) node.props.thread.messages.push({ id: 'code', seq: 3, role: 'assistant', content: '```ts\nx()\n```' });
     const host = document.createElement('div');
     const root = createRoot(host);
     try {
       await act(async () => root.render(node));
-      const bar = [...host.querySelectorAll('.message-hover-actions.left-full')].find(el => streaming || el.parentElement?.textContent?.includes('x()'))!;
-      await act(async () => bar.querySelector<HTMLButtonElement>('button:last-child')!.click());
+      const bar = [...host.querySelectorAll('.message-hover-actions')].find(el => user || el.parentElement?.textContent?.includes('x()'))!;
+      await act(async () => bar.querySelector<HTMLButtonElement>('button[title][aria-expanded]')!.click());
       const t = getMessages(useAppStore.getState().locale);
-      const hint = streaming ? t.chat.voicePlay : t.voiceSession.noSpeech;
-      expect(document.querySelector(`[data-popover] button[disabled][title="${hint}"]`)).toBeTruthy();
+      const buttons = document.querySelectorAll<HTMLButtonElement>('[data-popover] button');
+      expect(buttons).toHaveLength(2);
+      expect(buttons[0].textContent).toBe(t.common.copy);
+      expect(buttons[1].textContent).toMatch(/Copy request ID|复制请求 ID/);
+      expect(buttons[1].disabled).toBe(true);
+      expect(host.textContent).not.toContain('partial reply');
     } finally {
       await act(async () => root.unmount());
       vi.unstubAllGlobals();
@@ -93,4 +96,64 @@ describe('voice rows in MessageStream', () => {
     expect(html).not.toMatch(/hidden question|hidden summary|partial reply/);
   });
 
+});
+
+
+it.each([true, false])('commits a long answer once and follows only a pinned reader (pinned: %s)', async pinned => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  vi.useFakeTimers();
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const initial = stream('typed');
+  const thread = initial.props.thread;
+  thread.activeTurnStatus = 'RUNNING';
+  try {
+    act(() => root.render(initial));
+    expect(host.textContent).not.toContain('partial reply');
+    expect(host.querySelectorAll('.grok-dot')).toHaveLength(3);
+    const list = host.firstElementChild!;
+    Object.defineProperties(list, { scrollHeight: { value: 1800 }, clientHeight: { value: 600 } });
+    list.scrollTop = pinned ? 1200 : 100;
+    act(() => { list.dispatchEvent(new Event('scroll')); });
+    scrollToEnd.mockClear();
+    const final = createElement(MessageStream, { ...initial.props, thread: { ...thread, activeTurnStatus: 'IDLE', activeTurnId: null,
+      streamingText: '', messages: [...thread.messages, { id: 'commit', role: 'assistant', seq: 3, liveAppend: true, content: 'complete '.repeat(1000) }] } });
+    act(() => root.render(final));
+    expect(host.querySelectorAll('.message-bubble.grok-msg-enter')).toHaveLength(1);
+    expect(host.querySelector('.task-tail')).toBeTruthy();
+    if (pinned) expect(scrollToEnd).toHaveBeenCalledWith({ behavior: 'auto' });
+    else {
+      expect(scrollToEnd).not.toHaveBeenCalled();
+      expect(list.scrollTop).toBe(100);
+      expect(host.querySelector('.jump-latest')).toBeTruthy();
+    }
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(host.querySelector('.task-tail')).toBeNull();
+    act(() => root.render(null));
+    act(() => root.render(final));
+    expect(host.querySelector('.grok-msg-enter')).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('holds the completed row through collapse and inserts it without a chevron', () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const node = stream('spoken');
+  try {
+    act(() => root.render(createElement(MessageStream, { ...node.props, hiddenCall: call.call_id })));
+    expect(host.textContent).not.toContain('00:31');
+    act(() => root.render(node));
+    expect(host.querySelector('.grok-msg-enter')?.textContent).toContain('00:31');
+    expect(host.querySelector('.grok-msg-enter .lucide-chevron-down')).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
 });
