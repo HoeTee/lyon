@@ -3,7 +3,7 @@ import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api, APIError } from '../../../api/client';
-import type { Bot, CapabilitiesResp, InboxItem, Workspace } from '../../../api/types';
+import type { Bot, CapabilitiesResp, InboxItem, InstalledPackage, Workspace } from '../../../api/types';
 import { useAppStore } from '../../../state/store';
 import type { Knowledge } from '../../../state/botKnowledge';
 import { MarketplaceModal } from '../../../views/MarketplaceModal';
@@ -145,6 +145,16 @@ it('replaces the quick strip with seven rows of eight smileys and searches acros
   });
   expect(button('🚀')).toBeTruthy();
   expect(button('😀')).toBeUndefined();
+});
+
+it('shows a failed package sync with a decorative dot and the Sync issue label', async () => {
+  const pkg = { package_id: 'demo', workspace_syncs: [{ status: 'FAILED' }] } as InstalledPackage;
+  useAppStore.setState({ packages: [pkg] });
+  await act(async () => root.render(h(MarketplaceModal, { knowledge: {} as Knowledge })));
+  await click('Installed (1)');
+  const chip = [...document.querySelectorAll('span')].find(s => s.textContent === 'Sync issue')!;
+  expect(chip.querySelector('svg')).toBeNull();
+  expect(chip.querySelector('[aria-hidden="true"].rounded-full.bg-current')).toBeTruthy();
 });
 
 it.each(['ADMIN','admin','USER'])('uploads the selected library scope for %s', async role => {
