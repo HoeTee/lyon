@@ -62,6 +62,7 @@ type display struct {
 	refs, viewers int
 	last          time.Time
 	x, wm, vnc    *desktopProcess
+	extras        []*desktopProcess
 	browser       *desktopBrowser
 }
 
@@ -90,6 +91,9 @@ func (x *display) stop() {
 		case <-time.After(time.Second):
 			x.browser.stop()
 		}
+	}
+	for _, p := range x.extras {
+		p.stop()
 	}
 	x.wm.stop()
 	x.x.stop()
@@ -248,8 +252,31 @@ func launchDisplay(ctx context.Context, x *display) error {
 		return err
 	}
 	c.Close()
+	if path, err := exec.LookPath("xsetroot"); err == nil {
+		rootCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = x.command(rootCtx, path, "-solid", "#14161a").Run()
+		cancel()
+	}
 	x.wm, err = x.start(x.command(context.Background(), "openbox", "--sm-disable"))
-	return err
+	if err != nil {
+		return err
+	}
+	startExtra := func(name string, args ...string) {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			return
+		}
+		if p, err := x.start(x.command(context.Background(), path, args...)); err == nil {
+			x.extras = append(x.extras, p)
+		}
+	}
+	startExtra("tint2")
+	args := []string{"--disable-server", "--geometry=100x28+140+80"}
+	if info, err := os.Stat("/workspace"); err == nil && info.IsDir() {
+		args = append(args, "--working-directory=/workspace")
+	}
+	startExtra("xfce4-terminal", args...)
+	return nil
 }
 func (m *desktopManager) attach(ctx context.Context, x *display) (net.Conn, error) {
 	m.mu.Lock()

@@ -32,7 +32,10 @@ RUN apt-get update \
     python3-venv \
     xvfb \
     xauth \
+    x11-xserver-utils \
     openbox \
+    tint2 \
+    librsvg2-common \
     xfce4-terminal \
     x11vnc \
     xdotool \
@@ -105,6 +108,63 @@ ENV HOME=/home/lyon-daemon
 RUN install -d -m 1777 /tmp/.X11-unix \
  && install -d -o 10001 -g 10001 -m 0700 "$HOME/.config" "$HOME/.config/openbox" "$HOME/.cache" \
  && install -o 10001 -g 10001 -m 0600 /etc/xdg/openbox/rc.xml "$HOME/.config/openbox/rc.xml"
+
+# Create the entire desktop profile (including intermediate directories) as its owner.
+USER 10001:10001
+RUN mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config/tint2" \
+ && printf '%s\n' \
+    '<openbox_menu xmlns="http://openbox.org/3.4/menu">' \
+    '  <menu id="root-menu" label="Lyon">' \
+    '    <item label="Terminal"><action name="Execute"><command>xfce4-terminal --working-directory=/workspace</command></action></item>' \
+    '    <item label="Chromium Browser"><action name="Execute"><command>/usr/local/bin/chromium --new-window</command></action></item>' \
+    '    <separator/>' \
+    '    <item label="Reconfigure"><action name="Reconfigure"/></item>' \
+    '    <item label="Exit"><action name="Exit"/></item>' \
+    '  </menu>' \
+    '</openbox_menu>' > "$HOME/.config/openbox/menu.xml" \
+ && printf '%s\n' \
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' \
+    '  <rect x="1" y="3" width="22" height="18" rx="4" fill="#334155" stroke="#cbd5e1"/>' \
+    '  <path d="M6 8l4 4-4 4m7 0h5" fill="none" stroke="#a7f3d0" stroke-width="2" stroke-linecap="round"/>' \
+    '</svg>' > "$HOME/.local/share/icons/lyon-terminal.svg" \
+ && printf '%s\n' \
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' \
+    '  <circle cx="12" cy="12" r="11" fill="#60a5fa"/>' \
+    '  <g fill="none" stroke="#eff6ff" stroke-width="1.5"><ellipse cx="12" cy="12" rx="5" ry="10"/><path d="M2 9h20M2 15h20"/></g>' \
+    '</svg>' > "$HOME/.local/share/icons/lyon-browser.svg" \
+ && printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Terminal' \
+    'Exec=/usr/bin/xfce4-terminal --working-directory=/workspace' \
+    "Icon=$HOME/.local/share/icons/lyon-terminal.svg" > "$HOME/.local/share/applications/lyon-terminal.desktop" \
+ && printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Chromium Browser' \
+    'Exec=/usr/local/bin/chromium --new-window' \
+    "Icon=$HOME/.local/share/icons/lyon-browser.svg" > "$HOME/.local/share/applications/lyon-browser.desktop"
+
+RUN printf '%s\n' \
+    'rounded = 0' \
+    'background_color = #18181b 100' \
+    'rounded = 5' \
+    'background_color = #3f3f46 100' \
+    'panel_items = LTC' \
+    'panel_size = 100% 40' \
+    'panel_position = bottom center horizontal' \
+    'panel_padding = 10 6 12' \
+    'panel_background_id = 1' \
+    'launcher_icon_size = 24' \
+    'launcher_padding = 0 2 10' \
+    "launcher_item_app = $HOME/.local/share/applications/lyon-terminal.desktop" \
+    "launcher_item_app = $HOME/.local/share/applications/lyon-browser.desktop" \
+    'taskbar_mode = single_desktop' \
+    'task_icon = 1' \
+    'task_text = 1' \
+    'task_padding = 8 4 6' \
+    'task_maximum_size = 220 28' \
+    'task_active_background_id = 2' \
+    'task_font_color = #e4e4e7 100' \
+    'time1_format = %H:%M' \
+    'time1_font = Sans Bold 10' \
+    'clock_font_color = #fafafa 100' > "$HOME/.config/tint2/tint2rc" \
+ && chmod -R u=rwX,go= "$HOME/.local" "$HOME/.config"
+USER root
 
 # Preserve standard cache locations (never overwrite GOMODCACHE / PLAYWRIGHT_BROWSERS_PATH / XDG_CACHE_HOME).
 ENV WORKSPACE_ROOT=/workspace \
