@@ -2,14 +2,16 @@
 import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { api } from '../../../api/client';
+import { api, APIError } from '../../../api/client';
 import type { Bot, CapabilitiesResp, InboxItem, Workspace } from '../../../api/types';
 import { useAppStore } from '../../../state/store';
 import type { Knowledge } from '../../../state/botKnowledge';
 import { MarketplaceModal } from '../../../views/MarketplaceModal';
 import { getMessages } from '../../../i18n';
 import { messageGrouping } from '../../../utils/messageGrouping';
-import { MessageBubble } from '../MessageStream';
+import { MessageActions, MessageBubble } from '../MessageStream';
+import { readFileSync } from 'node:fs';
+import css from '../../../index.css?raw';
 import { voiceTimeline } from '../voiceTimeline';
 import { InboxItemCard, OpenComputer } from '../InteractiveCards';
 import ComputerWatchModal from '../../drawer/ComputerWatchModal';
@@ -82,6 +84,45 @@ it('keeps voice deltas, commits the answer once and copies authoritative history
     await click('Copy');
     expect(writeText).toHaveBeenLastCalledWith(message.content);
   }
+});
+
+it('offers compact Reply and React alongside a copy-only More on narrow fine pointers', async () => {
+  const message = { id: 'm', seq: 1, role: 'assistant' as const, message_id: '1', content: 'hello' };
+  useAppStore.setState({ capabilities: { features: { reply_to: true, message_reactions: true } } as CapabilitiesResp });
+  const onQuote = vi.fn(), onLongPress = vi.fn();
+  await act(async () => root.render(h(MessageBubble, { message, threadId: 't', streaming: false,
+    entering: false, group: messageGrouping([message])[0], onQuote, onLongPress })));
+  expect(css).toMatch(/@media \(width < 768px\) and \(pointer: fine\)\s*\{[^@]*?\.message-compact-actions\s*\{\s*display: flex/);
+  const bar = document.querySelector('.message-compact-actions')!;
+  const compact = (label: string) => act(async () => bar.querySelector<HTMLButtonElement>(`[title="${label}"], [aria-label="${label}"]`)!.click());
+  await compact('Reply');
+  expect(onQuote).toHaveBeenCalledWith({ threadId: 't', messageId: '1', excerpt: 'hello' });
+  await compact('React');
+  expect(button('More emoji')).toBeTruthy();
+  await compact('More');
+  HTMLDialogElement.prototype.showModal = vi.fn();
+  HTMLDialogElement.prototype.close = vi.fn();
+  try {
+    await act(async () => root.render(h(MessageActions, { ...onLongPress.mock.calls[0][0], onClose: vi.fn() })));
+    expect([...document.querySelectorAll('dialog button')].map(b => b.textContent)).toEqual(['Copy', 'Copy request ID']);
+  } finally {
+    await act(async () => root.render(null));
+    Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
+    Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
+  }
+});
+
+it('renders only reactions accepted by the gateway UTF-8 cap and exact Go sequence pattern', async () => {
+  const { default: Picker } = await import('../EmojiPicker');
+  await act(async () => root.render(h(Picker, { choose: vi.fn() })));
+  const gateway = readFileSync('../../../runtime/internal/gateway/message_interactions.go', 'utf8');
+  const base = gateway.split('const emojiBase = ')[1].split('var emojiSequence')[0].split('`').filter((_, i) => i % 2).join('');
+  const pattern = gateway.split('var emojiSequence = regexp.MustCompile(')[1].split('\n')[0].slice(0, -1);
+  const sequence = new RegExp(pattern.replaceAll('` + emojiBase + `', base).replaceAll('`', '').replaceAll('\\x{', '\\u{'), 'u');
+  const rendered = [...document.querySelectorAll('section button')].map(b => b.textContent!);
+  expect(rendered.length).toBeGreaterThan(1500);
+  const encoder = new TextEncoder();
+  expect(rendered.filter(e => encoder.encode(e).length > 32 || !sequence.test(e))).toEqual([]);
 });
 
 it('replaces the quick strip with seven rows of eight smileys and searches across groups', async () => {
@@ -211,6 +252,65 @@ it.each(['close', 'heartbeat failure', 'hand back', 'release', 'disconnect'])('w
   expect(new URL(viewers[1].url).searchParams.get('session_id')).not.toBe(session_id);
 });
 
+
+async function openViewer() {
+  await act(async () => root.render(h(ComputerWatchModal, { bot, workspaceId: 'w', onClose: vi.fn() })));
+  act(() => { viewers[0].dispatchEvent(new Event('connect')); });
+}
+
+it('blocks retake until heartbeat recovery release has settled', async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  let holder = '';
+  const control = vi.spyOn(api, 'desktopControl').mockImplementation(async (_, _bot, id, action) => {
+    if (action === 'heartbeat') throw new APIError(409, {});
+    if (action === 'release') await pending;
+    holder = action === 'release' ? '' : id;
+    return { active: !!holder, holder_session_id: holder, expires_at: '' };
+  });
+  await openViewer();
+  await click('Take control');
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(viewers[0].viewOnly).toBe(true);
+  expect(button('Take control')?.disabled).toBe(true);
+  await click('Take control');
+  expect(control.mock.calls.map(c => c[3])).toEqual(['take', 'heartbeat', 'release']);
+  await act(async () => finish());
+  await click('Take control');
+  expect(holder).toBe(control.mock.calls[0][2]);
+  expect(viewers[0].viewOnly).toBe(false);
+});
+
+it.each(['take', 'release', 'heartbeat', 'BFCache'])('reconnects with a fresh watching session after %s timeout or restore', async scenario => {
+  vi.useFakeTimers();
+  const control = vi.spyOn(api, 'desktopControl').mockImplementation(async (_, _bot, id, action) => {
+    if (action === scenario) throw new DOMException('timeout', 'TimeoutError');
+    return { active: action !== 'release', holder_session_id: id, expires_at: '' };
+  });
+  await openViewer();
+  await click('Take control');
+  if (scenario === 'release') await click('Release control');
+  if (scenario === 'heartbeat') await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  if (scenario === 'BFCache') {
+    act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow')); });
+    expect(viewers).toHaveLength(1);
+    act(() => { window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })); });
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+  }
+  expect(viewers[0].disconnect).toHaveBeenCalledOnce();
+  expect(viewers[0].viewOnly).toBe(true);
+  expect(viewers).toHaveLength(2);
+  const id = new URL(viewers[1].url).searchParams.get('session_id');
+  expect(id).not.toBe(control.mock.calls[0][2]);
+  act(() => { viewers[1].dispatchEvent(new Event('connect')); });
+  expect(viewers[1].viewOnly).toBe(true);
+  expect(button('Take control')?.disabled).toBe(false);
+  if (scenario !== 'take') {
+    await click('Take control');
+    expect(control).toHaveBeenLastCalledWith('w', 'bot', id, 'take');
+  }
+});
 
 it('keeps watching on a busy lease and releases a late grant after close', async () => {
   type Lease = Awaited<ReturnType<typeof api.desktopControl>>;

@@ -2,10 +2,22 @@ import { Search } from 'lucide-react';
 import { useState } from 'react';
 import data from 'emoji-picker-element-data/en/emojibase/data.json';
 
+// Gateway validEmoji: Unicode 17 bases, optional presentation/tone and ZWJ joins.
+const base = '[©®‼⁉™ℹ↔-↙↩-↪⌚-⌛⌨⏏⏩-⏳⏸-⏺Ⓜ▪-▫▶◀◻-◾☀-☄☎☑☔-☕☘☝' +
+  '☠☢-☣☦☪☮-☯☸-☺♀♂♈-♓♟-♠♣♥-♦♨♻♾-♿⚒-⚗⚙⚛-⚜⚠-⚡⚧⚪-⚫⚰-⚱⚽-⚾⛄-⛅' +
+  '⛈⛎-⛏⛑⛓-⛔⛩-⛪⛰-⛵⛷-⛺⛽✂✅✈-✍✏✒✔✖✝✡✨✳-✴❄❇❌❎❓-❕' +
+  '❗❣-❤➕-➗➡➰➿⤴-⤵⬅-⬇⬛-⬜⭐⭕〰〽㊗㊙🀄🃏🅰-🅱🅾-🅿🆎🆑-🆚🈁-🈂🈚🈯' +
+  '🈲-🈺🉐-🉑🌀-🌡🌤-🎓🎖-🎗🎙-🎛🎞-🏰🏳-🏵🏷-🏺🐀-📽📿-🔽🕉-🕎🕐-🕧🕯-🕰🕳-🕺🖇🖊-🖍🖐🖕-🖖🖤-🖥🖨🖱-🖲🖼🗂-🗄' +
+  '🗑-🗓🗜-🗞🗡🗣🗨🗯🗳🗺-🙏🚀-🛅🛋-🛒🛕-🛘🛜-🛥🛩🛫-🛬🛰🛳-🛼🟠-🟫🟰🤌-🤺🤼-🥅🥇-🧿🩰-🩼🪀-🪊🪎-🫆' +
+  '🫈🫍-🫜🫟-🫪🫯-🫸]\uFE0F?[🏻-🏿]?';
+const sequence = new RegExp(`^(?:[#*0-9]\uFE0F?\u20E3|[🇦-🇿]{2}|${base}(?:\u200D${base})*)$`, 'u');
+const encoder = new TextEncoder();
+const reactions = data.filter(({ emoji }) => encoder.encode(emoji).length <= 32 && sequence.test(emoji));
+
 const names = ['Smileys & emotion', 'People & body', 'Components', 'Animals & nature', 'Food & drink',
   'Travel & places', 'Activities', 'Objects', 'Symbols', 'Flags'];
 // Keep the initial seven rows in Unicode 16 order, then offer newer glyphs.
-const groups = names.map((name, i) => ({ name, items: data.filter(e => e.group === i)
+const groups = names.map((name, i) => ({ name, items: reactions.filter(e => e.group === i)
   .sort((a, b) => Number(a.version > 16) - Number(b.version > 16))
   .map(e => ({ ...e, keywords: [e.emoji, e.annotation, ...e.tags ?? [], ...e.shortcodes ?? []].join(' ').toLowerCase() })) }));
 

@@ -43,28 +43,22 @@ export default function ComputerWatchModal({ bot, workspaceId, takeover, onClose
     let disposed = false;
     let rfb: RFB | undefined;
     let heartbeat: number | undefined;
-    let revision = 0;
     let held = false;
+    let changing = false;
     let target = workspaceId;
     setStatus('connecting');
     setControl(false);
     setBusy(false);
     const send = (action: 'take' | 'release' | 'heartbeat') => api.desktopControl(target!, bid, id, action);
-    function watch() {
-      revision++;
-      window.clearInterval(heartbeat);
+    const uncertain = (error: unknown) => !(error instanceof APIError) || error.status >= 500 || error.status === 408;
+    function release(force = false) {
+      window.clearTimeout(heartbeat);
+      heartbeat = undefined;
       if (rfb) rfb.viewOnly = true;
       if (!disposed) setControl(false);
-    }
-    function release(force = false) {
-      watch();
       if (!held && !force) return;
       held = false;
-      const version = revision;
-      return send('release').catch(error => {
-        if (version === revision && session.current && !disposed) held = true;
-        throw error;
-      });
+      return send('release');
     }
     function offline() {
       if (disposed) return;
@@ -72,36 +66,63 @@ export default function ComputerWatchModal({ bot, workspaceId, takeover, onClose
       void release()?.catch(() => {});
       setStatus('offline');
     }
-    async function change(take: boolean) {
-      if (!take) {
-        await release(true);
-        return;
-      }
-      const version = ++revision;
-      const lease = await send('take').catch(error => {
-        if (!(error instanceof APIError)) void send('release').catch(() => {});
-        throw error;
-      });
-      if (!lease.active || lease.holder_session_id !== id) throw new Error('Control unavailable');
-      if (disposed || revision !== version || !rfb) {
-        await send('release');
-        return;
-      }
-      held = true;
-      rfb.viewOnly = false;
-      setControl(true);
-      rfb.focus();
-      heartbeat = window.setInterval(async () => {
-        try {
-          const next = await send('heartbeat');
-          if (!next.active || next.holder_session_id !== id) throw new Error('Lease lost');
-        } catch {
-          if (revision === version) {
-            void release()?.catch(() => {});
-            toast.error(zh ? '已失去控制权' : 'Control lost');
-          }
+    function reconnect() {
+      if (disposed || !session.current) return;
+      disconnect();
+      retry(n => n + 1);
+    }
+    async function renew() {
+      const timer = heartbeat;
+      let ambiguous = false;
+      try {
+        const next = await send('heartbeat');
+        if (timer !== heartbeat) return;
+        if (next.active && next.holder_session_id === id) {
+          heartbeat = window.setTimeout(renew, 5000);
+          return;
         }
-      }, 5000);
+      } catch (error) {
+        ambiguous = uncertain(error);
+      }
+      if (timer !== heartbeat) return;
+      toast.error(zh ? '已失去控制权' : 'Control lost');
+      await change(false, ambiguous).catch(() => {});
+    }
+    async function change(take: boolean, rotate = false) {
+      if (changing) throw new Error('Control change pending');
+      changing = true;
+      setBusy(true);
+      try {
+        if (!take) {
+          await release(true);
+          return;
+        }
+        const lease = await send('take').catch(async error => {
+          if (uncertain(error)) {
+            rotate = true;
+            await send('release').catch(() => {});
+          }
+          throw error;
+        });
+        if (!lease.active || lease.holder_session_id !== id) throw new Error('Control unavailable');
+        if (disposed || !session.current || !rfb) {
+          await send('release');
+          return;
+        }
+        held = true;
+        rfb.viewOnly = false;
+        setControl(true);
+        rfb.focus();
+        heartbeat = window.setTimeout(renew, 5000);
+      } catch (error) {
+        // A lost response can leave a release in flight at the gateway.
+        if (!take) rotate = true;
+        throw error;
+      } finally {
+        if (rotate) reconnect();
+        changing = false;
+        if (!disposed && session.current) setBusy(false);
+      }
     }
     async function connect() {
       // Defer side effects past Strict Mode's initial setup/cleanup pair.
@@ -139,9 +160,14 @@ export default function ComputerWatchModal({ bot, workspaceId, takeover, onClose
       void release()?.catch(() => {});
       rfb?.disconnect();
     }
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) retry(n => n + 1);
+    }
     window.addEventListener('pagehide', disconnect);
+    window.addEventListener('pageshow', restore);
     return () => {
       window.removeEventListener('pagehide', disconnect);
+      window.removeEventListener('pageshow', restore);
       disconnect();
     };
   }, [attempt, enabled, workspaceId, bid, zh]);
@@ -149,19 +175,21 @@ export default function ComputerWatchModal({ bot, workspaceId, takeover, onClose
   async function toggle(done = false) {
     const active = session.current;
     if (!active || busy) return;
-    setBusy(true);
     try {
       await active.change(!done && !control);
       if (done && takeover && session.current === active) {
-        await api.resolveInboxItem(takeover.item_id, { decision: 'CONFIRM' });
+        setBusy(true);
+        try {
+          await api.resolveInboxItem(takeover.item_id, { decision: 'CONFIRM' });
+        } finally {
+          if (session.current === active) setBusy(false);
+        }
         if (session.current !== active) return;
         useAppStore.getState().removeInboxItem(takeover.item_id);
         onClose();
       }
     } catch {
       toast.error(zh ? '无法更改控制权，请重试' : 'Could not change control. Please retry.');
-    } finally {
-      if (session.current === active) setBusy(false);
     }
   }
 
