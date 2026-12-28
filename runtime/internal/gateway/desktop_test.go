@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/gorilla/websocket"
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/plugins/exechost/tunnel"
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -49,11 +50,25 @@ func TestDesktopColdThumbnailAndAccess(t *testing.T) {
 	}
 }
 func TestDesktopBridgeControl(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		name := "local"
+		if remote {
+			name = "cross-replica"
+		}
+		t.Run(name, func(t *testing.T) { testDesktopBridge(t, remote) })
+	}
+}
+
+func testDesktopBridge(t *testing.T, remote bool) {
 	e := newTestEnv(t)
+	edge := e
+	if remote {
+		edge = newTestEnvWithCloud(t, &cloudRecorder{calls: make(chan seams.WorkspaceSpec, 1)})
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	wid := "live"
-	if err := e.repo.CreateWorkspace(ctx, seams.Workspace{WorkspaceID: wid, UserID: "u_alice", ExecutionKind: "CLOUD", Status: "RUNNING"}); err != nil {
+	if err := edge.repo.CreateWorkspace(ctx, seams.Workspace{WorkspaceID: wid, UserID: "u_alice", ExecutionKind: "CLOUD", Status: "RUNNING"}); err != nil {
 		t.Fatal(err)
 	}
 	cc, err := grpc.NewClient(e.cp.TunnelGRPCAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -79,9 +94,23 @@ func TestDesktopBridgeControl(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
+	if remote {
+		if err := edge.cache.SetRoute(ctx, tunnel.RouteKey(wid), e.cp.RelayGRPCAddr(), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got := make(chan []byte, 10)
+	png := []byte("\x89PNG\r\n\x1a\n")
 	go func() {
 		f, err := main.Recv()
+		if err != nil || f.Desktop == nil || f.Desktop.Op != "thumbnail" || !f.ReadOnly {
+			return
+		}
+		payload, _ := json.Marshal(png)
+		if main.Send(&handsv1.DaemonFrame{ReqID: f.ReqID, Result: &handsv1.ResultFrame{Status: "COMPLETED", PayloadJSON: payload}}) != nil {
+			return
+		}
+		f, err = main.Recv()
 		if err != nil || f.Desktop == nil {
 			return
 		}
@@ -107,9 +136,13 @@ func TestDesktopBridgeControl(t *testing.T) {
 			got <- r.Data
 		}
 	}()
-	base := e.pubURL + "/v1/workspaces/live/desktop/"
-	d := websocket.Dialer{Subprotocols: []string{"bearer", e.humanToken}}
-	c, resp, err := d.DialContext(ctx, "ws"+strings.TrimPrefix(base, "http")+"ws?bot_id=b&session_id=s", http.Header{"Origin": {e.pubURL}})
+	base := edge.pubURL + "/v1/workspaces/live/desktop/"
+	thumb, raw := doJSON(t, "GET", base+"thumbnail?bot_id=b", edge.humanToken, nil)
+	if thumb.StatusCode != 200 || string(raw) != string(png) {
+		t.Fatal(thumb.StatusCode, raw)
+	}
+	d := websocket.Dialer{Subprotocols: []string{"bearer", edge.humanToken}}
+	c, resp, err := d.DialContext(ctx, "ws"+strings.TrimPrefix(base, "http")+"ws?bot_id=b&session_id=s", http.Header{"Origin": {edge.pubURL}})
 	if err != nil {
 		t.Fatal(err, resp)
 	}
@@ -139,9 +172,14 @@ func TestDesktopBridgeControl(t *testing.T) {
 	for _, b := range []byte{'R', 1, 1, 2} {
 		expect(b)
 	}
-	res, body := doJSON(t, "POST", base+"control", e.humanToken, map[string]string{"action": "take", "bot_id": "b", "session_id": "s"})
-	if res.StatusCode != 200 || !strings.Contains(string(body), `"active":true`) {
-		t.Fatal(res.StatusCode, string(body))
+	for _, action := range []string{"take", "heartbeat"} {
+		res, body := doJSON(t, "POST", base+"control", edge.humanToken, map[string]string{"action": action, "bot_id": "b", "session_id": "s"})
+		if res.StatusCode != 200 || !strings.Contains(string(body), `"active":true`) {
+			t.Fatal(res.StatusCode, string(body))
+		}
+		if !e.cp.Hub.ControlsDesktop(wid, "b", "s") {
+			t.Fatal("lease not held on owner")
+		}
 	}
 	send(key)
 	expect(4)
@@ -152,6 +190,18 @@ func TestDesktopBridgeControl(t *testing.T) {
 			t.Fatal("control leaked")
 		case <-time.After(time.Millisecond):
 		}
+	}
+}
+func TestDesktopDisabledCapability(t *testing.T) {
+	t.Setenv("WORKSPACE_DESKTOP_ENABLED", "false")
+	e := newTestEnv(t)
+	_, body := doJSON(t, "GET", e.pubURL+"/v1/capabilities", e.humanToken, nil)
+	if !strings.Contains(string(body), `"cloud_desktop":false`) {
+		t.Fatal(string(body))
+	}
+	resp, _ := doJSON(t, "GET", e.pubURL+"/v1/workspaces/w/desktop/thumbnail", e.humanToken, nil)
+	if resp.StatusCode != 403 {
+		t.Fatal(resp.StatusCode)
 	}
 }
 func TestMessageSubmissionIDHistorySnapshotSSE(t *testing.T) {

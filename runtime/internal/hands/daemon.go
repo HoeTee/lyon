@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/desktopconfig"
 )
 
 const (
@@ -542,7 +543,10 @@ func (d *Daemon) requestAndAwaitUploadGrant(
 func (d *Daemon) helloFrame() *handsv1.DaemonFrame {
 	caps := []string{"kept_pty", "git_worktree", "mcp_watch", "retire_approval", "withdraw_presence"}
 	if d.mode == ModeCloud {
-		caps = append(caps, "oss_snapshot", "workspace_pkg", "desktop")
+		caps = append(caps, "oss_snapshot", "workspace_pkg")
+		if desktopconfig.Enabled() {
+			caps = append(caps, "desktop")
+		}
 	}
 	return &handsv1.DaemonFrame{
 		Hello: &handsv1.Hello{
@@ -938,7 +942,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return errors.New("tunnel address is required")
 	}
 
-	if d.mode == ModeCloud {
+	if d.mode == ModeCloud && desktopconfig.Enabled() {
 		defer d.desktop.expire(time.Now(), true)
 		idleCtx, idleCancel := context.WithCancel(ctx)
 		defer idleCancel()
@@ -1101,6 +1105,20 @@ func buildHTTPClient(cfg DaemonConfig) (*http.Client, error) {
 	return &http.Client{Transport: tr}, nil
 }
 
+// The receiver registers desktop work before spawning it. Drain this generation
+// after cancellation and before reconnecting, even if the transport changes.
+func (d *Daemon) dispatchConnected(ctx context.Context, q *SendQueue, ops *sync.WaitGroup, frame *handsv1.HostFrame) {
+	if frame.Desktop != nil {
+		ops.Add(1)
+	}
+	go func() {
+		if frame.Desktop != nil {
+			defer ops.Done()
+		}
+		d.HandleFrame(ctx, frame, func(df *handsv1.DaemonFrame, prio uint32) { _ = q.Enqueue(ctx, df, prio) })
+	}()
+}
+
 func (d *Daemon) connectGRPC(ctx context.Context) error {
 	addr := strings.TrimPrefix(d.cfg.TunnelAddr, "grpcs://")
 	addr = strings.TrimPrefix(addr, "grpc://")
@@ -1176,7 +1194,10 @@ func (d *Daemon) connectGRPC(ctx context.Context) error {
 	}()
 
 	// Receiver goroutine dispatching incoming HostFrames concurrently.
+	var desktopOps sync.WaitGroup
+	receiverStopped := make(chan struct{})
 	go func() {
+		defer close(receiverStopped)
 		for {
 			hf, rerr := stream.Recv()
 			if rerr != nil {
@@ -1187,10 +1208,7 @@ func (d *Daemon) connectGRPC(ctx context.Context) error {
 				go d.streamDesktop(workCtx, client, hf.Desktop)
 				continue
 			}
-			frameCopy := hf
-			go d.HandleFrame(workCtx, frameCopy, func(df *handsv1.DaemonFrame, prio uint32) {
-				_ = q.Enqueue(workCtx, df, prio)
-			})
+			d.dispatchConnected(workCtx, q, &desktopOps, hf)
 		}
 	}()
 
@@ -1222,6 +1240,9 @@ func (d *Daemon) connectGRPC(ctx context.Context) error {
 	workCancel()
 	streamCancel()
 	q.Close()
+	// Do not advertise a new connection generation while old X11 work can still run.
+	<-receiverStopped
+	desktopOps.Wait()
 	return retErr
 }
 
@@ -1292,6 +1313,7 @@ func (d *Daemon) connectHTTP(ctx context.Context) error {
 		return fmt.Errorf("http tunnel returned status %d", resp.StatusCode)
 	}
 
+	var desktopOps sync.WaitGroup
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -1303,12 +1325,10 @@ func (d *Daemon) connectHTTP(ctx context.Context) error {
 		if uerr := json.Unmarshal(line, &hf); uerr != nil {
 			continue
 		}
-		frameCopy := hf
-		go d.HandleFrame(connCtx, &frameCopy, func(df *handsv1.DaemonFrame, prio uint32) {
-			_ = q.Enqueue(connCtx, df, prio)
-		})
+		d.dispatchConnected(connCtx, q, &desktopOps, &hf)
 	}
 	cancel()
 	q.Close()
+	desktopOps.Wait()
 	return scanner.Err()
 }

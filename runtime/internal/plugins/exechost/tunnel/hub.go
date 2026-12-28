@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
+	"github.com/king-ly01/lyon-core/internal/desktopconfig"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
@@ -116,6 +117,12 @@ type Callbacks struct {
 	OnUploadReq        func(workspaceID string, req *handsv1.RequestUploadGrant)
 }
 
+type pendingCall struct {
+	reply   chan *handsv1.DaemonFrame
+	ctx     context.Context
+	claimed bool
+}
+
 type connectedDaemon struct {
 	desktop   desktopState
 	info      ConnectedWorkspace
@@ -124,7 +131,7 @@ type connectedDaemon struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	mu        sync.Mutex
-	pending   map[uint64]chan *handsv1.DaemonFrame
+	pending   map[uint64]*pendingCall
 	lastSeen  atomic.Int64
 	isHTTP    bool
 }
@@ -135,7 +142,7 @@ func newConnectedDaemon(info ConnectedWorkspace, isHTTP bool) *connectedDaemon {
 		ctrlCh:   make(chan *handsv1.HostFrame, 64),
 		normalCh: make(chan *handsv1.HostFrame, 256),
 		done:     make(chan struct{}),
-		pending:  make(map[uint64]chan *handsv1.DaemonFrame),
+		pending:  make(map[uint64]*pendingCall),
 		isHTTP:   isHTTP,
 	}
 	d.lastSeen.Store(time.Now().UnixNano())
@@ -147,7 +154,7 @@ func (d *connectedDaemon) close() {
 		close(d.done)
 		d.mu.Lock()
 		for id, ch := range d.pending {
-			close(ch)
+			close(ch.reply)
 			delete(d.pending, id)
 		}
 		d.mu.Unlock()
@@ -170,6 +177,31 @@ func (d *connectedDaemon) enqueue(ctx context.Context, frame *handsv1.HostFrame)
 }
 
 func (d *connectedDaemon) nextFrame(ctx context.Context) (*handsv1.HostFrame, error) {
+	for {
+		f, err := d.dequeue(ctx)
+		if err != nil || !modelDesktop(f.Desktop) {
+			return f, err
+		}
+		// Claim this request generation atomically with respect to cancellation.
+		// Missing pending entries are tombstones, never work for the next lease.
+		d.mu.Lock()
+		call := d.pending[f.ReqID]
+		claim := call != nil && call.ctx.Err() == nil
+		if claim {
+			call.claimed = true
+		}
+		d.mu.Unlock()
+		if claim {
+			return f, nil
+		}
+	}
+}
+
+func modelDesktop(r *handsv1.DesktopReq) bool {
+	return r != nil && (r.Op == "action" || r.Op == "screenshot")
+}
+
+func (d *connectedDaemon) dequeue(ctx context.Context) (*handsv1.HostFrame, error) {
 	// Strict Priority 0 preemption: always drain ctrlCh before normalCh.
 	select {
 	case f := <-d.ctrlCh:
@@ -191,16 +223,15 @@ func (d *connectedDaemon) nextFrame(ctx context.Context) (*handsv1.HostFrame, er
 func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
 	var finishAction func()
 	if r := frame.Desktop; r != nil {
-		if d.info.Mode != "CLOUD" || r.Op == "attach" {
+		if !desktopconfig.Enabled() || d.info.Mode != "CLOUD" || r.Op == "attach" {
 			return nil, seams.ErrForbidden
 		}
-		if r.Op == "action" {
+		if modelDesktop(r) {
 			end, err := d.beginAction(ctx, r.BotID)
 			if err != nil {
 				return nil, err
 			}
 			finishAction = end
-			defer end()
 		}
 	}
 	// Check the actual connection even if a daemon reconnected after enumeration.
@@ -213,6 +244,12 @@ func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *han
 	cp := *frame
 	cp.ReqID = reqID
 	respCh := make(chan *handsv1.DaemonFrame, 1)
+	call := &pendingCall{reply: respCh, ctx: ctx}
+	defer func() {
+		if finishAction != nil {
+			finishAction()
+		}
+	}()
 
 	d.mu.Lock()
 	select {
@@ -221,13 +258,18 @@ func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *han
 		return nil, seams.ErrWorkspaceOfflinePreDispatch
 	default:
 	}
-	d.pending[reqID] = respCh
+	d.pending[reqID] = call
 	d.mu.Unlock()
 
-	defer func() {
+	cleanup := func() {
 		d.mu.Lock()
 		delete(d.pending, reqID)
 		d.mu.Unlock()
+	}
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
 	}()
 
 	if err := d.enqueue(ctx, &cp); err != nil {
@@ -236,13 +278,18 @@ func (d *connectedDaemon) dispatch(ctx context.Context, reqID uint64, frame *han
 
 	select {
 	case <-ctx.Done():
-		// A canceled caller does not imply the X11 action stopped. Keep its
-		// fence until Hands acknowledges completion or disconnects.
 		if finishAction != nil {
-			select {
-			case <-respCh:
-			case <-d.done:
-			case <-time.After(20 * time.Second):
+			d.mu.Lock()
+			claimed := call.claimed
+			if !claimed {
+				delete(d.pending, reqID)
+			}
+			d.mu.Unlock()
+			// Once claimed, only completion or stream teardown can release
+			// the fence. close() closes every pending reply on disconnect.
+			if claimed {
+				go func(remove, end func()) { <-respCh; remove(); end() }(cleanup, finishAction)
+				cleanup, finishAction = nil, nil
 			}
 		}
 		return nil, ctx.Err()
@@ -267,7 +314,7 @@ func (d *connectedDaemon) deliverResponse(frame *handsv1.DaemonFrame) bool {
 		return false
 	}
 	select {
-	case ch <- frame:
+	case ch.reply <- frame:
 	default:
 	}
 	return true
@@ -289,6 +336,7 @@ type Config struct {
 type peerConnEntry struct {
 	cc       *grpc.ClientConn
 	lastUsed time.Time
+	viewers  int
 }
 
 // Hub implements handsv1.WorkspaceTunnelServer (:9090), handsv1.TunnelRelayServer (:9091),
@@ -1070,7 +1118,7 @@ func (h *Hub) evictDeadPeers() int {
 			continue
 		}
 		state := entry.cc.GetState()
-		stale := h.peerIdleTTL > 0 && !entry.lastUsed.IsZero() && now.Sub(entry.lastUsed) >= h.peerIdleTTL
+		stale := entry.viewers == 0 && h.peerIdleTTL > 0 && !entry.lastUsed.IsZero() && now.Sub(entry.lastUsed) >= h.peerIdleTTL
 		if state == connectivity.TransientFailure || state == connectivity.Shutdown || stale {
 			delete(h.peers, addr)
 			toClose = append(toClose, entry.cc)
@@ -1106,24 +1154,38 @@ func (h *Hub) ensurePeerCleanupLoop() {
 	})
 }
 
-func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
+func (h *Hub) relayPeer(ctx context.Context, workspaceID string) (string, *grpc.ClientConn, error) {
 	if h.cache == nil {
-		return nil, seams.ErrWorkspaceOfflinePreDispatch
+		return "", nil, seams.ErrWorkspaceOfflinePreDispatch
 	}
 	peerAddr, err := h.cache.GetRoute(ctx, RouteKey(workspaceID))
-	if err != nil || peerAddr == "" || peerAddr == h.selfRelayAddr {
-		return nil, seams.ErrWorkspaceOfflinePreDispatch
+	if err != nil && !errors.Is(err, seams.ErrNotFound) {
+		return "", nil, err
+	}
+	if peerAddr == "" || peerAddr == h.selfRelayAddr {
+		return "", nil, seams.ErrWorkspaceOfflinePreDispatch
 	}
 	cc, err := h.getPeerConn(peerAddr)
 	if err != nil {
-		return nil, fmt.Errorf("dial tunnel relay %s: %w", peerAddr, err)
+		return "", nil, fmt.Errorf("dial tunnel relay %s: %w", peerAddr, err)
+	}
+	return peerAddr, cc, nil
+}
+
+func (h *Hub) relayContext(ctx context.Context) context.Context {
+	if h.internalToken != "" {
+		return metadata.AppendToOutgoingContext(ctx, InternalTokenMetadataKey, h.internalToken)
+	}
+	return ctx
+}
+
+func (h *Hub) relayToPeer(ctx context.Context, workspaceID string, frame *handsv1.HostFrame) (*handsv1.DaemonFrame, error) {
+	peerAddr, cc, err := h.relayPeer(ctx, workspaceID)
+	if err != nil {
+		return nil, err
 	}
 	client := handsv1.NewTunnelRelayClient(cc)
-	relayCtx := ctx
-	if h.internalToken != "" {
-		relayCtx = metadata.AppendToOutgoingContext(ctx, InternalTokenMetadataKey, h.internalToken)
-	}
-	stream, err := client.Forward(relayCtx)
+	stream, err := client.Forward(h.relayContext(ctx))
 	if err != nil {
 		if isDeadPeerErr(err) {
 			h.evictPeerConn(peerAddr, cc)

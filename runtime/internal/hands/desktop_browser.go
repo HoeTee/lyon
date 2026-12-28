@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 )
 
@@ -38,6 +40,7 @@ const { chromium } = require('playwright');
 
 type desktopBrowser struct {
 	*desktopProcess
+	slot     int
 	in       io.WriteCloser
 	out      *bufio.Scanner
 	previous map[string]browserCookie
@@ -94,12 +97,15 @@ func (m *desktopManager) openURL(ctx context.Context, x *display, url string) er
 		}
 		scan := bufio.NewScanner(out)
 		scan.Buffer(nil, 4<<20)
-		x.browser = &desktopBrowser{p, in, scan, nil}
+		x.browser = &desktopBrowser{desktopProcess: p, slot: x.slot, in: in, out: scan}
 		m.browsers[x.browser] = true
 	}
 	// A login may happen in any human-controlled window. Reconcile only
 	// changed cookies before navigation so stale replicas cannot undo a login.
-	for b := range m.browsers {
+	browsers := slices.Collect(maps.Keys(m.browsers))
+	slices.SortFunc(browsers, func(a, b *desktopBrowser) int { return a.slot - b.slot })
+	var batch []cookieObservation
+	for _, b := range browsers {
 		if !b.alive() {
 			delete(m.browsers, b)
 			continue
@@ -110,31 +116,20 @@ func (m *desktopManager) openURL(ctx context.Context, x *display, url string) er
 		}
 		seen := make(map[string]browserCookie, len(current))
 		for _, c := range current {
-			id := cookieID(c)
-			seen[id] = c
-			old := b.previous[id]
-			if b.previous == nil {
-				if _, known := m.cookies[id]; !known {
-					m.cookies[id] = c
-				}
-			} else if old == nil || old["value"] != c["value"] || old["expires"] != c["expires"] {
-				m.cookies[id] = c
-			}
+			seen[cookieID(c)] = c
 		}
-		for id, old := range b.previous {
-			if seen[id] == nil {
-				old["expires"] = 1
-				m.cookies[id] = old
-			}
-		}
-		b.previous = seen
+		batch = append(batch, cookieObservation{b, seen})
 	}
+	m.mergeCookies(batch)
 	if !x.browser.alive() {
 		return errors.New("browser exited")
 	}
-	for b := range m.browsers {
+	ids := slices.Sorted(maps.Keys(m.cookies))
+	for _, obs := range batch {
+		b := obs.browser
 		var delta []browserCookie
-		for id, c := range m.cookies {
+		for _, id := range ids {
+			c := m.cookies[id]
 			old := b.previous[id]
 			if old == nil || old["value"] != c["value"] || old["expires"] != c["expires"] {
 				delta = append(delta, c)
@@ -156,4 +151,50 @@ func (m *desktopManager) openURL(ctx context.Context, x *display, url string) er
 	// place so the next reconciliation observes those changes.
 	_, err := x.browser.exchange(ctx, url, nil)
 	return err
+}
+
+type cookieObservation struct {
+	browser *desktopBrowser
+	current map[string]browserCookie
+}
+
+// Playwright exposes expiry, not modification time. Each complete poll is
+// one logical timestamp. New changes supersede older polls; within a poll
+// deletion wins, then rotation, then first observation. Lowest slot breaks ties.
+func (m *desktopManager) mergeCookies(batch []cookieObservation) {
+	type change struct {
+		rank, slot int
+		cookie     browserCookie
+	}
+	winners := map[string]change{}
+	for _, obs := range batch {
+		b := obs.browser
+		offer := func(id string, c browserCookie, rank int) {
+			prev := winners[id]
+			if rank > prev.rank || rank == prev.rank && b.slot < prev.slot {
+				winners[id] = change{rank, b.slot, c}
+			}
+		}
+		for id, c := range obs.current {
+			old := b.previous[id]
+			if b.previous == nil {
+				if m.cookies[id] == nil {
+					offer(id, c, 1)
+				}
+			} else if old == nil || old["value"] != c["value"] || old["expires"] != c["expires"] {
+				offer(id, c, 2)
+			}
+		}
+		for id, old := range b.previous {
+			if obs.current[id] == nil {
+				tombstone := maps.Clone(old)
+				tombstone["expires"] = 1
+				offer(id, tombstone, 3)
+			}
+		}
+		b.previous = obs.current
+	}
+	for id, winner := range winners {
+		m.cookies[id] = winner.cookie
+	}
 }

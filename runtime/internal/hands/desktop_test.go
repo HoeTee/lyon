@@ -6,11 +6,91 @@ import (
 	"fmt"
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestCancelledDesktopGenerationCannotLaunch(t *testing.T) {
+	d, _ := newTestDaemon(t, ModeCloud)
+	ctx, cancel := context.WithCancel(t.Context())
+	q := NewSendQueue(SendQueueMaxBytes)
+	defer q.Close()
+	var ops sync.WaitGroup
+	launched := false
+	d.desktop.launch = func(context.Context, *display) error { launched = true; return nil }
+	d.desktop.mu.Lock()
+	for _, op := range []string{"action", "screenshot"} {
+		d.dispatchConnected(ctx, q, &ops, &handsv1.HostFrame{Desktop: &handsv1.DesktopReq{BotID: "b", Op: op}})
+	}
+	cancel()
+	d.desktop.mu.Unlock()
+	ops.Wait()
+	if launched {
+		t.Fatal("cancelled generation started desktop work")
+	}
+}
+
+func TestDesktopPolicy(t *testing.T) {
+	t.Setenv("WORKSPACE_DESKTOP_ENABLED", "false")
+	t.Setenv("WORKSPACE_DESKTOP_LIMIT", "")
+	t.Setenv("WORKSPACE_DESKTOP_MAX_DISPLAYS", "")
+	d, _ := newTestDaemon(t, ModeCloud)
+	if d.desktop.limit != 4 || slices.Contains(d.helloFrame().Hello.Caps, "desktop") {
+		t.Fatal("invalid desktop defaults or disabled capability")
+	}
+	d.desktop.launch = func(context.Context, *display) error { t.Fatal("launched disabled desktop"); return nil }
+	for _, op := range []string{"action", "screenshot", "thumbnail"} {
+		f, _ := d.Dispatch(t.Context(), &handsv1.HostFrame{Desktop: &handsv1.DesktopReq{Op: op, BotID: "b"}})
+		if f.Error == nil || f.Error.Code != CodeEACCES {
+			t.Fatal(op, f)
+		}
+	}
+	t.Setenv("WORKSPACE_DESKTOP_LIMIT", "2")
+	if newDesktopManager("").limit != 2 {
+		t.Fatal("legacy limit")
+	}
+	t.Setenv("WORKSPACE_DESKTOP_MAX_DISPLAYS", "1")
+	if newDesktopManager("").limit != 1 {
+		t.Fatal("canonical limit")
+	}
+}
+
+func TestCookieConflictObservationOrder(t *testing.T) {
+	cookie := func(value string) browserCookie {
+		return browserCookie{"name": "session", "value": value, "expires": float64(100)}
+	}
+	id := cookieID(cookie("V"))
+	snapshot := func(value string) map[string]browserCookie { return map[string]browserCookie{id: cookie(value)} }
+	for _, deleted := range []bool{true, false} {
+		var first browserCookie
+		for _, reverse := range []bool{false, true} {
+			m := newDesktopManager("")
+			m.cookies = snapshot("V")
+			a, b := &desktopBrowser{slot: 1, previous: snapshot("V")}, &desktopBrowser{slot: 2, previous: snapshot("V")}
+			batch := []cookieObservation{{a, snapshot("W")}, {b, snapshot("X")}}
+			if deleted {
+				batch[1].current = map[string]browserCookie{}
+			}
+			if reverse {
+				slices.Reverse(batch)
+			}
+			m.mergeCookies(batch)
+			got := m.cookies[id]
+			if deleted && got["expires"] != 1 || !deleted && got["value"] != "W" || reverse && !reflect.DeepEqual(first, got) {
+				t.Fatal(first, got)
+			}
+			first = got
+			m.mergeCookies([]cookieObservation{{b, snapshot("later")}})
+			if m.cookies[id]["value"] != "later" {
+				t.Fatal("older poll won")
+			}
+		}
+	}
+}
 
 func TestLazyDesktopSlotIsolationAndReaping(t *testing.T) {
 	t.Setenv("WORKSPACE_DESKTOP_LIMIT", "6")
