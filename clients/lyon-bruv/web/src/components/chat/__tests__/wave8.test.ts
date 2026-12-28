@@ -258,6 +258,24 @@ async function openViewer() {
   act(() => { viewers[0].dispatchEvent(new Event('connect')); });
 }
 
+it('blocks native desktop menus while delivering right-button events to the viewer canvas', async () => {
+  await openViewer();
+  const { screen } = viewers[0];
+  const canvas = screen.appendChild(document.createElement('canvas'));
+  const received: [string, number][] = [];
+  for (const type of ['pointerdown', 'mousedown', 'mouseup'] as const) {
+    canvas.addEventListener(type, e => received.push([e.type, e.buttons]));
+    canvas.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 2, buttons: type === 'mouseup' ? 0 : 2 }));
+  }
+  expect(received).toEqual([['pointerdown', 2], ['mousedown', 2], ['mouseup', 0]]);
+  canvas.addEventListener('contextmenu', e => e.stopPropagation());
+  for (const target of [screen.parentElement!, screen, canvas]) {
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    target.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  }
+});
+
 it('blocks retake until heartbeat recovery release has settled', async () => {
   vi.useFakeTimers();
   let finish!: () => void;

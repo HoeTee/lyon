@@ -71,6 +71,10 @@ export function BotContextMenu({ position, close, rename, move }: {
     };
     const controller = new AbortController();
     const options = { signal: controller.signal, capture: true };
+    card.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      e.stopPropagation();
+    }, options);
     window.addEventListener('pointerdown', outside, options);
     window.addEventListener('keydown', escape, options);
     if (!confirming) {
@@ -110,7 +114,7 @@ export function BotContextMenu({ position, close, rename, move }: {
   const rule = <hr className="my-1 border-white/10" />;
   if (position.botId && !bot) return null;
   if (confirming && bot && !bot.is_primary) return createPortal(
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/65 p-4">
+    <div className="fixed inset-0 z-[60] grid place-items-center bg-black/65 p-4">
       <div ref={ref} data-sidebar-menu role="dialog" aria-modal="true" aria-labelledby="delete-bot-name"
         onKeyDown={e => {
           if (e.key !== 'Tab') return;
@@ -127,7 +131,7 @@ export function BotContextMenu({ position, close, rename, move }: {
       </div>
     </div>, document.body);
   return createPortal(
-    <div ref={ref} data-sidebar-menu role="menu" className="fixed z-50 max-h-[calc(100dvh-16px)] w-[224px] max-w-[calc(100vw-16px)] overflow-y-auto rounded-xl border border-white/10 bg-[#202020] px-1.5 py-1.5 text-[13.5px] text-white shadow-2xl"
+    <div ref={ref} data-sidebar-menu role="menu" className="fixed z-[60] max-h-[calc(100dvh-16px)] w-[224px] max-w-[calc(100vw-16px)] overflow-y-auto rounded-xl border border-white/10 bg-[#202020] px-1.5 py-1.5 text-[13.5px] text-white shadow-2xl"
       style={{ left: Math.max(8, Math.min(position.x, window.innerWidth - 232)) }}
       onKeyDown={e => {
         if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
