@@ -69,61 +69,6 @@ export const enUS: DeepStringify<Messages> = {
     oauthWaiting: 'Waiting for sign-in to complete…',
     oauthCancel: 'Cancel',
   },
-  onboarding: {
-    title: 'Choose how you want to work',
-    subtitle: 'Pick 1–3 role templates and we will prepare your cloud computer and presets automatically',
-    selectedCount: '{count} / 3 selected',
-    startButton: 'Get started',
-    settingUp: 'Preparing your personal assistant workspace…',
-    skip: 'Skip for now',
-    templates: {
-      daily: {
-        title: 'Daily Productivity',
-        desc: 'Organize priorities, summarize meetings, draft emails and automate reminders',
-        starters: [
-          'Help me prioritize my top three goals today with a realistic schedule',
-          'Summarize these rough meeting notes into clear decisions and action items',
-          'Prepare a daily 9 AM morning briefing of key updates for me',
-        ],
-      },
-      research: {
-        title: 'Deep Industry Research',
-        desc: 'Search live sources, cross-check facts and build structured comparisons',
-        starters: [
-          'Compare the positioning of leading AI productivity tools in 2026',
-          'Build a side-by-side comparison table of major cloud pricing tiers',
-          'Write a concise briefing on emerging consumer hardware trends',
-        ],
-      },
-      writing: {
-        title: 'Writing & Editorial',
-        desc: 'Shape long-form outlines, polish drafts and plan multi-channel launches',
-        starters: [
-          'Suggest 5 crisp headlines and an outline for a product launch post',
-          'Polish this product overview so it reads naturally and clearly',
-          'Plan a 7-day launch calendar across blog and social channels',
-        ],
-      },
-      coding: {
-        title: 'Coding & Review',
-        desc: 'Design clean architectures, trace tricky bugs and review code changes',
-        starters: [
-          'Review this API handler for edge cases and concurrency risks',
-          'Propose a clean, modular architecture for this feature',
-          'Write unit tests covering the happy path and error cases',
-        ],
-      },
-      data: {
-        title: 'Data Analysis',
-        desc: 'Clean spreadsheets, spot anomalies and build clean visual summaries',
-        starters: [
-          'Analyze this sales dataset and highlight fastest-growing regions',
-          'Organize these metrics into a clear quarterly review dashboard',
-          'Design a core retention and engagement metric framework',
-        ],
-      },
-    },
-  },
   sidebar: {
     waitingForYou: 'Waiting for you: {reason}',
     pin: 'Pin to top',
@@ -175,7 +120,6 @@ export const enUS: DeepStringify<Messages> = {
     uploadFailed: 'Could not upload file',
     loadOlder: 'Load earlier messages',
     emptyGreeting: 'Hi, I am {name}',
-    emptySubtext: 'Tell me what you want to get done, or start from an idea below',
     workingNow: 'Mulling it over',
     waitingYou: 'Waiting for your confirmation',
     progress: {

@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../api/client';
-import type { SpeechCapabilities, SpeechProvider, VoiceCall } from '../../api/types';
+import type { Bot, SpeechCapabilities, SpeechProvider, VoiceCall } from '../../api/types';
 import { VoiceSession } from '../../components/chat/VoiceSession';
 import { voiceTimeline } from '../../components/chat/voiceTimeline';
 import { createEmptyThreadProjection, useAppStore } from '../../state/store';
@@ -29,6 +29,7 @@ const stream = { getTracks: () => [track] } as unknown as MediaStream;
 const processor = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: vi.fn() };
 const sources: Source[] = [];
 class Source {
+  onended!: () => void;
   buffer!: AudioBuffer;
   playbackRate = { value: 1 };
   connect = vi.fn();
@@ -97,6 +98,37 @@ it('schedules prefetched cascaded sentences at the selected speed and aborts whi
   run.abort();
   await expect(queue.done).rejects.toMatchObject({ name: 'AbortError' });
   for (const source of sources) expect(source.stop).toHaveBeenCalledOnce();
+});
+
+it('keeps early audio speaking across connection and brief PCM gaps, then settles once', async () => {
+  vi.useFakeTimers();
+  const run = new AbortController();
+  const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
+  const done = realtimeVoice(route, stream, run.signal, call);
+  try {
+    socket.onopen();
+    socket.receive('session.updated');
+    socket.receive('response.audio.delta', audio);
+    await Promise.resolve();
+    expect(call.connected.mock.invocationCallOrder[0]).toBeLessThan(call.speaking.mock.invocationCallOrder[0]);
+    sources[0].onended();
+    vi.advanceTimersByTime(80);
+    socket.receive('response.audio.delta', audio);
+    vi.advanceTimersByTime(200);
+    expect(call.speaking.mock.calls).toEqual([[true]]);
+    socket.receive('response.audio_transcript.delta', { delta: 'Answer' });
+    socket.receive('response.audio_transcript.done', { transcript: '' });
+    socket.receive('response.audio_transcript.done', { transcript: 'Answer' });
+    expect(call.transcript).toHaveBeenCalledOnce();
+    sources[1].onended();
+    socket.receive('response.done');
+    socket.receive('input_audio_buffer.speech_started');
+    expect(call.speaking.mock.calls).toEqual([[true], [false]]);
+  } finally {
+    run.abort();
+    vi.useRealTimers();
+    await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+  }
 });
 
 it('streams PCM16, meters both legs, schedules adjacent audio and cancels immediately', async () => {
@@ -218,6 +250,30 @@ it('keeps Auto on the thread bot for non-default providers or active local speec
   provider.is_default = true;
   Object.assign(caps, { tts: { ready: true, effective_engine: 'local' } });
   expect(await realtimeRoute(signal)).toBeUndefined();
+});
+
+it.each(['qwen3.8-omni-flash-realtime', 'gpt-realtime'])('sends Lyon identity, persona and bounded thread context to %s', async model => {
+  const thread = createEmptyThreadProjection('t');
+  thread.messages = ['obsolete', '🚀'.repeat(3000), 'one', 'two', 'three', 'Book Paris', 'For Friday', '  '].map((content, seq) =>
+    ({ id: String(seq), seq, role: seq % 2 ? 'user' : 'assistant', content }));
+  thread.messages.push({ id: 's', seq: 9, role: 'system', content: 'internal' });
+  const bot = { bot_id: 'b', thread_id: 't', profile_json: { display_name: 'Nova', description: 'Travel guide', instructions: 'Ask about dates' } } as Bot;
+  useAppStore.setState({ bots: [bot], selectedBotId: 'b', threads: { t: thread }, voiceEngine: 'auto' });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, model, ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
+  const root = createRoot(document.createElement('div'));
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    socket.onopen();
+    const session = socket.sent[0].session as Record<string, string>;
+    expect(socket.sent[0].type).toBe('session.update');
+    expect(session).toHaveProperty(model.startsWith('gpt') ? 'output_modalities' : 'modalities');
+    for (const phrase of ['Nova in Lyon', 'independent AI assistant product', 'Never claim', 'Qwen', 'Tongyi Qianwen', '通义千问', 'Alibaba Cloud', '阿里云', 'OpenAI', 'ChatGPT', 'Zhipu', '智谱', 'third-party', 'Markdown', 'Travel guide', 'Ask about dates', 'user: Book Paris', 'assistant: For Friday']) {
+      expect(session.instructions).toContain(phrase);
+    }
+    expect(session.instructions).not.toMatch(/obsolete|internal|[\uD800-\uDFFF]/u);
+    expect(session.instructions.length).toBeLessThan(2200);
+  } finally { await act(async () => root.unmount()); }
 });
 
 it('routes a default native call, keeps playback and conversation alive on mute and saves a summary-only row', async () => {

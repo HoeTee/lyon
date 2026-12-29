@@ -7,6 +7,9 @@ import type { Bot, VoiceCall } from '../../../api/types';
 import { createEmptyThreadProjection, useAppStore } from '../../../state/store';
 import { getMessages } from '../../../i18n';
 import { MessageStream } from '../MessageStream';
+import { api } from '../../../api/client';
+import { createVoiceCall } from '../../../utils/voiceCall';
+import { submitVoice } from '../VoiceSession';
 
 vi.mock('../ChunkedMarkdown', () => ({ ChunkedMarkdown: ({ content }: { content: string }) => content }));
 const scrollToEnd = vi.fn();
@@ -41,6 +44,96 @@ function stream(activeTurnId: string, title = call.title) {
 const render = (activeTurnId: string) => renderToStaticMarkup(stream(activeTurnId));
 
 describe('voice rows in MessageStream', () => {
+  it.each(['submit', 'save', 'hangup', 'abort', 'late'] as const)('keeps SSE inside the call while waiting for %s', async stage => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    const original = useAppStore.getState().threads;
+    const thread = createEmptyThreadProjection('t');
+    thread.historyLoaded = true;
+    thread.messages = [{ id: 'prior', seq: 1, role: 'user', content: 'typed message' }];
+    thread.appliedSeq = 1;
+    useAppStore.setState({ threads: { t: thread } });
+    const session = createVoiceCall('t');
+    const run = new AbortController();
+    let accept!: () => void, saved!: () => void;
+    const submit = vi.spyOn(api, 'submitTurn').mockImplementation((_, __, signal) => new Promise((resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason));
+      accept = () => resolve({ thread_id: 't', turn_id: 'spoken', status: 'RUNNING', cursor: 2 });
+    }));
+    vi.spyOn(api, 'saveVoiceCall').mockImplementation((_, body) => new Promise(resolve => {
+      saved = () => resolve({ ...call, ...body, ended_at: body.ended_at ?? null });
+    }));
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    const state = useAppStore.getState;
+    const draw = (open = true) => {
+      act(() => root.render(createElement(MessageStream, { ...stream('').props, thread: state().threads.t,
+        hiddenCall: open ? session.id : undefined })));
+      expect(host.textContent).toContain('typed message');
+      expect(host.textContent).not.toMatch(/spoken question|private thought|spoken answer/);
+      expect(host.querySelector('.grok-dot, .task-tail')).toBeNull();
+      expect(host.querySelectorAll('.lucide-audio-lines')).toHaveLength(open ? 0 : 1);
+    };
+    try {
+      const reply = submitVoice('t', 'spoken question', run.signal, session);
+      if (stage === 'save') {
+        accept();
+        await vi.waitFor(() => expect(api.saveVoiceCall).toHaveBeenCalledOnce());
+        expect(state().threads.t.voiceSubmission).toBeUndefined();
+      }
+      const frame = (seq: number, kind: string, text = '') => state().applyPlane2Durable({ thread_id: 't', turn_id: 'spoken',
+        seq, kind, payload: { text, client_request_id: submit.mock.calls[0][1].requestId } });
+      if (stage === 'late') {
+        run.abort();
+        await expect(reply).rejects.toMatchObject({ name: 'AbortError' });
+        await session.finish();
+        expect(state().threads.t.voiceSubmission).toBeUndefined();
+      }
+      frame(2, 'user_message', 'spoken question');
+      draw();
+      frame(3, 'turn.started');
+      state().flushStreamingDelta('t', '', 'private thought');
+      draw();
+      if (stage === 'submit') { accept(); await Promise.resolve(); draw(); }
+      if (stage === 'late') {
+        frame(4, 'assistant.message', 'spoken answer');
+      } else if (stage === 'abort') {
+        run.abort();
+        void session.finish();
+        await expect(reply).rejects.toMatchObject({ name: 'AbortError' });
+        expect(state().threads.t.voiceSubmission).toBeUndefined();
+      } else {
+        frame(4, 'assistant.message', 'spoken answer');
+        frame(5, 'turn.completed');
+        draw();
+        void session.finish();
+        if (stage === 'hangup') accept();
+        await expect(reply).resolves.toBe('spoken answer');
+      }
+      draw();
+      draw(false);
+      const row = host.querySelector('.grok-msg-enter .lucide-audio-lines');
+      expect(row).toBeTruthy();
+      expect(state().threads.t.voiceCalls).toMatchObject([{ ended_at: expect.any(String), turn_ids: ['spoken'] }]);
+      await Promise.resolve();
+      saved();
+      await session.finish();
+      draw(false);
+      expect(host.querySelector('.lucide-audio-lines')).toBe(row);
+    } finally {
+      act(() => root.unmount());
+      run.abort();
+      useAppStore.setState({ threads: original });
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps the task bar for a typed turn alongside a hidden call', () => {
+    const node = stream('typed');
+    node.props.thread.activeTurnStatus = 'RUNNING';
+    expect(renderToStaticMarkup(createElement(MessageStream, { ...node.props, hiddenCall: call.call_id }))).toContain('grok-dot');
+  });
   it.each([false, true])('offers only Copy and disabled Copy request ID without an ID (user: %s)', async user => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
@@ -108,8 +201,11 @@ it.each([true, false])('commits a long answer once and follows only a pinned rea
   const initial = stream('typed');
   const thread = initial.props.thread;
   thread.activeTurnStatus = 'RUNNING';
+  thread.voiceSubmission = { requestId: 'voice', callId: 'c', afterSeq: 1, text: 'typed message' };
+  thread.messages[1].request_id = 'typed';
   try {
     act(() => root.render(initial));
+    expect(host.textContent).toContain('typed message');
     expect(host.textContent).not.toContain('partial reply');
     expect(host.querySelectorAll('.grok-dot')).toHaveLength(3);
     const list = host.firstElementChild!;
@@ -118,8 +214,9 @@ it.each([true, false])('commits a long answer once and follows only a pinned rea
     act(() => { list.dispatchEvent(new Event('scroll')); });
     scrollToEnd.mockClear();
     const final = createElement(MessageStream, { ...initial.props, thread: { ...thread, activeTurnStatus: 'IDLE', activeTurnId: null,
-      streamingText: '', messages: [...thread.messages, { id: 'commit', role: 'assistant', seq: 3, liveAppend: true, content: 'complete '.repeat(1000) }] } });
+      streamingText: '', messages: [...thread.messages, { id: 'commit', turnId: 'typed', role: 'assistant', seq: 3, liveAppend: true, content: 'complete '.repeat(1000) }] } });
     act(() => root.render(final));
+    expect(host.textContent).toContain('complete ');
     expect(host.querySelectorAll('.message-bubble.grok-msg-enter')).toHaveLength(1);
     expect(host.querySelector('.task-tail')).toBeTruthy();
     if (pinned) expect(scrollToEnd).toHaveBeenCalledWith({ behavior: 'auto' });

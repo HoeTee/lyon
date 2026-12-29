@@ -6,7 +6,7 @@ import { api } from '../../../api/client';
 import type { Bot, BotBundleView, InboxItem } from '../../../api/types';
 import { createEmptyThreadProjection, refreshInbox, setReplyTarget, useAppStore } from '../../../state/store';
 import { RafDeltaBatcher } from '../../../state/rafBatcher';
-import { enqueueDelta, navigateAssistant, VoiceCallHistory } from '../../../views/WorkbenchView';
+import { enqueueDelta, navigateAssistant, VoiceCallHistory, WorkbenchView } from '../../../views/WorkbenchView';
 import { NeedsYouModal } from '../../../views/NeedsYouModal';
 import { CreateAssistantModal } from '../../../views/CreateAssistantModal';
 import { FullscreenFileViewer } from '../../../views/FullscreenFileViewer';
@@ -431,6 +431,21 @@ it.each([['Confirm completed', 'COMPLETED'], ['Mark failed & unblock', 'FAILED']
   expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({ outcome, request_id: expect.any(String) });
   expect(bots).toHaveBeenCalledOnce();
   expect(state().inboxItems).toHaveLength(0);
+});
+
+it.each([390, 1440])('opens an empty first chat directly at width %i', async width => {
+  vi.stubGlobal('innerWidth', width);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ items: [], calls: [] })));
+  vi.spyOn(api, 'listSessions').mockResolvedValue([{ session_id: 's', status: 'OPEN', user_id: 'user', created_at: '', last_feed_seq: 0 }]);
+  vi.spyOn(api, 'listBots').mockResolvedValue([bot]);
+  vi.spyOn(api, 'getThreadSnapshot').mockImplementation(() => new Promise(() => {}));
+  state().setBots([bot]);
+  state().hydrateThreadHistory('chat', [], 0);
+  await render(h(WorkbenchView));
+  expect(host.textContent).toContain('Hi, I am Lyon');
+  expect(host.querySelector('[role=dialog]')).toBeNull();
+  expect(host.querySelector('h2')?.parentElement?.textContent).toBe('Hi, I am Lyon');
+  expect(editor()).toBeTruthy();
 });
 
 it('retries failed voice history without changing threads', async () => {

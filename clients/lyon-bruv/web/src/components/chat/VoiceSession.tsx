@@ -2,9 +2,11 @@ import { voiceChimes } from '../../utils/voiceChimes';
 import { useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { Mic, MicOff, Phone, Settings, MessageCircleMore } from 'lucide-react';
 import { api, APIError } from '../../api/client';
+import { uuidv7 } from '../../api/uuidv7';
 import { toast } from 'sonner';
 import { getMessages } from '../../i18n';
 import { outputActive, streamVoice, subscribeOutput } from '../../utils/audioOutput';
+import { botDisplayName } from '../common/Avatar';
 import { realtimeRoute, realtimeVoice, type TranscriptLine } from '../../utils/realtimeVoice';
 import { deadline, resolveSpeech, speechLocale } from '../../utils/speechRoute';
 import { localDictation } from '../../utils/localDictation';
@@ -111,7 +113,7 @@ function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?:
   });
 }
 
-export async function submitVoice(threadId: string, text: string, signal: AbortSignal, member?: (turnId: string) => void, draft?: (text: string) => void) {
+export async function submitVoice(threadId: string, text: string, signal: AbortSignal, call?: ReturnType<typeof createVoiceCall>, draft?: (text: string) => void) {
   const { selectedModelOverride, reasoningEffort } = useAppStore.getState();
   const caps = api.getCachedCapabilities();
   const options: Record<string, unknown> = !caps || caps.features.voice_mode ? { voice_mode: true } : {};
@@ -119,11 +121,17 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
   const submitting = deadline(signal, 30000);
   submitting.throwIfAborted();
-  const { turn_id } = await api.submitTurn(threadId, { text: text.trim(), options }, submitting).catch(error => {
+  const requestId = uuidv7();
+  call?.submitting(text.trim(), requestId);
+  let turn_id: string;
+  try {
+    ({ turn_id } = await api.submitTurn(threadId, { text: text.trim(), options, requestId }, submitting));
+  } catch (error) {
+    call?.submitted(requestId);
     if (submitting.aborted && !signal.aborted) throw new DOMException('Unknown submission outcome', 'SubmitTimeout');
     throw error;
-  });
-  member?.(turn_id);
+  }
+  call?.submitted(requestId, turn_id);
   const interrupt = () => {
     if (finalReply(useAppStore.getState().threads[threadId], turn_id) === undefined) {
       void api.controlTurn(threadId, turn_id, { kind: 'CANCEL' }).then(receipt => {
@@ -472,12 +480,19 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
           const stream = await openMicrophone(signal);
           const prior = nativeLines.current.length;
           operation = 'audio';
+          const { bots, threads, selectedBotId } = useAppStore.getState();
+          const bot = bots.find(b => b.thread_id === threadId || b.main_thread_id === threadId)
+            ?? bots.find(b => b.bot_id === selectedBotId);
           await realtimeVoice(route, stream, signal, {
+            botName: bot && botDisplayName(bot),
+            description: bot?.profile_json?.description,
+            instructions: bot?.profile_json?.instructions,
+            messages: threads[threadId]?.messages,
             meter,
             connected(interrupt, mute) {
               chimes.ready(signal);
               native.current = { interrupt, mute };
-              if (!prior) call.summarize(labels.title);
+              if (!nativeLines.current.length) call.summarize(labels.title);
               dispatch('nativeListening');
             },
             speaking(active) { dispatch(active ? 'nativeSpeaking' : 'nativeListening'); },
@@ -535,7 +550,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
           dispatch(playbackError);
           setPanel('transcript');
         });
-        const response = await submitVoice(threadId, input, signal, call.member, draft => {
+        const response = await submitVoice(threadId, input, signal, call, draft => {
           answer(draft);
           queue.update(draft);
         });
@@ -543,6 +558,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
         answer(response);
         void queue.finish(response);
         await drained;
+        signal.throwIfAborted();
         if (playbackError) return dispatch(playbackError);
         if (!hasSpeech(response)) {
           dispatch('noSpeech');

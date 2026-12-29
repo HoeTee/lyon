@@ -30,7 +30,6 @@ import { LeftSidebar } from '../components/sidebar/LeftSidebar';
 import { MessageActions, MessageStream, type SheetActions } from '../components/chat/MessageStream';
 import { VoiceSession } from '../components/chat/VoiceSession';
 import { Composer } from '../components/chat/Composer';
-import { OnboardingModal } from './OnboardingModal';
 import { NeedsYouModal } from './NeedsYouModal';
 import { CreateAssistantModal } from './CreateAssistantModal';
 
@@ -166,7 +165,6 @@ export function WorkbenchView() {
   const settledTakeovers = useAppStore(s => s.settledTakeovers);
   const drawerOpen = useAppStore((s) => s.drawerOpen);
   const mobileSidebarOpen = useAppStore((s) => s.mobileSidebarOpen);
-  const onboardingDismissed = useAppStore((s) => s.onboardingDismissed);
   const locale = useAppStore((s) => s.locale);
 
   const setSession = useAppStore((s) => s.setSession);
@@ -489,12 +487,6 @@ export function WorkbenchView() {
   };
 
   const primaryBot = bots.find((b) => b.is_primary) || bots.find(b => !b.hidden);
-  const showOnboarding =
-    !bootstrapping &&
-    !onboardingDismissed &&
-    bots.length <= 1 &&
-    Boolean(activeThread?.historyLoaded) &&
-    (activeThread?.messages.length ?? 0) === 0;
 
   const [actions, setActions] = useState<SheetActions>();
   useEffect(() => setActions(undefined), [activeThreadId]);
@@ -511,7 +503,7 @@ export function WorkbenchView() {
     s.marketplaceOpen ? 'marketplace' : s.manageBotId ? 'manage' : null,
   );
   const overlay = actions ? 'actions' : modal ?? (
-    showOnboarding ? 'onboarding' : watch ? 'watch' : voiceThread ? 'voice' :
+    watch ? 'watch' : voiceThread ? 'voice' :
     drawerOpen ? 'inspector' : mobileSidebarOpen ? 'sidebar' : null
   );
   useEffect(() => {
@@ -546,7 +538,6 @@ export function WorkbenchView() {
           break;
         }
         case 'marketplace': store.setMarketplaceOpen(false); break;
-        case 'onboarding': store.dismissOnboarding(); break;
         case 'watch': setWatch(undefined); break;
         case 'voice': island.current?.querySelector<HTMLButtonElement>('.voice-actions button:last-child')?.click(); break;
         case 'inspector': store.setDrawerOpen(false); break;
@@ -761,7 +752,7 @@ export function WorkbenchView() {
         <ErrorBoundary regionName={`chat:${region}`}>
           {activeBot && activeThread ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              <VoiceCallHistory key={activeThread.threadId} threadId={activeThread.threadId} />
+              <VoiceCallHistory key={`history-${activeThread.threadId}`} threadId={activeThread.threadId} />
               <div className="relative min-h-0 flex-1">
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-linear-to-b from-[var(--bg-pane)] via-[var(--bg-pane)] to-transparent" />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />
@@ -828,7 +819,6 @@ export function WorkbenchView() {
       )}
       {actions && <MessageActions {...actions} onClose={() => setActions(undefined)} />}
       {/* Modals & Viewers */}
-      {showOnboarding && <OnboardingModal onCompleted={() => {}} />}
       {watch?.threadId === activeThreadId &&
         <ErrorBoundary modal regionName="watch" key={`watch:${region}`} onDismiss={() => setWatch(undefined)}>
           <Suspense fallback={null}><ComputerWatchModal bot={watch.bot} takeover={watch.takeover} workspaceId={watch.workspaceId} onClose={() => setWatch(undefined)} /></Suspense>
