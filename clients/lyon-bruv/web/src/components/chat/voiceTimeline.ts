@@ -1,5 +1,6 @@
 import { api } from '../../api/client';
 import type { VoiceCall } from '../../api/types';
+import { voiceEcho } from '../../utils/voiceCall';
 import { upsertVoiceCall, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 
 export async function saveCallFeedback(call: VoiceCall, value: 'up' | 'down') {
@@ -25,7 +26,7 @@ export function callDuration(call: VoiceCall) {
 }
 
 type TimelineSource = Pick<ThreadProjection, 'threadId' | 'messages' | 'voiceCalls' | 'activeTurnId' |
-  'streamingText' | 'streamingThinking' | 'nextBeforeSeq'>;
+  'streamingText' | 'streamingThinking' | 'nextBeforeSeq' | 'voiceSubmission' | 'voiceRequestByTurn'>;
 
 export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hiddenCallId?: string) {
   const calls = new Map<string, CallRow>();
@@ -41,14 +42,31 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
   }
 
   const rows: (ChatMessage | CallRow)[] = [];
+  const pending = thread.voiceSubmission;
+  const echo = voiceEcho(thread);
+  // Persisted calls only list turn IDs. The initial user row starts the turn;
+  // subsequent user rows with distinct request IDs are Composer steers.
+  const requests = new Map(Object.entries(thread.voiceRequestByTurn ?? {}));
+  if (echo?.turnId && pending) requests.set(echo.turnId, pending.requestId);
   let anchor = unreadAfter;
   function append(message: ChatMessage) {
     if (message.role === 'assistant' && !message.content.trim() &&
         !message.artifacts?.length && !message.thinking?.trim() && !message.failed && !message.peer) return;
     const row = !message.peer && !message.failure && message.turnId && byTurn.get(message.turnId);
     if (!row) {
+      if (pending && !message.peer && message.seq > pending.afterSeq &&
+          (message.request_id === pending.requestId ||
+           (message.role === 'assistant' && echo?.turnId && message.turnId === echo.turnId))) return;
       rows.push(message);
       return;
+    }
+    if (message.role === 'user' && message.turnId) {
+      const turn = message.turnId;
+      if (message.optimistic || (message.request_id && requests.has(turn) && requests.get(turn) !== message.request_id)) {
+        rows.push(message);
+        return;
+      }
+      if (!requests.has(turn)) requests.set(turn, message.request_id ?? '');
     }
     if (!row.transcript.length) rows.push(row);
     row.transcript.push(message);
@@ -72,5 +90,5 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
   // A failed hangup can leave ended_at null indefinitely, including after reload.
   const visible = rows.filter(row => !('call' in row) || row.call.call_id !== hiddenCallId);
   const previousIndex = visible.findIndex(row => row.id === anchor);
-  return { rows: visible, divider: previousIndex < 0 ? -1 : previousIndex + 1 };
+  return { rows: visible, pendingTurn: echo?.turnId, divider: previousIndex < 0 ? -1 : previousIndex + 1 };
 }

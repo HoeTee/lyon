@@ -28,7 +28,11 @@ import type {
 } from '../api/types';
 import { loadLocale, type Locale } from '../i18n';
 
-export function upsertVoiceCall(call: VoiceCall) {
+// A history request can also start *after* an optimistic write but before its POST commits.
+const localCalls = new WeakSet<VoiceCall>();
+
+export function upsertVoiceCall(call: VoiceCall, optimistic = false) {
+  if (optimistic) localCalls.add(call);
   useAppStore.setState(({ threads }) => {
     const id = call.thread_id;
     const thread = threads[id] ?? createEmptyThreadProjection(id);
@@ -37,6 +41,10 @@ export function upsertVoiceCall(call: VoiceCall) {
     calls.sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
     return { threads: { ...threads, [id]: { ...thread, voiceCalls: calls } } };
   });
+}
+
+export function settleVoiceCall(call: VoiceCall) {
+  localCalls.delete(call);
 }
 
 export async function loadVoiceCalls(id: string, signal: AbortSignal) {
@@ -48,7 +56,7 @@ export async function loadVoiceCalls(id: string, signal: AbortSignal) {
     // Preserve POST/PATCH receipts that raced the history fetch.
     const merged = new Map(calls.map(call => [call.call_id, call]));
     for (const call of thread.voiceCalls ?? []) {
-      if (!before?.includes(call)) merged.set(call.call_id, call);
+      if (!before?.includes(call) || localCalls.has(call)) merged.set(call.call_id, call);
     }
     return { threads: { ...threads, [id]: { ...thread, voiceCalls: [...merged.values()] } } };
   });
@@ -127,6 +135,9 @@ export interface ThreadProjection {
   lastFinishedTurn?: { id: string; reply: string | null };
   finishedTurns?: { id: string; reply: string | null }[];
   voiceCalls?: VoiceCall[];
+  voiceRequestByTurn?: Record<string, string>;
+  unresolvedVoice?: { requestId: string; afterSeq: number; accept: (turnId: string) => void }[];
+  voiceSubmission?: { callId: string; requestId: string; afterSeq: number; text: string };
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
   cloudWaking?: boolean;
   livePhase?: 'preparing';
@@ -414,8 +425,6 @@ export interface AppState {
   manageBotId: string | null;
   fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
   mobileSidebarOpen: boolean;
-  onboardingDismissed: boolean;
-  starterPrompts: string[];
   selectedModelOverride: string;
   reasoningEffort: 'low' | 'medium' | 'high';
   voiceEngine: 'auto' | 'browser' | 'cloud';
@@ -461,7 +470,6 @@ export interface AppState {
   setManageBotId: (botId: string | null) => void;
   setFullscreenFile: (file: AppState['fullscreenFile']) => void;
   setMobileSidebarOpen: (open: boolean) => void;
-  dismissOnboarding: (starters?: string[]) => void;
   setSelectedModelOverride: (model: string) => void;
   setReasoningEffort: (effort: 'low' | 'medium' | 'high') => void;
   setVoiceConfig: (patch: {
@@ -771,7 +779,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   manageBotId: null,
   fullscreenFile: null,
   mobileSidebarOpen: false,
-  onboardingDismissed: false, starterPrompts: [],
   selectedModelOverride: '',
   reasoningEffort: 'medium',
   voiceEngine: savedEngine === 'browser' || savedEngine === 'cloud' ? savedEngine : 'auto',
@@ -801,8 +808,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (get().user && get().user?.user_id !== user?.user_id) get().resetSessionState();
     set({ user, authChecked: checked, sidebarSections: loadSections(user?.user_id),
-      onboardingDismissed: !!user && readStorage(`lyon-bruv:onboardingDone:${user.user_id}`, false),
-      starterPrompts: user ? readStorage<string[]>(`lyon-bruv:starters:${user.user_id}`, []) : [],
     });
   },
   setCapabilities: (capabilities) => set({ capabilities }),
@@ -894,16 +899,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   setManageBotId: (manageBotId) => set({ manageBotId, renameBot: false }),
   setFullscreenFile: (fullscreenFile) => set({ fullscreenFile }),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
-
-  dismissOnboarding: (starters) => {
-    const id = get().user?.user_id;
-    if (id) writeStorage(`lyon-bruv:onboardingDone:${id}`, true);
-    if (id && starters?.length) writeStorage(`lyon-bruv:starters:${id}`, starters);
-    set((state) => ({
-      onboardingDismissed: true,
-      starterPrompts: starters?.length ? starters : state.starterPrompts,
-    }));
-  },
 
   setSelectedModelOverride: (selectedModelOverride) => set({ selectedModelOverride }),
   setReasoningEffort: (reasoningEffort) => set({ reasoningEffort }),
@@ -1181,12 +1176,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     }),
 
-  applyPlane2Durable: (frame) =>
+  applyPlane2Durable: (frame) => {
+    const payload = frame.payload || {};
+    const request_id = typeof payload.client_request_id === 'string' && payload.client_request_id ? payload.client_request_id :
+      typeof payload.request_id === 'string' && payload.request_id.trim() ? payload.request_id : undefined;
+    // Publish membership before the late echo can render a standalone task.
+    if (request_id && frame.turn_id && /^user[._]message$/.test(frame.kind)) {
+      const late = get().threads[frame.thread_id]?.unresolvedVoice?.find(item =>
+        item.requestId === request_id && frame.seq > item.afterSeq);
+      late?.accept(frame.turn_id);
+    }
     set((state) => {
       const tid = frame.thread_id;
       const existing = state.threads[tid] || createEmptyThreadProjection(tid);
       const nextSeq = Math.max(existing.appliedSeq, frame.seq || 0);
-      const payload = frame.payload || {};
       const kind = frame.kind;
 
       const advance = { threads: { ...state.threads, [tid]: { ...existing, appliedSeq: nextSeq } } };
@@ -1229,8 +1232,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (foreign && !startsTurn && !/^(assistant|user)[._]message$/.test(kind)) return advance;
       let inboxItems = state.inboxItems;
       let messages = existing.messages;
-      const request_id = typeof payload.client_request_id === 'string' && payload.client_request_id ? payload.client_request_id :
-        typeof payload.request_id === 'string' && payload.request_id.trim() ? payload.request_id : undefined;
       if (request_id && frame.seq > 0 && /^(assistant|bot|user)[._]message$/.test(kind)) {
         messages = messages.map(m => m.seq === frame.seq && !m.request_id ? { ...m, request_id } : m);
       }
@@ -1462,7 +1463,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
         },
       };
-    }),
+    });
+  },
 
   applyPlane2Delta: (threadId, delta) =>
     set((state) => {
@@ -1677,7 +1679,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       ...preferenceDefaults,
       sessionEpoch: get().sessionEpoch + 1,
-      settingsOpen: false, createAssistantOpen: false, onboardingDismissed: false, starterPrompts: [],
+      settingsOpen: false, createAssistantOpen: false,
       user: null,
       session: null,
       bots: [], progressByBot: {}, seenReplySeqByBot: {}, celebrateNonceByBot: {}, sidebarSections: [],

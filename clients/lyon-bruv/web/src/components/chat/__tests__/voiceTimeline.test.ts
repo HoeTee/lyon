@@ -47,6 +47,46 @@ describe('voice feedback', () => {
     } finally { close(); }
   });
 
+  it('never claims identical typed text or a pre-submission echo on failure or hangup', async () => {
+    const save = vi.spyOn(api, 'saveVoiceCall');
+    const state = useAppStore.getState();
+    state.hydrateThreadHistory('t', [{ seq: 1, role: 'user', content: 'same text', request_id: 'voice', turn_id: 'old' }], 0);
+    const session = createVoiceCall('t');
+    session.submitting('same text', 'voice');
+    state.applyPlane2Durable({ thread_id: 't', turn_id: 'typed', seq: 2, kind: 'user_message', payload: { text: 'same text' } });
+    await session.finish();
+    session.submitted('voice');
+    expect(save).not.toHaveBeenCalled();
+    expect(voiceTimeline(useAppStore.getState().threads.t).rows.map(m => m.id)).toEqual(['seq-1', 'seq-2']);
+  });
+
+  it('keeps same-turn typed steers outside the call even before the spoken echo arrives', async () => {
+    const session = createVoiceCall('t');
+    vi.spyOn(api, 'saveVoiceCall').mockRejectedValue(new Error('offline'));
+    session.submitting('same text', 'voice');
+    session.submitted('voice', 'a');
+    const thread = useAppStore.getState().threads.t;
+    const steer = { ...message(2, 'a'), request_id: 'typed' };
+    const spoken = { ...message(1, 'a'), request_id: 'voice' };
+    for (const messages of [[steer], [spoken, steer, message(3, 'a', 'assistant')]]) {
+      expect(voiceTimeline({ ...thread, messages }, undefined, session.id).rows).toEqual([steer]);
+    }
+    await session.finish();
+  });
+
+  it('lets history replace and remove an optimistic call after failed saves', async () => {
+    const session = createVoiceCall('t');
+    vi.spyOn(api, 'saveVoiceCall').mockRejectedValue(new Error('offline'));
+    await session.member('a');
+    await session.finish();
+    const server = { ...call, call_id: session.id, title: 'server' };
+    vi.spyOn(api, 'listVoiceCalls').mockResolvedValueOnce({ calls: [server] }).mockResolvedValue({ calls: [] });
+    await loadVoiceCalls('t', new AbortController().signal);
+    expect(useAppStore.getState().threads.t.voiceCalls).toEqual([server]);
+    await loadVoiceCalls('t', new AbortController().signal);
+    expect(useAppStore.getState().threads.t.voiceCalls).toEqual([]);
+  });
+
   it('does not save empty calls and includes late receipts once with the original end time', async () => {
     const save = vi.spyOn(api, 'saveVoiceCall').mockResolvedValue(call);
     const session = createVoiceCall('t');
@@ -56,6 +96,28 @@ describe('voice feedback', () => {
     await session.member('a');
     await session.finish();
     expect(save).toHaveBeenCalledExactlyOnceWith('t', expect.objectContaining({ ended_at: expect.any(String), turn_ids: ['a'] }));
+  });
+
+  it('publishes membership synchronously and resists stale saves and history through hangup', async () => {
+    const session = createVoiceCall('t');
+    const local = () => useAppStore.getState().threads.t.voiceCalls;
+    let release!: () => void;
+    const receipt = { ...call, call_id: session.id, title: 'Saved call' };
+    const stale = { ...receipt, turn_ids: ['a'], ended_at: null };
+    vi.spyOn(api, 'saveVoiceCall').mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve(stale);
+    })).mockResolvedValue(receipt);
+    const first = session.member('a');
+    expect(local()).toMatchObject([{ turn_ids: ['a'] }]);
+    await Promise.resolve();
+    const second = session.member('b');
+    vi.spyOn(api, 'listVoiceCalls').mockResolvedValue({ calls: [stale] });
+    await loadVoiceCalls('t', new AbortController().signal);
+    expect(local()).toMatchObject([{ turn_ids: ['a', 'b'] }]);
+    await session.finish();
+    release();
+    await Promise.all([first, second]);
+    expect(local()).toEqual([receipt]);
   });
 
   it.each([['', 'up', 'up'], ['up', 'down', 'down'], ['down', 'down', '']] as const)(

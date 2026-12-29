@@ -9,7 +9,6 @@ import {
   Reply, Smile, SmilePlus, Ellipsis,
   ChevronDown,
   ChevronRight,
-  ArrowUpRight,
   AudioLines,
   ThumbsUp,
   ThumbsDown,
@@ -332,12 +331,8 @@ function ThreadStream({
   const [saved] = useState(() => positions.get(thread.threadId));
   const [showJump, setShowJump] = useState(false);
   const [unreadAfter, setUnreadAfter] = useState(saved?.unreadAfter);
-  const starterPrompts = useAppStore((s) => s.starterPrompts);
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
-
-  const defaultStarters =
-    starterPrompts.length > 0 ? starterPrompts.slice(0, 3) : [...t.onboarding.templates.daily.starters];
 
   const [expanded, setExpanded] = useState(new Set<string>());
   const [saving, setSaving] = useState(new Set<string>());
@@ -357,7 +352,7 @@ function ThreadStream({
       });
     }
   }
-  const { rows: messages, divider } = voiceTimeline(thread, unreadAfter, hiddenCall);
+  const { rows: messages, divider, pendingTurn } = voiceTimeline(thread, unreadAfter, hiddenCall);
   const previous = useRef(thread.messages);
   const pendingCall = useRef<string>(undefined);
   const enteringCall = !hiddenCall && pendingCall.current;
@@ -394,7 +389,11 @@ function ThreadStream({
   const { status } = botActivity(bot, thread);
   const waitingOnCard = openTakeover || (status === 'WAITING' && takeovers.some(item => thread.activeTurnId &&
     (item.turn_id || item.payload_json?.turn_id) === thread.activeTurnId) && !otherItems.length);
-  const generating = !waitingOnCard && (['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) || !!thread.streamingText || !!thread.streamingThinking);
+  const taskTurn = thread.activeTurnId || (thread.activeTurnStatus === 'IDLE' && bot.progress_json?.turn_id);
+  const submittingVoice = !!pendingTurn && pendingTurn === taskTurn && !!thread.voiceSubmission && (!hiddenCall || thread.voiceSubmission.callId === hiddenCall);
+  const voiceTask = submittingVoice || (!!taskTurn && !!thread.voiceCalls?.some(call =>
+    call.thread_id === thread.threadId && call.turn_ids.includes(taskTurn) && (call.call_id === hiddenCall || !!call.ended_at)));
+  const generating = !voiceTask && !waitingOnCard && (['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) || !!thread.streamingText || !!thread.streamingThinking);
   const taskIndex = generating ? keys.length : -1;
   // Swap the live row for an equally tall gap; its fading copy never changes list height.
   const lastTask = useRef<{ bot: Bot; thread: ThreadProjection }>(undefined);
@@ -403,13 +402,14 @@ function ThreadStream({
     if (generating) lastTask.current = { bot, thread };
   }, [generating, bot, thread]);
   useLayoutEffect(() => {
-    if (generating) { setTail(undefined); return; }
+    if (voiceTask) lastTask.current = undefined;
+    if (generating || voiceTask) { setTail(undefined); return; }
     if (!lastTask.current) return;
     setTail(lastTask.current);
     lastTask.current = undefined;
     const timer = setTimeout(() => setTail(undefined), 100);
     return () => clearTimeout(timer);
-  }, [generating]);
+  }, [generating, voiceTask]);
   if (taskIndex !== -1) keys.push(`task-${thread.activeTurnId}`);
   const totalVirtualItems = keys.length;
   const dividerIndex = divider < 0 ? -1 : rows.indexOf(messages[divider]);
@@ -482,31 +482,10 @@ function ThreadStream({
   if (!thread.historyLoaded && totalVirtualItems === 0) return <p role="status" className="p-10 text-center">{t.common.loading}</p>;
   if (totalVirtualItems === 0) {
     return (
-      <div className="flex h-full flex-col items-center justify-center overflow-y-auto px-5 pt-16 pb-6">
-        <div className="w-full max-w-xl space-y-6 text-center">
-          <div className="flex flex-col items-center gap-2">
-            <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[26px]">
-              {formatMsg(t.chat.emptyGreeting, { name: botDisplayName(bot) })}
-            </h2>
-            <p className="max-w-md text-[0.8125rem] leading-relaxed text-[var(--text-muted)]">
-              {t.chat.emptySubtext}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            {defaultStarters.map((prompt, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => onStarterClick(prompt)}
-                className="sand-transition group inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-left text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span className="truncate">{prompt}</span>
-                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-45 transition group-hover:opacity-100" />
-              </button>
-            ))}
-          </div>
-        </div>
+      <div className="flex h-full items-center justify-center px-5 text-center">
+        <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[26px]">
+          {formatMsg(t.chat.emptyGreeting, { name: botDisplayName(bot) })}
+        </h2>
       </div>
     );
   }
@@ -595,7 +574,7 @@ function ThreadStream({
               </div>
             );
           })}
-          {!generating && !waitingOnCard && tail && <div inert className="task-tail absolute inset-x-0 bottom-4 h-10 overflow-hidden"><FloatingTaskBar {...tail} /></div>}
+          {!generating && !voiceTask && !waitingOnCard && tail && <div inert className="task-tail absolute inset-x-0 bottom-4 h-10 overflow-hidden"><FloatingTaskBar {...tail} /></div>}
         </div>
       </div>
       {showJump && (
