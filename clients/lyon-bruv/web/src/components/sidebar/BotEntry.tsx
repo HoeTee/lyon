@@ -100,7 +100,7 @@ export function BotEntry({ bot, rail, pinned = false, view, onSelect, onMenu }: 
     };
   }, [anchor]);
   return <div ref={row} data-bot-entry={bot.bot_id} style={{ WebkitTouchCallout: 'none' }}
-    className={`relative select-none touch-manipulation ${rail ? 'mx-auto mb-1 size-[52px]' : pinned ? 'w-full' : 'mx-3 mb-1 h-[54px]'}`}
+    className={`relative w-full select-none touch-manipulation ${rail ? 'mb-1 h-[52px]' : pinned ? '' : 'mb-1 h-[54px] px-3'}`}
     onContextMenuCapture={e => e.preventDefault()} onContextMenu={contextMenu}
     onPointerDown={e => {
       held.current = false;
@@ -113,7 +113,7 @@ export function BotEntry({ bot, rail, pinned = false, view, onSelect, onMenu }: 
     onPointerMove={e => { if (e.pointerType === 'touch') clearTimeout(press.current); }}>
     <button type="button" aria-label={name} aria-current={selected} aria-haspopup="menu"
       aria-description={request ? summary : unread ? t.sidebar.unread : undefined}
-      className={`flex w-full select-none items-center rounded-xl transition-colors ${selected ? 'bg-[var(--bg-active)]' : 'hover:bg-[var(--bg-hover)]'} ${rail ? 'h-full justify-center' : pinned ? 'h-[104px] flex-col gap-1.5 px-1 pt-3' : 'h-full gap-2.5 px-2 text-left'}`}
+      className={`flex w-full select-none items-center rounded-xl transition-colors ${selected ? 'bg-[var(--bg-active)]' : 'hover:bg-[var(--bg-hover)]'} ${rail ? 'mx-auto h-full max-w-[52px] justify-center' : pinned ? 'h-[104px] flex-col gap-1.5 px-1 pt-3' : 'h-full gap-2.5 px-2 text-left'}`}
       onClick={e => { dismiss(); if (!held.current || !e.detail) onSelect(bot); held.current = false; }}
       onKeyDown={e => {
         if (e.key === 'Escape') dismiss();

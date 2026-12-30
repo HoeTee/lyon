@@ -22,6 +22,7 @@ import { recoverHistoryTurns } from '../utils/voiceCall';
 import { RafDeltaBatcher } from '../state/rafBatcher';
 import { applyUiScale, stepUiScale, getUiScale, resetUiScale, formatUiScalePercent } from '../utils/uiScale';
 import { botAppearance } from '../utils/botAppearance';
+import { preserveNativeMenu } from '../utils/contextMenu';
 import { getMessages } from '../i18n';
 import { usePopover } from '../components/common/usePopover';
 import { ErrorBoundary } from '../components/common/ErrorBoundary';
@@ -691,6 +692,9 @@ export function WorkbenchView() {
       setWatch({ threadId: activeThreadId, bot, workspaceId, takeover: item });
     }}>
     <div
+      onContextMenu={event => {
+        if (!event.defaultPrevented && !preserveNativeMenu(event.target as Element)) event.preventDefault();
+      }}
       onTransitionEnd={event => {
         if (!drawerOpen && event.target === event.currentTarget && event.propertyName === 'grid-template-columns') setRetainDrawer(false);
       }}

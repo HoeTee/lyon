@@ -76,7 +76,7 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
   function wait(id: string) {
     return new Promise<string | null | undefined>(resolve => {
       const stop = useAppStore.subscribe(check);
-      const timer = setTimeout(finish, 20000);
+      const timer = setTimeout(finish, 45000);
       function finish() {
         stop();
         clearTimeout(timer);
@@ -97,28 +97,47 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     catch { return { status: 'error', error: 'Invalid JSON' }; }
     if (!args || typeof args !== 'object' || Array.isArray(args)) return { status: 'error', error: 'Expected an object' };
     if (name === 'check_task_status') return status();
-    if (name !== 'run_bot_task' || typeof args.instruction !== 'string' || !args.instruction.trim() ||
-        ![undefined, 'wait', 'background'].includes(args.mode)) return { status: 'error', error: 'Invalid task or arguments' };
+    const instruction = args.instruction ?? args.task ?? args.query ?? args.prompt;
+    if (name !== 'run_bot_task' || typeof instruction !== 'string' || !instruction.trim()) {
+      return { status: 'error', error: 'Invalid task or arguments' };
+    }
+    const mode = args.mode === 'background' ? 'background' : 'wait';
     // The receipt may arrive after hangup. Only cancel the local wait, never the turn.
     const { sessionEpoch } = useAppStore.getState();
-    const { turn_id } = await api.submitTurn(owner.threadId, { text: args.instruction.trim() });
-    if (!turn_id) return { status: 'error', error: 'Missing turn receipt' };
+    const before = thread();
+    const started = Date.now();
+    const idle = (t: ThreadProjection) => !t.activeTurnId && (t.activeTurnStatus === 'IDLE' || t.activeTurnStatus === 'FAILED');
+    const optimistic = before && idle(before);
+    if (optimistic) {
+      useAppStore.setState(({ threads }) => ({ threads: { ...threads, [owner.threadId]: {
+        ...before, activeTurnStatus: 'QUEUED', turnStartedAt: started,
+      } } }));
+    }
+    const receipt = await api.submitTurn(owner.threadId, { text: instruction.trim() }).catch(() => undefined);
+    const turn_id = receipt?.turn_id;
     if (useAppStore.getState().sessionEpoch !== sessionEpoch) return;
-    owner.job(turn_id);
-    // Show progress between the receipt and the first SSE frame, never over a newer turn.
     useAppStore.setState(state => {
       const current = state.threads[owner.threadId];
-      if (!current || current.activeTurnId || retired(current, turn_id) ||
-          !['IDLE', 'FAILED'].includes(current.activeTurnStatus)) return state;
+      if (!current || current.activeTurnId) return state;
+      const pending = optimistic && current.activeTurnStatus === 'QUEUED' && current.turnStartedAt === started;
+      if (!turn_id || retired(current, turn_id)) {
+        if (!pending) return state;
+        return { threads: { ...state.threads, [owner.threadId]: { ...current,
+          activeTurnStatus: before.activeTurnStatus, turnStartedAt: before.turnStartedAt,
+        } } };
+      }
+      if (!pending && !idle(current)) return state;
       return { threads: { ...state.threads, [owner.threadId]: { ...current,
-        activeTurnId: turn_id, activeTurnStatus: 'QUEUED', turnStartedAt: Date.now(), activeTurnRevision: 0,
+        activeTurnId: turn_id, activeTurnStatus: 'QUEUED', turnStartedAt: started, activeTurnRevision: 0,
         deltaTurnId: turn_id, deltaCursor: '0-0',
       } } };
     });
+    if (!turn_id) return { status: 'error', error: 'Task submission failed', submissionFailed: true };
+    owner.job(turn_id);
     if (signal.aborted) return;
     const duplicate = jobs.has(turn_id);
     jobs.add(turn_id);
-    if (args.mode !== 'background') {
+    if (mode === 'wait') {
       const result = await wait(turn_id);
       if (signal.aborted) return;
       if (result !== undefined) {
@@ -128,7 +147,7 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     }
     if (!duplicate) background.add(turn_id);
     observe();
-    return args.mode === 'background'
+    return mode === 'background'
       ? { status: 'started', turn_id, message: 'Task started in background; results will appear in chat.' }
       : { status: 'running', turn_id, progress: status().progress ?? 'Queued' };
   };

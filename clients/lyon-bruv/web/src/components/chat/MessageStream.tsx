@@ -19,6 +19,7 @@ import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useApp
 import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
 import { messageGrouping } from '../../utils/messageGrouping';
+import { preserveNativeMenu } from '../../utils/contextMenu';
 import { usePopover } from '../common/usePopover';
 import { botDisplayName } from '../common/Avatar';
 import { ChunkedMarkdown } from './ChunkedMarkdown';
@@ -141,19 +142,32 @@ export function MessageBubble({
   const canReact = !!message.message_id && (!caps || !!caps.message_reactions);
   const canReply = !!message.message_id && (!caps || !!caps.reply_to);
   const id = message.message_id;
-  const [menu, setMenu] = useState<'emoji' | 'picker' | 'more' | null>(null);
-  const { refs, floatingStyles } = useFloating<HTMLButtonElement>({ placement: user ? 'bottom-end' : 'bottom-start', strategy: 'fixed', whileElementsMounted: autoUpdate,
+  const [menu, setMenu] = useState<'emoji' | 'picker' | 'more' | 'context' | null>(null);
+  const { refs, floatingStyles } = useFloating({ placement: user ? 'bottom-end' : 'bottom-start', strategy: 'fixed', whileElementsMounted: autoUpdate,
     middleware: [offset(6), flip(), shift({ padding: 8, crossAxis: true })] });
   useEffect(() => {
     if (!menu) return;
-    function outside(e: PointerEvent) {
-      if (!refs.floating.current?.contains(e.target as Node) && !refs.reference.current?.contains(e.target as Node)) setMenu(null);
+    function outside(e: Event) {
+      const reference = refs.reference.current;
+      if (refs.floating.current?.contains(e.target as Node)) return;
+      if (reference instanceof Element && reference.contains(e.target as Node)) return;
+      setMenu(null);
     }
     function escape(e: KeyboardEvent) { if (e.key === 'Escape') setMenu(null); }
+    function viewportChanged(e: Event) {
+      if (refs.reference.current instanceof Element || e.composedPath().includes(refs.floating.current!)) return;
+      setMenu(null);
+    }
+    window.addEventListener('scroll', viewportChanged, true);
+    window.addEventListener('resize', viewportChanged);
     document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('contextmenu', outside, true);
     document.addEventListener('keydown', escape);
     return () => {
+      window.removeEventListener('scroll', viewportChanged, true);
+      window.removeEventListener('resize', viewportChanged);
       document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('contextmenu', outside, true);
       document.removeEventListener('keydown', escape);
     };
   }, [menu, refs]);
@@ -202,7 +216,16 @@ export function MessageBubble({
         onTouchEnd={cancelPress}
         onTouchCancel={cancelPress}
         onContextMenu={(event) => {
-          if (window.matchMedia('(pointer: coarse)').matches) event.preventDefault();
+          const target = event.target as Element;
+          if (event.defaultPrevented || preserveNativeMenu(target)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.currentTarget.contains(target)) return;
+          const pointerType = (event.nativeEvent as PointerEvent).pointerType;
+          if (pointerType === 'touch' || (!pointerType && window.matchMedia?.('(pointer: coarse)').matches)) return;
+          const { clientX, clientY, currentTarget } = event;
+          refs.setReference({ contextElement: currentTarget, getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0) });
+          setMenu('context');
         }}
         className={`message-bubble ${attached.length ? 'mt-5' : ''} ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[1.0rem] leading-[1.6] md:text-[0.96875rem] 2xl:text-[1.03125rem] [overflow-wrap:anywhere] ${
           user
@@ -235,24 +258,42 @@ export function MessageBubble({
           <button type="button" aria-label={zh ? '更多' : 'More'} aria-haspopup="dialog"
             onClick={() => { setMenu(null); openActions(true); }}><Ellipsis size={18} /></button>
         </div>}
-        {message.content && (
+        {(message.content || menu === 'context') && (
           <div data-open={!!menu}
             className={`message-hover-actions pointer-events-none absolute top-1/2 flex -translate-y-1/2 gap-[2px] text-[var(--text-muted)] opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [&>button]:grid [&>button]:size-6 [&>button]:place-items-center [&>button:hover]:text-[var(--text-primary)] ${user ? 'right-full pr-1.5' : 'left-full pl-1.5'}`}>
             {user ? more : reactButton}
             {replyButton}
             {!user && more}
             {menu && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
-              className={`z-[100] max-h-[90dvh] max-w-[95vw] overflow-auto border border-white/10 bg-[#202020] text-sm text-white shadow-xl ${menu === 'more' ? 'grid w-[200px] rounded-xl p-1 [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10' : menu === 'emoji' ? 'flex rounded-full p-1 [&>button]:grid [&>button]:size-[30px] [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10' : 'rounded-2xl'}`}>
+              className={`z-[100] max-h-[90dvh] max-w-[95vw] overflow-auto border border-white/10 bg-[#202020] text-sm text-white shadow-xl ${menu === 'more' || menu === 'context' ? 'grid w-[200px] rounded-xl p-1 [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10' : menu === 'emoji' ? 'flex rounded-full p-1 [&>button]:grid [&>button]:size-[30px] [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10' : 'rounded-2xl'}`}>
               {menu === 'picker' ? <Suspense fallback={<div className="h-[277px] w-[264px]" />}><EmojiPicker choose={react} /></Suspense> : menu === 'emoji' ? <>
                 {['👍', '😀', '👎', '❤️', '😂'].map(emoji => <button className="text-lg" key={emoji} onClick={() => react(emoji)}>{emoji}</button>)}
                 <button aria-label={zh ? '更多表情' : 'More emoji'} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
-              </> : <CopyActions text={message.content} requestId={message.request_id} onClose={() => setMenu(null)} />}
+              </> : <>
+                <CopyActions text={message.content} requestId={message.request_id} onClose={() => setMenu(null)} />
+                {menu === 'context' && <>
+                  <button disabled={!canReply || !message.content.trim()} onClick={reply} className="disabled:opacity-40">
+                    <Reply size={14} />{zh ? '回复' : 'Reply'}
+                  </button>
+                  {!user && canReact && <div className="grid grid-cols-4 text-lg">{emojis.map(emoji =>
+                    <button key={emoji} className="rounded-lg p-1 hover:bg-white/10" onClick={() => react(emoji)}>{emoji}</button>)}</div>}
+                </>}
+              </>}
             </div>, document.body)}
           </div>
         )}
       </div>
     </div>
   );
+}
+
+function voiceTitle(call: VoiceCall, fallback: string) {
+  const title = call.title?.trim();
+  if (call.title_status === 'pending' || !title || /^voice chat$/i.test(title)) return fallback;
+  if (!/^user:/i.test(title)) return title;
+  const excerpt = title.slice(5).split(/(?:assistant|user):/i, 1)[0].trim().replace(/\s+/g, ' ');
+  const chars = Array.from(excerpt);
+  return chars.length > 48 ? chars.slice(0, 48).join('') + '…' : excerpt || fallback;
 }
 
 function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
@@ -270,7 +311,7 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   const { call, transcript } = row;
   const [rating, setRating] = useState<'up' | 'down'>();
   const [comment, setComment] = useState('');
-  const title = (call.title_status !== 'pending' && call.title.trim()) || getMessages(locale).voiceSession.title;
+  const title = voiceTitle(call, getMessages(locale).voiceSession.title);
   const { refs, floatingStyles } = useFloating<HTMLButtonElement>({ placement: 'bottom-start', strategy: 'fixed', whileElementsMounted: autoUpdate,
     middleware: [offset(6), flip(), shift({ padding: 8, crossAxis: true })] });
   const menu = usePopover(refs.floating);
@@ -321,9 +362,9 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
           </div>, document.body)}
         </div>}
         <button key="title" type="button" aria-expanded={expanded} onClick={toggleCard}
-          className="flex h-[27px] min-w-0 items-center gap-1.5 px-2">
+          className="relative flex h-[27px] min-w-0 items-center gap-1.5 px-2 text-[var(--text-primary)]">
           <AudioLines size={14} className="shrink-0" />
-          <span className="truncate">{title}</span>
+          <span className="min-w-[2ch] truncate">{title}</span>
           <span className="shrink-0 tabular-nums">· {call.ended_at ? callDuration(call) : zh ? '通话中' : 'In progress'}</span>
         </button>
         {call.ended_at && (['up', 'down'] as const).map(value => {

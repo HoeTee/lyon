@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { Bot, SpeechCapabilities, SpeechProvider, VoiceCall } from '../../api/types';
 import { finalReply, VoiceSession } from '../../components/chat/VoiceSession';
@@ -494,6 +495,25 @@ async function checkTranscript(events: (bubbles: () => string[]) => void, expect
   } finally { await act(async () => root.unmount()); }
 }
 
+it('replaces ASR snapshots, trims and deduplicates adjacent answers only until the next user', () => checkTranscript(bubbles => {
+  act(() => socket.receive(asr + 'delta', { item_id: 'u', text: '查', stash: '一' }));
+  expect(bubbles()).toEqual(['查一']);
+  act(() => socket.receive(asr + 'delta', { item_id: 'u', text: '查一下', stash: '天气' }));
+  expect(bubbles()).toEqual(['查一下天气']);
+  act(() => {
+    answer('a', '我来查一下。\n\n');
+    socket.receive('response.done');
+    socket.receive('input_audio_buffer.speech_started');
+    answer('b', ' 我来查一下。');
+  });
+  expect(bubbles()).toEqual(['查一下天气', '我来查一下。']);
+  act(() => {
+    socket.receive('input_audio_buffer.speech_started', { item_id: 'next' });
+    socket.receive(asr + 'completed', { item_id: 'next', transcript: '还有呢' });
+    answer('c', '我来查一下。');
+  });
+}, ['查一下天气', '我来查一下。', '还有呢', '我来查一下。']));
+
 it('retires anonymous speech before the next generation commits', () => checkTranscript(() => act(() => {
   socket.receive('input_audio_buffer.speech_stopped');
   answer('r1', 'Hello');
@@ -661,6 +681,97 @@ it('appends id-less replies across native retries in the same call', async () =>
   } finally { await act(async () => root.unmount()); }
 });
 
+it.each([
+  ['instruction', null], ['query', ''], ['prompt', 'sync'], ['task', 'background'],
+] as const)('keeps %s through Qwen echo and defers speech until results (mode %j)', async (key, mode) => {
+  vi.useFakeTimers();
+  const state = useAppStore.getState;
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  const run = new AbortController();
+  const connected = vi.fn();
+  const done = realtimeVoice({ ...route, model: 'qwen3.8-omni-flash-realtime' }, stream, run.signal,
+    { threadId: 't', job: vi.fn(), finalReply, meter: vi.fn(), connected, speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    await vi.advanceTimersByTimeAsync(0);
+    answer('r', '我来查一下。\n\n');
+    socket.receive('input_audio_buffer.speech_started');
+    const item = { type: 'function_call', call_id: 'c', name: 'run_bot_task' };
+    socket.receive('response.output_item.added', { response_id: 'r', item });
+    const args = { [key]: ' forecast ', mode };
+    if (mode === 'sync') socket.receive('response.output_item.done', { response_id: 'r', item: { ...item, arguments: args } });
+    else socket.receive('response.function_call_arguments.done', { response_id: 'r', call_id: 'c', arguments: args });
+    expect(submit).toHaveBeenCalledExactlyOnceWith('t', { text: 'forecast' });
+    expect(state().threads.t).toMatchObject({ activeTurnStatus: 'QUEUED', activeTurnId: null, turnStartedAt: Date.now() });
+    socket.receive('input_audio_buffer.speech_stopped');
+    socket.receive('response.done', { response_id: 'r' });
+    await vi.advanceTimersByTimeAsync(44999);
+    expect(state().threads.t.activeTurnId).toBe('job');
+    if (mode !== 'background') expect(socket.sent.some(e => e.item)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const outputs = socket.sent.filter(e => e.item);
+    expect(outputs).toHaveLength(1);
+    expect(outputs[0].item).toMatchObject({ type: 'function_call_output', output: expect.stringContaining(mode === 'background' ? 'started' : 'running') });
+    expect(socket.sent.some(e => e.type === 'response.create')).toBe(false);
+    answer('manual', 'Stop');
+    connected.mock.calls[0][0]();
+    socket.receive('response.function_call_arguments.done', { response_id: 'manual', name: item.name, call_id: 'stop', arguments: args });
+    expect(submit).toHaveBeenCalledOnce();
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
+});
+
+it('returns tool output without a follow-up when cancelled during submission', async () => {
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  let rejectSubmission!: (error: Error) => void;
+  const submit = vi.spyOn(api, 'submitTurn').mockImplementation(() => new Promise((_, reject) => { rejectSubmission = reject; }));
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(toast, 'error').mockReturnValue(1);
+  const run = new AbortController();
+  const connected = vi.fn();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected, speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    await vi.waitFor(() => expect(connected).toHaveBeenCalledOnce());
+    socket.receive('response.created', { response_id: 'r' });
+    socket.receive('response.function_call_arguments.done', { response_id: 'r', call_id: 'c', name: 'run_bot_task', arguments: { instruction: 'work' } });
+    expect(submit).toHaveBeenCalledOnce();
+    connected.mock.calls[0][0]();
+    socket.receive('response.done', { response_id: 'r' });
+    socket.receive('response.created', { response_id: 'next' });
+    socket.receive('response.done', { response_id: 'next' });
+    rejectSubmission(new Error('offline'));
+    await vi.waitFor(() => expect(socket.sent).toContainEqual(expect.objectContaining({
+      type: 'conversation.item.create', item: expect.objectContaining({ type: 'function_call_output', call_id: 'c' }),
+    })));
+    expect(socket.sent.some(e => e.type === 'response.create')).toBe(false);
+  } finally { run.abort(); await expect(done).rejects.toThrow(); }
+});
+
+it.each([true, false])('reports submission errors without overwriting newer progress (SSE: %s)', async newer => {
+  const state = useAppStore.getState;
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'submitTurn').mockRejectedValue(new Error('offline'));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const error = vi.spyOn(toast, 'error').mockReturnValue(1);
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    socket.receive('response.function_call_arguments.done', { call_id: 'c', name: 'run_bot_task', arguments: { instruction: 'work' } });
+    expect(state().threads.t.activeTurnStatus).toBe('QUEUED');
+    if (newer) state().applyPlane2Durable({ thread_id: 't', turn_id: 'other', seq: 1, kind: 'turn.started', payload: {} });
+    await vi.waitFor(() => expect(socket.sent.at(-1)?.type).toBe('response.create'));
+    expect(JSON.stringify(socket.sent)).toContain('Briefly tell the caller the requested task could not start right now; do NOT repeat that you are about to start it.');
+    expect(warn).toHaveBeenCalledOnce();
+    expect(error).toHaveBeenCalledOnce();
+    expect(state().threads.t.activeTurnStatus).toBe(newer ? 'RUNNING' : 'IDLE');
+    if (!newer) expect(state().threads.t.turnStartedAt).toBeUndefined();
+  } finally { run.abort(); await expect(done).rejects.toThrow(); }
+});
+
 it.each([true, false])('retries busy creates and announces snapshot results once (tagged: %s)', async tagged => {
   vi.useFakeTimers();
   const state = useAppStore.getState;
@@ -674,6 +785,9 @@ it.each([true, false])('retries busy creates and announces snapshot results once
   try {
     socket.onopen(); socket.receive('session.updated');
     socket.receive('response.function_call_arguments.done', { call_id: 'c', name: 'run_bot_task', arguments: { instruction: 'work', mode: 'background' } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(creates()).toHaveLength(0);
+    socket.receive('response.function_call_arguments.done', { call_id: 'initial-status', name: 'check_task_status', arguments: {} });
     await vi.advanceTimersByTimeAsync(0);
     expect(creates()).toHaveLength(1);
     socket.receive('response.created', { response: { id: 'competing' } });
@@ -781,7 +895,7 @@ it('co-executes once per call_id, keeps jobs in chat and waits for silence befor
     expect(socket.sent.filter(e => JSON.stringify(e).includes('Typed in chat'))).toHaveLength(1);
     expect(submit).toHaveBeenCalledTimes(2);
     await act(async () => { invoke('slow', '{"instruction":"slow"}'); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(45000); });
     expect(outputs().at(-1)).toMatchObject({ status: 'running', turn_id: 'slow' });
     await act(async () => { invoke('pending', '{"instruction":"pending"}'); });
     await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
