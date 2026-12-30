@@ -4,6 +4,7 @@ import { useLocation, useRoute } from 'wouter';
 import {
   Menu,
   Copy,
+  Share2,
   ChevronLeft,
   Loader2,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ import { VoiceSession } from '../components/chat/VoiceSession';
 import { Composer } from '../components/chat/Composer';
 import { NeedsYouModal } from './NeedsYouModal';
 import { CreateAssistantModal } from './CreateAssistantModal';
+import { DuplicateBot, navigateAssistant } from './botCreation';
 
 const ComputerWatchModal = React.lazy(() => import('../components/drawer/ComputerWatchModal'));
 const loadDrawer = () => import('../components/drawer/DetailsDrawer').then(m => ({ default: m.DetailsDrawer }));
@@ -124,12 +126,7 @@ export function SidebarDivider({ width, onDrag }: { width: number; onDrag: (widt
     }} />;
 }
 
-export function navigateAssistant(bot: Bot, navigate: (path: string, options: { replace: boolean }) => void) {
-  const state = useAppStore.getState();
-  state.setManageBotId(null);
-  state.selectBot(bot.bot_id, null);
-  navigate(`/assistant/${encodeURIComponent(bot.bot_id)}`, { replace: !!history.state?.lyonOverlay });
-}
+export { navigateAssistant };
 
 export function VoiceCallHistory({ threadId }: { threadId: string }) {
   const locale = useAppStore(s => s.locale);
@@ -516,7 +513,7 @@ export function WorkbenchView() {
   const managed = useAppStore(s => s.bots.find(bot => bot.bot_id === s.manageBotId));
   const marketplaceTarget = useAppStore(s => s.marketplaceTarget);
   const marketOpen = useAppStore(s => s.marketplaceOpen);
-  const knowledge = useKnowledge(!!managed || marketOpen, managed?.bot_id);
+  const knowledge = useKnowledge(!!managed || marketOpen, marketplaceTarget ?? managed?.bot_id);
   const modal = useAppStore((s) =>
     s.createAssistantOpen ? 'create' :
     s.needsYouOpen ? 'inbox' :
@@ -540,6 +537,12 @@ export function WorkbenchView() {
       event.preventDefault();
       event.stopPropagation();
       const store = useAppStore.getState();
+      const step = document.querySelector<HTMLButtonElement>('[data-template-back]');
+      if (step && (overlay === 'create' || overlay === 'marketplace')) {
+        step.click();
+        if (event.type === 'popstate') history.pushState({ ...history.state, lyonOverlay: true }, '');
+        return;
+      }
       switch (overlay) {
         case 'actions': setActions(undefined); break;
         case 'create': store.setCreateAssistantOpen(false); break;
@@ -757,19 +760,20 @@ export function WorkbenchView() {
                 onCollapse={() => setCollapsing(true)} onClose={() => setVoiceOwner(undefined)} />}
             </div>
           )}
-          <div ref={share.ref} className="pointer-events-auto relative hidden md:block">
-            <button type="button" aria-expanded={share.open} onClick={() => share.setOpen(!share.open)}
-              className="h-9 rounded-full bg-[#202020]/95 px-4 text-sm text-white backdrop-blur-md hover:bg-[#292929]">
-              {t.chat.share}
+          <div ref={share.ref} className={`pointer-events-auto relative ${voiceActive ? 'hidden md:block' : ''}`}>
+            <button type="button" aria-label={t.chat.share} aria-expanded={share.open} onClick={() => share.setOpen(!share.open)}
+              className="h-9 rounded-full bg-[#202020]/95 px-2.5 text-sm text-white backdrop-blur-md hover:bg-[#292929] md:px-4">
+              <Share2 size={16} className="md:hidden" /><span className="hidden md:inline">{t.chat.share}</span>
             </button>
-            {share.open && <div data-popover className="absolute right-0 top-full mt-1 w-64 rounded-[14px] border border-white/10 bg-[#202020] p-1 text-sm text-white shadow-xl">
+            {share.open && <div data-popover className="absolute right-0 top-full mt-1 w-64 rounded-[14px] bg-[var(--bg-elevated)] p-1 text-sm text-[var(--text-primary)] shadow-xl ring-1 ring-[var(--border-hairline)]">
               <button disabled={!activeThread?.messages.some(m => m.role !== 'system' && m.content.trim())}
-                className="flex w-full items-center gap-3 rounded-xl p-2 text-left hover:bg-white/5 disabled:opacity-50"
+                className="flex w-full items-center gap-3 rounded-xl p-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
                 onClick={() => { share.setOpen(false); void shareTranscript(); }}>
-                <Copy size={15} /><span>{locale === 'zh-CN' ? '复制对话 Markdown' : 'Copy conversation Markdown'}
-                  <small className="block text-white/60">{locale === 'zh-CN' ? '最近 20 条已加载的文本消息' : 'Last 20 loaded text messages'}</small>
+                <Copy size={15} /><span>{t.templates.transcript}
+                  <small className="block text-[var(--text-secondary)]">{locale === 'zh-CN' ? '最近 20 条已加载的文本消息' : 'Last 20 loaded text messages'}</small>
                 </span>
               </button>
+              {activeBot && <DuplicateBot bot={activeBot} dismiss={() => share.setOpen(false)} />}
             </div>}
           </div>
         </div>

@@ -10,6 +10,7 @@ import { BotPicker } from '../components/common/BotPicker';
 import { botAppearance, type BotStyle } from '../utils/botAppearance';
 import { AssistantAvatar, botDisplayName } from '../components/common/Avatar';
 import { KnowledgeCard } from './KnowledgeCard';
+import { DuplicateBot } from './botCreation';
 
 const card = 'rounded-[14px] border border-white/5 bg-[#1F1F1F] px-4 py-3';
 const saveButton = 'rounded-full bg-white px-4 py-1.5 text-xs font-medium text-black disabled:opacity-50';
@@ -127,9 +128,10 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
           {(nameChanged || descriptionChanged) && <button disabled={saving || busy || !name.trim()} className={`${saveButton} ml-auto`}>{t.common.save}</button>}
         </div>
       </form>
-      <div className="mt-4 mb-6 flex gap-1">
+      <div className="mt-4 mb-6 flex flex-wrap gap-1">
         {[t.settings.tabGeneral, zh ? '知识' : 'Knowledge'].map((label,i) => <button key={label} aria-pressed={skills === !!i}
           onClick={() => setSkills(!!i)} className="rounded-full px-2.5 py-1 text-[13px] text-white/60 hover:bg-white/5 aria-pressed:bg-white/5 aria-pressed:text-white">{label}</button>)}
+        <DuplicateBot bot={bot} />
       </div>
       {failed && <button role="alert" className="mb-3 text-orange-300" onClick={refresh}>{t.common.unknownError} · {t.common.retry}</button>}
       {!data && !failed && <p role="status">{t.common.loading}</p>}

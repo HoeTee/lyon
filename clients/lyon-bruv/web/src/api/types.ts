@@ -20,6 +20,7 @@ export interface CapabilitiesResp {
     cookie_auth?: boolean;
     session_delete?: boolean;
     peer_bots?: boolean;
+    bot_templates?: boolean;
     swarm?: boolean;
     cloud?: boolean;
     local?: boolean;
@@ -168,6 +169,51 @@ export interface McpServer {
   display_name?: string;
   package_id?: string;
   enabled?: boolean;
+}
+
+export interface BotTemplateCategory { id: string; label: string; count?: number }
+export interface BotTemplateSummary {
+  id: string;
+  slug: string;
+  display_name: string;
+  author: string;
+  author_badge?: string;
+  category: string;
+  teams?: string[];
+  featured: boolean;
+  avatar_shape?: string;
+  avatar_color?: string;
+  accent_tint?: string;
+  description: string;
+  required_apps?: string[];
+  updated_at?: string;
+  version?: string;
+}
+export interface BotTemplateDetail extends BotTemplateSummary {
+  instructions: string;
+  seed_memories?: string[];
+  playbooks?: { name?: string; instructions?: string }[];
+  routines?: { name?: string; cron?: string; timezone?: string; prompt?: string }[];
+  guardrails_note?: string;
+}
+export interface BotDuplicateReq { request_id: string; display_name?: string }
+export interface BotTemplateInstallReq extends BotDuplicateReq { enable_routines?: boolean }
+export interface BotCreationBot {
+  id: string;
+  display_name: string;
+  main_thread_id?: string;
+  instructions?: string;
+  avatar_shape?: string;
+  avatar_color?: string;
+  accent_tint?: string;
+  model?: string;
+  reasoning_effort?: string;
+}
+export interface BotCreationResp { bot: BotCreationBot; thread_id: string }
+export interface BotTemplateInstallResp extends BotCreationResp {
+  missing_apps: string[];
+  installed_skills: string[];
+  created_routines: number;
 }
 
 export interface BotProfile {

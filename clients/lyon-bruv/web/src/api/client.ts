@@ -8,6 +8,8 @@ import type {
   AuthMethodsResp,
   Bot,
   BotProfile,
+  BotTemplateCategory, BotTemplateSummary, BotTemplateDetail, BotTemplateInstallReq,
+  BotTemplateInstallResp, BotDuplicateReq, BotCreationResp,
   CapabilitiesResp,
   ControlTurnResp,
   CreateSessionResp,
@@ -251,6 +253,25 @@ export class LyonClient {
         instructions: opts?.instructions || undefined,
       },
     });
+  }
+
+  listBotTemplates(params: { category?: string; q?: string; featured?: boolean } = {}) {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) if (value !== undefined) query.set(key, String(value));
+    return this.request<{ templates: BotTemplateSummary[]; categories: BotTemplateCategory[] }>(
+      'GET', `/v1/bot-templates${query.size ? `?${query}` : ''}`);
+  }
+
+  getBotTemplate(id: string) {
+    return this.request<BotTemplateDetail>('GET', `/v1/bot-templates/${encodeURIComponent(id)}`);
+  }
+
+  installBotTemplate(id: string, body: BotTemplateInstallReq) {
+    return this.request<BotTemplateInstallResp>('POST', `/v1/bot-templates/${encodeURIComponent(id)}/install`, { body });
+  }
+
+  duplicateBot(botId: string, body: BotDuplicateReq = { request_id: uuidv7() }) {
+    return this.request<BotCreationResp>('POST', `/v1/bots/${encodeURIComponent(botId)}/duplicate`, { body });
   }
 
   async listBots({ includeHidden = false } = {}): Promise<Bot[]> {
