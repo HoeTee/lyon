@@ -139,6 +139,18 @@ func PreserveReplyCursor(current, replacement json.RawMessage) (json.RawMessage,
 	return json.Marshal(next)
 }
 
+// BotCreation groups the new bot and its setup with an immutable retry receipt.
+type BotCreation struct {
+	Scope             string
+	MaxBotsPerSession int
+	Bot               Bot
+	Thread            Thread
+	Memories          []UserMemory
+	Routines          []Routine
+	RequestID, Digest string
+	Response          json.RawMessage
+}
+
 type Bot struct {
 	Hidden          bool            `json:"hidden"`
 	MainThreadID    string          `json:"main_thread_id"`
@@ -712,6 +724,8 @@ type Repository interface {
 	ListBots(ctx context.Context, userID, sessionID string) ([]Bot, error)
 	CountActiveBots(ctx context.Context, sessionID string) (int, error)
 	CreateBot(ctx context.Context, bot Bot, thread Thread) error
+	BotCreationReceipt(ctx context.Context, userID, scope, requestID, digest string) (json.RawMessage, error)
+	CommitBotCreation(ctx context.Context, creation BotCreation) (response json.RawMessage, created bool, err error)
 	GetBot(ctx context.Context, userID, botID string) (*Bot, error)
 	GetBotBySlug(ctx context.Context, userID, sessionID, slug string) (*Bot, error)
 	GetBotByThread(ctx context.Context, threadID string) (*Bot, error)

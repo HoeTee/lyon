@@ -477,39 +477,43 @@ SELECT COUNT(*) FROM bots WHERE session_id = $1 AND lifecycle_status <> 'REMOVED
 
 func (s *Store) CreateBot(ctx context.Context, bot seams.Bot, thread seams.Thread) error {
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
-		kind := thread.Kind
-		if kind == "" {
-			kind = "BOT_MAIN"
-		}
-		tLife := thread.LifecycleStatus
-		if tLife == "" {
-			tLife = "ACTIVE"
-		}
-		agentName := thread.AgentName
-		if agentName == "" {
-			agentName = bot.Slug
-		}
-		if _, err := tx.Exec(ctx, `
+		return insertBot(ctx, tx, bot, thread)
+	})
+}
+
+func insertBot(ctx context.Context, tx pgx.Tx, bot seams.Bot, thread seams.Thread) error {
+	kind := thread.Kind
+	if kind == "" {
+		kind = "BOT_MAIN"
+	}
+	tLife := thread.LifecycleStatus
+	if tLife == "" {
+		tLife = "ACTIVE"
+	}
+	agentName := thread.AgentName
+	if agentName == "" {
+		agentName = bot.Slug
+	}
+	if _, err := tx.Exec(ctx, `
 INSERT INTO threads (thread_id, user_id, session_id, parent_thread_id, agent_name, kind, lifecycle_status, owner_bot_id, parent_step_id, next_ready_at, workspace_binding_key)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-			thread.ThreadID, bot.UserID, bot.SessionID, nullStr(thread.ParentThreadID), agentName,
-			kind, tLife, nullStr(thread.OwnerBotID), nullStr(thread.ParentStepID), thread.NextReadyAt, nullStr(thread.WorkspaceBindingKey),
-		); err != nil {
-			return mapPGErr(err)
-		}
+		thread.ThreadID, bot.UserID, bot.SessionID, nullStr(thread.ParentThreadID), agentName,
+		kind, tLife, nullStr(thread.OwnerBotID), nullStr(thread.ParentStepID), thread.NextReadyAt, nullStr(thread.WorkspaceBindingKey),
+	); err != nil {
+		return mapPGErr(err)
+	}
 
-		bLife := bot.LifecycleStatus
-		if bLife == "" {
-			bLife = "ACTIVE"
-		}
-		_, err := tx.Exec(ctx, `
+	bLife := bot.LifecycleStatus
+	if bLife == "" {
+		bLife = "ACTIVE"
+	}
+	_, err := tx.Exec(ctx, `
 INSERT INTO bots (bot_id, user_id, session_id, thread_id, slug, is_primary, lifecycle_status, profile_json, progress_json, budget_micros, hidden, main_thread_id)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-			bot.BotID, bot.UserID, bot.SessionID, thread.ThreadID, bot.Slug, bot.IsPrimary,
-			bLife, jsonOrEmptyObj(bot.ProfileJSON), jsonOrEmptyObj(bot.ProgressJSON), bot.BudgetMicros, bot.Hidden, cmp.Or(bot.MainThreadID, thread.ThreadID),
-		)
-		return mapPGErr(err)
-	})
+		bot.BotID, bot.UserID, bot.SessionID, thread.ThreadID, bot.Slug, bot.IsPrimary,
+		bLife, jsonOrEmptyObj(bot.ProfileJSON), jsonOrEmptyObj(bot.ProgressJSON), bot.BudgetMicros, bot.Hidden, cmp.Or(bot.MainThreadID, thread.ThreadID),
+	)
+	return mapPGErr(err)
 }
 
 func (s *Store) GetBot(ctx context.Context, userID, botID string) (*seams.Bot, error) {

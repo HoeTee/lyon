@@ -332,6 +332,10 @@ func (s *Store) UpsertUserMemory(ctx context.Context, m seams.UserMemory) (*seam
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.upsertMemoryLocked(m)
+}
+
+func (s *Store) upsertMemoryLocked(m seams.UserMemory) (*seams.UserMemory, error) {
 	if m.BotID != "" && !s.ownsBot(m.UserID, m.BotID) {
 		return nil, seams.ErrNotFound
 	}
