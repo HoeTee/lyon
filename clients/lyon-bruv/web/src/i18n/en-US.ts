@@ -151,7 +151,7 @@ export const enUS: DeepStringify<Messages> = {
     mobileAssistants: 'Assistants',
     mobileInbox: 'Inbox',
     mobileSettings: 'Settings',
-    voiceStart: 'Dictate',
+    voiceStart: 'Start voice input',
     dictateHint: 'Click or hold', dictateSuffix: ' to dictate',
     finishDictation: 'Finish dictation', startVoiceChat: 'Start voice chat',
     dictationFailed: 'Speech could not be confirmed. Review your draft or try again.',
@@ -288,7 +288,7 @@ export const enUS: DeepStringify<Messages> = {
     },
   },
   templates: {
-    title: 'Bot templates', start: 'Start from a template', apps: 'Apps', connect: 'Connect apps',
+    title: 'Bot templates', start: 'From template', apps: 'Apps', connect: 'Connect apps',
     all: 'All', team: 'From Lyon Team', categories: { engineering: 'Engineering', research: 'Research', product: 'Product', design: 'Design', operations: 'Operations', sales: 'Sales', personal: 'Personal' },
     search: 'Search templates or makers', searchIn: 'Search {category}', featured: 'Featured', list: 'All templates',
     by: 'by {author}', empty: 'No templates match “{q}”', none: 'No templates here yet', clear: 'Clear search',

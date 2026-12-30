@@ -40,9 +40,10 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
       id: `call-${call.call_id}`, role: 'system', createdAt: call.started_at, call, transcript: [],
     });
   }
+  const jobs = new Set([...calls.values()].flatMap(row => row.call.job_turn_ids ?? []));
   const byTurn = new Map<string, CallRow>();
   for (const row of calls.values()) {
-    for (const id of row.call.turn_ids) byTurn.set(id, row);
+    for (const id of row.call.turn_ids) if (!jobs.has(id)) byTurn.set(id, row);
   }
 
   const rows: (ChatMessage | CallRow)[] = [];
@@ -58,7 +59,7 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
         !message.artifacts?.length && !message.thinking?.trim() && !message.failed && !message.peer) return;
     const row = !message.peer && !message.failure && message.turnId && byTurn.get(message.turnId);
     if (!row) {
-      if (pending && !message.peer && message.seq > pending.afterSeq &&
+      if (pending && !jobs.has(message.turnId ?? '') && !message.peer && message.seq > pending.afterSeq &&
           (message.request_id === pending.requestId ||
            (message.role === 'assistant' && echo?.turnId && message.turnId === echo.turnId))) return;
       rows.push(message);
@@ -94,5 +95,5 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
   // A failed hangup can leave ended_at null indefinitely, including after reload.
   const visible = rows.filter(row => !('call' in row) || row.call.call_id !== hiddenCallId);
   const previousIndex = visible.findIndex(row => row.id === anchor);
-  return { rows: visible, pendingTurn: echo?.turnId, divider: previousIndex < 0 ? -1 : previousIndex + 1 };
+  return { rows: visible, jobs, pendingTurn: echo?.turnId, divider: previousIndex < 0 ? -1 : previousIndex + 1 };
 }

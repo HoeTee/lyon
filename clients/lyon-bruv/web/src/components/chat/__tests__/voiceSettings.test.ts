@@ -50,7 +50,8 @@ it('switches browser legs independently and clears the right overrides on local,
   expect(document.querySelector('[title="Server"]')).toBeTruthy();
   await click('Browser synthesis');
   expect(document.querySelector('[title="Native"]')).toBeTruthy();
-  await click('Use', 'details button');
+  await click('Server speech models (advanced)');
+  await click('Use', '[data-disclosure] button');
   expect(useAppStore.getState()).toMatchObject({ localTts: true, browserStt: true, browserTts: false });
   await click('Custom speech API');
   expect(useAppStore.getState()).toMatchObject({ localTts: false, browserStt: false, browserTts: false });
@@ -81,15 +82,16 @@ it('uses a loadable pre-extracted sidecar bank without activating an absent arch
   const activate = vi.spyOn(api, 'activateSpeechModel');
   await click('Browser synthesis');
   await click('Refresh');
-  expect(document.querySelector('details')?.textContent).not.toContain('In use');
+  expect(document.querySelector('[data-disclosure]')?.textContent).not.toContain('In use');
   vi.mocked(api.listSpeechModels).mockResolvedValue({ models: [{ ...model, active: false, status: 'not_downloaded', local_endpoint_ready: true }],
     active_stt_id: '', active_tts_id: '', language: 'auto', local_endpoint_ready: true,
     tts: { ready: true, effective_engine: 'local', active_model_id: model.id, active_provider_id: 'local', provider_name: '', reason: '' } });
   await click('Refresh');
-  await click('Use', 'details button');
+  await click('Server speech models (advanced)');
+  await click('Use', '[data-disclosure] button');
   expect(activate).not.toHaveBeenCalled();
   expect((await resolveSpeech('tts')).params.mode).toBe('local');
-  expect(document.querySelector('details')?.textContent).toContain('In use');
+  expect(document.querySelector('[data-disclosure]')?.textContent).toContain('In use');
 });
 
 it('offers Use for another loadable sidecar model and keeps browser routing on gateway rejection', async () => {
@@ -100,10 +102,11 @@ it('offers Use for another loadable sidecar model and keeps browser routing on g
     language: 'auto', local_endpoint_ready: true, local_sidecar: { configured: true, reachable: true, provider_device: 'cpu',
       models: { [whisper.id]: { installed: true, loadable: true, loaded_generation: '', execution_provider: 'cpu' } } } });
   await click('Refresh');
-  await click('Use', 'details button');
+  await click('Server speech models (advanced)');
+  await click('Use', '[data-disclosure] button');
   expect(activate).toHaveBeenCalledWith(whisper.id, 'auto');
   expect((await resolveSpeech('stt')).browser).toBe(true);
-  expect(document.querySelector('details')?.textContent).not.toContain('In use');
+  expect(document.querySelector('[data-disclosure]')?.textContent).not.toContain('In use');
 });
 
 it('unlocks and previews a scoped candidate without committing it, then aborts on change', async () => {
@@ -272,7 +275,7 @@ it('keeps call and dictation providers independent across selections, toggles an
 
 it('renders contrasting selected and test states, shows saved latency and tests edits without saving', async () => {
   const { form, patch } = await editRealtime();
-  expect(document.querySelector('details')!.open).toBe(false);
+  expect(document.querySelector('[data-disclosure] > button')?.getAttribute('aria-expanded')).toBe('false');
   const saved = vi.spyOn(api, 'testSpeechProvider');
   let finish!: () => void;
   saved.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true, latency_ms: 142 }); }));

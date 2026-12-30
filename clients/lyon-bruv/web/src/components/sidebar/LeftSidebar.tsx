@@ -118,12 +118,12 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
   const hiddenLabel = zh ? '已隐藏的助手' : 'Hidden Bots';
   return (
     <aside ref={sidebar} className={`flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'grok-dialog w-[min(88vw,360px)]' : 'w-full'}`}>
-      {!collapsed && <div className="flex h-[60px] shrink-0 items-center gap-2.5 px-4">
+      <div className={`flex shrink-0 items-center gap-2.5 ${collapsed ? 'flex-col py-3' : 'h-[60px] px-4'}`}>
         {mobile && <button type="button" className="sidebar-icon" title={t.common.close} onClick={() => setMobileSidebarOpen(false)}><X size={18} /></button>}
-        <button className="sidebar-icon ml-auto bg-[var(--bg-elevated)]" title={t.common.search}
+        <button className={`sidebar-icon bg-[var(--bg-elevated)] ${collapsed ? '' : 'ml-auto'}`} title={t.common.search}
           onClick={() => useAppStore.setState({ searchOpen: true })}><Search size={17} /></button>
         {create}
-      </div>}
+      </div>
       <nav aria-label={t.sidebar.assistantsTitle} className="min-h-0 flex-1 overflow-y-auto pb-4 [scrollbar-width:none]">
         <PinnedBotGrid {...entry} bots={pinned} dragging={dragging} />
         {collapsed && pinned.length > 0 && <hr className="mx-auto mb-2 w-9 border-[var(--border-hairline)]" />}
@@ -149,7 +149,7 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
         </>}
       </nav>
       <footer className={`relative flex shrink-0 items-center gap-2 shadow-[0_-14px_16px_var(--bg-sidebar)] ${collapsed ? 'flex-col py-4' : 'h-[68px] px-4'}`}>
-        {collapsed && <>{create}{utilities}</>}
+        {collapsed && utilities}
         <div className={`relative min-w-0 ${collapsed ? '' : 'flex-1'}`}>
           <button type="button" title={t.sidebar.settings} aria-expanded={!!menu && !menu.botId} onClick={e => {
             const rect = e.currentTarget.getBoundingClientRect();

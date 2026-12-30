@@ -2,7 +2,7 @@ import type { Bot } from '../../api/types';
 import { botAppearance } from '../../utils/botAppearance';
 
 const sizes = { mention: 15, xs: 20, sm: 24, md: 38, role: 48, lg: 58, xl: 64, preview: 72, hero: 96 };
-const silhouettes = {
+const legacy = {
   circle: <path d="M31 2C49 1 62 15 62 32S49 62 32 62S2 50 2 33S14 3 31 2Z" />,
   'hex-flower': <path d="M20 10C24 -2 41 -1 44 11C57 6 66 21 56 32C66 44 56 58 44 53C40 66 23 65 20 53C6 58 -2 42 8 32C-2 21 7 6 20 10Z" />,
   'six-star': <path d="M24 10C29 -2 36 -1 41 10Q43 15 50 13C62 10 65 17 57 27Q53 32 57 38C65 49 59 54 48 51Q42 49 39 55C34 66 27 65 23 54Q21 49 14 51C2 54 0 46 7 37Q11 32 7 26C0 16 5 10 17 13Q22 15 24 10Z" />,
@@ -16,6 +16,21 @@ const silhouettes = {
   squircle: <path d="M32 4C54 4 60 10 60 32S54 60 32 60S4 54 4 32S10 4 32 4Z" />,
   'quad-clover': <path d="M28 8Q32 11 36 8C52 -4 69 14 57 29Q55 32 57 35C68 51 51 68 35 56Q32 54 28 57C12 68 -4 51 7 35Q9 32 7 29C-4 13 12 -3 28 8Z" />,
   blob: <path d="M44 3C54 5 62 23 60 39C58 56 43 64 26 61C8 58 -1 43 6 28C10 19 33 1 44 3Z" />,
+};
+
+const silhouettes = {
+  ...legacy,
+  square: legacy.squircle,
+  sparkle: <path d="M27 6Q32 -3 37 6L44 19L58 27Q67 32 58 37L44 45L37 58Q32 67 27 58L20 45L6 37Q-3 32 6 27L20 19Z" />,
+  clover: legacy['quad-clover'],
+  heart: <path d="M32 13C14 -7 -7 15 7 36Q32 73 42 54C85 15 49 -7 32 13Z" />,
+  flower: legacy['hex-flower'],
+  teardrop: <path d="M26 6Q32 -1 38 6C49 17 59 27 59 38A27 24 0 1 1 5 38C5 27 15 17 26 6Z" />,
+  tablet: legacy.capsule,
+  wedge: <path d="M5 25Q4 18 12 16L50 4Q60 1 60 12V51Q60 60 50 60H14Q5 60 5 51Z" />,
+  house: legacy.pentagon,
+  star: legacy['six-star'],
+  hex: legacy.hexagon,
 };
 
 export function botDisplayName(bot: Pick<Bot, 'is_primary' | 'slug' | 'profile_json'>): string {

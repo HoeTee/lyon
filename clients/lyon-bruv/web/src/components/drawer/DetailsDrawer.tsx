@@ -1,3 +1,4 @@
+import { Disclosure } from '../common/Disclosure';
 import { useThumbnail } from '../common/useThumbnail';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -223,8 +224,7 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
           )}
           {scheduleError && <button className={row} onClick={() => setReload(n => n + 1)}>{t.common.unknownError} · {t.common.retry}</button>}
           {!!schedules?.length && <Section title={t.drawer.tabs.schedules}><SchedulesTab bot={bot} /></Section>}
-          <details className="px-3 text-xs text-[var(--text-secondary)]">
-            <summary className="cursor-pointer">{zh ? '管理例程、记忆与配对' : 'Manage routines, memories & pairing'}</summary>
+          <Disclosure className="px-3 text-xs text-[var(--text-secondary)]" label={zh ? '管理例程、记忆与配对' : 'Manage routines, memories & pairing'}>
             <button
               className={row}
               aria-expanded={expanded === 'routine'}
@@ -244,7 +244,7 @@ export function DetailsDrawer({ bot, onVoice, onWatch }: { bot: Bot; onVoice: ()
             </button>
             {expanded === 'memory' && <Memories />}
             <LocalPairing />
-          </details>
+          </Disclosure>
         </div>
       ) : (
         <Library key={tid} tid={tid} />

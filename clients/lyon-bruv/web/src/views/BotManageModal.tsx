@@ -1,3 +1,4 @@
+import { Disclosure } from '../components/common/Disclosure';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, LockKeyhole, Plug, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -143,10 +144,8 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
           {connectors.map(item => <div className="flex items-center gap-2" key={item.id}><Plug size={15} />{item.display_name}</div>)}
           {!connectors.length && <p className="flex items-center gap-2 text-white/75"><Plug className="shrink-0" size={15} />{zh ? '从账号库安装插件，挂载后此助手即可使用。' : 'Install plugins from your library to use them with this Bot.'}</p>}
         </div>}
-        <details className="space-y-3">
-          <summary className="cursor-pointer px-3 py-2 text-xs text-white/55">{zh ? '高级设置 · 模型与外观' : 'Advanced settings · Model & Appearance'}</summary>
-          {connectors.map(item => <details key={item.id} className={card}>
-            <summary className="cursor-pointer">{item.display_name}</summary>
+        <Disclosure className="space-y-3" buttonClassName="cursor-pointer px-3 py-2 text-xs text-white/55" label={zh ? '高级设置 · 模型与外观' : 'Advanced settings · Model & Appearance'}>
+          {connectors.map(item => <Disclosure key={item.id} className={card} label={item.display_name}>
             {item.tool_names?.map(name => <label key={name} className="flex justify-between gap-2 py-1 text-xs [overflow-wrap:anywhere]">{name}
               <input type="checkbox" disabled={busy} checked={!item.disabled_tools?.includes(name)} onChange={e => {
                 const disabled = item.disabled_tools ?? [];
@@ -158,12 +157,12 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
             <button className="mt-3 text-xs" disabled={busy} onClick={() => void knowledge.update(item.id, { enabled: false }).catch(() => toast.error(t.common.unknownError))}>
               {zh ? '从助手移除' : 'Remove from Bot'}
             </button>
-          </details>)}
-          <details className={card}><summary className="cursor-pointer">{zh ? '外观' : 'Appearance'}</summary>
+          </Disclosure>)}
+          <Disclosure className={card} label={zh ? '外观' : 'Appearance'}>
             <div className="mt-4 text-center [&_input]:hidden"><BotPicker value={style} onChange={next => change(Object.fromEntries(Object.entries(next).filter(([k,v]) => v !== style[k as keyof BotStyle])))} name={name} onNameChange={setName} />
               <button className={`${saveButton} mt-4`} disabled={saving || busy} onClick={() => save(style)}>{t.common.save}</button></div>
-          </details>
-          <details className={card}><summary className="cursor-pointer">{zh ? '模型与指令' : 'Model & Instructions'}</summary>
+          </Disclosure>
+          <Disclosure className={card} label={zh ? '模型与指令' : 'Model & Instructions'}>
             <div className="mt-4 grid gap-3 [&_select]:rounded-lg [&_select]:bg-[#303030] [&_select]:p-2">
               <label className="flex items-center justify-between">{t.botManage.modelLabel}
                 <select className="max-w-[65%]" value={model} onChange={e => change({ model: e.target.value })}>
@@ -177,11 +176,11 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
               <label>{t.botManage.instructionsLabel}<textarea rows={6} className="mt-2 w-full rounded-xl bg-black/20 p-3" value={instructions} onChange={e => change({ instructions: e.target.value })} /></label>
               <button className={`${saveButton} justify-self-end`} disabled={saving} onClick={() => save({}, true)}>{t.common.save}</button>
             </div>
-          </details>
-          {!bot.is_primary && <details className={`${card} text-red-400`}><summary className="cursor-pointer">{t.inspector.danger}</summary>
+          </Disclosure>
+          {!bot.is_primary && <Disclosure className={`${card} text-red-400`} label={t.inspector.danger}>
             <button disabled={saving} className="mt-3 rounded-full border border-red-400/30 px-3 py-1" onClick={remove}>{t.botManage.deleteBot}</button>
-          </details>}
-        </details>
+          </Disclosure>}
+        </Disclosure>
       </div>
       <div hidden={!skills}>{data && <KnowledgeCard bot={bot} knowledge={knowledge} />}</div>
     </div>

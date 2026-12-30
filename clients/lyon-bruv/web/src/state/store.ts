@@ -232,7 +232,7 @@ function extractArtifact(payload: Record<string, unknown> | undefined): ChatArti
   };
 }
 
-function retired(thread: ThreadProjection, id: string) {
+export function retired(thread: ThreadProjection, id: string) {
   return thread.retiredTurns?.includes(id) || thread.finishedTurns?.some(t => t.id === id) || thread.lastFinishedTurn?.id === id;
 }
 
@@ -616,8 +616,18 @@ function marker(kind: string | undefined, raw: Partial<PeerMarker>): PeerMarker 
   return { kind, peer_bot_id, peer_slug, peer_display_name, delivery_id };
 }
 
-export function clampSidebarWidth(width: number) {
-  return Number.isFinite(width) ? Math.max(280, Math.min(400, width)) : 340;
+export const MIN_SIDEBAR_WIDTH = 264;
+export const MAX_SIDEBAR_WIDTH = 440;
+export const MIN_CHAT_WIDTH = 466;
+export const RAIL_WIDTH = 96;
+export const AUTO_RAIL_MAX_VIEWPORT = 732;
+
+export function effectiveMaxSidebar(viewportWidth: number) {
+  return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, viewportWidth - MIN_CHAT_WIDTH));
+}
+
+export function clampSidebarWidth(width: number, viewportWidth = Infinity) {
+  return Number.isFinite(width) ? Math.max(MIN_SIDEBAR_WIDTH, Math.min(effectiveMaxSidebar(viewportWidth), width)) : MIN_SIDEBAR_WIDTH;
 }
 
 const savedPins = readStorage<unknown>('lyon-bruv:pinnedBotIds', null);
@@ -741,7 +751,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     writeStorage(`lyon-bruv:sidebarSections:${get().user?.user_id ?? ''}`, sidebarSections);
     set({ sidebarSections });
   },
-  sidebarWidth: clampSidebarWidth(readStorage('lyon-bruv:sidebarWidth', 340)),
+  sidebarWidth: clampSidebarWidth(readStorage('lyon-bruv:sidebarWidth', MIN_SIDEBAR_WIDTH)),
   sidebarCollapsed: readStorage('lyon-bruv:sidebarCollapsed', false),
   pinsCustomized: Array.isArray(savedPins),
   pinnedBotIds: [],

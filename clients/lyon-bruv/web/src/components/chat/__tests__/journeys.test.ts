@@ -65,7 +65,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('routes first-send Guide and Stop to the acknowledged turn, including cancellation without an SSE echo', async () => {
+it('steers the acknowledged turn with Send and shows no Stop control', async () => {
   vi.spyOn(api, 'submitTurn').mockResolvedValue({ turn_id: 'id', thread_id: 'chat', status: 'QUEUED', cursor: 0 });
   const control = vi.spyOn(api, 'controlTurn').mockImplementation(async (thread_id, turn_id, { kind }) => ({
     thread_id, turn_id, status: kind === 'CANCEL' ? 'CANCELLED' : 'RUNNING', kind, revision: 3, serial: 1,
@@ -76,12 +76,11 @@ it('routes first-send Guide and Stop to the acknowledged turn, including cancell
   await render(composer());
   expect(button('Stop')).toBeUndefined();
   input(editor(), 'adjust');
-  await click('Guide');
+  await click('Send');
   await render(h(FloatingTaskBar, { bot, thread: { ...state().threads.chat, activeTurnStatus: 'RUNNING' } }));
-  await click('Stop');
+  expect(button('Stop')).toBeUndefined();
   expect(control).toHaveBeenNthCalledWith(1, 'chat', 'id', expect.objectContaining({ kind: 'STEER', text: 'adjust' }));
-  expect(control).toHaveBeenNthCalledWith(2, 'chat', 'id', { kind: 'CANCEL', expectedRevision: 3 });
-  expect(state().threads.chat.activeTurnId).toBeNull();
+  expect(control).toHaveBeenCalledOnce();
 });
 
 it.each(['RUNNING', 'WAITING', 'PAUSED', 'QUEUED'] as const)('echoes repeated %s steers before HTTP without disturbing the stream', async activeTurnStatus => {
@@ -98,7 +97,7 @@ it.each(['RUNNING', 'WAITING', 'PAUSED', 'QUEUED'] as const)('echoes repeated %s
   expect(slot?.querySelector('.lucide-audio-lines')).toBeTruthy();
   for (let i = 1; i <= 2; i++) {
     input(editor(), 'same');
-    expect(button('Guide')).toBe(slot);
+    expect(button('Send')).toBe(slot);
     expect(slot?.querySelector('.lucide-arrow-up')).toBeTruthy();
     expect(host.querySelector('.lucide-mic')).toBeTruthy();
     key('Enter');
@@ -158,7 +157,7 @@ it('reuses the steer request ID when the turn finishes before control arrives', 
   const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ turn_id: 'new', thread_id: 'chat', status: 'QUEUED', cursor: 2 });
   await render(composer());
   input(editor(), 'next');
-  await click('Guide');
+  await click('Send');
   expect(history).toHaveBeenCalledBefore(submit);
   expect(submit.mock.calls[0][1]).toMatchObject({ text: 'next', requestId: control.mock.calls[0][2].requestId });
   expect(state().threads.chat.messages).toMatchObject([{ content: 'final' }, { content: 'next', turnId: 'new' }]);
@@ -287,7 +286,7 @@ it('shows only assistant replies for completed tools and skips tool-only rows', 
     onLoadOlder: vi.fn(), onStarterClick: vi.fn(), onLongPress: vi.fn(), onQuote: vi.fn() }));
   expect([...host.querySelectorAll('.message-bubble')].map(el => el.textContent?.trim())).toEqual(['First', 'Last', 'Reply interrupted']);
   expect(host.querySelectorAll('[data-index]')).toHaveLength(3);
-  expect(host.querySelector('button[aria-expanded]:not([title]), .lucide-chevron-right, .lucide-triangle-alert, .lucide-check')).toBeNull();
+  expect(host.querySelector('button[aria-expanded]:not([title]), .lucide-chevron-right, .lucide-check')).toBeNull();
 });
 
 it('opens the narrow message action sheet from a focusable button', async () => {
@@ -471,7 +470,7 @@ it('restores the selected mention node and wire identity after interim dictation
   input(editor(), 'Hi @');
   key('Enter');
   editor().setSelectionRange(3, editor().value.length - 1);
-  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Dictate"]')!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Start voice input"]')!.click());
   act(() => { mic.onresult({ results: [Object.assign([{ transcript: 'hello' }], { isFinal: false })] }); });
   expect(editor().value).toBe('Hi hello ');
   expect(host.querySelector('[data-mention]')).toBeNull();
@@ -565,6 +564,56 @@ async function mountVoiceWorkbench() {
   return snapshots;
 }
 
+it('limits the desktop sidebar on resize, locks the narrow rail and restores the preferred width', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  state().setSidebarWidth(440);
+  state().setSidebarCollapsed(false);
+  await mountVoiceWorkbench();
+  const workspace = host.querySelector<HTMLElement>('.grok-workspace')!;
+  for (const [width, expected] of [[1400, 440], [1100, 440], [960, 440], [850, 384], [760, 294], [734, 268], [732, 96], [650, 96], [640, 96], [1400, 440]]) {
+    act(() => {
+      window.innerWidth = width;
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(workspace.style.getPropertyValue('--sidebar-width'), String(width)).toBe(`${expected}px`);
+    const divider = workspace.querySelector('[role=separator]');
+    if (expected === 96) expect(divider).toBeNull();
+    else expect(divider?.getAttribute('aria-valuemax')).toBe(String(expected));
+  }
+});
+
+it('clamps both desktop panels without transitions while resizing and releases the clamp for an overlay', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  state().setSidebarWidth(440);
+  state().setSidebarCollapsed(false);
+  await mountVoiceWorkbench();
+  await act(async () => state().setDrawerOpen(true));
+  const workspace = host.querySelector<HTMLElement>('.grok-workspace')!;
+  const resize = (width: number) => act(() => {
+    window.innerWidth = width;
+    window.dispatchEvent(new Event('resize'));
+  });
+  vi.useFakeTimers();
+  try {
+    resize(1100);
+    expect(workspace.dataset.resizing).toBe('true');
+    expect(workspace.style.getPropertyValue('--sidebar-width')).toBe('314px');
+    expect(workspace.querySelector('[role=separator]')?.getAttribute('aria-valuemax')).toBe('314');
+    act(() => { vi.advanceTimersByTime(80); });
+    resize(1024);
+    expect(workspace.style.getPropertyValue('--sidebar-width')).toBe('96px');
+    const divider = workspace.querySelector('.inspector-panel [role=separator]')!;
+    for (let i = 0; i < 16; i++) act(() => { divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); });
+    expect(workspace.style.getPropertyValue('--drawer-width')).toBe('462px');
+    act(() => { vi.advanceTimersByTime(80); });
+    expect(workspace.dataset.resizing).toBe('true');
+    act(() => { vi.advanceTimersByTime(20); });
+    expect(workspace.dataset.resizing).toBe('false');
+    resize(1023);
+    expect(workspace.style.getPropertyValue('--sidebar-width')).toBe('440px');
+  } finally { vi.useRealTimers(); act(() => state().setDrawerOpen(false)); }
+});
+
 it('keeps the installation preview open on Escape until the write settles', async () => {
   await mountVoiceWorkbench();
   const item = { id: 'scout', slug: 'scout', display_name: 'Scout', author: 'Lyon Team', category: 'research',
@@ -574,7 +623,16 @@ it('keeps the installation preview open on Escape until the write settles', asyn
   let fail!: () => void;
   vi.spyOn(api, 'installBotTemplate').mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
   act(() => state().setCreateAssistantOpen(true));
-  await click('Start from a template ↗');
+  const dialog = host.querySelector('[role=dialog][aria-label="Create new Bot"]')!;
+  const [shapes, colors] = dialog.querySelectorAll('[role=group]');
+  expect([...shapes.querySelectorAll('button')].map(b => b.ariaLabel)).toEqual([
+    'blob', 'cloud', 'square', 'sparkle', 'clover', 'heart', 'flower', 'teardrop', 'tablet', 'wedge', 'house', 'star', 'hex',
+  ]);
+  expect(colors.querySelectorAll('button')).toHaveLength(12);
+  expect(dialog.querySelector('textarea, [data-disclosure]')).toBeNull();
+  expect(dialog.querySelector('input[placeholder="Name your Bot"]')).toBeTruthy();
+  expect(dialog.querySelector('button[type=submit]:disabled')).toBeTruthy();
+  await click('From template');
   await click('Add');
   await click('Add Bot');
   const escape = () => act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
@@ -687,10 +745,18 @@ it('refreshes a pending title, dims interrupted speech, collects optional feedba
     expect(toggle.textContent).toContain('Paris plans');
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     input(editor(), 'Existing');
-    await click('Add to chat');
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-archive [title="More actions"]')!.click());
+    const menu = document.body.querySelector<HTMLElement>(':scope > [data-popover]')!;
+    expect(menu.style.position).toBe('fixed');
+    expect(menu.textContent).toContain('Copy transcript');
+    const add = [...menu.querySelectorAll('button')].find(b => b.textContent === 'Add to chat')!;
+    act(() => { add.dispatchEvent(new Event('pointerdown', { bubbles: true })); add.focus(); });
+    expect(menu.isConnected).toBe(true);
+    await act(async () => add.click());
+    expect(menu.isConnected).toBe(false);
     expect(editor().value).toBe('Existing\n\n> Paris plans\n> Trip to Paris');
     expect(submit).not.toHaveBeenCalled();
-    await click('Thumbs up');
+    await click('Good');
     input(host.querySelector<HTMLTextAreaElement>('[placeholder="Optional comment"]')!, 'helpful');
     patch.mockRejectedValueOnce(new Error('offline'));
     await click('Send');
@@ -699,7 +765,7 @@ it('refreshes a pending title, dims interrupted speech, collects optional feedba
     expect(patch).toHaveBeenCalledTimes(2);
     expect(host.querySelector('[placeholder="Optional comment"]')).toBeNull();
     expect(patch).toHaveBeenCalledWith('chat', 'voice', { feedback: 'up', feedback_comment: 'helpful' });
-    await click('Thumbs down');
+    await click('Bad');
     await click('Skip comment');
     expect(patch).toHaveBeenLastCalledWith('chat', 'voice', { feedback: 'down', feedback_comment: '' });
     await act(async () => { await vi.advanceTimersByTimeAsync(10000); });

@@ -78,7 +78,7 @@ afterEach(() => {
 
 describe('inline Composer dictation', () => {
   it('retains final browser results when Escape discards only the interim suffix', () => {
-    click('Dictate');
+    click('Start voice input');
     act(() => capture.text!('hello world', false, 'hello'));
     expect(editor.value).toBe('hello world');
     key('Escape');
@@ -86,10 +86,10 @@ describe('inline Composer dictation', () => {
     expect(mocks.submit).not.toHaveBeenCalled();
   });
   it('hides the waveform during calls without blocking typed drafts', () => {
-    expect(button('Dictate')!.textContent).toBe('Click or hold Ctrl+D to dictate');
+    expect(button('Start voice input')!.textContent).toBe('Click or hold Ctrl+D to dictate');
     render({ voiceSessionOpen: true });
     expect(button('Start voice chat')).toBeNull();
-    expect(button('Dictate')).toBeNull();
+    expect(button('Start voice input')).toBeNull();
     expect(key('d', { ctrlKey: true })).toBe(false);
     edit('typed');
     expect(button('Send')!.disabled).toBe(false);
@@ -100,7 +100,7 @@ describe('inline Composer dictation', () => {
     edit('a old b');
     expect(button('Start voice chat')).toBeNull();
     editor.setSelectionRange(2, 5);
-    click('Dictate');
+    click('Start voice input');
     expect(mocks.stopOutput).toHaveBeenCalledOnce();
     expect(mocks.unlockAudio).toHaveBeenCalledOnce();
     expect(isDictating()).toBe(true);
@@ -120,7 +120,7 @@ describe('inline Composer dictation', () => {
     expect(editor.selectionStart).toBe(8);
     expect(document.activeElement).toBe(editor);
     expect(mocks.submit).not.toHaveBeenCalled();
-    expect(button('Dictate')).toBeTruthy();
+    expect(button('Start voice input')).toBeTruthy();
     expect(button('Send')).toBeTruthy();
     expect(isDictating()).toBe(false);
   });
@@ -146,7 +146,7 @@ describe('inline Composer dictation', () => {
 
   it('accepts configured Enter only and defers snapshots during IME composition', async () => {
     mocks.state.requireCtrlEnter = true;
-    click('Dictate');
+    click('Start voice input');
     act(() => { editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
     preview('hello');
     expect(editor.value).toBe('');
@@ -195,14 +195,14 @@ describe('inline Composer dictation', () => {
   it('Escape rolls back only speech, retaining concurrent manual edits', async () => {
     edit('start old');
     editor.setSelectionRange(6, 9);
-    click('Dictate');
+    click('Start voice input');
     preview('new');
     edit('prefix start new!');
     key('Escape');
     expect(signal.aborted).toBe(true);
     await complete('ignored');
     expect(editor.value).toBe('prefix start new!');
-    click('Dictate');
+    click('Start voice input');
     preview('more');
     edit(`> ${editor.value}`);
     key('Escape');
@@ -212,7 +212,7 @@ describe('inline Composer dictation', () => {
   it.each(['edit', 'turn', 'thread', 'takeover', 'empty', 'unconfirmed', 'deadline'])('invalidates pending send on %s', async reason => {
     vi.useFakeTimers();
     edit('draft');
-    click('Dictate');
+    click('Start voice input');
     preview('text');
     click('Send');
     if (reason === 'edit') edit('draft text!');
@@ -235,7 +235,7 @@ describe('inline Composer dictation', () => {
     mocks.uploadFile.mockResolvedValue('id');
     await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(button('Start voice chat')).toBeNull();
-    click('Dictate');
+    click('Start voice input');
     click('Send');
     mocks.submit.mockRejectedValueOnce(new Error('offline'));
     await complete('with file');
@@ -250,13 +250,13 @@ describe('inline Composer dictation', () => {
     render({ activeTurnId: 'turn', activeTurnRevision: 5, activeTurnStatus: 'RUNNING' });
     expect(button('Stop')).toBeNull();
     expect(button('Start voice chat')).toBeTruthy();
-    click('Dictate');
+    click('Start voice input');
     click('Finish dictation');
     await complete('first');
     expect(mocks.controlTurn).not.toHaveBeenCalled();
-    click('Dictate');
-    expect(button('Guide')!.querySelector('.lucide-arrow-up')).toBeTruthy();
-    click('Guide');
+    click('Start voice input');
+    expect(button('Send')!.querySelector('.lucide-arrow-up')).toBeTruthy();
+    click('Send');
     await complete('second');
     expect(mocks.controlTurn).toHaveBeenCalledExactlyOnceWith('thread', 'turn', { kind: 'STEER', requestId: expect.any(String), expectedRevision: 5, text: 'first second' });
     expect(mocks.submit).not.toHaveBeenCalled();
@@ -266,8 +266,8 @@ describe('inline Composer dictation', () => {
     if (steer) render({ activeTurnId: 'turn', activeTurnRevision: 5, activeTurnStatus: 'RUNNING' });
     edit('\n  old  \n');
     editor.setSelectionRange(3, 6);
-    click('Dictate');
-    click(steer ? 'Guide' : 'Send');
+    click('Start voice input');
+    click('Send');
     await complete('new');
     const sent = steer ? mocks.controlTurn.mock.calls[0][2] : mocks.submit.mock.calls[0][1];
     expect(sent.text).toBe('\n  new  \n');

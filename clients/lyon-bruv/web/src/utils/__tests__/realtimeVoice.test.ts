@@ -211,6 +211,7 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
   try {
     const done = realtimeVoice(selected!, stream, run.signal, call);
     socket.onopen();
+    socket.receive('session.created');
     expect(socket.sent[0].session).toMatchObject({ modalities: ['text', 'audio'], voice: 'Cherry', input_audio_transcription: { model: 'gummy-realtime-v1' } });
     await vi.waitFor(() => expect(call.connected).toHaveBeenCalledOnce());
     expect(addModule).toHaveBeenCalledWith('/voice-pcm.js');
@@ -267,6 +268,7 @@ it.each(['qwen3.8-omni-flash-realtime', 'gpt-realtime'])('sends Lyon identity, p
   try {
     await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
     socket.onopen();
+    socket.receive('session.created');
     const session = socket.sent[0].session as Record<string, string>;
     expect(socket.sent[0].type).toBe('session.update');
     expect(session).toHaveProperty(model.startsWith('gpt') ? 'output_modalities' : 'modalities');
@@ -302,7 +304,7 @@ it('routes a default native call, keeps playback and conversation alive on mute 
       socket.receive('response.audio.delta', audio);
     });
     expect(host.textContent).toContain('First answer');
-    expect(host.querySelectorAll('.voice-wave i')).toHaveLength(14);
+    expect(host.querySelectorAll('.voice-wave i')).toHaveLength(15);
     await act(async () => {
       socket.receive('response.audio_transcript.done', { transcript: 'Final answer' });
       socket.receive('response.done');
@@ -347,14 +349,232 @@ it('routes a default native call, keeps playback and conversation alive on mute 
   } finally { vi.useRealTimers(); await act(async () => root.unmount()); }
 });
 
-it('supports 24 kHz Qwen MaaS PCM without input transcription', async () => {
+it('configures Qwen once, streams ASR into locked slots and runs nested tool calls in chat', async () => {
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const state = useAppStore.getState;
+  useAppStore.setState({ voiceEngine: 'auto', locale: 'en-US', threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, model: 'qwen3.8-omni-flash-realtime', ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
+  const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id, title: '', summary: body.summary ?? '' } as VoiceCall));
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  const bubbles = () => [...host.querySelectorAll('.voice-bubble')].map(el => el.textContent);
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    socket.onopen();
+    expect(socket.sent).toHaveLength(0);
+    await act(async () => { socket.receive('session.created'); socket.receive('session.updated'); });
+    expect(socket.sent).toHaveLength(1);
+    expect(socket.sent[0]).toMatchObject({ type: 'session.update', session: {
+      input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
+      tools: ['run_bot_task', 'check_task_status'].map(name => ({ type: 'function', function: {
+        name, description: expect.any(String), parameters: { type: 'object' },
+      } })),
+    } });
+    expect(socket.sent[0].session).not.toHaveProperty('tool_choice');
+    expect(socket.sent[0].session).not.toHaveProperty('parallel_tool_calls');
+    await act(async () => host.querySelector<HTMLButtonElement>('[title="Show transcript"]')!.click());
+    expect(host.textContent).toContain('No speech transcribed yet');
+    const asr = 'conversation.item.input_audio_transcription.';
+    act(() => {
+      socket.receive('input_audio_buffer.speech_stopped');
+      socket.receive('input_audio_buffer.committed', { item_id: 'u1' });
+      socket.receive('response.created', { response: { id: 'a1' } });
+      socket.receive('response.audio_transcript.delta', { delta: 'Checking' });
+    });
+    expect(bubbles()).toEqual(['Checking']);
+    act(() => {
+      socket.receive(asr + 'delta', { item_id: 'u1', delta: 'Wea' });
+      socket.receive(asr + 'delta', { item_id: 'u1', delta: 'ther' });
+    });
+    expect(bubbles()).toEqual(['Weather', 'Checking']);
+    act(() => {
+      socket.receive('response.done');
+      socket.receive('input_audio_buffer.speech_started');
+      socket.receive('input_audio_buffer.speech_stopped', { item_id: 'u2' });
+      socket.receive('response.created', { response: { id: 'a2' } });
+      socket.receive('input_audio_buffer.committed', { item_id: 'u3' });
+      socket.receive(asr + 'completed', { item_id: 'u3', transcript: 'Also Monday' });
+      socket.receive('response.audio_transcript.delta', { delta: 'OK' });
+      socket.receive(asr + 'completed', { item_id: 'u2', transcript: 'Tomorrow' });
+      socket.receive(asr + 'completed', { item_id: 'u1', transcript: 'Weather?' });
+    });
+    expect(bubbles()).toEqual(['Weather?', 'Checking', 'Tomorrow', 'OK', 'Also Monday']);
+    const item = { type: 'function_call', call_id: 'c', function: { name: 'run_bot_task', arguments: '{"instruction":"forecast","mode":"background"}' } };
+    await act(async () => {
+      socket.receive('response.output_item.done', { item });
+      socket.receive('response.function_call_arguments.done', item);
+    });
+    expect(submit).toHaveBeenCalledExactlyOnceWith('t', { text: 'forecast' });
+    expect(state().threads.t).toMatchObject({ activeTurnStatus: 'QUEUED', activeTurnId: 'job' });
+    expect(save.mock.calls.at(-1)?.[1].utterances?.map(u => u.text)).toEqual(bubbles());
+    await act(async () => {
+      state().applyPlane2Durable({ thread_id: 't', turn_id: 'job', seq: 1, kind: 'assistant.message', payload: { text: 'Sunny' } });
+      state().applyPlane2Durable({ thread_id: 't', turn_id: 'job', seq: 2, kind: 'turn.completed', payload: {} });
+      socket.receive('response.output_item.done', { item: { ...item, call_id: 'late' } });
+    });
+    expect(state().threads.t.activeTurnId).toBeNull();
+    expect(voiceTimeline(state().threads.t).rows).toContainEqual(expect.objectContaining({ content: 'Sunny' }));
+  } finally { await act(async () => root.unmount()); }
+});
+
+function openQwen() {
+  const run = new AbortController();
+  const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
+  const done = realtimeVoice({ ...route, model: 'qwen3-omni' }, stream, run.signal, call);
+  socket.onopen();
+  socket.receive('session.created');
+  return { run, call, done };
+}
+
+it('retries Qwen ASR rejection without dropping tools or restarting capture', async () => {
+  const { run, call, done } = openQwen();
+  try {
+    expect(socket.sent[0].event_id).toBe('session-config-1');
+    const { input_audio_transcription, ...rest } = socket.sent[0].session as Record<string, unknown>;
+    expect(input_audio_transcription).toBeDefined();
+    socket.receive('error', { error: { event_id: 'session-config-1', message: 'unsupported input_audio_transcription' } });
+    expect(socket.sent[1]).toEqual({ type: 'session.update', event_id: 'session-config-2', session: rest });
+    socket.receive('error', { error: { message: 'tools[0].name required' } });
+    expect(socket.sent[2]).toMatchObject({ event_id: 'session-config-3', session: {
+      tools: [{ name: 'run_bot_task' }, { name: 'check_task_status' }],
+    } });
+    expect(socket.sent[2].session).not.toHaveProperty('input_audio_transcription');
+    socket.receive('session.updated');
+    await Promise.resolve();
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+    expect(socket.sent.at(-1)?.type).toBe('input_audio_buffer.append');
+    expect(call.connected).toHaveBeenCalledOnce();
+    expect(socket.close).not.toHaveBeenCalled();
+  } finally { run.abort(); await expect(done).rejects.toMatchObject({ name: 'AbortError' }); }
+});
+
+it('keeps ASR on a tool-only rejection and stops after one flat retry', async () => {
+  const { done } = openQwen();
+  const reject = () => socket.receive('error', { error: { param: 'session.tools[0].function' } });
+  reject();
+  expect(socket.sent[1].session).toMatchObject({ input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
+    tools: [{ name: 'run_bot_task' }, { name: 'check_task_status' }] });
+  reject();
+  await expect(done).rejects.toThrow('disconnected');
+  expect(socket.sent).toHaveLength(2);
+});
+
+it('does not retry a config-tagged authentication failure', async () => {
+  const { done } = openQwen();
+  socket.receive('error', { error: { event_id: 'session-config-1', code: 'invalid_api_key' } });
+  await expect(done).rejects.toThrow('disconnected');
+  expect(socket.sent).toHaveLength(1);
+});
+
+const asr = 'conversation.item.input_audio_transcription.';
+function answer(id: string, delta: string) {
+  socket.receive('response.created', { response: { id } });
+  socket.receive('response.audio_transcript.delta', { response_id: id, delta });
+}
+
+async function checkTranscript(events: (bubbles: () => string[]) => void, expected: string[]) {
+  useAppStore.setState({ voiceEngine: 'auto', locale: 'en-US', threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
+  const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id, summary: body.summary ?? '' } as VoiceCall));
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const bubbles = () => [...host.querySelectorAll('.voice-bubble')].map(el => el.textContent ?? '');
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    await act(async () => { socket.onopen(); socket.receive('session.updated'); });
+    await act(async () => host.querySelector<HTMLButtonElement>('[title="Show transcript"]')!.click());
+    events(bubbles);
+    expect(bubbles()).toEqual(expected);
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
+    const body = save.mock.calls.at(-1)![1];
+    expect(body.utterances?.map(u => u.text)).toEqual(expected);
+    expect(body.summary ?? '').toBe(body.utterances?.map(u => `${u.role}: ${u.text}`).join('\n'));
+  } finally { await act(async () => root.unmount()); }
+}
+
+it('retires anonymous speech before the next generation commits', () => checkTranscript(() => act(() => {
+  socket.receive('input_audio_buffer.speech_stopped');
+  answer('r1', 'Hello');
+  socket.receive('input_audio_buffer.speech_started');
+  socket.receive('input_audio_buffer.speech_stopped');
+  socket.receive('input_audio_buffer.committed', { item_id: 'u2' });
+  socket.receive(asr + 'completed', { item_id: 'u2', transcript: 'Second question' });
+  answer('r2', 'Reply 2');
+}), ['Hello', 'Second question', 'Reply 2']));
+
+it.each(['completed', 'delta'])('inserts late ASR %s before an unpaired answer', kind => checkTranscript(() => act(() => {
+  answer('r1', 'Answer');
+  socket.receive(asr + kind, { item_id: 'u1', [kind === 'delta' ? 'delta' : 'transcript']: 'Question' });
+}), ['Question', 'Answer']));
+
+it('reserves speech-start-only turns even when ASR finishes in reverse order', () => checkTranscript(() => act(() => {
+  socket.receive('input_audio_buffer.speech_started', { item_id: 'u1' });
+  answer('r1', 'First answer');
+  socket.receive('input_audio_buffer.speech_started', { item_id: 'u2' });
+  answer('r2', 'Second answer');
+  socket.receive(asr + 'completed', { item_id: 'u2', transcript: 'Second' });
+  socket.receive(asr + 'completed', { item_id: 'u1', transcript: 'First' });
+}), ['First', 'First answer', 'Second', 'Second answer']));
+
+it.each(['', '  '])('removes provisional ASR on an authoritative empty final (%j)', transcript => checkTranscript(bubbles => {
+  act(() => socket.receive(asr + 'delta', { item_id: 'u1', delta: 'uh' }));
+  expect(bubbles()).toEqual(['uh']);
+  act(() => socket.receive(asr + 'completed', { item_id: 'u1', transcript }));
+}, []));
+
+it.each(['nested', 'earlier', 'later'])('merges outer arguments with a %s tool name before deduplicating', async source => {
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    const item = { type: 'function_call', function: { name: 'run_bot_task' } };
+    if (source === 'earlier') {
+      socket.receive('response.output_item.added', { call_id: 'c', item });
+      socket.receive('response.output_item.done', { call_id: 'c', item });
+    }
+    const args = JSON.stringify({ instruction: 'check Paris forecast', mode: 'background' });
+    socket.receive('response.function_call_arguments.done', { call_id: 'c', arguments: args, item: source === 'nested' ? item : undefined });
+    if (source === 'later') socket.receive('response.output_item.done', { call_id: 'c', item });
+    await vi.waitFor(() => expect(socket.sent.some(e => e.item)).toBe(true));
+    expect(submit).toHaveBeenCalledExactlyOnceWith('t', { text: 'check Paris forecast' });
+    socket.receive('response.output_item.done', { item: { ...item, call_id: 'c', arguments: args } });
+    expect(submit).toHaveBeenCalledExactlyOnceWith('t', { text: 'check Paris forecast' });
+    expect(socket.sent.filter(e => e.item)).toHaveLength(1);
+  } finally { run.abort(); await expect(done).rejects.toThrow(); }
+});
+
+it('falls back once for Qwen servers missing session.created', async () => {
+  vi.useFakeTimers();
+  const run = new AbortController();
+  const done = realtimeVoice({ ...route, model: 'qwen3-omni' }, stream, run.signal,
+    { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen();
+    vi.advanceTimersByTime(1499);
+    expect(socket.sent).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    socket.receive('session.created');
+    expect(socket.sent.map(m => m.type)).toEqual(['session.update']);
+  } finally {
+    run.abort();
+    vi.useRealTimers();
+    await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+  }
+});
+
+it('supports 24 kHz Qwen MaaS PCM with input transcription', async () => {
   const run = new AbortController();
   const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
   const done = realtimeVoice({ ...route, model: 'qwen3.8-omni-flash-realtime' }, stream, run.signal, call);
   socket.onopen();
   socket.receive('session.updated', { session: { input_audio_sample_rate: 24000 } });
   await Promise.resolve();
-  expect(socket.sent[0].session).not.toHaveProperty('input_audio_transcription');
+  expect(socket.sent[0].session).toMatchObject({ input_audio_transcription: { model: 'qwen3-asr-flash-realtime' } });
   processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
   expect(socket.sent[1].audio).toBe(btoa('\0'.repeat(960)));
   socket.receive('response.audio.delta', audio);
@@ -376,6 +596,7 @@ it.each(['qwen3.8-omni-flash-realtime', 'qwen-omni-turbo-realtime', 'gpt-realtim
   useAppStore.setState({ selectedBotId: 'bot-b' });
   const done = realtimeVoice({ ...route, model }, stream, run.signal, { botId: 'bot-a', meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
   socket.onopen();
+  socket.receive('session.created');
   const output = { voice, speed: 1.25 };
   expect(socket.sent[0].session).toMatchObject(model.startsWith('gpt') ? { audio: { output } } : output);
   run.abort();
@@ -391,6 +612,7 @@ it.each(['gpt-realtime', 'qwen-omni-turbo-realtime', 'glm-realtime'])('keeps Kok
   const voice = model.startsWith('gpt') ? 'alloy' : model.startsWith('glm') ? 'tongtong' : 'Cherry';
   const done = realtimeVoice({ ...route, model, voice }, stream, run.signal, { botId: 'bot', meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
   socket.onopen();
+  socket.receive('session.created');
   const { session } = socket.sent[0];
   run.abort();
   await expect(done).rejects.toMatchObject({ name: 'AbortError' });

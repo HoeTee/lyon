@@ -14,7 +14,8 @@ import { OpenComputer } from '../components/chat/InteractiveCards';
 import type { Bot, InboxItem, Plane2DeltaFrame, Plane2DurableFrame, ReplyTo, ThreadSnapshotResp } from '../api/types';
 import { startPlane1Leader } from '../sse/plane1Leader';
 import { startSSEStream } from '../sse/stream';
-import { clampSidebarWidth, setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadTakeoverHistory, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
+import { AUTO_RAIL_MAX_VIEWPORT, MIN_CHAT_WIDTH, MIN_SIDEBAR_WIDTH, RAIL_WIDTH, effectiveMaxSidebar, clampSidebarWidth,
+  setReplyTarget, createEmptyThreadProjection, refreshBots, refreshInbox, loadTakeoverHistory, loadVoiceCalls, resolveLanguage, submitChatTurn, useAppStore } from '../state/store';
 import { stopOutput, unlockAudio } from '../utils/audioOutput';
 import { isDictating } from '../utils/localDictation';
 import { recoverHistoryTurns } from '../utils/voiceCall';
@@ -81,8 +82,8 @@ export async function resyncHistory(threadId: string, snap: ThreadSnapshotResp, 
   state.hydrateThreadHistory(threadId, items, before ?? 0, false, snap.applied_seq);
 }
 
-export function SidebarDivider({ width, onDrag }: { width: number; onDrag: (width?: number) => void }) {
-  const label = getMessages(useAppStore(s => s.locale)).sidebar.assistantsTitle;
+export function SidebarDivider({ width, viewport = window.innerWidth, onDrag }: { width: number; viewport?: number; onDrag: (width?: number) => void }) {
+  const label = useAppStore(s => s.locale) === 'zh-CN' ? '调整侧边栏宽度' : 'Resize sidebar';
   const drag = useRef<{ id: number; left: number; collapsed: boolean; width: number } | null>(null);
   useEffect(() => () => {
     if (drag.current) useAppStore.setState({ sidebarCollapsed: drag.current.collapsed });
@@ -92,26 +93,26 @@ export function SidebarDivider({ width, onDrag }: { width: number; onDrag: (widt
     if (!current || current.id !== event.pointerId) return;
     drag.current = null;
     const state = useAppStore.getState();
-    state.setSidebarCollapsed(cancel ? current.collapsed : current.width === 88);
-    if (!cancel && current.width >= 280) state.setSidebarWidth(current.width);
+    state.setSidebarCollapsed(cancel ? current.collapsed : current.width === RAIL_WIDTH);
+    if (!cancel && current.width >= MIN_SIDEBAR_WIDTH) state.setSidebarWidth(clampSidebarWidth(current.width, viewport));
     onDrag();
   }
   return <div role="separator" aria-orientation="vertical" aria-label={label}
-    aria-valuemin={88} aria-valuemax={400} aria-valuenow={width} tabIndex={0}
-    className="absolute inset-y-0 -right-1 z-30 w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)]"
+    aria-valuemin={RAIL_WIDTH} aria-valuemax={effectiveMaxSidebar(viewport)} aria-valuenow={width} tabIndex={0}
+    className="absolute inset-y-0 -right-[7px] z-30 w-[14px] cursor-col-resize touch-none hover:bg-[var(--border-hairline)]"
     onPointerDown={e => {
       if (e.button !== 0 || drag.current) return;
       const left = e.currentTarget.closest('.grok-workspace')!.getBoundingClientRect().left;
       e.currentTarget.setPointerCapture(e.pointerId);
-      drag.current = { id: e.pointerId, left, collapsed: width === 88, width };
+      drag.current = { id: e.pointerId, left, collapsed: width === RAIL_WIDTH, width };
       onDrag(width);
     }}
     onPointerMove={e => {
       const current = drag.current;
       if (!current || e.pointerId !== current.id) return;
       const next = Math.round(e.clientX - current.left);
-      const collapsed = current.width === 88 ? next <= 168 : next < 144;
-      current.width = collapsed ? 88 : clampSidebarWidth(next);
+      const collapsed = current.width === RAIL_WIDTH ? next < 242 : next <= 230;
+      current.width = collapsed ? RAIL_WIDTH : clampSidebarWidth(next, viewport);
       if (collapsed !== useAppStore.getState().sidebarCollapsed) useAppStore.setState({ sidebarCollapsed: collapsed });
       onDrag(current.width);
     }}
@@ -120,9 +121,9 @@ export function SidebarDivider({ width, onDrag }: { width: number; onDrag: (widt
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       e.preventDefault();
       const state = useAppStore.getState();
-      if (e.key === 'ArrowLeft' && width <= 280) state.setSidebarCollapsed(true);
-      else if (width === 88) state.setSidebarCollapsed(false);
-      else state.setSidebarWidth(width + (e.key === 'ArrowLeft' ? -10 : 10));
+      if (e.key === 'ArrowLeft' && width <= MIN_SIDEBAR_WIDTH) state.setSidebarCollapsed(true);
+      else if (width === RAIL_WIDTH) state.setSidebarCollapsed(false);
+      else state.setSidebarWidth(clampSidebarWidth(width + (e.key === 'ArrowLeft' ? -10 : 10), viewport));
     }} />;
 }
 
@@ -428,7 +429,7 @@ export function WorkbenchView() {
     window.addEventListener('keydown', scaleShortcut, true);
     return () => window.removeEventListener('keydown', scaleShortcut, true);
   }, [locale]);
-  const [drawerWidth, setDrawerWidth] = useState(320);
+  const [preferredDrawerWidth, setDrawerWidth] = useState(320);
   const sessionId = useAppStore(s => s.session?.session_id);
   const [voiceOwner, setVoiceOwner] = useState<{ thread: string; bot: string; epoch: number; sessionId?: string; userId?: string }>();
   const [voiceCall, setVoiceCall] = useState<string>();
@@ -588,11 +589,20 @@ export function WorkbenchView() {
   }, [overlay, bootstrapping]);
 
   const [width, setWidth] = useState(window.innerWidth);
+  const [viewportResizing, setViewportResizing] = useState(false);
   useEffect(() => {
     const viewport = window.visualViewport;
+    let previousWidth = window.innerWidth;
+    let settle: number | undefined;
     const resize = () => {
+      if (previousWidth !== window.innerWidth) {
+        previousWidth = window.innerWidth;
+        setViewportResizing(true);
+        window.clearTimeout(settle);
+        settle = window.setTimeout(() => setViewportResizing(false), 100);
+      }
       setWidth(window.innerWidth);
-      if (window.innerWidth >= 768 && useAppStore.getState().mobileSidebarOpen) setMobileSidebarOpen(false);
+      if (window.innerWidth >= 640 && useAppStore.getState().mobileSidebarOpen) setMobileSidebarOpen(false);
       const bottom = viewport && viewport.scale === 1 ? viewport.height + viewport.offsetTop : window.innerHeight;
       document.documentElement.style.setProperty('--keyboard-offset', `${Math.max(0, window.innerHeight - bottom)}px`);
     };
@@ -601,17 +611,21 @@ export function WorkbenchView() {
     viewport?.addEventListener('resize', resize);
     viewport?.addEventListener('scroll', resize);
     return () => {
+      window.clearTimeout(settle);
       window.removeEventListener('resize', resize);
       viewport?.removeEventListener('resize', resize);
       viewport?.removeEventListener('scroll', resize);
       document.documentElement.style.removeProperty('--keyboard-offset');
     };
   }, [setMobileSidebarOpen]);
-  const rail = width < 1024;
+  const maxDrawerWidth = width >= 1024 ? Math.min(560, width - RAIL_WIDTH - MIN_CHAT_WIDTH) : 560;
+  const drawerWidth = Math.min(preferredDrawerWidth, maxDrawerWidth);
+  const availableWidth = width - (width >= 1024 && drawerOpen && activeBot ? drawerWidth : 0);
+  const rail = availableWidth <= AUTO_RAIL_MAX_VIEWPORT;
   useEffect(() => {
     if (rail) setDragWidth(undefined);
   }, [rail]);
-  const displayedWidth = rail || sidebarCollapsed ? 88 : dragWidth ?? sidebarWidth;
+  const displayedWidth = rail || sidebarCollapsed ? RAIL_WIDTH : clampSidebarWidth(dragWidth ?? sidebarWidth, availableWidth);
   const threadInboxItems = [...inboxItems, ...settledTakeovers].filter(i =>
     i.thread_id ? i.thread_id === activeThreadId : i.bot_id === activeBot?.bot_id,
   );
@@ -631,7 +645,8 @@ export function WorkbenchView() {
     if (userId) void useAppStore.getState().syncPreferences().catch(() => toast.error(getMessages(useAppStore.getState().locale).common.unknownError));
   }, [userId]);
   const [retainDrawer, setRetainDrawer] = useState(drawerOpen);
-  const animateDrawer = !resizing && dragWidth === undefined && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const resizingLayout = resizing || viewportResizing || dragWidth !== undefined;
+  const animateDrawer = !resizingLayout && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   useEffect(() => {
     if (drawerOpen || !animateDrawer) return setRetainDrawer(drawerOpen);
     // No transitionend if interrupted before the first paint.
@@ -679,8 +694,8 @@ export function WorkbenchView() {
       onTransitionEnd={event => {
         if (!drawerOpen && event.target === event.currentTarget && event.propertyName === 'grid-template-columns') setRetainDrawer(false);
       }}
-      data-resizing={resizing || dragWidth !== undefined}
-      className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] md:grid lg:[--inspector-size:var(--drawer-width)]"
+      data-resizing={resizingLayout}
+      className="grok-workspace flex h-full overflow-hidden bg-[var(--bg-chrome)] sm:grid lg:[--inspector-size:var(--drawer-width)]"
       style={{
         gridTemplateColumns: 'var(--sidebar-width) minmax(0, 1fr) var(--inspector-size, 0px)',
         '--drawer-width': `${drawerOpen && activeBot ? drawerWidth : 0}px`,
@@ -693,17 +708,17 @@ export function WorkbenchView() {
     >
       {[...new Set([activeThreadId, voiceThread])].map(id => id && <ThreadEvents key={id} activeThreadId={id} />)}
       {/* Desktop Left Sidebar sitting seamlessly on chrome */}
-      <div inert={!!watch || marketOpen} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
+      <div inert={!!watch || marketOpen} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] sm:block">
         <ErrorBoundary regionName="sidebar">
           <LeftSidebar rail={rail} dragging={dragWidth !== undefined} onSelectAssistant={handleSelectAssistant} />
         </ErrorBoundary>
-        {!rail && <SidebarDivider width={displayedWidth} onDrag={setDragWidth} />}
+        {!rail && <SidebarDivider viewport={availableWidth} width={displayedWidth} onDrag={setDragWidth} />}
       </div>
 
       {/* Mobile Slide-Over Sidebar */}
       {mobileSidebarOpen && (
         <div
-          className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-xs md:hidden"
+          className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-xs sm:hidden"
           onClick={() => setMobileSidebarOpen(false)}
         >
           <div className="mobile-sidebar h-full" onClick={(e) => e.stopPropagation()}>
@@ -723,7 +738,7 @@ export function WorkbenchView() {
               type="button"
               aria-label={t.sidebar.assistantsTitle}
               onClick={() => setMobileSidebarOpen(true)}
-              className="sand-island sand-transition flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] md:hidden"
+              className="sand-island sand-transition flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] sm:hidden"
             >
               <Menu className="h-4 w-4" />
             </button>
@@ -824,7 +839,7 @@ export function WorkbenchView() {
             onTransitionEnd={e => { if (!drawerOpen && e.target === e.currentTarget && e.propertyName === 'transform') setRetainDrawer(false); }}
             className="inspector-panel relative h-full w-full shrink-0 md:w-[320px] lg:w-[var(--final-width)]" onClick={(e) => e.stopPropagation()}>
             <div role="separator" aria-orientation="vertical" aria-label={t.drawer.title}
-              aria-valuemin={300} aria-valuemax={560} aria-valuenow={drawerWidth} tabIndex={0}
+              aria-valuemin={300} aria-valuemax={maxDrawerWidth} aria-valuenow={drawerWidth} tabIndex={0}
               className="absolute inset-y-0 -left-1 z-30 hidden w-2 cursor-col-resize touch-none hover:bg-[var(--border-hairline)] lg:block"
               onPointerDown={(e) => { setResizing(true); e.currentTarget.setPointerCapture(e.pointerId); }}
               onLostPointerCapture={() => setResizing(false)}
@@ -832,10 +847,10 @@ export function WorkbenchView() {
                 if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
                 const width = window.innerWidth - e.clientX;
                 if (width < 244) { setResizing(false); setDrawerOpen(false); }
-                else setDrawerWidth(Math.max(300, Math.min(560, width)));
+                else setDrawerWidth(Math.max(300, Math.min(maxDrawerWidth, width)));
               }}
               onKeyDown={(e) => {
-                if (e.key === 'ArrowLeft') setDrawerWidth(Math.min(560, drawerWidth + 10));
+                if (e.key === 'ArrowLeft') setDrawerWidth(Math.min(maxDrawerWidth, drawerWidth + 10));
                 if (e.key === 'ArrowRight') setDrawerWidth(Math.max(300, drawerWidth - 10));
               }} />
             <ErrorBoundary key={`drawer:${region}`} regionName="drawer" onDismiss={() => setDrawerOpen(false)}>

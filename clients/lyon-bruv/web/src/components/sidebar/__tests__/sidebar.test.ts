@@ -96,7 +96,9 @@ it('centers wrapped pins with constant pitch, preserves append order and stacks 
   render(true);
   expect(host.querySelectorAll('nav button')).toHaveLength(6);
   expect(host.querySelector('nav hr')).toBeTruthy();
-  expect(host.querySelectorAll('footer button')).toHaveLength(4);
+  expect(host.querySelector('aside > div:first-child .lucide-search')).toBeTruthy();
+  expect(host.querySelector('aside > div:first-child .lucide-plus')).toBeTruthy();
+  expect(host.querySelectorAll('footer button')).toHaveLength(3);
   expect(host.querySelector('time, .sidebar-action')).toBeNull();
   expect(host.querySelector<HTMLElement>('[data-pin]')!.style.flexBasis).toBe('100%');
 });
