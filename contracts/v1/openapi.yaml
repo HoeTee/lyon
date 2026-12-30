@@ -274,6 +274,16 @@ components:
                   loadable: { type: boolean }
                   execution_provider: { type: string }
                   loaded_generation: { type: string }
+    VoiceCallUtterance:
+      type: object
+      required: [id, role, text]
+      properties:
+        id: { type: string }
+        role: { type: string, enum: [user, assistant] }
+        text: { type: string }
+        interrupted: { type: boolean }
+        played_ms: { type: integer }
+        offset_ms: { type: integer }
     VoiceCall:
       type: object
       required: [call_id, started_at]
@@ -289,6 +299,11 @@ components:
         summary: { type: string }
         turn_ids: { type: array, uniqueItems: true, items: { type: string } }
         feedback: { type: string, enum: [up, down, ''] }
+        feedback_comment: { type: string }
+        utterances: { type: array, items: { $ref: '#/components/schemas/VoiceCallUtterance' } }
+        title_status: { type: string, enum: [pending, ready, failed] }
+        revision: { type: integer }
+        job_turn_ids: { type: array, items: { type: string } }
     SpeechModel:
       type: object
       required: [id, name, kind, engine, quality, size_bytes, languages, description, status, progress, downloaded_bytes, active, local_endpoint_ready]
@@ -327,6 +342,49 @@ components:
         tts_model: { type: string }
         voice: { type: string }
         is_default: { type: boolean }
+    SpeechProviderCreate:
+      allOf:
+        - $ref: '#/components/schemas/SpeechProviderConfig'
+        - type: object
+          properties:
+            api_key: { type: string, writeOnly: true }
+            access_token: { type: string, writeOnly: true }
+          if: { properties: { protocol: { const: volcengine_doubao } } }
+          then: { required: [access_token] }
+          else:
+            required: [api_key]
+            anyOf:
+              - required: [base_url]
+              - required: [preset]
+                properties: { protocol: { const: realtime_ws } }
+    SpeechProviderOverrides:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay, realtime_ws] }
+        base_url: { type: string, format: uri }
+        preset: { enum: ['', custom, qwen_realtime, glm_realtime, openai_realtime] }
+        realtime_model: { type: string }
+        stt_model: { type: string }
+        tts_model: { type: string }
+        voice: { type: string }
+        app_id: { type: string }
+        asr_resource_id: { type: string }
+        tts_resource_id: { type: string }
+        is_default: { type: boolean }
+        api_key: { type: string, writeOnly: true }
+        access_token: { type: string, writeOnly: true }
+    SpeechProviderTestResult:
+      type: object
+      required: [ok, latency_ms]
+      properties:
+        ok: { type: boolean }
+        latency_ms: { type: integer }
+        protocol: { type: string }
+        model: { type: string }
+        detail: { type: string }
+        error: { type: string }
     SpeechProvider:
       allOf:
         - $ref: '#/components/schemas/SpeechProviderConfig'
@@ -370,7 +428,9 @@ components:
             message_request_id: { type: boolean }
             message_reactions: { type: boolean }
             speech_provider_patch: { type: boolean }
+            speech_provider_test: { type: boolean, description: Connection tests for saved and unsaved speech providers }
             voice_mode: { type: boolean }
+            voice_call_v2: { type: boolean, description: 'Supports voice call utterances, feedback comments, title status, revision and job turn IDs' }
             per_bot_bundles: { type: boolean, description: Independent bot bundle mounts supported }
             cookie_auth:
               type: boolean
@@ -1694,6 +1754,11 @@ paths:
               properties:
                 request_id: { type: string, format: uuid }
                 feedback: { type: string, enum: [up, down, ''] }
+                feedback_comment: { type: string }
+                utterances: { type: array, items: { $ref: '#/components/schemas/VoiceCallUtterance' } }
+                title_status: { type: string, enum: [pending, ready, failed] }
+                revision: { type: integer }
+                job_turn_ids: { type: array, items: { type: string } }
                 title: { type: string }
                 summary: { type: string }
       responses:
@@ -1828,21 +1893,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              allOf:
-                - $ref: '#/components/schemas/SpeechProviderConfig'
-                - type: object
-                  properties:
-                    api_key: { type: string, writeOnly: true }
-                    access_token: { type: string, writeOnly: true }
-                  if: { properties: { protocol: { const: volcengine_doubao } } }
-                  then: { required: [access_token] }
-                  else:
-                    required: [api_key]
-                    anyOf:
-                      - required: [base_url]
-                      - required: [preset]
-                        properties: { protocol: { const: realtime_ws } }
+            schema: { $ref: '#/components/schemas/SpeechProviderCreate' }
       responses:
         '201':
           description: Created provider with masked credential
@@ -1850,6 +1901,24 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SpeechProvider' }
         '400': { $ref: '#/components/responses/SpeechError' }
+  /v1/speech/providers/test:
+    post:
+      summary: Test an unsaved speech or realtime provider configuration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SpeechProviderCreate' }
+      responses:
+        '200':
+          description: Connection test result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpeechProviderTestResult' }
+        '400': { $ref: '#/components/responses/SpeechError' }
+        '401': { $ref: '#/components/responses/SpeechError' }
+        '403': { $ref: '#/components/responses/SpeechError' }
+        '404': { $ref: '#/components/responses/SpeechError' }
   /v1/speech/providers/{id}:
     patch:
       summary: Edit an owned provider (HUMAN_ORIGIN)
@@ -1859,24 +1928,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              properties:
-                name: { type: string }
-                protocol: { enum: [openai_compatible, volcengine_doubao, cliproxy_relay, realtime_ws] }
-                base_url: { type: string, format: uri }
-                preset: { enum: ['', custom, qwen_realtime, glm_realtime, openai_realtime] }
-                realtime_model: { type: string }
-                stt_model: { type: string }
-                tts_model: { type: string }
-                voice: { type: string }
-                app_id: { type: string }
-                asr_resource_id: { type: string }
-                tts_resource_id: { type: string }
-                is_default: { type: boolean }
-                api_key: { type: string, writeOnly: true }
-                access_token: { type: string, writeOnly: true }
+            schema: { $ref: '#/components/schemas/SpeechProviderOverrides' }
       responses:
         '200':
           description: Updated provider with masked credential
@@ -1890,6 +1942,25 @@ paths:
       parameters: [{ $ref: '#/components/parameters/SpeechID' }]
       responses:
         '204': { description: Provider removed }
+        '404': { $ref: '#/components/responses/SpeechError' }
+  /v1/speech/providers/{id}/test:
+    post:
+      summary: Test a saved speech or realtime provider with optional temporary overrides
+      parameters: [{ $ref: '#/components/parameters/SpeechID' }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SpeechProviderOverrides' }
+      responses:
+        '200':
+          description: Connection test result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpeechProviderTestResult' }
+        '400': { $ref: '#/components/responses/SpeechError' }
+        '401': { $ref: '#/components/responses/SpeechError' }
+        '403': { $ref: '#/components/responses/SpeechError' }
         '404': { $ref: '#/components/responses/SpeechError' }
   /v1/audio/transcriptions:
     post:
