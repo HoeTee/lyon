@@ -77,6 +77,51 @@ func TestVoiceArrayPresenceConflict(t *testing.T) {
 	}
 }
 
+type voiceTitleResult struct {
+	seams.ModelProvider
+	text string
+	err  error
+}
+
+func (m voiceTitleResult) StreamChat(context.Context, seams.ModelReq, func(seams.ModelChunk) error) (*seams.ModelResp, error) {
+	return &seams.ModelResp{Text: m.text}, m.err
+}
+
+func TestVoiceTitleModelOutput(t *testing.T) {
+	s := &PublicServer{voiceTitleSlots: make(chan struct{}, 1)}
+	call := voiceCall{Summary: "user: 请帮我查一下 assistant: 好的"}
+	for _, tc := range []struct{ response, want string }{
+		{"查询 Lauren Tan 近24小时推文", "查询 Lauren Tan 近24小时推文"},
+		{"查询天气", "查询天气"},
+		{" \n 「《天气》」 \r\nextra text", "天气"},
+		{"あしたのてんき", "あしたのてんき"},
+		{"날씨", "날씨"},
+		{"'Weather forecast'", "Weather forecast"},
+		{"user: 查询天气 assistant: 好的", "请帮我查一下"},
+		{strings.Repeat("天", 37), "请帮我查一下"},
+	} {
+		s.models = voiceTitleResult{text: tc.response}
+		if got := s.generateVoiceTitle(t.Context(), "u", call, 0); got != tc.want {
+			t.Errorf("response %q: got %q, want %q", tc.response, got, tc.want)
+		}
+	}
+}
+
+func TestVoiceTitleModelFailure(t *testing.T) {
+	s := &PublicServer{voiceTitleSlots: make(chan struct{}, 1), models: voiceTitleResult{err: errors.New("offline")}}
+	call := voiceCall{Summary: "user: 查询  最近\n推文 assistant: 好的"}
+	if got := s.generateVoiceTitle(t.Context(), "u", call, 0); got != "查询 最近 推文" {
+		t.Errorf("summary fallback: %q", got)
+	}
+	call.Utterances = []voiceUtterance{
+		{Role: "assistant", Text: "你好"}, {Role: "user", Text: "  "},
+		{Role: "user", Text: "user: " + strings.Repeat("界", 40)},
+	}
+	if got := s.generateVoiceTitle(t.Context(), "u", call, 0); got != strings.Repeat("界", 31)+"…" {
+		t.Errorf("utterance fallback: %q", got)
+	}
+}
+
 func TestVoiceTitleLaterPage(t *testing.T) {
 	f, appendEvent := waveFixture(t)
 	if err := f.server.repo.CreateTurn(t.Context(), nil, seams.Turn{ThreadID: "t", TurnID: "late", UserID: f.user, Status: "SUCCEEDED"}); err != nil {
@@ -113,7 +158,7 @@ func TestVoiceTitleShutdownAndRestart(t *testing.T) {
 	f.handler = restarted.Handler()
 	f.request("GET", voicePath, "", 200)
 	restarted.voiceTitles.Wait()
-	if c := waveDecode[voiceCallState](t, f.request("GET", voicePath, "", 200)).Calls[0]; c.TitleStatus != "ready" || c.Title != "Restart the interrupted title job" {
+	if c := waveDecode[voiceCallState](t, f.request("GET", voicePath, "", 200)).Calls[0]; c.TitleStatus != "ready" || c.Title != "Restart the interrupted title j…" {
 		t.Fatal(c.TitleStatus, c.Title)
 	}
 }
