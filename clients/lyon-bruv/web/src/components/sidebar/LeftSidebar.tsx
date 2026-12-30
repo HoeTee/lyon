@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { preserveNativeMenu } from '../../utils/contextMenu';
 import { CloudCog, LayoutGrid, Plus, Search, EyeOff, ChevronDown, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
@@ -58,11 +59,11 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
   const sidebar = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const aside = sidebar.current!;
-    const preventBotMenu = (e: Event) => {
-      if (e.target instanceof Element && e.target.closest('[data-bot-entry]')) e.preventDefault();
+    const preventNativeMenu = (e: Event) => {
+      if (e.target instanceof Element && !preserveNativeMenu(e.target)) e.preventDefault();
     };
-    aside.addEventListener('contextmenu', preventBotMenu, { capture: true, passive: false });
-    return () => aside.removeEventListener('contextmenu', preventBotMenu, true);
+    aside.addEventListener('contextmenu', preventNativeMenu, { capture: true, passive: false });
+    return () => aside.removeEventListener('contextmenu', preventNativeMenu, true);
   }, []);
   const user = useAppStore(s => s.user);
   const bots = useAppStore(s => s.bots);

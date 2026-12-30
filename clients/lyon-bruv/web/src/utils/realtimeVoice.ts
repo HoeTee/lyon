@@ -1,3 +1,4 @@
+import { toast } from 'sonner';
 import { realtimeTasks, voiceTools, type TaskOwner } from './realtimeTasks';
 import type { TranscriptLine } from './voiceCall';
 import { api } from '../api/client';
@@ -201,6 +202,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
     let ignored = false;
     let responding = false;
     const cancelled = new Set<string>();
+    const manuallyCancelled = new Set<string>();
     const attempt = uuidv7();
     let serial = 0;
     let assistant = '';
@@ -282,7 +284,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       flush();
     });
     type ToolFields = { call_id?: string; name?: string; arguments?: unknown };
-    async function invoke(msg: ToolFields & { type: string; function?: ToolFields; item?: ToolFields & { function?: ToolFields } }) {
+    async function invoke(msg: ToolFields & { type: string; response_id?: string; function?: ToolFields; item?: ToolFields & { function?: ToolFields } }) {
       const fields = [msg, msg.item, msg.function, msg.item?.function];
       const call_id = fields.find(f => typeof f?.call_id === 'string' && f.call_id.trim())?.call_id;
       if (!execute || !call_id || handled.has(call_id)) return;
@@ -295,10 +297,20 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       }
       partialCalls.delete(call_id);
       handled.add(call_id);
-      const result = await execute(name, args).catch(() => ({ status: 'error', error: 'Task submission failed' }));
-      if (signal.aborted) return;
-      send('conversation.item.create', { item: { type: 'function_call_output', call_id, output: JSON.stringify(result) } });
-      followUp = true;
+      const originResponse = msg.response_id || response;
+      const result = await execute(name, args).catch(() => ({ status: 'error', error: 'Task execution failed' }));
+      if (signal.aborted || !result) return;
+      let output = JSON.stringify(result);
+      if (name === 'run_bot_task' && result.status === 'error') {
+        console.warn('Voice task failed:', 'error' in result ? result.error : result.status);
+        if ('submissionFailed' in result && result.submissionFailed) {
+          toast.error(useAppStore.getState().locale === 'zh-CN' ? '无法启动任务' : 'Could not start task');
+        }
+        output = JSON.stringify({ ...result, instruction: 'Briefly tell the caller the requested task could not start right now; do NOT repeat that you are about to start it.' });
+      }
+      send('conversation.item.create', { item: { type: 'function_call_output', call_id, output } });
+      if (originResponse && manuallyCancelled.has(originResponse)) return;
+      if (name === 'check_task_status' || ['completed', 'failed', 'error'].includes(result.status)) followUp = true;
       flush();
     }
     const interrupt = (manual: boolean) => {
@@ -310,7 +322,10 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       ignored = responding;
       playback.clear();
       setSpeaking(false);
-      if (manual) send('response.cancel');
+      if (manual) {
+        manuallyCancelled.add(response);
+        send('response.cancel');
+      }
     };
     await new Promise<never>((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -393,6 +408,13 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             return;
           }
           const id = msg.response_id || msg.response?.id;
+          // VAD may be speaker echo. Stop playback, but only explicit cancellation vetoes tools.
+          if (msg.type === 'response.function_call_arguments.done' ||
+              ((msg.type === 'response.output_item.added' || msg.type === 'response.output_item.done') &&
+                (msg.item?.type === 'function_call' || msg.call_id || msg.item?.call_id || msg.item?.function?.call_id))) {
+            if (!manuallyCancelled.has(id || response)) void invoke(msg);
+            return;
+          }
           if (id && cancelled.has(id) && !(msg.type === 'response.done' && id === response)) return;
           if (msg.type === 'error') {
             // Audio can still be scheduled after response.done on the wire.
@@ -424,12 +446,6 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             callerSpeaking = false;
             return flush();
           }
-          if (msg.type === 'response.function_call_arguments.done' ||
-              ((msg.type === 'response.output_item.added' || msg.type === 'response.output_item.done') &&
-                (msg.item?.type === 'function_call' || msg.call_id || msg.item?.call_id || msg.item?.function?.call_id))) {
-            if (!ignored) void invoke(msg);
-            return;
-          }
           if (msg.type === 'conversation.item.input_audio_transcription.delta' ||
               msg.type === 'conversation.item.input_audio_transcription.completed') {
             if (!msg.item_id && current?.complete) current = undefined;
@@ -441,7 +457,9 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               if (msg.item_id) slots.delete(msg.item_id);
               return removeSlot(slot);
             }
+            const partial = (typeof msg.text === 'string' ? msg.text : '') + (typeof msg.stash === 'string' ? msg.stash : '');
             if (typeof msg.transcript === 'string' && msg.transcript.trim()) slot.text = msg.transcript;
+            else if (partial) slot.text = partial;
             else if (typeof msg.delta === 'string') slot.text += msg.delta;
             if (slot.text.trim()) call.transcript({ role: 'user', id: slot.id, text: slot.text });
             return;
@@ -452,6 +470,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             responding = true;
             if (response && response !== id) answerId = '';
             response = id || '';
+            if (!response) manuallyCancelled.delete('');
             ignored = false;
             assistant = '';
             serial++;
@@ -491,7 +510,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             if (!next || next === assistant) return;
             assistant = next;
             answerId ||= msg.item_id || response || `answer-${attempt}-${serial}`;
-            lastLine = { role: 'assistant', id: answerId, text: assistant };
+            lastLine = { role: 'assistant', id: answerId, text: next.trim() };
             call.transcript(lastLine);
           }
         } catch { fail(); }

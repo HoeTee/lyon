@@ -435,6 +435,117 @@ it.each([['Confirm completed', 'COMPLETED'], ['Mark failed & unblock', 'FAILED']
   expect(state().inboxItems).toHaveLength(0);
 });
 
+async function contextMenu(target: Element, clientX = 140, clientY = 100, pointerType?: string) {
+  const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX, clientY });
+  if (pointerType) Object.defineProperty(event, 'pointerType', { value: pointerType });
+  await act(async () => { target.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+async function renderContextChat() {
+  vi.stubGlobal('innerWidth', 1440);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ items: [], calls: [] })));
+  vi.spyOn(api, 'listSessions').mockResolvedValue([{ session_id: 's', status: 'OPEN', user_id: 'user', created_at: '', last_feed_seq: 0 }]);
+  vi.spyOn(api, 'listBots').mockResolvedValue([bot]);
+  vi.spyOn(api, 'getThreadSnapshot').mockImplementation(() => new Promise(() => {}));
+  state().setBots([bot]);
+  state().hydrateThreadHistory('chat', [
+    { role: 'user', seq: 1, content: 'hello' },
+    { role: 'assistant', seq: 2, content: '[docs](https://example.org) answer', request_id: 'answer-id' },
+  ], 0);
+  await render(h(WorkbenchView));
+  return host.querySelectorAll<HTMLElement>('.message-bubble');
+}
+
+it('anchors one desktop copy portal at the cursor, switches bubbles and dismisses safely', async () => {
+  const writeText = vi.fn();
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+  vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(1440);
+  vi.spyOn(document.documentElement, 'clientHeight', 'get').mockReturnValue(900);
+  const [user, assistant] = await renderContextChat();
+  const popup = () => document.querySelector<HTMLElement>('body > [data-popover]');
+  const actions = () => popup()!.querySelectorAll('button');
+  expect(await contextMenu(user)).toBe(true);
+  expect(popup()!.style.position).toBe('fixed');
+  expect([...actions()].map(b => b.textContent)).toEqual(['Copy', 'Copy request ID', 'Reply']);
+  expect(actions()[1].disabled).toBe(true);
+  await act(async () => actions()[0].click());
+  expect(writeText).toHaveBeenLastCalledWith('hello');
+  expect(popup()).toBeNull();
+  await contextMenu(user);
+  expect(await contextMenu(assistant.querySelector('p')!, 320, 215)).toBe(true);
+  expect(document.querySelectorAll('body > [data-popover]')).toHaveLength(1);
+  expect(popup()!.style.transform).toContain('320px, 221px');
+  expect([...actions()].map(b => b.textContent)).toEqual(expect.arrayContaining(['Reply', '👍', '❤️']));
+  expect(actions()[2].disabled).toBe(false);
+  await contextMenu(assistant, 500, 400);
+  expect(popup()!.style.transform).toContain('500px, 406px');
+  expect(await contextMenu(actions()[0])).toBe(true);
+  expect(popup()!.style.transform).toContain('500px, 406px');
+  await act(async () => actions()[1].click());
+  expect(writeText).toHaveBeenLastCalledWith('answer-id');
+  expect(popup()).toBeNull();
+  await contextMenu(user);
+  key('Escape');
+  expect(popup()).toBeNull();
+  await contextMenu(assistant);
+  act(() => { document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+  expect(popup()).toBeNull();
+  for (const event of ['scroll', 'resize']) {
+    await contextMenu(assistant);
+    act(() => { popup()!.dispatchEvent(new Event('scroll')); });
+    expect(popup()).toBeTruthy();
+    act(() => { window.dispatchEvent(new Event(event)); });
+    expect(popup()).toBeNull();
+  }
+  await act(async () => user.querySelector<HTMLButtonElement>('[title=More]')!.click());
+  expect(actions()[1].disabled).toBe(true);
+});
+
+it('opens the message menu for a mouse right-click on a coarse-pointer device', async () => {
+  const [user] = await renderContextChat();
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }));
+  expect(await contextMenu(user, 140, 100, 'mouse')).toBe(true);
+  expect(document.querySelector('body > [data-popover]')?.textContent).toContain('Copy');
+});
+
+it('keeps native selection, link and editing menus and leaves coarse pointers to long press', async () => {
+  const [user, assistant] = await renderContextChat();
+  const selection = window.getSelection()!;
+  selection.selectAllChildren(user.firstElementChild!);
+  expect(await contextMenu(user)).toBe(false);
+  expect(selection.toString()).toBe('hello');
+  selection.removeAllRanges();
+  expect(await contextMenu(assistant.querySelector('a')!)).toBe(false);
+  expect(await contextMenu(editor())).toBe(false);
+  for (const container of [assistant, host.querySelector('aside')!]) {
+    const editable = document.createElement('div');
+    editable.setAttribute('contenteditable', 'plaintext-only');
+    container.append(editable);
+    expect(await contextMenu(editable.appendChild(document.createElement('span')))).toBe(false);
+    expect(await contextMenu(container.appendChild(document.createElement('input')))).toBe(false);
+  }
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }));
+  expect(await contextMenu(user)).toBe(true);
+  expect(document.querySelector('body > [data-popover], dialog[open]')).toBeNull();
+});
+
+it('guards workbench chrome and sidebar gaps without swallowing full-width bot menus', async () => {
+  await renderContextChat();
+  for (const selector of ['.grok-workspace', 'main', '.voice-island', 'aside', 'aside nav', 'aside footer']) {
+    expect(await contextMenu(host.querySelector(selector)!)).toBe(true);
+  }
+  expect(document.querySelector('[data-sidebar-menu]')).toBeNull();
+  for (const sidebarCollapsed of [false, true]) {
+    await act(async () => { useAppStore.setState({ sidebarCollapsed, pinnedBotIds: [] }); });
+    const row = host.querySelector('[data-bot-entry]')!;
+    expect(row.classList.contains('w-full')).toBe(true);
+    expect(await contextMenu(row, 42)).toBe(true);
+    expect(document.querySelector<HTMLElement>('[data-sidebar-menu]')!.style.left).toBe('42px');
+    key('Escape');
+  }
+});
+
 it.each([390, 1440])('opens an empty first chat directly at width %i', async width => {
   vi.stubGlobal('innerWidth', width);
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ items: [], calls: [] })));

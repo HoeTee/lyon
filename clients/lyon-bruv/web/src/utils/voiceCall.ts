@@ -72,6 +72,11 @@ export function createVoiceCall(threadId: string) {
   const botId = useAppStore.getState().selectedBotId;
   const jobs = new Set<string>();
   const utterances: VoiceUtterance[] = [];
+  // Keep the original slots: late ASR can still separate two identical answers.
+  function transcript() {
+    return utterances.filter(u => u.text.trim()).filter((line, i, lines) =>
+      line.role !== 'assistant' || lines[i - 1]?.role !== 'assistant' || lines[i - 1].text !== line.text);
+  }
   let ready = false;
   let started_at = new Date().toISOString();
   const turns = new Set<string>();
@@ -89,7 +94,7 @@ export function createVoiceCall(threadId: string) {
     const version = ++revision;
     const caps = api.getCachedCapabilities();
     const body = { call_id, started_at, ended_at, turn_ids: [...turns], ...(summary && { summary }),
-      ...((!caps || caps.features.voice_call_v2) && { job_turn_ids: [...jobs], utterances: boundedTranscript(utterances.filter(u => u.text.trim())) }),
+      ...((!caps || caps.features.voice_call_v2) && { job_turn_ids: [...jobs], utterances: boundedTranscript(transcript()) }),
     };
     const previous = state.threads[threadId]?.voiceCalls?.find(c => c.call_id === call_id);
     const optimistic: VoiceCall = {
@@ -154,12 +159,12 @@ export function createVoiceCall(threadId: string) {
       } else {
         const anchor = insertBefore ? utterances.findIndex(u => u.role === 'assistant' && u.id === insertBefore) : -1;
         const offset_ms = utterances[index]?.offset_ms ?? utterances[anchor]?.offset_ms ?? Math.max(0, Date.now() - Date.parse(started_at));
-        const next = { ...line, id, offset_ms };
+        const next = { ...line, text: line.role === 'assistant' ? line.text.trim() : line.text, id, offset_ms };
         if (index >= 0) utterances[index] = next;
         else if (anchor >= 0) utterances.splice(anchor, 0, next);
         else utterances.push(next);
       }
-      return utterances.filter(u => u.text.trim());
+      return transcript();
     },
     submitting(text: string, requestId: string) {
       useAppStore.setState(({ threads }) => {

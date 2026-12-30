@@ -575,7 +575,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
           dispatch('ready');
         } });
         const answer = (text: string) => setTranscript(rows => [
-          ...(rows.at(-1)?.role === 'assistant' ? rows.slice(0, -1) : rows), { role: 'assistant', text },
+          ...(rows.at(-1)?.role === 'assistant' ? rows.slice(0, -1) : rows), { role: 'assistant', text: text.trim() },
         ]);
         // Only the call owner can cancel a submitted turn. Speech may end much earlier.
         let playbackError: VoiceState['error'];

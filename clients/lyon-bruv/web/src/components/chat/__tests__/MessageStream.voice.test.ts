@@ -44,6 +44,11 @@ function stream(activeTurnId: string, title = call.title) {
 const render = (activeTurnId: string) => renderToStaticMarkup(stream(activeTurnId));
 
 describe('voice rows in MessageStream', () => {
+  it('shows progress before a voice job receipt even in an empty timeline', () => {
+    const thread = createEmptyThreadProjection('t');
+    thread.activeTurnStatus = 'QUEUED';
+    expect(renderToStaticMarkup(createElement(MessageStream, { ...stream('').props, thread }))).toContain('grok-dot');
+  });
   it.each(['submit', 'save', 'hangup', 'abort', 'late'] as const)('keeps SSE inside the call while waiting for %s', async stage => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
@@ -184,6 +189,11 @@ describe('voice rows in MessageStream', () => {
       expect(host.textContent).not.toContain('hidden question');
       await act(async () => disclosure.click());
       expect(disclosure.getAttribute('aria-expanded')).toBe('true');
+      for (const title of ['Voice chat', 'user: Check the weather\nassistant: Certainly', 'user: Check the weather assistant: Certainly']) {
+        await act(async () => root.render(stream('spoken', title)));
+        expect(disclosure.textContent).toContain(title === 'Voice chat' ? getMessages(useAppStore.getState().locale).voiceSession.title : 'Check the weather');
+        expect(disclosure.textContent).not.toMatch(/user:|assistant:/);
+      }
       expect(host.textContent).toMatch(/hidden summary.*hidden question.*partial reply.*typed message/);
       await act(async () => disclosure.click());
       expect(host.textContent).not.toContain('hidden question');
