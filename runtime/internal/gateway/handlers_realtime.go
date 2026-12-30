@@ -89,13 +89,7 @@ func (s *PublicServer) handleRealtime(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, 503, "UNAVAILABLE", "realtime provider unavailable")
 		return
 	}
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	if !allowPrivateSpeech() {
-		dialer.NetDialContext = netguard.NewSSRFProtectedTransport(10*time.Second, nil).DialContext
-	}
-	h := http.Header{}
-	h.Set("Authorization", "Bearer "+key)
-	up, resp, err := dialer.DialContext(r.Context(), u.String(), h)
+	up, resp, err := dialRealtime(r.Context(), u, key)
 	if err != nil {
 		if resp != nil {
 			resp.Body.Close()
@@ -110,6 +104,19 @@ func (s *PublicServer) handleRealtime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	relayRealtime(r.Context(), client, up, []byte(key))
+}
+
+func dialRealtime(ctx context.Context, u *url.URL, key string) (*websocket.Conn, *http.Response, error) {
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	if !allowPrivateSpeech() {
+		dialer.NetDialContext = netguard.NewSSRFProtectedTransport(10*time.Second, nil).DialContext
+	}
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+key)
+	if strings.Contains(strings.ToLower(u.Query().Get("model")), "realtime-preview") {
+		h.Set("OpenAI-Beta", "realtime=v1")
+	}
+	return dialer.DialContext(ctx, u.String(), h)
 }
 
 func relayRealtime(ctx context.Context, client, up *websocket.Conn, key []byte) {

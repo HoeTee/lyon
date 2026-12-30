@@ -54,6 +54,21 @@ func allowPrivateSpeech() bool {
 }
 
 func realtimeEndpoint(ctx context.Context, c speechConfig) (*url.URL, bool) {
+	u, ok := parseRealtimeEndpoint(c)
+	if !ok {
+		return nil, false
+	}
+	if !allowPrivateSpeech() {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := netguard.CheckHostAllowed(ctx, nil, u.Hostname()); err != nil {
+			return nil, false
+		}
+	}
+	return u, true
+}
+
+func parseRealtimeEndpoint(c speechConfig) (*url.URL, bool) {
 	u, err := url.Parse(c.BaseURL)
 	private := allowPrivateSpeech()
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Scheme != "wss" && !(private && u.Scheme == "ws")) {
@@ -65,13 +80,6 @@ func realtimeEndpoint(ctx context.Context, c speechConfig) (*url.URL, bool) {
 	}
 	if !validRealtimeModel(c.RealtimeModel) || !validRealtimeModel(q.Get("model")) {
 		return nil, false
-	}
-	if !private {
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if _, err := netguard.CheckHostAllowed(ctx, nil, u.Hostname()); err != nil {
-			return nil, false
-		}
 	}
 	if c.RealtimeModel != "" {
 		q.Set("model", c.RealtimeModel)

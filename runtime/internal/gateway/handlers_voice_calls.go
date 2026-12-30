@@ -2,39 +2,89 @@ package gateway
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+type voiceUtterance struct {
+	ID          string `json:"id"`
+	Role        string `json:"role"`
+	Text        string `json:"text"`
+	Interrupted bool   `json:"interrupted"`
+	PlayedMS    int    `json:"played_ms"`
+	OffsetMS    int    `json:"offset_ms"`
+}
+
 type voiceCall struct {
-	CallID    string     `json:"call_id"`
-	ThreadID  string     `json:"thread_id"`
-	BotID     string     `json:"bot_id"`
-	StartedAt time.Time  `json:"started_at"`
-	EndedAt   *time.Time `json:"ended_at"`
-	Duration  int64      `json:"duration_sec"`
-	Status    string     `json:"status"`
-	Title     string     `json:"title"`
-	Summary   string     `json:"summary"`
-	TurnIDs   []string   `json:"turn_ids"`
-	Feedback  string     `json:"feedback"`
+	CallID          string           `json:"call_id"`
+	ThreadID        string           `json:"thread_id"`
+	BotID           string           `json:"bot_id"`
+	StartedAt       time.Time        `json:"started_at"`
+	EndedAt         *time.Time       `json:"ended_at"`
+	Duration        int64            `json:"duration_sec"`
+	Status          string           `json:"status"`
+	Title           string           `json:"title"`
+	Summary         string           `json:"summary"`
+	TurnIDs         []string         `json:"turn_ids"`
+	Feedback        string           `json:"feedback"`
+	Utterances      []voiceUtterance `json:"utterances,omitempty"`
+	FeedbackComment string           `json:"feedback_comment,omitempty"`
+	TitleStatus     string           `json:"title_status,omitempty"`
+	Revision        int              `json:"revision,omitempty"`
+	JobTurnIDs      []string         `json:"job_turn_ids,omitempty"`
 }
 
 type voiceReceipt struct {
-	Digest string    `json:"digest"`
-	Call   voiceCall `json:"call"`
+	Digest         string    `json:"digest"`
+	Call           voiceCall `json:"call"`
+	TranscriptHash string    `json:"transcript_hash,omitempty"`
 }
 
 type voiceCallState struct {
-	Calls    []voiceCall             `json:"calls"`
-	Receipts map[string]voiceReceipt `json:"receipts"`
+	Calls        []voiceCall             `json:"calls"`
+	Receipts     map[string]voiceReceipt `json:"receipts"`
+	ReceiptOrder []string                `json:"receipt_order,omitempty"`
+}
+
+func transcriptHash(u []voiceUtterance) string {
+	if len(u) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(u)
+	return sha256Hex(raw)
+}
+
+func (state *voiceCallState) remember(id, digest string, call voiceCall) {
+	const limit = 64
+	if state.Receipts == nil {
+		state.Receipts = make(map[string]voiceReceipt)
+	}
+	if len(state.ReceiptOrder) == 0 && len(state.Receipts) > 0 {
+		// Legacy archives have only UUIDv7 keys as an ordering hint.
+		state.ReceiptOrder = slices.Sorted(maps.Keys(state.Receipts))
+		for key, r := range state.Receipts {
+			r.TranscriptHash = transcriptHash(r.Call.Utterances)
+			r.Call.Utterances = nil
+			state.Receipts[key] = r
+		}
+	}
+	for len(state.ReceiptOrder) >= limit {
+		delete(state.Receipts, state.ReceiptOrder[0])
+		state.ReceiptOrder = state.ReceiptOrder[1:]
+	}
+	state.ReceiptOrder = append(state.ReceiptOrder, id)
+	r := voiceReceipt{Digest: digest, Call: call, TranscriptHash: transcriptHash(call.Utterances)}
+	r.Call.Utterances = nil
+	state.Receipts[id] = r
 }
 
 func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) {
@@ -60,10 +110,11 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 		voiceCall
 	}
 	var patch struct {
-		RequestID string  `json:"request_id"`
-		Feedback  *string `json:"feedback"`
-		Title     *string `json:"title"`
-		Summary   *string `json:"summary"`
+		RequestID       string  `json:"request_id"`
+		Feedback        *string `json:"feedback"`
+		FeedbackComment *string `json:"feedback_comment,omitempty"`
+		Title           *string `json:"title"`
+		Summary         *string `json:"summary"`
 	}
 	var requestID, callID, digest string
 	if r.Method != http.MethodGet {
@@ -85,7 +136,8 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		requestID = id.String()
-		raw, _ := json.Marshal([]any{r.Method, callID, body})
+		hasUtterances, hasJobTurnIDs := create.Utterances != nil, create.JobTurnIDs != nil
+		raw, _ := json.Marshal([]any{r.Method, callID, body, hasUtterances, hasJobTurnIDs})
 		digest = sha256Hex(raw)
 	}
 	defer s.lockAccount(p.UserID)()
@@ -96,25 +148,36 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if r.Method == http.MethodGet {
+		for _, call := range state.Calls {
+			s.ensureVoiceTitle(p.UserID, path, call, thread.LastEventSeq)
+		}
 		writeJSON(w, 200, map[string]any{"calls": state.Calls})
 		return
 	}
+	index := slices.IndexFunc(state.Calls, func(c voiceCall) bool { return c.CallID == callID })
 	if receipt, ok := state.Receipts[requestID]; ok {
 		if receipt.Digest != digest {
 			writeError(w, r, 409, "CONFLICT", "request_id already used")
 			return
 		}
+		if index >= 0 {
+			current := state.Calls[index]
+			s.ensureVoiceTitle(p.UserID, path, current, thread.LastEventSeq)
+			// Never attach a replacement transcript to an older revision.
+			if receipt.TranscriptHash != "" && receipt.TranscriptHash == transcriptHash(current.Utterances) {
+				receipt.Call.Utterances = current.Utterances
+			}
+		}
 		writeJSON(w, 200, receipt.Call)
 		return
 	}
-	index := slices.IndexFunc(state.Calls, func(c voiceCall) bool { return c.CallID == callID })
 	call := create.voiceCall
 	if r.Method == http.MethodPatch {
 		if index < 0 {
 			mapError(w, r, seams.ErrNotFound)
 			return
 		}
-		if patch.Title == nil && patch.Summary == nil && patch.Feedback == nil {
+		if patch.Title == nil && patch.Summary == nil && patch.Feedback == nil && patch.FeedbackComment == nil {
 			writeError(w, r, 400, "INVALID", "empty call patch")
 			return
 		}
@@ -124,6 +187,9 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 		}
 		if patch.Summary != nil {
 			call.Summary = *patch.Summary
+		}
+		if patch.FeedbackComment != nil {
+			call.FeedbackComment = *patch.FeedbackComment
 		}
 		if patch.Feedback != nil {
 			call.Feedback = *patch.Feedback
@@ -138,7 +204,7 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 			}
 			call.BotID = bot.BotID
 		}
-		if call.StartedAt.IsZero() || call.Duration < 0 || len(call.TurnIDs) > 1000 || call.EndedAt != nil && call.EndedAt.Before(call.StartedAt) {
+		if call.StartedAt.IsZero() || call.Duration < 0 || len(call.TurnIDs) > 1000 || len(call.JobTurnIDs) > 1000 || call.EndedAt != nil && call.EndedAt.Before(call.StartedAt) {
 			writeError(w, r, 400, "INVALID", "invalid call interval or membership")
 			return
 		}
@@ -155,6 +221,15 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 			if !call.StartedAt.Equal(old.StartedAt) || old.EndedAt != nil && call.EndedAt == nil {
 				writeError(w, r, 409, "CONFLICT", "call cannot be restarted")
 				return
+			}
+			if call.JobTurnIDs == nil {
+				call.JobTurnIDs = old.JobTurnIDs
+			}
+			if call.Utterances == nil {
+				call.Utterances = old.Utterances
+			}
+			if call.FeedbackComment == "" {
+				call.FeedbackComment = old.FeedbackComment
 			}
 			if call.Feedback == "" {
 				call.Feedback = old.Feedback
@@ -175,12 +250,12 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 		seen := map[string]bool{}
 		for i, c := range state.Calls {
 			if i != index {
-				for _, id := range c.TurnIDs {
+				for _, id := range slices.Concat(c.TurnIDs, c.JobTurnIDs) {
 					seen[id] = true
 				}
 			}
 		}
-		for _, id := range call.TurnIDs {
+		for _, id := range slices.Concat(call.TurnIDs, call.JobTurnIDs) {
 			if id == "" || seen[id] {
 				writeError(w, r, 409, "CONFLICT", "invalid or repeated call turn")
 				return
@@ -193,9 +268,35 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 			seen[id] = true
 		}
 	}
+	if len(call.Utterances) > 500 || utf8.RuneCountInString(call.FeedbackComment) > 1000 {
+		writeError(w, r, 400, "INVALID", "call annotations too large")
+		return
+	}
+	if raw, _ := json.Marshal(call.Utterances); len(raw) > 128<<10 {
+		writeError(w, r, 400, "INVALID", "call transcript too large")
+		return
+	}
+	for _, u := range call.Utterances {
+		if (u.Role != "user" && u.Role != "assistant") || u.PlayedMS < 0 || u.OffsetMS < 0 {
+			writeError(w, r, 400, "INVALID", "invalid utterance")
+			return
+		}
+	}
 	if !slices.Contains([]string{"", "up", "down"}, call.Feedback) || len(call.Title) > 1024 || len(call.Summary) > 32768 || len(call.Status) > 64 {
 		writeError(w, r, 400, "INVALID", "invalid call annotations")
 		return
+	}
+	var old voiceCall
+	if index >= 0 {
+		old = state.Calls[index]
+	}
+	call.Revision = old.Revision + 1
+	call.TitleStatus = ""
+	if strings.TrimSpace(call.Title) != "" {
+		call.TitleStatus = "ready"
+	} else if call.EndedAt != nil && (len(call.Utterances) > 0 || strings.TrimSpace(call.Summary) != "" || len(call.TurnIDs) > 0) {
+		call.Title = ""
+		call.TitleStatus = "pending"
 	}
 	if index < 0 {
 		state.Calls = append(state.Calls, call)
@@ -203,10 +304,11 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 	} else {
 		state.Calls[index] = call
 	}
-	state.Receipts[requestID] = voiceReceipt{digest, call}
+	state.remember(requestID, digest, call)
 	if saveSpeechJSON(path, state) != nil {
 		writeError(w, r, 500, "INTERNAL", "cannot save voice call")
 		return
 	}
+	s.ensureVoiceTitle(p.UserID, path, call, thread.LastEventSeq)
 	writeJSON(w, 200, call)
 }

@@ -116,12 +116,16 @@ type PublicServer struct {
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 
-	accountLocks [64]sync.Mutex
-	mu           sync.RWMutex
-	connectedWS  map[string]tunnel.ConnectedWorkspace
-	mcpCatalogs  map[string]mcpCatalogState
-	oauthStates  map[string]oauthPendingState
-	authRate     map[string]authRateBucket
+	voiceTitles     sync.WaitGroup
+	voiceTitleMu    sync.Mutex
+	voiceTitleJobs  map[string]*voiceTitleJob
+	voiceTitleSlots chan struct{}
+	accountLocks    [64]sync.Mutex
+	mu              sync.RWMutex
+	connectedWS     map[string]tunnel.ConnectedWorkspace
+	mcpCatalogs     map[string]mcpCatalogState
+	oauthStates     map[string]oauthPendingState
+	authRate        map[string]authRateBucket
 }
 
 // NewPublicServer creates a configured PublicServer.
@@ -179,6 +183,8 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		execHost:             execHost,
 		artifacts:            cfg.Artifacts,
 		models:               cfg.Models,
+		voiceTitleSlots:      make(chan struct{}, 8),
+		voiceTitleJobs:       make(map[string]*voiceTitleJob),
 		cloudProvisioner:     cfg.CloudProvisioner,
 		policy:               cfg.Policy,
 		secretBox:            sbox,
@@ -208,16 +214,22 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 	return srv
 }
 
-// BeginShutdown signals all active SSE streams to drain and return immediately.
+// BeginShutdown signals SSE streams and cancels and drains title workers.
 // Safe to call multiple times.
 func (s *PublicServer) BeginShutdown() {
 	if s == nil {
 		return
 	}
 	s.shutdownOnce.Do(func() {
+		s.voiceTitleMu.Lock()
 		if s.shutdownCh != nil {
 			close(s.shutdownCh)
 		}
+		for _, job := range s.voiceTitleJobs {
+			job.cancel()
+		}
+		s.voiceTitleMu.Unlock()
+		s.voiceTitles.Wait()
 	})
 }
 
@@ -408,6 +420,8 @@ func (s *PublicServer) Handler() http.Handler {
 	authed.HandleFunc("DELETE /v1/speech/models/{id}", s.handleDeleteSpeechModel)
 	authed.HandleFunc("GET /v1/speech/providers", s.handleSpeechProviders)
 	authed.HandleFunc("POST /v1/speech/providers", s.handleCreateSpeechProvider)
+	authed.HandleFunc("POST /v1/speech/providers/test", s.handleTestSpeechProvider)
+	authed.HandleFunc("POST /v1/speech/providers/{id}/test", s.handleTestSpeechProvider)
 	authed.HandleFunc("PATCH /v1/speech/providers/{id}", s.handlePatchSpeechProvider)
 	authed.HandleFunc("DELETE /v1/speech/providers/{id}", s.handleDeleteSpeechProvider)
 	authed.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
