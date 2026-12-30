@@ -3,7 +3,9 @@ import { act, createElement as h, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../../api/client';
-import type { Bot, BotBundleView, InboxItem } from '../../../api/types';
+import * as streams from '../../../sse/stream';
+import * as realtime from '../../../utils/realtimeVoice';
+import type { Bot, BotBundleView, InboxItem, VoiceCall } from '../../../api/types';
 import { createEmptyThreadProjection, refreshInbox, setReplyTarget, useAppStore } from '../../../state/store';
 import { RafDeltaBatcher } from '../../../state/rafBatcher';
 import { enqueueDelta, navigateAssistant, VoiceCallHistory, WorkbenchView } from '../../../views/WorkbenchView';
@@ -547,4 +549,108 @@ it('updates, disables, enables and deletes a webhook by ID with a fresh GET per 
   expect(fetch).toHaveBeenCalledWith('/v1/me/webhooks/id', expect.objectContaining({ method: 'DELETE' }));
   expect(fetch.mock.calls.filter(([url, init]) => url === '/v1/me/webhooks' && init.method === 'GET')).toHaveLength(5);
   expect(host.textContent).not.toContain('example.org');
+});
+
+async function mountVoiceWorkbench() {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ items: [], calls: [] })));
+  vi.spyOn(api, 'listSessions').mockResolvedValue([{ session_id: 's', status: 'OPEN', user_id: 'user', created_at: '', last_feed_seq: 0 }]);
+  vi.spyOn(api, 'listBots').mockResolvedValue([bot, club]);
+  const snapshots = vi.spyOn(api, 'getThreadSnapshot').mockImplementation(async thread_id => ({
+    thread_id, session_id: 's', applied_seq: 0, last_seq: 0, status: 'IDLE', delta_cursor: '0-0',
+  }));
+  vi.spyOn(streams, 'startSSEStream').mockImplementation(() => vi.fn());
+  state().hydrateThreadHistory('chat', [], 0);
+  await render(h(WorkbenchView));
+  return snapshots;
+}
+
+it.each(['hangup', 'remove', 'session'])('keeps the owner connection across navigation until %s', async end => {
+  vi.useFakeTimers();
+  const media = { getTracks: () => [] } as unknown as MediaStream;
+  vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: async () => media } });
+  vi.spyOn(realtime, 'realtimeRoute').mockResolvedValue({ provider_id: 'p', model: 'gpt-realtime' });
+  const native = vi.spyOn(realtime, 'realtimeVoice').mockImplementation(async (_route, _stream, signal, call) => {
+    call.connected(vi.fn(), vi.fn());
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()));
+  });
+  const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id, title: '', summary: '', revision: 1 } as VoiceCall));
+  try {
+    const snapshots = await mountVoiceWorkbench();
+    await click('Start voice chat');
+    expect(native).toHaveBeenCalledOnce();
+    const signal = native.mock.calls[0][2];
+    await act(async () => state().applyPlane2Durable({ thread_id: 'chat', turn_id: 'work', seq: 1, kind: 'user.message', payload: { text: 'work' } }));
+    expect(state().threads.chat.activeTurnStatus).toBe('RUNNING');
+    const events = vi.mocked(streams.startSSEStream);
+    const owner = events.mock.calls[0][0];
+    await act(async () => state().selectBot('b'));
+    expect(events.mock.results[0].value).not.toHaveBeenCalled();
+    await act(async () => owner.onEvent({ event: 'durable', id: '2', data: JSON.stringify({
+      thread_id: 'chat', turn_id: 'work', seq: 2, kind: 'turn.completed', payload: { text: 'owner finished' },
+    }) }));
+    expect(state().threads.chat.lastFinishedTurn).toEqual({ id: 'work', reply: 'owner finished' });
+    expect(host.querySelector('.voice-actions')).toBeNull();
+    const pill = host.querySelector<HTMLButtonElement>('.voice-pill')!;
+    expect(pill.textContent).toContain('00:00');
+    await act(async () => vi.advanceTimersByTime(65000));
+    expect(pill.textContent).toContain('01:05');
+    expect(signal.aborted).toBe(false);
+    if (end !== 'hangup') {
+      await act(async () => {
+        if (end === 'remove') state().setBots([club]);
+        else useAppStore.setState({ sessionEpoch: state().sessionEpoch + 1 });
+      });
+      expect(signal.aborted).toBe(true);
+      expect(events.mock.results[0].value).toHaveBeenCalledOnce();
+      expect(host.querySelector('.voice-pill')).toBeNull();
+      return;
+    }
+    await act(async () => pill.click());
+    expect(state().selectedBotId).toBe('a');
+    expect(host.querySelector('.voice-actions')).toBeTruthy();
+    expect(snapshots.mock.calls.map(([id]) => id)).toEqual(['chat', 'other']);
+    expect(native).toHaveBeenCalledOnce();
+    expect(signal.aborted).toBe(false);
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
+    expect(save).toHaveBeenCalledWith('chat', expect.objectContaining({ turn_ids: [], ended_at: expect.any(String) }));
+  } finally { vi.useRealTimers(); act(() => history.replaceState(null, '', '/')); }
+});
+
+it('refreshes a pending title, dims interrupted speech, collects optional feedback and quotes into the current draft', async () => {
+  vi.useFakeTimers();
+  const call: VoiceCall = { call_id: 'voice', thread_id: 'chat', bot_id: 'a', title: '', title_status: 'pending',
+    started_at: '2026-01-01T00:00:00Z', ended_at: '2026-01-01T00:00:23Z', duration_sec: 23, status: 'completed',
+    summary: 'Trip to Paris', turn_ids: [], feedback: '', utterances: [{ role: 'assistant', id: 'a', text: 'Interrupted answer', interrupted: true }] };
+  const ready = { ...call, title: 'Paris plans', title_status: 'ready' as const };
+  const list = vi.spyOn(api, 'listVoiceCalls').mockResolvedValueOnce({ calls: [call] }).mockResolvedValue({ calls: [ready] });
+  const patch = vi.spyOn(api, 'updateVoiceCall').mockImplementation(async (_thread, _call, body) => ({ ...ready, ...body }));
+  const submit = vi.spyOn(api, 'submitTurn');
+  try {
+    await mountVoiceWorkbench();
+    expect(host.textContent).toContain('Voice chat· 00:23');
+    const toggle = host.querySelector<HTMLButtonElement>('.lucide-audio-lines')!.closest('button')!;
+    await act(async () => toggle.click());
+    expect(host.querySelector('[data-interrupted=true]')?.textContent).toBe('Interrupted answer');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(toggle.textContent).toContain('Paris plans');
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    input(editor(), 'Existing');
+    await click('Add to chat');
+    expect(editor().value).toBe('Existing\n\n> Paris plans\n> Trip to Paris');
+    expect(submit).not.toHaveBeenCalled();
+    await click('Thumbs up');
+    input(host.querySelector<HTMLTextAreaElement>('[placeholder="Optional comment"]')!, 'helpful');
+    patch.mockRejectedValueOnce(new Error('offline'));
+    await click('Send');
+    expect(host.querySelector<HTMLTextAreaElement>('[placeholder="Optional comment"]')?.value).toBe('helpful');
+    await click('Send');
+    expect(patch).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[placeholder="Optional comment"]')).toBeNull();
+    expect(patch).toHaveBeenCalledWith('chat', 'voice', { feedback: 'up', feedback_comment: 'helpful' });
+    await click('Thumbs down');
+    await click('Skip comment');
+    expect(patch).toHaveBeenLastCalledWith('chat', 'voice', { feedback: 'down', feedback_comment: '' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(list).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
 });

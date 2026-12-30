@@ -133,6 +133,20 @@ export function navigateAssistant(bot: Bot, navigate: (path: string, options: { 
 
 export function VoiceCallHistory({ threadId }: { threadId: string }) {
   const locale = useAppStore(s => s.locale);
+  const pending = useAppStore(s => s.threads[threadId]?.voiceCalls?.filter(c => c.title_status === 'pending').map(c => c.call_id).join(','));
+  useEffect(() => {
+    if (!pending) return;
+    const run = new AbortController();
+    let timer: number;
+    function schedule(delay: number) {
+      timer = window.setTimeout(async () => {
+        await loadVoiceCalls(threadId, run.signal).catch(() => {});
+        if (!run.signal.aborted && delay < 16000) schedule(delay * 2);
+      }, delay);
+    }
+    schedule(1000);
+    return () => { run.abort(); window.clearTimeout(timer); };
+  }, [threadId, pending]);
   const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -146,6 +160,112 @@ export function VoiceCallHistory({ threadId }: { threadId: string }) {
     {locale === 'zh-CN' ? '无法加载语音通话记录' : 'Could not load voice calls.'}
     <button className="ml-2 underline" onClick={() => { setFailed(false); setAttempt(n => n + 1); }}>{getMessages(locale).common.retry}</button>
   </p> : null;
+}
+
+// Key streams by thread so navigating away never drops the call's owner cursor.
+function ThreadEvents({ activeThreadId }: { activeThreadId: string }) {
+  const { hydrateThreadHistory, applyThreadSnapshot, applyPlane2Durable, resetSessionState, sessionEpoch: epoch, locale } = useAppStore.getState();
+  const t = getMessages(locale);
+  useEffect(() => {
+    let disposed = false;
+    let retry: number | undefined;
+    let stopPlane2: (() => void) | null = null;
+    const batcher = new RafDeltaBatcher((tid, payload) => {
+      const current = useAppStore.getState();
+      if (current.sessionEpoch === epoch && current.threads[tid]?.activeTurnStatus === 'RUNNING') {
+        current.flushStreamingDelta(tid, payload.text, payload.thinking);
+      }
+    });
+
+    const connect = async () => {
+      let startCursor = useAppStore.getState().threads[activeThreadId]?.appliedSeq || 0;
+      let startDelta = useAppStore.getState().threads[activeThreadId]?.deltaCursor || '0-0';
+
+      try {
+        const before = useAppStore.getState().threads[activeThreadId];
+        const snap = await api.getThreadSnapshot(activeThreadId);
+        if (disposed) return;
+        const hist = await api.getThreadHistory(activeThreadId, { limit: 60 });
+        if (disposed) return;
+        const now = useAppStore.getState().threads[activeThreadId];
+        if (now?.activeTurnStatus === 'QUEUED' && (!now.activeTurnId || before?.activeTurnId !== now.activeTurnId)) {
+          retry = window.setTimeout(connect, 100);
+          return;
+        }
+        hydrateThreadHistory(activeThreadId, hist.items || [], hist.next_before_seq || 0);
+        applyThreadSnapshot(activeThreadId, snap);
+        startCursor = snap.applied_seq ?? snap.last_seq ?? 0;
+        startDelta = useAppStore.getState().threads[activeThreadId].deltaCursor;
+      } catch {
+        if (disposed) return;
+        retry = window.setTimeout(connect, 3000);
+        return;
+      }
+
+      stopPlane2 = startSSEStream({
+        initialCursor: startCursor,
+        initialDeltaCursor: startDelta,
+        buildUrl: ({ cursor, deltaCursor }) => {
+          const qs = new URLSearchParams();
+          if (cursor > 0) qs.set('cursor', String(cursor));
+          if (deltaCursor) qs.set('delta_cursor', deltaCursor);
+          const suffix = qs.toString() ? `?${qs.toString()}` : '';
+          return api.buildUrl(`/v1/threads/${encodeURIComponent(activeThreadId)}/events${suffix}`);
+        },
+        headers: () => api.buildAuthHeaders(),
+        onResync: async () => {
+          const snap = await api.getThreadSnapshot(activeThreadId);
+          const current = useAppStore.getState().threads[activeThreadId];
+          return snap.turn_id && current?.deltaTurnId === snap.turn_id && current.activeTurnId === snap.turn_id && current.deltaCursor !== '0-0'
+            ? { ...snap, delta_cursor: current.deltaCursor } : snap;
+        },
+        onSnapshotApplied: (snap) => {
+          if (disposed) return;
+          batcher.flushNow();
+          applyThreadSnapshot(activeThreadId, snap);
+          void resyncHistory(activeThreadId, snap, () => disposed || epoch !== useAppStore.getState().sessionEpoch);
+        },
+        onEvent: (msg) => {
+          if (disposed || epoch !== useAppStore.getState().sessionEpoch) return;
+          if (msg.event === 'durable') {
+            batcher.flushNow();
+            try {
+              const frame = JSON.parse(msg.data) as Plane2DurableFrame;
+              if (frame.thread_id === activeThreadId) applyPlane2Durable(frame);
+            } catch {
+              // Ignore malformed frame
+            }
+          } else if (msg.event === 'delta') {
+            try {
+              const delta = JSON.parse(msg.data) as Plane2DeltaFrame;
+              enqueueDelta(batcher, activeThreadId, delta);
+            } catch {
+              // Ignore malformed delta
+            }
+          }
+        },
+        onTerminalError: (status) => {
+          if (disposed || epoch !== useAppStore.getState().sessionEpoch) return;
+          if (status === 401 || status === 403) {
+            toast.error(t.auth.sessionExpired);
+            api.setBearerToken(null);
+            resetSessionState();
+          }
+        },
+      });
+    };
+
+    void connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(retry);
+      batcher.flushNow();
+      stopPlane2?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeThreadId]);
+
+  return null;
 }
 
 export function WorkbenchView() {
@@ -176,9 +296,7 @@ export function WorkbenchView() {
   const setDrawerOpen = useAppStore((s) => s.setDrawerOpen);
   const setMobileSidebarOpen = useAppStore((s) => s.setMobileSidebarOpen);
   const hydrateThreadHistory = useAppStore((s) => s.hydrateThreadHistory);
-  const applyThreadSnapshot = useAppStore((s) => s.applyThreadSnapshot);
   const applyPlane1Event = useAppStore((s) => s.applyPlane1Event);
-  const applyPlane2Durable = useAppStore((s) => s.applyPlane2Durable);
 
 
   const resetSessionState = useAppStore((s) => s.resetSessionState);
@@ -187,16 +305,6 @@ export function WorkbenchView() {
   const share = usePopover();
 
   const epoch = useAppStore(s => s.sessionEpoch);
-  const batcherRef = useRef<RafDeltaBatcher | null>(null);
-  if (!batcherRef.current) {
-    batcherRef.current = new RafDeltaBatcher((tid, payload) => {
-      const current = useAppStore.getState();
-      if (current.sessionEpoch === epoch && current.threads[tid]?.activeTurnStatus === 'RUNNING') {
-        current.flushStreamingDelta(tid, payload.text, payload.thinking);
-      }
-    });
-  }
-
   useEffect(() => {
     let cancelled = false;
     const boot = async () => {
@@ -324,15 +432,25 @@ export function WorkbenchView() {
     return () => window.removeEventListener('keydown', scaleShortcut, true);
   }, [locale]);
   const [drawerWidth, setDrawerWidth] = useState(320);
-  const [voiceThread, setVoiceThread] = useState<string | null>(null);
+  const sessionId = useAppStore(s => s.session?.session_id);
+  const [voiceOwner, setVoiceOwner] = useState<{ thread: string; bot: string; epoch: number; sessionId?: string; userId?: string }>();
   const [voiceCall, setVoiceCall] = useState<string>();
   const [collapsing, setCollapsing] = useState(false);
-  useEffect(() => setVoiceThread(null), [activeBot?.bot_id, activeThreadId]);
+  const owner = voiceOwner && voiceOwner.epoch === epoch && voiceOwner.sessionId === sessionId && voiceOwner.userId === userId
+    ? bots.find(bot => bot.bot_id === voiceOwner.bot && (bot.main_thread_id || bot.thread_id) === voiceOwner.thread) : undefined;
+  const voiceThread = owner && voiceOwner?.thread;
+  useEffect(() => {
+    if (voiceOwner && !owner) setVoiceOwner(undefined);
+  }, [voiceOwner, owner]);
+  const composer = useRef<{ insert: (quote: string) => void }>(null);
   const island = useRef<HTMLDivElement>(null);
   const [resizing, setResizing] = useState(false);
   const voiceActive = !!voiceThread && voiceThread === activeThreadId;
   const openVoice = () => {
-    if (voiceActive) return;
+    if (voiceThread) {
+      if (!voiceActive && owner) handleSelectAssistant(owner);
+      return;
+    }
     setCollapsing(false);
     setVoiceCall(undefined);
     if (isDictating()) {
@@ -347,7 +465,7 @@ export function WorkbenchView() {
       void island.current.offsetWidth;
     }
     if (window.innerWidth < 1024) setDrawerOpen(false);
-    setVoiceThread(activeThreadId);
+    if (activeBot) setVoiceOwner({ thread: activeThreadId, bot: activeBot.bot_id, epoch, sessionId, userId });
   };
   const activeThread = activeThreadId
     ? threads[activeThreadId] || createEmptyThreadProjection(activeThreadId)
@@ -362,101 +480,6 @@ export function WorkbenchView() {
   }, [activeThreadId, firstMissing, lastMissing]);
 
   useEffect(() => () => stopOutput(), [activeThreadId]);
-
-  useEffect(() => {
-    if (!activeThreadId) return;
-    let disposed = false;
-    let retry: number | undefined;
-    let stopPlane2: (() => void) | null = null;
-    const batcher = batcherRef.current!;
-
-    const connect = async () => {
-      let startCursor = useAppStore.getState().threads[activeThreadId]?.appliedSeq || 0;
-      let startDelta = useAppStore.getState().threads[activeThreadId]?.deltaCursor || '0-0';
-
-      try {
-        const before = useAppStore.getState().threads[activeThreadId];
-        const snap = await api.getThreadSnapshot(activeThreadId);
-        if (disposed) return;
-        const hist = await api.getThreadHistory(activeThreadId, { limit: 60 });
-        if (disposed) return;
-        const now = useAppStore.getState().threads[activeThreadId];
-        if (now?.activeTurnStatus === 'QUEUED' && (!now.activeTurnId || before?.activeTurnId !== now.activeTurnId)) {
-          retry = window.setTimeout(connect, 100);
-          return;
-        }
-        hydrateThreadHistory(activeThreadId, hist.items || [], hist.next_before_seq || 0);
-        applyThreadSnapshot(activeThreadId, snap);
-        startCursor = snap.applied_seq ?? snap.last_seq ?? 0;
-        startDelta = useAppStore.getState().threads[activeThreadId].deltaCursor;
-      } catch {
-        if (disposed) return;
-        retry = window.setTimeout(connect, 3000);
-        return;
-      }
-
-      stopPlane2 = startSSEStream({
-        initialCursor: startCursor,
-        initialDeltaCursor: startDelta,
-        buildUrl: ({ cursor, deltaCursor }) => {
-          const qs = new URLSearchParams();
-          if (cursor > 0) qs.set('cursor', String(cursor));
-          if (deltaCursor) qs.set('delta_cursor', deltaCursor);
-          const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          return api.buildUrl(`/v1/threads/${encodeURIComponent(activeThreadId)}/events${suffix}`);
-        },
-        headers: () => api.buildAuthHeaders(),
-        onResync: async () => {
-          const snap = await api.getThreadSnapshot(activeThreadId);
-          const current = useAppStore.getState().threads[activeThreadId];
-          return snap.turn_id && current?.deltaTurnId === snap.turn_id && current.activeTurnId === snap.turn_id && current.deltaCursor !== '0-0'
-            ? { ...snap, delta_cursor: current.deltaCursor } : snap;
-        },
-        onSnapshotApplied: (snap) => {
-          if (disposed) return;
-          batcher.flushNow();
-          applyThreadSnapshot(activeThreadId, snap);
-          void resyncHistory(activeThreadId, snap, () => disposed || epoch !== useAppStore.getState().sessionEpoch);
-        },
-        onEvent: (msg) => {
-          if (disposed || epoch !== useAppStore.getState().sessionEpoch) return;
-          if (msg.event === 'durable') {
-            batcher.flushNow();
-            try {
-              const frame = JSON.parse(msg.data) as Plane2DurableFrame;
-              if (frame.thread_id === activeThreadId) applyPlane2Durable(frame);
-            } catch {
-              // Ignore malformed frame
-            }
-          } else if (msg.event === 'delta') {
-            try {
-              const delta = JSON.parse(msg.data) as Plane2DeltaFrame;
-              enqueueDelta(batcher, activeThreadId, delta);
-            } catch {
-              // Ignore malformed delta
-            }
-          }
-        },
-        onTerminalError: (status) => {
-          if (disposed || epoch !== useAppStore.getState().sessionEpoch) return;
-          if (status === 401 || status === 403) {
-            toast.error(t.auth.sessionExpired);
-            api.setBearerToken(null);
-            resetSessionState();
-          }
-        },
-      });
-    };
-
-    void connect();
-    return () => {
-      disposed = true;
-      window.clearTimeout(retry);
-      batcher.flushNow();
-      stopPlane2?.();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeThreadId]);
 
   const handleSelectAssistant = (bot: Bot) => navigateAssistant(bot, setLocation);
 
@@ -503,7 +526,7 @@ export function WorkbenchView() {
     s.marketplaceOpen ? 'marketplace' : s.manageBotId ? 'manage' : null,
   );
   const overlay = actions ? 'actions' : modal ?? (
-    watch ? 'watch' : voiceThread ? 'voice' :
+    watch ? 'watch' : voiceActive ? 'voice' :
     drawerOpen ? 'inspector' : mobileSidebarOpen ? 'sidebar' : null
   );
   useEffect(() => {
@@ -665,6 +688,7 @@ export function WorkbenchView() {
         '--bot-bubble-fg': '#ffffff',
       } as React.CSSProperties}
     >
+      {[...new Set([activeThreadId, voiceThread])].map(id => id && <ThreadEvents key={id} activeThreadId={id} />)}
       {/* Desktop Left Sidebar sitting seamlessly on chrome */}
       <div inert={!!watch || marketOpen} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] md:block">
         <ErrorBoundary regionName="sidebar">
@@ -728,7 +752,9 @@ export function WorkbenchView() {
                   <span title={activeThread.cloudWaking ? t.inspector.waking : t.inspector.awake} className="mr-2 inline-block size-2 animate-pulse rounded-full bg-cyan-400" />}
                 {botDisplayName(activeBot)}
               </button>
-              {voiceActive && <VoiceSession onCall={setVoiceCall} onCollapse={() => setCollapsing(true)} key={activeThreadId} threadId={activeThreadId} onClose={() => setVoiceThread(null)} />}
+              {voiceThread && <VoiceSession key={voiceThread} threadId={voiceThread} onCall={setVoiceCall}
+                compact={!voiceActive} owner={owner} onReturn={() => owner && handleSelectAssistant(owner)}
+                onCollapse={() => setCollapsing(true)} onClose={() => setVoiceOwner(undefined)} />}
             </div>
           )}
           <div ref={share.ref} className="pointer-events-auto relative hidden md:block">
@@ -757,7 +783,7 @@ export function WorkbenchView() {
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-linear-to-b from-[var(--bg-pane)] via-[var(--bg-pane)] to-transparent" />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />
                 <NavigatePeer.Provider value={handleSelectAssistant}>
-                <MessageStream hiddenCall={voiceActive ? voiceCall : undefined}
+                <MessageStream onAddToChat={quote => composer.current?.insert(quote)} hiddenCall={voiceActive ? voiceCall : undefined}
                   bot={activeBot}
                   thread={activeThread}
                   threadInboxItems={threadInboxItems}
@@ -768,9 +794,9 @@ export function WorkbenchView() {
                 />
                 </NavigatePeer.Provider>
               </div>
-              <Composer
+              <Composer ref={composer}
                 key={activeThreadId}
-                voiceSessionOpen={voiceActive && !collapsing}
+                voiceSessionOpen={!!voiceThread && !collapsing}
                 onOpenVoiceSession={openVoice}
                 bot={activeBot}
                 threadId={activeThreadId}

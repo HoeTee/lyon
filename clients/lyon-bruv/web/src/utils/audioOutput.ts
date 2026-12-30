@@ -34,6 +34,7 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
   const samples = new Float32Array(analyser.fftSize);
   let frame = 0;
   let next = 0;
+  let scheduled = 0;
   let resume: (() => void) | undefined;
   const fits = (seconds: number) => sources.size < 512 && seconds > 0 &&
     Math.max(0, next - ctx.currentTime) + seconds <= maxScheduledSeconds;
@@ -72,6 +73,7 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
       const start = Math.max(ctx.currentTime, next);
       source.start(start);
       next = start + buffer.duration / rate;
+      scheduled += buffer.duration / rate;
       if (!sources.size) tick();
       sources.add(source);
     },
@@ -80,8 +82,15 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
       for (const node of sources) { node.onended = null; node.stop(); node.disconnect(); }
       sources.clear();
       next = 0;
+      scheduled = 0;
       resume?.();
       resume = undefined;
+    },
+    resetDuration() { scheduled = 0; },
+    get playedMs() {
+      // Only the unplayed tail is contiguous; earlier chunks may have gaps.
+      const remaining = Math.max(0, next - ctx.currentTime);
+      return Math.round(1000 * Math.max(0, scheduled - remaining));
     },
     get playing() { return sources.size > 0; },
   };

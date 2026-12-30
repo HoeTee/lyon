@@ -6,7 +6,8 @@ import { uuidv7 } from '../../api/uuidv7';
 import { toast } from 'sonner';
 import { getMessages } from '../../i18n';
 import { outputActive, streamVoice, subscribeOutput } from '../../utils/audioOutput';
-import { botDisplayName } from '../common/Avatar';
+import type { Bot } from '../../api/types';
+import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 import { realtimeRoute, realtimeVoice, type TranscriptLine } from '../../utils/realtimeVoice';
 import { deadline, resolveSpeech, speechLocale } from '../../utils/speechRoute';
 import { localDictation } from '../../utils/localDictation';
@@ -80,8 +81,24 @@ export function voiceError(
 
 // A terminal frame may have arrived before the HTTP receipt.
 export function finalReply(thread: ThreadProjection | undefined, id: string) {
-  if (thread?.lastFinishedTurn?.id !== id) return thread?.finishedTurns?.find(turn => turn.id === id)?.reply;
-  return thread.lastFinishedTurn.reply;
+  if (!thread) return;
+  const finished = thread.lastFinishedTurn?.id === id ? thread.lastFinishedTurn : thread.finishedTurns?.find(turn => turn.id === id);
+  if (finished) return finished.reply;
+  if (thread.activeTurnId === id || !thread.retiredTurns?.includes(id)) return;
+  // A terminal snapshot and its history page can arrive in either order.
+  let exact: string | undefined;
+  let untagged: string | undefined;
+  let afterUser = false;
+  for (const m of thread.messages) {
+    if (m.optimistic || m.seq <= 0) continue;
+    if (m.role === 'user') {
+      afterUser = m.turnId === id;
+    } else if (m.role === 'assistant' && !m.toolOutput && !m.peer && !m.failed && m.content.trim()) {
+      if (m.turnId === id) exact = m.content;
+      else if (afterUser && !m.turnId) untagged = m.content;
+    }
+  }
+  return exact ?? untagged;
 }
 
 function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?: (text: string) => void) {
@@ -329,15 +346,26 @@ export function SpeechRecovery({ onSwitch }: { onSwitch?: () => void }) {
   </>;
 }
 
-export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { threadId: string; onCall?: (id: string) => void; onCollapse?: () => void; onClose: () => void }) {
+export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, owner, onReturn }: {
+  compact?: boolean; owner?: Bot; onReturn?: () => void;
+  threadId: string; onCall?: (id: string) => void; onCollapse?: () => void; onClose: () => void }) {
   const [state, dispatch] = useReducer(transition, { phase: 'idle' });
   const [leg, setLeg] = useState<'recognition' | 'thinking' | 'playback'>('recognition');
   const [muted, setMuted] = useState(false);
   const [panel, setPanel] = useState<'voice' | 'transcript' | null>(null);
   const [text, setText] = useState('');
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
+  const cascade = useRef(false);
   const native = useRef<{ interrupt: () => void; mute: (value: boolean) => void } | null>(null);
-  const nativeLines = useRef<TranscriptLine[]>([]);
+  const [readyAt, setReadyAt] = useState<number>();
+  const [elapsed, setElapsed] = useState(0);
+  useLayoutEffect(() => {
+    if (readyAt === undefined || !compact) return;
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - readyAt) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [readyAt, compact]);
   const [call] = useState(() => createVoiceCall(threadId));
   const gear = useRef<HTMLButtonElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -454,14 +482,14 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
   }, [closing, speaking, muted, settings]);
   useLayoutEffect(() => {
     if (closing) return;
-    native.current?.mute(muted);
-    if (((muted && !native.current) || settings || busy || output) && (capturing || native.current) && !playback.current) {
+    if (native.current) return native.current.mute(muted);
+    if ((muted || settings || (busy && state.phase !== 'connecting') || output) && capturing && !playback.current) {
       current.current?.abort();
       current.current = null;
       native.current = null;
       dispatch('cancel');
     }
-    if (muted || settings || busy || output || current.current || state.phase !== 'idle' || state.error)
+    if (muted || settings || (busy && cascade.current) || output || current.current || state.phase !== 'idle' || state.error)
       return;
     const run = new AbortController();
     current.current = run;
@@ -478,14 +506,20 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
         meter(0);
         const route = await realtimeRoute(signal);
         signal.throwIfAborted();
+        cascade.current = !route;
+        const ready = () => {
+          if (signal.aborted) return;
+          setReadyAt(call.markReady());
+          chimes.ready(signal);
+        };
         if (route) {
           const stream = await openMicrophone(signal);
-          const prior = nativeLines.current.length;
           operation = 'audio';
           const { bots, threads, selectedBotId } = useAppStore.getState();
           const bot = bots.find(b => b.thread_id === threadId || b.main_thread_id === threadId)
             ?? bots.find(b => b.bot_id === selectedBotId);
           await realtimeVoice(route, stream, signal, {
+            threadId, job: call.job, finalReply,
             botId: bot?.bot_id,
             botName: bot && botDisplayName(bot),
             description: bot?.profile_json?.description,
@@ -493,27 +527,25 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
             messages: threads[threadId]?.messages,
             meter,
             connected(interrupt, mute) {
-              chimes.ready(signal);
+              ready();
               native.current = { interrupt, mute };
-              if (!nativeLines.current.length) call.summarize(labels.title);
               dispatch('nativeListening');
             },
             speaking(active) { dispatch(active ? 'nativeSpeaking' : 'nativeListening'); },
             transcript(line) {
-              const lines = nativeLines.current;
-              const index = line.id ? lines.findIndex((row, i) => i >= prior && row.role === line.role && row.id === line.id) : -1;
-              if (index < 0) lines.push(line);
-              else lines[index] = line;
-              setTranscript([...lines]);
+              const lines = call.record(line);
+              setTranscript(lines);
               call.summarize(lines.map(row => `${row.role}: ${row.text}`).join('\n'));
             },
           });
           return;
         }
+        const status = useAppStore.getState().threads[threadId]?.activeTurnStatus;
+        if (status && status !== 'IDLE' && status !== 'FAILED') return dispatch('cancel');
         const input = await captureVoice(signal, {
           serverDefault: true, meter,
           text: value => { if (!signal.aborted) setText(value); },
-          mediaReady: () => chimes.ready(signal),
+          mediaReady: ready,
           listening: (finish) => {
             stop.current = finish;
             dispatch(operation === 'audio' ? 'retry' : 'start');
@@ -595,6 +627,12 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
     })();
   }, [closing, muted, settings, busy, state, threadId, capturing, output, call]);
 
+  if (compact) return <button type="button" className="voice-pill" onClick={onReturn}
+    title={owner ? botDisplayName(owner) : labels.title}>
+    {owner && <AssistantAvatar bot={owner} size="sm" />}
+    <span className="size-1.5 rounded-full bg-[var(--bot-accent)] motion-safe:animate-pulse" />
+    {[Math.floor(elapsed / 60), elapsed % 60].map(n => String(n).padStart(2, '0')).join(':')}
+  </button>;
   const statusText = state.error
     ? `${labels[leg]} · ${labels[state.error]}`
     : muted && state.phase === 'idle'
@@ -613,7 +651,8 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
           else dispatch('cancel');
         }}
       >
-        {!closing && (listening || speaking || muted) ? (
+        {!closing && readyAt !== undefined && <b key={readyAt} className="voice-ready" />}
+        {!closing && readyAt !== undefined && (listening || speaking || muted) ? (
           Array.from({ length: 14 }, (_, i) => <i key={i} />)
         ) : (
           <span className={!closing && (muted || state.error) ? '' : 'sliding'} />
@@ -652,7 +691,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
           <p role="status" className={state.error ? 'text-white/60' : 'sr-only'}>
             {statusText}
           </p>
-          {transcript.map((row, i) => <p key={i} className="voice-bubble" data-role={row.role}>{row.text}</p>)}
+          {transcript.map((row, i) => <p key={i} className="voice-bubble" data-interrupted={row.interrupted} data-role={row.role}>{row.text}</p>)}
           {text && <p className="voice-bubble" data-role="user">{text}</p>}
           {state.error && (
             <div className="mt-3 flex flex-wrap gap-3 text-left text-xs underline">

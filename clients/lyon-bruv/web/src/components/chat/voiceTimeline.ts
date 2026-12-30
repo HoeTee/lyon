@@ -3,10 +3,13 @@ import type { VoiceCall } from '../../api/types';
 import { voiceEcho } from '../../utils/voiceCall';
 import { upsertVoiceCall, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 
-export async function saveCallFeedback(call: VoiceCall, value: 'up' | 'down') {
+export async function saveCallFeedback(call: VoiceCall, value: 'up' | 'down', comment?: string) {
   const account = useAppStore.getState().user?.user_id;
   const feedback = call.feedback === value ? '' : value;
-  const receipt = await api.updateVoiceCall(call.thread_id, call.call_id, { feedback });
+  const caps = api.getCachedCapabilities();
+  const receipt = await api.updateVoiceCall(call.thread_id, call.call_id, { feedback,
+    ...(comment !== undefined && (!caps || caps.features.voice_call_v2) && { feedback_comment: comment }),
+  });
   if (account === useAppStore.getState().user?.user_id) upsertVoiceCall(receipt);
 }
 
@@ -31,7 +34,8 @@ type TimelineSource = Pick<ThreadProjection, 'threadId' | 'messages' | 'voiceCal
 export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hiddenCallId?: string) {
   const calls = new Map<string, CallRow>();
   for (const call of thread.voiceCalls ?? []) {
-    if (call.thread_id !== thread.threadId || (!call.turn_ids.length && !call.summary)) continue;
+    if (call.thread_id !== thread.threadId || (!call.turn_ids.length && !call.summary && !call.utterances?.length &&
+        !call.job_turn_ids?.length && !(call.ended_at && (call.revision || call.utterances)))) continue;
     calls.set(call.call_id, {
       id: `call-${call.call_id}`, role: 'system', createdAt: call.started_at, call, transcript: [],
     });

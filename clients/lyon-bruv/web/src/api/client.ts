@@ -809,9 +809,9 @@ export class LyonClient {
   }
 
   saveVoiceCall(threadId: string, body: Pick<VoiceCall, 'call_id' | 'started_at' | 'turn_ids'> &
-    Partial<Pick<VoiceCall, 'ended_at' | 'summary' | 'utterances'>>) {
+    Partial<Pick<VoiceCall, 'ended_at' | 'summary' | 'utterances' | 'job_turn_ids'>>) {
     return this.request<VoiceCall>('POST', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls`, {
-      keepalive: !!body.ended_at, signal: AbortSignal.timeout(15000),
+      keepalive: !!body.ended_at && new TextEncoder().encode(JSON.stringify(body)).length < 65000, signal: AbortSignal.timeout(15000),
       body: { ...body, request_id: uuidv7() },
     });
   }
