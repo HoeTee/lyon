@@ -1,3 +1,4 @@
+import { Disclosure } from '../components/common/Disclosure';
 import { useEffect, useState } from 'react';
 import { AudioLines, Check, Loader2, Mic, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -351,8 +352,7 @@ export function VoiceSettings({ addProvider = false } = {}) {
         })}
       </div>
     </div>
-    <details className="space-y-3">
-      <summary className="cursor-pointer font-semibold">{zh ? '服务器托管模型管理（高级）' : 'Server speech models (advanced)'}</summary>
+    <Disclosure className="space-y-3" buttonClassName="cursor-pointer font-semibold" label={zh ? '服务器托管模型管理（高级）' : 'Server speech models (advanced)'}>
       <p className="text-xs">{zh ? '模型下载到 Lyon 服务器，不占用此设备的存储空间。' : 'Model downloads use storage on the Lyon server, not this device.'}</p>
       {catalog && <div className="space-y-2 text-xs">
         <div className="flex items-center gap-2">
@@ -397,6 +397,6 @@ export function VoiceSettings({ addProvider = false } = {}) {
           </section>;
         })}
       </fieldset>
-    </details>
+    </Disclosure>
   </div>;
 }

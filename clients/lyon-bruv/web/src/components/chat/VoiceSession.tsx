@@ -406,7 +406,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
     playback.current?.abort();
   };
   const capturing = listening || state.phase === 'connecting' || state.phase === 'transcribing';
-  const levels = useRef<number[]>(Array(14).fill(0));
+  const levels = useRef<number[]>(Array(15).fill(0));
   const meter = (level: number) => {
     levels.current.shift();
     levels.current.push(level);
@@ -417,7 +417,8 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
   };
 
   useLayoutEffect(() => {
-    if (scroll.current && follow.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    if (!scroll.current) follow.current = true;
+    else if (follow.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [transcript, text, panel]);
   useLayoutEffect(() => {
     if (panel !== 'voice') return;
@@ -534,6 +535,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
             speaking(active) { dispatch(active ? 'nativeSpeaking' : 'nativeListening'); },
             transcript(line) {
               const lines = call.record(line);
+              if (!line.remove && !line.text.trim()) return;
               setTranscript(lines);
               call.summarize(lines.map(row => `${row.role}: ${row.text}`).join('\n'));
             },
@@ -653,7 +655,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       >
         {!closing && readyAt !== undefined && <b key={readyAt} className="voice-ready" />}
         {!closing && readyAt !== undefined && (listening || speaking || muted) ? (
-          Array.from({ length: 14 }, (_, i) => <i key={i} />)
+          Array.from({ length: levels.current.length }, (_, i) => <i key={i} />)
         ) : (
           <span className={!closing && (muted || state.error) ? '' : 'sliding'} />
         )}
@@ -667,7 +669,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         >
           <Settings />
         </button>
-        <button title={labels.transcript} aria-expanded={panel === 'transcript'} onClick={() => setPanel(panel === 'transcript' ? null : 'transcript')}>
+        <button title={locale === 'zh-CN' ? labels.transcript : panel === 'transcript' ? 'Hide transcript' : 'Show transcript'} aria-expanded={panel === 'transcript'} onClick={() => setPanel(panel === 'transcript' ? null : 'transcript')}>
           <MessageCircleMore />
         </button>
         <button
@@ -686,12 +688,15 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       </div>
       {panel === 'voice' && <div className="voice-panel" data-popover><VoiceSpeedPicker /></div>}
       {panel === 'transcript' && (
-        <div ref={scroll} className="voice-panel flex max-h-[50vh] flex-col gap-2 overflow-auto p-4 text-sm break-words"
+        <div ref={scroll} className="voice-panel voice-transcript flex max-h-[50vh] w-[340px] max-w-[calc(100vw-24px)] motion-safe:scroll-smooth flex-col gap-2 overflow-auto p-4 text-sm break-words"
           onScroll={({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32; }}>
           <p role="status" className={state.error ? 'text-white/60' : 'sr-only'}>
             {statusText}
           </p>
-          {transcript.map((row, i) => <p key={i} className="voice-bubble" data-interrupted={row.interrupted} data-role={row.role}>{row.text}</p>)}
+          {!transcript.length && !text && !state.error && <p className="py-4 text-center text-white/50">
+            {locale === 'zh-CN' ? '暂无语音转写' : 'No speech transcribed yet'}
+          </p>}
+          {transcript.map((row, i) => <p key={row.id ? `${row.role}-${row.id}` : i} className="voice-bubble" data-interrupted={row.interrupted} data-role={row.role}>{row.text}</p>)}
           {text && <p className="voice-bubble" data-role="user">{text}</p>}
           {state.error && (
             <div className="mt-3 flex flex-wrap gap-3 text-left text-xs underline">

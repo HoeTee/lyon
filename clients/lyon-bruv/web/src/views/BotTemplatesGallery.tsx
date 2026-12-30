@@ -1,3 +1,4 @@
+import { Disclosure } from '../components/common/Disclosure';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, Plug, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -30,10 +31,9 @@ function Context({ item, preview = false }: { item: BotTemplateDetail; preview?:
   return <>
     {preview && <strong>{t.instructions}</strong>}
     <p className="whitespace-pre-wrap">{item.instructions}</p>
-    <details open={preview} className="mt-4">
-      <summary>{t.memories} · {memories.length}</summary>
+    <Disclosure defaultOpen={preview} className="mt-4" label={<>{t.memories} · {memories.length}</>}>
       <ul className="list-disc space-y-1 pl-5">{memories.map((note, i) => <li key={i}>{note}</li>)}</ul>
-    </details>
+    </Disclosure>
     <small>{t.privacy}</small>
   </>;
 }
@@ -70,7 +70,7 @@ function Preview({ item, cancel, select, onBusyChange }: Pick<Props, 'select' | 
         </div>
         <p>{item.description}</p>
         {item.guardrails_note && <small>{item.guardrails_note}</small>}
-        <details><summary>{t.review}</summary><Context item={item} preview /></details>
+        <Disclosure label={t.review}><Context item={item} preview /></Disclosure>
         {!!item.routines?.length && <label className="block">
           <span className="flex items-center justify-between font-medium">{t.enable} · {item.routines.length}
             <input type="checkbox" role="switch" checked={enabled} disabled={busy} onChange={e => setEnabled(e.target.checked)} />

@@ -112,7 +112,7 @@ it('offers only package and standalone controls for inherited MCP tools', async 
   });
   const update = vi.fn().mockResolvedValue(undefined);
   await act(async () => root.render(h(BotManageModal, { bot, knowledge: { data, update, busy: false, failed: false, refresh: vi.fn() } })));
-  const tools = [...document.querySelectorAll<HTMLInputElement>('details input[type=checkbox]')];
+  const tools = [...document.querySelectorAll<HTMLInputElement>('[data-disclosure] input[type=checkbox]')];
   expect(tools.map(input => input.parentElement?.textContent)).toEqual(['read', 'write', 'search']);
   await act(async () => tools[0].click());
   expect(update).toHaveBeenCalledWith('pkg:p', { enabled: true, mode: 'PINNED_ALWAYS', disabled_tools: ['write', 'read'] });

@@ -119,11 +119,11 @@ it('previews directly, reuses only unchanged attempts, then offers targeted app 
   const select = vi.fn();
   useAppStore.getState().setCreateAssistantOpen(true);
   await act(async () => root.render(<CreateAssistantModal select={select} />));
-  await click('Start from a template');
+  await click('From template');
   await click('Add');
   expect(host.querySelector('.template-detail')).toBeNull();
   const form = host.querySelector('form')!;
-  act(() => form.querySelector('summary')!.click());
+  act(() => form.querySelector<HTMLButtonElement>('[data-disclosure] > button')!.click());
   expect(form.textContent).toContain('Check all citations.');
   expect(form.textContent).toContain('Source standards');
   const toggle = form.querySelector<HTMLInputElement>('[role=switch]')!;
@@ -177,7 +177,7 @@ async function openGallery(kind: string, select = vi.fn()) {
     else useAppStore.getState().setMarketplaceOpen(true);
     root.render(create ? <CreateAssistantModal select={select} /> : <MarketplaceModal knowledge={{} as Knowledge} />);
   });
-  await click(create ? 'Start from a template' : 'Bot templates');
+  await click(create ? 'From template' : 'Bot templates');
   await click('Add');
 }
 
@@ -212,7 +212,7 @@ it.each(['marketplace', 'create'])('exits %s gallery when capability resolves fa
   act(() => useAppStore.getState().setCapabilities({ api_major: 1, contract_version: '1', features: { bot_templates: false } }));
   expect(host.querySelector('.templates')).toBeNull();
   expect(host.querySelector('[role=dialog]')).toBeTruthy();
-  expect(host.textContent).not.toContain(kind === 'create' ? 'Start from a template' : 'Bot templates');
+  expect(host.textContent).not.toContain(kind === 'create' ? 'From template' : 'Bot templates');
 });
 
 it('ignores stale install navigation after the owner unmounts', async () => {

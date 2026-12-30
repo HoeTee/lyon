@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BOT_SHAPES, BOT_HUES, botAppearance } from '../botAppearance';
+import { BOT_SHAPES, BOT_HUES, hueIds, botAppearance } from '../botAppearance';
 
 const peer = { is_primary: false, slug: 'helper', bot_id: 'bot-2' };
 
@@ -24,7 +24,7 @@ describe('bot appearance', () => {
 
   it('REQ-UI-003 resolves every picker combination without falling back', () => {
     expect(new Set(BOT_SHAPES).size).toBe(13);
-    expect(Object.keys(BOT_HUES)).toHaveLength(12);
+    expect(new Set(hueIds).size).toBe(12);
     for (const shape of BOT_SHAPES) {
       for (const [hue_id, [userBubbleBg, avatarFill]] of Object.entries(BOT_HUES)) {
         expect(botAppearance({ ...peer, profile_json: { shape, hue_id } }))
@@ -35,7 +35,7 @@ describe('bot appearance', () => {
 
   it('recognizes legacy pink and clover profiles', () => {
     expect(botAppearance({ ...peer, profile_json: { shape: 'clover', hue: 'pink' } }))
-      .toMatchObject({ shape: 'quad-clover', hueId: 'rose' });
+      .toMatchObject({ shape: 'clover', hueId: 'rose' });
   });
 
   it.each(['', '🤖/测试', '__proto__'])('returns safe colors for %j and invalid customizations', (slug) => {

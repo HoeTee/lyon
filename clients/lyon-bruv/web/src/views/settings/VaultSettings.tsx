@@ -1,9 +1,11 @@
+import { usePopover } from '../../components/common/usePopover';
 import { useEffect, useState } from 'react';
 import { ChevronDown, Search } from 'lucide-react';
 import { api } from '../../api/client';
 import { vaultItems } from './settingsHelpers';
 
 export function VaultSettings({ zh, add }: { zh: boolean; add: (tab: 'models' | 'voice') => void }) {
+  const menu = usePopover();
   const [items, setItems] = useState<ReturnType<typeof vaultItems> | null>();
   const [category, setCategory] = useState('All');
   const [query, setQuery] = useState('');
@@ -51,20 +53,16 @@ export function VaultSettings({ zh, add }: { zh: boolean; add: (tab: 'models' | 
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        <details
-          className="relative"
-          onBlur={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
-          }}
-        >
-          <summary className="flex cursor-pointer items-center gap-1 rounded-full bg-white px-3 py-2 text-xs text-black shadow-sm ring-1 ring-black/10">
+        <div ref={menu.ref} className="relative">
+          <button type="button" aria-expanded={menu.open} onClick={() => menu.setOpen(!menu.open)}
+            className="flex cursor-pointer items-center gap-1 rounded-full bg-white px-3 py-2 text-xs text-black shadow-sm ring-1 ring-black/10">
             {zh ? '添加项目' : 'Add item'} <ChevronDown size={14} />
-          </summary>
-          <div className="absolute right-0 z-10 mt-1 grid w-36 gap-1 rounded-xl bg-[var(--bg-surface)] p-2 shadow-xl">
+          </button>
+          {menu.open && <div data-popover className="absolute right-0 z-10 mt-1 grid w-36 gap-1 rounded-xl bg-[var(--bg-surface)] p-2 shadow-xl">
             <button onClick={() => add('models')}>{categories.Models}</button>
             <button onClick={() => add('voice')}>{categories.Speech}</button>
-          </div>
-        </details>
+          </div>}
+        </div>
       </div>
       <div className="settings-card">
         {items === undefined ? (

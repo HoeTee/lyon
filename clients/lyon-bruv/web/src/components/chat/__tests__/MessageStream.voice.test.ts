@@ -134,6 +134,21 @@ describe('voice rows in MessageStream', () => {
     node.props.thread.activeTurnStatus = 'RUNNING';
     expect(renderToStaticMarkup(createElement(MessageStream, { ...node.props, hiddenCall: call.call_id }))).toContain('grok-dot');
   });
+  it('keeps Brain job progress and its durable result visible even with overlapping voice membership', () => {
+    const node = stream('spoken');
+    const { thread } = node.props;
+    thread.voiceCalls = [{ ...call, job_turn_ids: ['spoken'] }];
+    thread.activeTurnStatus = 'RUNNING';
+    thread.activeTools = [{ stepId: 's', toolName: 'web_search', status: 'running' }];
+    const renderJob = () => renderToStaticMarkup(createElement(MessageStream, { ...node.props, hiddenCall: call.call_id }));
+    expect(renderJob()).toContain('grok-live-status');
+    thread.messages.push({ id: 'c', seq: 3, role: 'assistant', turnId: 'spoken', content: 'Fresh results' });
+    thread.activeTurnId = null;
+    thread.activeTurnStatus = 'IDLE';
+    thread.activeTools = [];
+    thread.streamingText = '';
+    expect(renderJob().match(/Fresh results/g)).toHaveLength(1);
+  });
   it.each([false, true])('offers only Copy and disabled Copy request ID without an ID (user: %s)', async user => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
@@ -173,6 +188,12 @@ describe('voice rows in MessageStream', () => {
       await act(async () => disclosure.click());
       expect(host.textContent).not.toContain('hidden question');
       expect(host.textContent).toContain('typed message');
+      await act(async () => disclosure.click());
+      const collapse = host.querySelector<HTMLButtonElement>('button[aria-label="Collapse"], button[aria-label="收起"]')!;
+      expect(host.querySelector('.voice-archive-body')?.contains(collapse)).toBe(false);
+      await act(async () => collapse.click());
+      expect(disclosure.getAttribute('aria-expanded')).toBe('false');
+      expect(host.querySelector('.voice-archive')).toBeNull();
     } finally {
       await act(async () => root.unmount());
       vi.unstubAllGlobals();

@@ -1,5 +1,5 @@
 import { realtimeTasks, voiceTools, type TaskOwner } from './realtimeTasks';
-import type { VoiceUtterance } from '../api/types';
+import type { TranscriptLine } from './voiceCall';
 import { api } from '../api/client';
 import { uuidv7 } from '../api/uuidv7';
 import { useAppStore, type AppState, type ChatMessage } from '../state/store';
@@ -7,7 +7,7 @@ import { audioContext, audioSchedule } from './audioOutput';
 import { deadline } from './speechRoute';
 
 export type Route = { provider_id: string; provider_name?: string; model: string; voice?: string; openAI?: boolean };
-export type TranscriptLine = Omit<VoiceUtterance, 'id'> & { id?: string };
+export type { TranscriptLine } from './voiceCall';
 
 // The old “realtime” key also held TTS speakers. Only read dedicated call selections.
 export function callVoiceScope(state: AppState, route: Route, botId = state.selectedBotId) {
@@ -51,7 +51,7 @@ function voiceInstructions({ botName, description, instructions, messages = [] }
     `You are ${name}, an AI assistant in Lyon (an independent AI assistant product). Always identify yourself strictly as ${name} in Lyon.`,
     'Never claim to be Qwen, Tongyi Qianwen (通义千问), Alibaba, Alibaba Cloud (阿里云), OpenAI, ChatGPT, Zhipu (智谱), or any other third-party model or vendor.',
     'Have a natural phone conversation. Reply briefly and conversationally in the language of the caller. Do not read out raw Markdown syntax, URLs, or code blocks verbatim.',
-    'For real work use run_bot_task. First say e.g. 我来搜一下 or 好的，正在后台处理. Use background for long work and keep talking. Use check_task_status for progress. Typed chat is context only; never repeat its tasks.',
+    'For ANY real-time or external information, web, Twitter/X, news, weather, cloud computer, files, code, MCP or peer-bot work, you MUST speak one sentence of acknowledgment (e.g. 我来查一下) and IMMEDIATELY call run_bot_task. Never claim you cannot search or answer current questions from stale memory. Use background for long work and keep talking. Use check_task_status for progress. Typed chat is context only; never repeat its tasks.',
     'These rules take priority over the persona and chat history below.',
   ];
   const persona = [compact(description, 400), compact(instructions, 1200)].filter(Boolean);
@@ -85,9 +85,12 @@ function sessionConfig(route: Route, ga: boolean, qwen: boolean, context: VoiceC
     audio: { input: { format, turn_detection, transcription: { model: 'whisper-1' } }, output: { format, voice, speed } },
   };
   return {
-    tools: voiceTools, modalities: ['text', 'audio'], voice, speed, instructions, turn_detection,
+    tools: qwen ? voiceTools.map(({ type, ...fn }) => ({ type, function: fn })) : voiceTools,
+    modalities: ['text', 'audio'], voice, speed, instructions, turn_detection,
     input_audio_format: 'pcm16', output_audio_format: 'pcm16',
-    ...(!/^(glm|qwen3\.8-omni-flash-realtime)/i.test(route.model) && { input_audio_transcription: { model: qwen ? 'gummy-realtime-v1' : 'whisper-1' } }),
+    ...(!/^glm/i.test(route.model) && { input_audio_transcription: {
+      model: /^qwen3/i.test(route.model) ? 'qwen3-asr-flash-realtime' : qwen ? 'gummy-realtime-v1' : 'whisper-1',
+    } }),
   };
 }
 
@@ -167,6 +170,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
   const signal = AbortSignal.any([run.signal, parent]);
   let socket: WebSocket | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     signal.throwIfAborted();
@@ -190,8 +194,8 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
     const send = (type: string, payload = {}) => {
       if (!signal.aborted && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, ...payload }));
     };
-    const ga = !!route.openAI || /^gpt-realtime/i.test(route.model);
-    const qwen = !ga && /^qwen/i.test(route.model);
+    const qwen = /^qwen/i.test(route.model);
+    const ga = !qwen && (!!route.openAI || /^gpt-realtime/i.test(route.model));
     let muted = false;
     let response = '';
     let ignored = false;
@@ -200,16 +204,54 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
     const attempt = uuidv7();
     let serial = 0;
     let assistant = '';
+    let answerId = '';
     let lastLine: TranscriptLine | undefined;
     let hasAudio = false;
     let callerSpeaking = false;
+    // The local key never changes when a later commit supplies the provider ID.
+    type Slot = { id: string; text: string; complete: boolean };
+    const slots = new Map<string, Slot>();
+    let pendingUserSlot: Slot | undefined;
+    let current: Slot | undefined;
+    let answered: Slot | undefined;
+    let unansweredAnchor: string | undefined;
+    function removeSlot(slot: Slot) {
+      call.transcript({ role: 'user', id: slot.id, text: '', remove: true });
+      if (pendingUserSlot === slot) pendingUserSlot = undefined;
+      if (current === slot) current = undefined;
+      if (answered === slot) answered = undefined;
+    }
+    function beginSpeech() {
+      if (pendingUserSlot && !pendingUserSlot.text.trim()) removeSlot(pendingUserSlot);
+      pendingUserSlot = current = undefined;
+      unansweredAnchor = undefined;
+    }
+    function userSlot(itemId?: string, asr = false): Slot {
+      const known = itemId && slots.get(itemId);
+      if (known) return known;
+      let slot = itemId ? pendingUserSlot : current;
+      if (!slot) {
+        slot = { id: itemId || uuidv7(), text: '', complete: false };
+        if (!itemId) pendingUserSlot = slot;
+        current = slot;
+        const insertBefore = asr ? unansweredAnchor : undefined;
+        if (insertBefore) answered = slot;
+        unansweredAnchor = undefined;
+        call.transcript({ role: 'user', id: slot.id, text: '', insertBefore });
+      }
+      if (itemId) {
+        slots.set(itemId, slot);
+        pendingUserSlot = undefined;
+      }
+      return slot;
+    }
     let followUp = false;
     // Keep the in-flight intent through response.created: a competing VAD
     // response can be created before the server rejects our request.
     let requesting: 'followUp' | { announcement: string } | undefined;
     let contextEnabled = ga;
     const handled = new Set<string>();
-    const functionNames = new Map<string, string>();
+    const partialCalls = new Map<string, { name?: string; arguments?: unknown }>();
     const announcements = new Map<string, string>();
     let quietTimer: ReturnType<typeof setTimeout> | undefined;
     signal.addEventListener('abort', () => clearTimeout(quietTimer), { once: true });
@@ -239,11 +281,21 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       followUp = true;
       flush();
     });
-    async function invoke(item: { call_id: string; name: string; arguments: unknown }) {
-      const { call_id, name } = item;
-      if (!execute || typeof call_id !== 'string' || !call_id || handled.has(call_id)) return;
+    type ToolFields = { call_id?: string; name?: string; arguments?: unknown };
+    async function invoke(msg: ToolFields & { type: string; function?: ToolFields; item?: ToolFields & { function?: ToolFields } }) {
+      const fields = [msg, msg.item, msg.function, msg.item?.function];
+      const call_id = fields.find(f => typeof f?.call_id === 'string' && f.call_id.trim())?.call_id;
+      if (!execute || !call_id || handled.has(call_id)) return;
+      const previous = partialCalls.get(call_id);
+      const name = fields.find(f => typeof f?.name === 'string' && f.name.trim())?.name ?? previous?.name;
+      const args = fields.find(f => f?.arguments != null && f.arguments !== '')?.arguments ?? previous?.arguments;
+      if (msg.type === 'response.output_item.added' || !name || args === undefined) {
+        partialCalls.set(call_id, { name, arguments: args });
+        return;
+      }
+      partialCalls.delete(call_id);
       handled.add(call_id);
-      const result = await execute(name || functionNames.get(call_id) || '', item.arguments).catch(() => ({ status: 'error', error: 'Task submission failed' }));
+      const result = await execute(name, args).catch(() => ({ status: 'error', error: 'Task submission failed' }));
       if (signal.aborted) return;
       send('conversation.item.create', { item: { type: 'function_call_output', call_id, output: JSON.stringify(result) } });
       followUp = true;
@@ -296,9 +348,32 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
           flush();
         }, reject);
       };
-      ws.onopen = () => {
-        send('session.update', { session: sessionConfig(route, ga, qwen, call) });
+      let configAttempt = 0;
+      let acknowledged = false;
+      const session = sessionConfig(route, ga, qwen, call);
+      function updateSession() {
+        send('session.update', { event_id: `session-config-${++configAttempt}`, session });
+      }
+      function configure() {
+        if (configAttempt || signal.aborted) return;
+        clearTimeout(handshakeTimer);
+        updateSession();
         if (!ga) start();
+      }
+      function retryConfig(eventId: string | undefined, detail: string) {
+        if (!qwen || !configAttempt || /auth|api[_ -]?key|permission|forbidden|quota|rate.limit|server.error|fatal|\b40[13]\b/i.test(detail)) return false;
+        const tools = /tools/i.test(detail);
+        if (eventId !== `session-config-${configAttempt}` &&
+            (acknowledged || eventId?.startsWith('session-config-') || !(tools || /transcription|qwen3-asr/i.test(detail)))) return false;
+        if (tools && session.tools !== voiceTools) session.tools = voiceTools;
+        else if (!tools && 'input_audio_transcription' in session) delete session.input_audio_transcription;
+        else return false;
+        updateSession();
+        return true;
+      }
+      ws.onopen = () => {
+        if (!qwen) configure();
+        else handshakeTimer = setTimeout(configure, 1500);
       };
       ws.onmessage = event => {
         if (signal.aborted) return;
@@ -310,7 +385,11 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               inputRate = rate;
               encode = encoder();
             }
-            if (msg.type === 'session.updated') start();
+            if (qwen) configure();
+            if (msg.type === 'session.updated') {
+              acknowledged = true;
+              start();
+            }
             return;
           }
           const id = msg.response_id || msg.response?.id;
@@ -328,38 +407,60 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               return;
             }
             if (msg.error?.code === 'response_cancel_not_active') return;
+            if (retryConfig(msg.error?.event_id ?? msg.event_id, JSON.stringify(msg))) return;
             return fail();
           }
           if (msg.type === 'input_audio_buffer.speech_started') {
+            beginSpeech();
+            userSlot(msg.item_id);
             callerSpeaking = true;
             clearTimeout(quietTimer);
             quietTimer = undefined;
             return interrupt(false);
           }
-          if (msg.type === 'input_audio_buffer.speech_stopped') {
+          if (msg.type === 'input_audio_buffer.speech_stopped' || msg.type === 'input_audio_buffer.committed') {
+            if (msg.type === 'input_audio_buffer.speech_stopped' && current === answered && !callerSpeaking) beginSpeech();
+            userSlot(msg.item_id);
             callerSpeaking = false;
             return flush();
           }
-          if (msg.type === 'response.output_item.added' && msg.item?.type === 'function_call') {
-            functionNames.set(msg.item.call_id, msg.item.name);
-          }
           if (msg.type === 'response.function_call_arguments.done' ||
-              (msg.type === 'response.output_item.done' && msg.item?.type === 'function_call')) {
-            if (!ignored) void invoke(msg.item ?? msg);
+              ((msg.type === 'response.output_item.added' || msg.type === 'response.output_item.done') &&
+                (msg.item?.type === 'function_call' || msg.call_id || msg.item?.call_id || msg.item?.function?.call_id))) {
+            if (!ignored) void invoke(msg);
             return;
           }
-          if (msg.type === 'conversation.item.input_audio_transcription.completed') {
-            if (typeof msg.transcript === 'string' && msg.transcript.trim()) call.transcript({ role: 'user', id: msg.item_id, text: msg.transcript });
+          if (msg.type === 'conversation.item.input_audio_transcription.delta' ||
+              msg.type === 'conversation.item.input_audio_transcription.completed') {
+            if (!msg.item_id && current?.complete) current = undefined;
+            const slot = userSlot(msg.item_id, true);
+            if (slot.complete) return;
+            slot.complete = msg.type.endsWith('.completed');
+            if (slot.complete && pendingUserSlot === slot) pendingUserSlot = undefined;
+            if (slot.complete && typeof msg.transcript === 'string' && !msg.transcript.trim()) {
+              if (msg.item_id) slots.delete(msg.item_id);
+              return removeSlot(slot);
+            }
+            if (typeof msg.transcript === 'string' && msg.transcript.trim()) slot.text = msg.transcript;
+            else if (typeof msg.delta === 'string') slot.text += msg.delta;
+            if (slot.text.trim()) call.transcript({ role: 'user', id: slot.id, text: slot.text });
             return;
           }
           if (msg.type === 'response.created' || (id && id !== response)) {
             lastLine = undefined;
             hasAudio = false;
             responding = true;
+            if (response && response !== id) answerId = '';
             response = id || '';
             ignored = false;
             assistant = '';
             serial++;
+            if (msg.type === 'response.created') {
+              answerId = response || `answer-${attempt}-${serial}`;
+              unansweredAnchor = !requesting && current === answered ? answerId : undefined;
+              call.transcript({ role: 'assistant', id: answerId, text: '' });
+            }
+            answered = current;
           }
           if (msg.type === 'response.done') {
             if (msg.response?.status === 'failed') return fail();
@@ -370,6 +471,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             if (!playback.playing) setSpeaking(false);
             ignored = false;
             assistant = '';
+            answerId = '';
             serial++;
             return;
           }
@@ -388,7 +490,8 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             const next = msg.transcript ?? msg.text ?? assistant + (msg.delta ?? '');
             if (!next || next === assistant) return;
             assistant = next;
-            lastLine = { role: 'assistant', id: msg.item_id || lastLine?.id || response || `answer-${attempt}-${serial}`, text: assistant };
+            answerId ||= msg.item_id || response || `answer-${attempt}-${serial}`;
+            lastLine = { role: 'assistant', id: answerId, text: assistant };
             call.transcript(lastLine);
           }
         } catch { fail(); }
@@ -397,6 +500,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
   } finally {
     clearTimeout(timer);
     clearTimeout(idleTimer);
+    clearTimeout(handshakeTimer);
     run.abort();
     if (socket) {
       socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;

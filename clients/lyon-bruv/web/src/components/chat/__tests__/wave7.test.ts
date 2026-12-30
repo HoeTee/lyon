@@ -32,7 +32,7 @@ afterEach(() => {
 it('tracks workspace-relative widths, snaps and reopens on one capture, and remembers the expanded size', () => {
   function Workspace() {
     const [drag, onDrag] = useState<number>();
-    const stored = useAppStore(s => s.sidebarCollapsed ? 88 : s.sidebarWidth);
+    const stored = useAppStore(s => s.sidebarCollapsed ? 96 : s.sidebarWidth);
     return h('div', { className: 'grok-workspace' }, h(SidebarDivider, { width: drag ?? stored, onDrag }));
   }
   state().setSidebarWidth(364);
@@ -45,27 +45,27 @@ it('tracks workspace-relative widths, snaps and reopens on one capture, and reme
   }
   const size = () => Number(divider.getAttribute('aria-valuenow'));
   pointer('pointerdown', 364);
-  for (const [input, expected] of [[205, 280], [144, 280], [143, 88], [168, 88], [169, 280]]) {
+  for (const [input, expected] of [[440, 440], [231, 264], [230, 96], [241, 96], [242, 264]]) {
     pointer('pointermove', input);
     expect(size()).toBe(expected);
   }
-  pointer('pointerup', 169);
-  expect(size()).toBe(280);
-  expect(state().sidebarWidth).toBe(280);
-  pointer('pointerdown', 280);
+  pointer('pointerup', 242);
+  expect(size()).toBe(264);
+  expect(state().sidebarWidth).toBe(264);
+  pointer('pointerdown', 264);
   pointer('pointermove', 90);
   pointer('pointerup', 90);
-  expect(size()).toBe(88);
+  expect(size()).toBe(96);
   expect(host.querySelector('[role=separator]')).toBe(divider);
-  pointer('pointerdown', 88);
+  pointer('pointerdown', 96);
   pointer('pointermove', 390);
   pointer('pointercancel', 390);
-  expect(size()).toBe(88);
+  expect(size()).toBe(96);
   const key = (key: string) => act(() => { divider.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key })); });
   key('ArrowRight');
-  expect(size()).toBe(280);
+  expect(size()).toBe(264);
   key('ArrowLeft');
-  expect(size()).toBe(88);
+  expect(size()).toBe(96);
 });
 
 it('falls back to snapshot messages after a resync history error without losing pagination', async () => {
@@ -127,7 +127,7 @@ it('renders no progress line without a live turn', () => {
   expect(host.firstChild).toBeNull();
 });
 
-it('keeps Stop alongside the live avatar, phase and cloud badge during tool execution', () => {
+it('removes Stop alongside the live avatar, phase and cloud badge during tool execution', () => {
   const thread = createEmptyThreadProjection('chat');
   thread.activeTurnId = 'current';
   thread.activeTurnStatus = 'RUNNING';
@@ -140,7 +140,7 @@ it('keeps Stop alongside the live avatar, phase and cloud badge during tool exec
   expect(host.querySelector('.grok-live-status')?.textContent).toBe('Running a command on cloud computer…');
   expect(host.querySelector('.grok-cloud-badge')?.textContent).toBe('Cloud');
   expect(host.textContent).not.toMatch(/\bsteps?\b/i);
-  expect(host.querySelector('button')?.textContent).toBe('Stop');
+  expect(host.querySelector('button')).toBeNull();
   expect(host.querySelector('[aria-expanded], [class*="chevron"], [class*="triangle"]')).toBeNull();
 });
 

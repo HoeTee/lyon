@@ -535,9 +535,9 @@ export function Composer({
   };
 
   const hasInput = Boolean(text.trim()) || attachments.length > 0 || recording || transcribing;
-  const actionTitle = !hasInput ? t.chat.startVoiceChat : isRunning ? t.chat.steer : t.chat.send;
+  const actionTitle = !hasInput ? t.chat.startVoiceChat : t.chat.send;
   const icon = (visible: boolean) => `absolute transition-[opacity,scale] duration-100 ease-out motion-reduce:transition-none ${visible ? 'opacity-100 scale-100' : 'opacity-0 scale-70'}`;
-  const circle = 'group relative grid size-[27px] pointer-coarse:size-11 shrink-0 place-items-center rounded-full disabled:opacity-50';
+  const circle = 'group relative grid size-[31px] pointer-coarse:size-11 shrink-0 place-items-center rounded-full disabled:opacity-50';
   const iconButton = `${circle} bg-[#272727] text-[#9c9c9c] hover:text-white`;
   const accentButton = `${circle} bg-[var(--bot-accent)] text-white hover:brightness-110`;
   const tip = 'pointer-events-none absolute right-0 bottom-full z-20 mb-2 hidden whitespace-nowrap rounded-lg bg-neutral-800 px-2 py-1 text-xs text-white shadow-lg group-hover:block group-focus-visible:block';
@@ -622,7 +622,7 @@ export function Composer({
         <div ref={menu.ref} className="relative shrink-0">
           <button type="button" disabled={uploading || recording || transcribing}
             aria-expanded={menu.open} onClick={() => { setMentionOpen(false); menu.setOpen(!menu.open); }}
-            title={zh ? '更多操作' : 'More actions'} className={iconButton}>
+            aria-label={zh ? '输入框操作' : 'Composer actions'} title={zh ? '更多操作' : 'More actions'} className={iconButton}>
             {uploading ? <Loader2 size={16} className="animate-spin" /> : <Plus size={20} />}
           </button>
           {menu.open && <div data-popover className="absolute bottom-full -left-2 z-20 mb-2 w-48 rounded-[14px] border border-white/10 bg-[#202020] p-1 text-sm text-white shadow-xl">

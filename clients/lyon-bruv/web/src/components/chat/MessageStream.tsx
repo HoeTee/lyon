@@ -11,7 +11,7 @@ import {
   ChevronRight,
   AudioLines,
   ThumbsUp,
-  ThumbsDown,
+  ThumbsDown, X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Bot, InboxItem, ReplyTo, VoiceCall } from '../../api/types';
@@ -19,6 +19,7 @@ import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useApp
 import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
 import { messageGrouping } from '../../utils/messageGrouping';
+import { usePopover } from '../common/usePopover';
 import { botDisplayName } from '../common/Avatar';
 import { ChunkedMarkdown } from './ChunkedMarkdown';
 import { FloatingTaskBar } from './FloatingTaskBar';
@@ -270,8 +271,29 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   const [rating, setRating] = useState<'up' | 'down'>();
   const [comment, setComment] = useState('');
   const title = (call.title_status !== 'pending' && call.title.trim()) || getMessages(locale).voiceSession.title;
-  const quote = expanded && (call.summary.trim() || call.utterances?.map(u => `${u.role}: ${u.text}`).join('\n') ||
-    transcript.map(m => `${m.role}: ${m.content}`).join('\n'));
+  const { refs, floatingStyles } = useFloating<HTMLButtonElement>({ placement: 'bottom-start', strategy: 'fixed', whileElementsMounted: autoUpdate,
+    middleware: [offset(6), flip(), shift({ padding: 8, crossAxis: true })] });
+  const menu = usePopover(refs.floating);
+  const card = useRef<HTMLDivElement>(null);
+  const previousHeight = useRef(0);
+  useLayoutEffect(() => {
+    const el = card.current;
+    const height = previousHeight.current;
+    previousHeight.current = 0;
+    if (!height || !el?.animate || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    const motion = el.animate([{ height: `${height}px` }, { height: `${el.offsetHeight}px` }],
+      { duration: 180, easing: 'ease-out' });
+    return () => motion.cancel();
+  }, [expanded]);
+  const fullText = expanded ? call.utterances?.map(u => `${u.role}: ${u.text}`).join('\n') ||
+    transcript.map(m => `${m.role}: ${m.content}`).join('\n') || call.summary.trim() : '';
+  const quote = call.summary.trim() || fullText;
+  function toggleCard() {
+    previousHeight.current = card.current?.offsetHeight ?? 0;
+    menu.setOpen(false);
+    setRating(undefined);
+    toggle();
+  }
   const send = async (value: string) => {
     if (!rating || !await rate(rating, value)) return;
     setRating(undefined);
@@ -279,34 +301,53 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   };
   const groups = expanded ? messageGrouping(transcript) : [];
   return (
-    <div className={`mt-2 ${animate ? 'grok-msg-enter' : ''}`}>
-      <div className="flex items-center justify-center text-xs text-[var(--text-muted)] [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)]">
-        <button type="button" aria-expanded={expanded} onClick={toggle}
-          className="flex min-h-8 min-w-0 items-center gap-1.5 px-2">
+    <div ref={card} className={`mt-2 w-full overflow-hidden ${expanded ? 'voice-archive rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]' : ''} ${animate ? 'grok-msg-enter' : ''}`}>
+      <div className="relative flex h-10 items-center justify-center gap-0.5 px-10 text-xs text-[var(--text-muted)] [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)]">
+        {expanded && <div ref={menu.ref} className="absolute left-2 z-10">
+          <button ref={refs.setReference} type="button" aria-expanded={menu.open} aria-label={zh ? '更多操作' : 'More actions'} title={zh ? '更多操作' : 'More actions'}
+            onClick={() => menu.setOpen(!menu.open)} className="grid size-[23px] place-items-center rounded-full hover:bg-[var(--bg-hover)]">
+            <Ellipsis size={16} />
+          </button>
+          {menu.open && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
+            className="z-[100] grid max-h-[90dvh] w-40 max-w-[95vw] overflow-auto rounded-xl bg-[var(--bg-elevated)] p-1 text-xs text-[var(--text-primary)] shadow-xl ring-1 ring-[var(--border-hairline)] [&>button]:rounded-lg [&>button]:p-2 [&>button]:text-left [&>button:hover]:bg-[var(--bg-hover)]">
+            <button disabled={!quote || !onAddToChat} onClick={() => {
+              menu.setOpen(false);
+              onAddToChat?.(`> ${title}\n> ${quote.replace(/\n/g, '\n> ')}`);
+            }}>{zh ? '添加到聊天' : 'Add to chat'}</button>
+            <button disabled={!fullText} onClick={() => {
+              menu.setOpen(false);
+              void copyMessage(fullText, getMessages(locale));
+            }}>{zh ? '复制转写' : 'Copy transcript'}</button>
+          </div>, document.body)}
+        </div>}
+        <button key="title" type="button" aria-expanded={expanded} onClick={toggleCard}
+          className="flex h-[27px] min-w-0 items-center gap-1.5 px-2">
           <AudioLines size={14} className="shrink-0" />
           <span className="truncate">{title}</span>
           <span className="shrink-0 tabular-nums">· {call.ended_at ? callDuration(call) : zh ? '通话中' : 'In progress'}</span>
         </button>
         {call.ended_at && (['up', 'down'] as const).map(value => {
           const Icon = value === 'up' ? ThumbsUp : ThumbsDown;
-          const label = value === 'up' ? (zh ? '赞' : 'Thumbs up') : (zh ? '踩' : 'Thumbs down');
+          const label = value === 'up' ? (zh ? '赞' : 'Good') : (zh ? '踩' : 'Bad');
           return <button key={value} type="button" aria-label={label} title={label} disabled={saving}
             aria-pressed={(rating ?? call.feedback) === value} onClick={() => {
               if (call.feedback === value) { setRating(undefined); rate(value, ''); }
               else setRating(rating === value ? undefined : value);
             }}
-            className="grid size-8 shrink-0 place-items-center aria-pressed:text-[var(--bot-accent)] disabled:opacity-50">
+            className="grid size-[23px] shrink-0 place-items-center aria-pressed:text-[var(--bot-accent)] disabled:opacity-50">
             <Icon size={13} fill={call.feedback === value ? 'currentColor' : 'none'} />
           </button>;
         })}
+        {expanded && <button type="button" aria-label={zh ? '收起' : 'Collapse'} onClick={toggleCard}
+          className="absolute right-2 grid size-[27px] place-items-center"><X size={16} /></button>}
       </div>
-      {rating && <div className="mx-auto my-2 flex max-w-md flex-wrap justify-end gap-3 text-xs">
+      {rating && <div className="mx-auto my-2 flex max-w-md flex-wrap justify-end gap-3 px-4 text-xs">
         <textarea disabled={saving} className="w-full rounded-xl border border-white/10 p-2" maxLength={1000} value={comment}
           placeholder={zh ? '补充反馈（可选）' : 'Optional comment'} onChange={e => setComment(e.target.value)} />
         <button disabled={saving} onClick={() => send('')}>{zh ? '跳过评论' : 'Skip comment'}</button>
         <button disabled={saving} onClick={() => send(comment.trim())}>{zh ? '发送' : 'Send'}</button>
       </div>}
-      {expanded && <div className="flex flex-col gap-2 pb-2">
+      {expanded && <div className={`voice-archive-body flex max-h-[300px] flex-col gap-2 overflow-y-auto overscroll-contain px-4 py-3 text-sm [overflow-wrap:anywhere] ${menu.open ? 'min-h-24' : ''}`}>
         {call.utterances?.length ? call.utterances.map(u => <p key={`${u.role}-${u.id}`} className="voice-bubble whitespace-pre-wrap"
           data-role={u.role} data-interrupted={u.role === 'assistant' && u.interrupted}>{u.text}</p>) : <>
         {call.summary.trim() && <p className="mt-2 text-sm whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{call.summary}</p>}
@@ -315,8 +356,6 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
           group={groups[index]} streaming={message.id === 'stream'} entering={false}
           onQuote={onQuote} onLongPress={onLongPress} />)}
         </>}
-        {quote && onAddToChat && <button className="mt-2 text-xs text-[var(--text-secondary)] hover:underline"
-          onClick={() => onAddToChat(`> ${title}\n> ${quote.replace(/\n/g, '\n> ')}`)}>{zh ? '添加到聊天' : 'Add to chat'}</button>}
       </div>}
     </div>
   );
@@ -380,7 +419,7 @@ function ThreadStream({
       });
     }
   }
-  const { rows: messages, divider, pendingTurn } = voiceTimeline(thread, unreadAfter, hiddenCall);
+  const { rows: messages, divider, jobs, pendingTurn } = voiceTimeline(thread, unreadAfter, hiddenCall);
   const previous = useRef(thread.messages);
   const pendingCall = useRef<string>(undefined);
   const enteringCall = !hiddenCall && pendingCall.current;
@@ -419,7 +458,7 @@ function ThreadStream({
     (item.turn_id || item.payload_json?.turn_id) === thread.activeTurnId) && !otherItems.length);
   const taskTurn = thread.activeTurnId || (thread.activeTurnStatus === 'IDLE' && bot.progress_json?.turn_id);
   const submittingVoice = !!pendingTurn && pendingTurn === taskTurn && !!thread.voiceSubmission && (!hiddenCall || thread.voiceSubmission.callId === hiddenCall);
-  const voiceTask = submittingVoice || (!!taskTurn && !!thread.voiceCalls?.some(call =>
+  const voiceTask = !!taskTurn && !jobs.has(taskTurn) && (submittingVoice || !!thread.voiceCalls?.some(call =>
     call.thread_id === thread.threadId && call.turn_ids.includes(taskTurn) && (call.call_id === hiddenCall || !!call.ended_at)));
   const generating = !voiceTask && !waitingOnCard && (['QUEUED', 'RUNNING', 'WAITING', 'PAUSED'].includes(status) || !!thread.streamingText || !!thread.streamingThinking);
   const taskIndex = generating ? keys.length : -1;

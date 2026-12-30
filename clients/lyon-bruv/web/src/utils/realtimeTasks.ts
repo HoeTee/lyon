@@ -1,6 +1,6 @@
 import { api } from '../api/client';
 import { resolveProgress } from '../components/chat/FloatingTaskBar';
-import { useAppStore, type ThreadProjection } from '../state/store';
+import { retired, useAppStore, type ThreadProjection } from '../state/store';
 
 export const voiceTools = [
   {
@@ -100,9 +100,21 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     if (name !== 'run_bot_task' || typeof args.instruction !== 'string' || !args.instruction.trim() ||
         ![undefined, 'wait', 'background'].includes(args.mode)) return { status: 'error', error: 'Invalid task or arguments' };
     // The receipt may arrive after hangup. Only cancel the local wait, never the turn.
+    const { sessionEpoch } = useAppStore.getState();
     const { turn_id } = await api.submitTurn(owner.threadId, { text: args.instruction.trim() });
     if (!turn_id) return { status: 'error', error: 'Missing turn receipt' };
+    if (useAppStore.getState().sessionEpoch !== sessionEpoch) return;
     owner.job(turn_id);
+    // Show progress between the receipt and the first SSE frame, never over a newer turn.
+    useAppStore.setState(state => {
+      const current = state.threads[owner.threadId];
+      if (!current || current.activeTurnId || retired(current, turn_id) ||
+          !['IDLE', 'FAILED'].includes(current.activeTurnStatus)) return state;
+      return { threads: { ...state.threads, [owner.threadId]: { ...current,
+        activeTurnId: turn_id, activeTurnStatus: 'QUEUED', turnStartedAt: Date.now(), activeTurnRevision: 0,
+        deltaTurnId: turn_id, deltaCursor: '0-0',
+      } } };
+    });
     if (signal.aborted) return;
     const duplicate = jobs.has(turn_id);
     jobs.add(turn_id);

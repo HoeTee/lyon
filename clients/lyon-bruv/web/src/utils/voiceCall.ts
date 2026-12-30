@@ -64,6 +64,8 @@ function boundedTranscript(lines: VoiceUtterance[]) {
   return result;
 }
 
+export type TranscriptLine = Omit<VoiceUtterance, 'id'> & { id?: string; insertBefore?: string; remove?: boolean };
+
 export function createVoiceCall(threadId: string) {
   const account = useAppStore.getState().user?.user_id;
   const call_id = uuidv7();
@@ -87,13 +89,13 @@ export function createVoiceCall(threadId: string) {
     const version = ++revision;
     const caps = api.getCachedCapabilities();
     const body = { call_id, started_at, ended_at, turn_ids: [...turns], ...(summary && { summary }),
-      ...((!caps || caps.features.voice_call_v2) && { job_turn_ids: [...jobs], utterances: boundedTranscript(utterances) }),
+      ...((!caps || caps.features.voice_call_v2) && { job_turn_ids: [...jobs], utterances: boundedTranscript(utterances.filter(u => u.text.trim())) }),
     };
     const previous = state.threads[threadId]?.voiceCalls?.find(c => c.call_id === call_id);
     const optimistic: VoiceCall = {
       ...body, thread_id: threadId, bot_id: previous?.bot_id ?? botId ?? '',
       ended_at: ended_at ?? null, status: ended_at ? 'completed' : 'active', duration_sec: 0,
-      title: previous?.title ?? '', feedback: previous?.feedback ?? '', summary: summary || previous?.summary || '',
+      title: previous?.title ?? '', feedback: previous?.feedback ?? '', summary,
     };
     latest = optimistic;
     saving.add(optimistic);
@@ -144,14 +146,20 @@ export function createVoiceCall(threadId: string) {
       jobs.add(id);
       return persist();
     },
-    record(line: Omit<VoiceUtterance, 'id'> & { id?: string }) {
+    record({ insertBefore, remove, ...line }: TranscriptLine) {
       const id = line.id || uuidv7();
       const index = utterances.findIndex(u => u.id === id && u.role === line.role);
-      const offset_ms = utterances[index]?.offset_ms ?? Math.max(0, Date.now() - Date.parse(started_at));
-      const next = { ...line, id, offset_ms };
-      if (index < 0) utterances.push(next);
-      else utterances[index] = next;
-      return [...utterances];
+      if (remove) {
+        if (index >= 0) utterances.splice(index, 1);
+      } else {
+        const anchor = insertBefore ? utterances.findIndex(u => u.role === 'assistant' && u.id === insertBefore) : -1;
+        const offset_ms = utterances[index]?.offset_ms ?? utterances[anchor]?.offset_ms ?? Math.max(0, Date.now() - Date.parse(started_at));
+        const next = { ...line, id, offset_ms };
+        if (index >= 0) utterances[index] = next;
+        else if (anchor >= 0) utterances.splice(anchor, 0, next);
+        else utterances.push(next);
+      }
+      return utterances.filter(u => u.text.trim());
     },
     submitting(text: string, requestId: string) {
       useAppStore.setState(({ threads }) => {
