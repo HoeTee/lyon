@@ -23,6 +23,7 @@ type Store struct {
 	computers     map[string]seams.UserComputer
 	dispatches    map[string]seams.BotDispatch
 	memories      map[string]seams.UserMemory
+	botReceipts   map[[3]string]botReceipt
 	routines      map[string]seams.Routine
 	routineRuns   map[string]map[int64]seams.RoutineRun
 	webhooks      map[string]seams.UserWebhook
@@ -90,6 +91,7 @@ func New() *Store {
 		computers:     make(map[string]seams.UserComputer),
 		dispatches:    make(map[string]seams.BotDispatch),
 		memories:      make(map[string]seams.UserMemory),
+		botReceipts:   make(map[[3]string]botReceipt),
 		routines:      make(map[string]seams.Routine),
 		routineRuns:   make(map[string]map[int64]seams.RoutineRun),
 		webhooks:      make(map[string]seams.UserWebhook),
