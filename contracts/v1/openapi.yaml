@@ -163,6 +163,104 @@ components:
               routines_tokens: { type: integer, format: int64 }
               bot_tokens: { type: integer, format: int64 }
               total_tokens: { type: integer, format: int64 }
+    Bot:
+      type: object
+      required: [id, display_name]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        main_thread_id: { type: string }
+        instructions: { type: string }
+        avatar_shape: { type: string }
+        avatar_color: { type: string }
+        accent_tint: { type: string }
+        model: { type: string }
+        reasoning_effort: { type: string }
+    BotTemplateCategory:
+      type: object
+      required: [id, label]
+      properties:
+        id: { type: string, description: Value for the category query parameter }
+        label: { type: string }
+    BotTemplateSummary:
+      type: object
+      required: [id, slug, display_name, author, category, featured, description]
+      properties:
+        id: { type: string }
+        slug: { type: string }
+        display_name: { type: string }
+        author: { type: string }
+        author_badge: { type: string }
+        category: { type: string, description: BotTemplateCategory ID }
+        teams: { type: array, items: { type: string } }
+        featured: { type: boolean }
+        avatar_shape: { type: string }
+        avatar_color: { type: string }
+        accent_tint: { type: string }
+        description: { type: string }
+        required_apps: { type: array, items: { type: string } }
+        updated_at: { type: string, format: date-time }
+        version: { type: string }
+    BotTemplateDetail:
+      description: Portable blueprint containing only template-authored content and no credentials or private history.
+      allOf:
+        - $ref: '#/components/schemas/BotTemplateSummary'
+        - type: object
+          required: [instructions]
+          properties:
+            instructions: { type: string }
+            seed_memories: { type: array, items: { type: string } }
+            playbooks:
+              type: array
+              items:
+                type: object
+                properties:
+                  name: { type: string }
+                  instructions: { type: string }
+            routines:
+              type: array
+              items:
+                type: object
+                properties:
+                  name: { type: string }
+                  cron: { type: string, description: Five-field cron expression }
+                  timezone: { type: string, description: IANA time zone }
+                  prompt: { type: string }
+            guardrails_note: { type: string }
+    BotCreationRequestID:
+      type: string
+      format: uuid
+      description: Client-generated UUIDv7. Replaying the same request returns the original receipt.
+      pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$'
+    BotTemplateInstallReq:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id: { $ref: '#/components/schemas/BotCreationRequestID' }
+        display_name: { type: string }
+        enable_routines: { type: boolean }
+    BotDuplicateReq:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id: { $ref: '#/components/schemas/BotCreationRequestID' }
+        display_name: { type: string }
+    BotCreationResp:
+      type: object
+      required: [bot, thread_id]
+      properties:
+        bot: { $ref: '#/components/schemas/Bot' }
+        thread_id: { type: string, description: Main thread of the newly created Bot }
+    BotTemplateInstallResp:
+      allOf:
+        - $ref: '#/components/schemas/BotCreationResp'
+        - type: object
+          properties:
+            missing_apps: { type: array, items: { type: string } }
+            installed_skills: { type: array, items: { type: string } }
+            created_routines: { type: integer, minimum: 0 }
     BotProgress:
       type: object
       properties:
@@ -432,6 +530,7 @@ components:
             voice_mode: { type: boolean }
             voice_call_v2: { type: boolean, description: 'Supports voice call utterances, feedback comments, title status, revision and job turn IDs' }
             per_bot_bundles: { type: boolean, description: Independent bot bundle mounts supported }
+            bot_templates: { type: boolean, example: true, description: 'Supports the Bot template gallery, template installation and private Bot copies' }
             cookie_auth:
               type: boolean
               description: Server supports HttpOnly lyon_session cookie authentication and optional cookie_only login/register
@@ -647,6 +746,61 @@ paths:
       responses:
         "200": { description: 'text/event-stream (event: session_feed)' }
 
+  /v1/bot-templates:
+    get:
+      summary: Browse the Bot template gallery
+      parameters:
+        - { name: category, in: query, schema: { type: string } }
+        - { name: q, in: query, description: Search text, schema: { type: string } }
+        - { name: featured, in: query, schema: { type: boolean } }
+      responses:
+        "200":
+          description: Matching templates and available gallery categories
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates, categories]
+                properties:
+                  templates: { type: array, items: { $ref: '#/components/schemas/BotTemplateSummary' } }
+                  categories: { type: array, items: { $ref: '#/components/schemas/BotTemplateCategory' } }
+
+  /v1/bot-templates/{id}:
+    get:
+      summary: Get a portable Bot template blueprint
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Full template blueprint
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BotTemplateDetail' }
+        "404": { description: Template not found }
+
+  /v1/bot-templates/{id}/install:
+    post:
+      summary: Install a Bot template (HUMAN_ORIGIN only; idempotent by request_id)
+      description: >
+        Create an isolated Bot and a fresh main thread in the caller's account
+        from the blueprint. Never copy credentials or private history.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BotTemplateInstallReq' }
+      responses:
+        "201":
+          description: Installed Bot and setup results
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BotTemplateInstallResp' }
+        "400": { description: Invalid installation request }
+        "404": { description: Template not found }
+        "409": { description: request_id reused with a different payload }
+
   /v1/bots:
     get:
       summary: List all account-level persistent Bots (including primary flag, hidden state, main_thread_id, and optional thread_preview snippet)
@@ -703,6 +857,30 @@ paths:
       responses:
         "202": { description: 'Returns lifecycle_status (REMOVED or QUARANTINED_UNKNOWN) and unresolved_count' }
         "409": { description: Cannot delete active Primary Bot before transferring primary status }
+
+  /v1/bots/{bid}/duplicate:
+    post:
+      summary: Create a private Bot copy (HUMAN_ORIGIN only; idempotent by request_id)
+      description: >
+        Create an isolated Bot with a fresh main thread in the caller's account.
+        Copy only identity, instructions, avatar, model settings and non-secret
+        bindings. Strip all credentials and private chat history.
+      parameters:
+        - { name: bid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BotDuplicateReq' }
+      responses:
+        "201":
+          description: Private Bot copy and its main thread
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BotCreationResp' }
+        "400": { description: Invalid duplication request }
+        "404": { description: Source Bot not found }
+        "409": { description: request_id reused with a different payload }
 
   /v1/bots/{bid}/progress:
     get:
