@@ -28,7 +28,6 @@ import { AssistantAvatar, botDisplayName } from '../common/Avatar';
 import { useVoiceChoices, VoiceSpeedPicker } from '../chat/VoiceSpeedPicker';
 import { createPortal } from 'react-dom';
 import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/react-dom';
-import { realtimeRoute } from '../../utils/realtimeVoice';
 import { Library } from './Library';
 
 function buildCron(
@@ -85,14 +84,6 @@ function InspectorVoiceMenu() {
   const [open, setOpen] = useState(false);
   const settingsOpen = useAppStore(s => s.settingsOpen);
   const choices = useVoiceChoices(Number(settingsOpen));
-  const [callVoice, setCallVoice] = useState<string>();
-  useEffect(() => {
-    const run = new AbortController();
-    void realtimeRoute(run.signal).then(route => {
-      if (!run.signal.aborted) setCallVoice(route?.voice);
-    }, () => { if (!run.signal.aborted) setCallVoice(undefined); });
-    return () => run.abort();
-  }, [settingsOpen]);
   const { refs, floatingStyles } = useFloating<HTMLButtonElement>({
     open, placement: 'bottom-end', strategy: 'fixed', whileElementsMounted: autoUpdate,
     middleware: [offset(4), flip({ padding: 8 }), shift({ padding: 8, crossAxis: true })],
@@ -121,7 +112,7 @@ function InspectorVoiceMenu() {
       document.removeEventListener('keydown', escape, true);
     };
   }, [open, refs]);
-  const voice = callVoice || choices.selected?.name || (choices.loading ? '…' : choices.failed ? (zh ? '不可用' : 'Unavailable') : (zh ? '默认' : 'Default'));
+  const voice = choices.selected?.name || (choices.loading ? '…' : choices.failed ? (zh ? '不可用' : 'Unavailable') : (zh ? '默认' : 'Default'));
   const label = getMessages(locale).voiceSession.openSettings;
   return <>
     <button ref={refs.setReference} className="ml-auto flex min-w-0 items-center gap-1 p-3 text-[13px] whitespace-nowrap" aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>

@@ -673,6 +673,10 @@ const initialTheme: ThemeMode = (() => {
 })();
 
 const savedEngine = readStorage<string>('lyon-bruv:voiceEngine', 'auto');
+const savedRealtime = readStorage<string>('lyon-bruv:realtimeProviderId', '');
+const savedSpeech = readStorage<string>('lyon-bruv:speechProviderId', '');
+// Earlier clients wrote the same WebSocket ID to both preferences.
+const duplicatedRealtime = !!savedRealtime && savedRealtime === savedSpeech;
 export type SettingsTab = 'general' | 'account' | 'voice' | 'models' | 'usage' | 'bot' | 'permissions' | 'vault';
 export function resolveLanguage(language: Preferences['language']): Locale {
   if (language !== 'auto') return language;
@@ -781,7 +785,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   mobileSidebarOpen: false,
   selectedModelOverride: '',
   reasoningEffort: 'medium',
-  voiceEngine: savedEngine === 'browser' || savedEngine === 'cloud' ? savedEngine : 'auto',
+  voiceEngine: savedEngine === 'browser' || (savedEngine === 'cloud' && !duplicatedRealtime) ? savedEngine : 'auto',
   voiceSttModel: readStorage<string>('lyon-bruv:voiceSttModel', ''),
   voiceTtsModel: readStorage<string>('lyon-bruv:voiceTtsModel', ''),
   voiceTtsVoice: readStorage<string>('lyon-bruv:voiceTtsVoice', ''),
@@ -789,8 +793,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   browserVoice: readStorage<string>('lyon-bruv:browserVoice', ''),
   voiceProviderId: readStorage<string>('lyon-bruv:voiceProviderId', ''),
   voiceSpeed: readStorage<number>('lyon-bruv:voiceSpeed', 1),
-  speechProviderId: readStorage<string>('lyon-bruv:speechProviderId', ''),
-  realtimeProviderId: readStorage<string>('lyon-bruv:realtimeProviderId', ''),
+  speechProviderId: duplicatedRealtime ? '' : savedSpeech,
+  realtimeProviderId: savedRealtime,
   speechLanguage: readStorage<string>('lyon-bruv:speechLanguage', ''),
   localStt: readStorage<boolean>('lyon-bruv:localStt', false),
   localTts: readStorage<boolean>('lyon-bruv:localTts', false),
@@ -802,7 +806,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const previous = readStorage('lyon-bruv:speechAccount', '');
       if (previous && previous !== user.user_id) {
         get().setVoiceConfig({ voiceEngine: 'auto', localStt: false, localTts: false, browserStt: false,
-          browserTts: false, speechProviderId: '', voiceProviderId: '', voiceTtsVoice: '', voiceSttModel: '', voiceTtsModel: '' });
+          browserTts: false, realtimeProviderId: '', speechProviderId: '', voiceProviderId: '', voiceTtsVoice: '', voiceSttModel: '', voiceTtsModel: '' });
       }
       writeStorage('lyon-bruv:speechAccount', user.user_id);
     }
@@ -914,7 +918,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         voiceProviderId: patch.voiceProviderId ?? state.voiceProviderId,
         voiceSpeed: patch.voiceSpeed ?? state.voiceSpeed,
         speechProviderId: patch.speechProviderId ?? state.speechProviderId,
-        realtimeProviderId: patch.realtimeProviderId ?? (patch.speechProviderId === undefined ? state.realtimeProviderId : ''),
+        realtimeProviderId: patch.realtimeProviderId ?? state.realtimeProviderId,
         speechLanguage: patch.speechLanguage ?? state.speechLanguage,
         localStt: patch.localStt ?? state.localStt,
         localTts: patch.localTts ?? state.localTts,

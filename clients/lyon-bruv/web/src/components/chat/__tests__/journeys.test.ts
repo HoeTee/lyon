@@ -502,6 +502,29 @@ it('creates a Bot via the same overlay-replacing route as sidebar selection', as
   expect(state().manageBotId).toBeNull();
 });
 
+it('pairs accent colors on the selected model preset and gives disabled Save explicit contrast', async () => {
+  state().setSettingsOpen(true, 'models');
+  vi.spyOn(api, 'listWebhooks').mockResolvedValue([]);
+  vi.spyOn(api, 'listModels').mockResolvedValue([]);
+  vi.spyOn(api, 'listProviders').mockResolvedValue([]);
+  const name = 'Custom OpenAI-Compatible';
+  vi.spyOn(api, 'listProviderPresets').mockResolvedValue([{ id: 'custom', name, base_url: '' }]);
+  const original = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  try {
+    await render(h(SettingsModal));
+    await click('Add provider');
+    expect(button(name).getAttribute('aria-pressed')).toBe('true');
+    const save = button('Save provider');
+    for (const el of [button(name), save]) {
+      expect(el.classList.contains('bg-[var(--accent)]')).toBe(true);
+      expect(el.classList.contains('text-[var(--accent-fg)]')).toBe(true);
+    }
+    expect(save.disabled).toBe(true);
+    expect(save.className).toContain('disabled:bg-neutral-600 disabled:text-white dark:disabled:bg-neutral-300 dark:disabled:text-neutral-900');
+  } finally { HTMLElement.prototype.scrollIntoView = original; }
+});
+
 it('updates, disables, enables and deletes a webhook by ID with a fresh GET per mutation', async () => {
   state().setSettingsOpen(true, 'general');
   let hooks = [{ channel: 'news', url: 'https://example.org/a', webhook_id: 'id', enabled: true }];

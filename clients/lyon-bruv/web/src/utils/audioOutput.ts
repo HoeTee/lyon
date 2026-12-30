@@ -188,6 +188,7 @@ async function withActivation(play: () => Promise<void>, signal: AbortSignal, bl
 }
 
 type PlaybackOptions = {
+  serverDefault?: boolean;
   ready?: () => void;
   meter?: (level: number) => void;
   candidate?: string;
@@ -214,7 +215,7 @@ function claimOutput(parent: AbortSignal) {
 async function speechPlayer(signal: AbortSignal, options: PlaybackOptions, streaming = false) {
   const { ready, meter, candidate, scope, blocked } = options;
   const { locale, speechLanguage, voiceSpeed, browserVoice, voiceEngine } = useAppStore.getState();
-  const route = await resolveSpeech('tts', signal);
+  const route = await resolveSpeech('tts', signal, options.serverDefault);
   if (scope && route.scope !== scope) throw new Error('Speech route changed');
   const speed = Math.max(.5, Math.min(2, voiceSpeed));
   const voice = candidate ?? route.voice;
@@ -236,7 +237,7 @@ async function speechPlayer(signal: AbortSignal, options: PlaybackOptions, strea
           text: chunk, voice: voice || undefined, language: speechLanguage || 'auto', signal: deadline(signal) });
         if (!blob.size || !blob.type.startsWith('audio/')) throw new Error('Invalid speech response');
       } catch (error) {
-        if (candidate || voiceEngine !== 'auto' || route.params.mode === 'local' ||
+        if (candidate || (!options.serverDefault && voiceEngine !== 'auto') || route.params.mode === 'local' ||
           !(error instanceof APIError && error.status === 503 && error.code === 'UNAVAILABLE')) throw error;
         browser = true;
       }

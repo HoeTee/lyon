@@ -202,6 +202,7 @@ type Capture = {
   text?: (text: string, final?: boolean, stable?: string) => void;
   meter?: Meter;
   dictation?: boolean;
+  serverDefault?: boolean;
 };
 
 async function record(signal: AbortSignal, capture: Capture) {
@@ -254,8 +255,9 @@ async function record(signal: AbortSignal, capture: Capture) {
 }
 
 export async function captureVoice(signal: AbortSignal, capture: Capture) {
-  const { locale, speechLanguage, voiceEngine } = useAppStore.getState();
-  const route = voiceEngine === 'browser' ? undefined : await resolveSpeech('stt', signal);
+  const { locale, speechLanguage } = useAppStore.getState();
+  const voiceEngine = capture.serverDefault ? 'auto' : useAppStore.getState().voiceEngine;
+  const route = voiceEngine === 'browser' ? undefined : await resolveSpeech('stt', signal, capture.serverDefault);
   signal.throwIfAborted();
   if (route && !route.browser) {
     const transcribe = async (blob: Blob) => {
@@ -314,12 +316,12 @@ export async function captureVoice(signal: AbortSignal, capture: Capture) {
   }
 }
 
-export function SpeechRecovery({ onSwitch }: { onSwitch: () => void }) {
+export function SpeechRecovery({ onSwitch }: { onSwitch?: () => void }) {
   const labels = getMessages(useAppStore(s => s.locale)).voiceSession;
   const browser = useAppStore(s => s.voiceEngine === 'browser');
   const settings = useAppStore(s => s.settingsOpen);
   return <>
-    {!browser && <button onClick={() => {
+    {onSwitch && !browser && <button onClick={() => {
       useAppStore.getState().setVoiceConfig({ voiceEngine: 'browser' });
       onSwitch();
     }}>{labels.switchBrowser}</button>}
@@ -484,6 +486,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
           const bot = bots.find(b => b.thread_id === threadId || b.main_thread_id === threadId)
             ?? bots.find(b => b.bot_id === selectedBotId);
           await realtimeVoice(route, stream, signal, {
+            botId: bot?.bot_id,
             botName: bot && botDisplayName(bot),
             description: bot?.profile_json?.description,
             instructions: bot?.profile_json?.instructions,
@@ -508,7 +511,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
           return;
         }
         const input = await captureVoice(signal, {
-          meter,
+          serverDefault: true, meter,
           text: value => { if (!signal.aborted) setText(value); },
           mediaReady: () => chimes.ready(signal),
           listening: (finish) => {
@@ -531,7 +534,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
         playback.current = new AbortController();
         const playing = AbortSignal.any([signal, playback.current.signal]);
         let started = false;
-        const queue = streamVoice(playing, { meter, ready: () => {
+        const queue = streamVoice(playing, { serverDefault: true, meter, ready: () => {
           if (started || playing.aborted) return;
           started = true;
           setLeg('playback');
@@ -654,7 +657,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall }: { thread
           {state.error && (
             <div className="mt-3 flex flex-wrap gap-3 text-left text-xs underline">
               <button onClick={() => dispatch('cancel')}>{labels.start}</button>
-              {state.error !== 'noSpeech' && state.error !== 'submitUnknown' && <SpeechRecovery onSwitch={() => dispatch('cancel')} />}
+              {state.error !== 'noSpeech' && state.error !== 'submitUnknown' && <SpeechRecovery />}
             </div>
           )}
         </div>

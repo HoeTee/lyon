@@ -711,11 +711,13 @@ svg.bot-idle:hover .bot-gaze { transform: translate(6px, 4px); }
 .settings-pane :is(input, select) {
   @apply min-w-0 max-w-full rounded-lg border border-black/10 bg-white px-3 py-1.5 text-[13.5px] dark:border-white/10 dark:bg-[#1A1A1A];
 }
-.settings-pane :where(button:not([role="switch"])) {
-  @apply max-w-full rounded-full bg-black/5 px-3 py-1.5 text-[13px] hover:brightness-110 disabled:opacity-40 dark:bg-white/[0.06];
-}
-.settings-pane button[aria-pressed] {
-  @apply bg-transparent px-2 text-xs text-[var(--text-muted)] aria-pressed:bg-black/10 aria-pressed:text-[var(--text-primary)] dark:aria-pressed:bg-white/10;
+@layer components {
+  .settings-pane :where(button:not([role="switch"])) {
+    @apply max-w-full rounded-full bg-black/5 px-3 py-1.5 text-[13px] hover:brightness-110 disabled:cursor-not-allowed dark:bg-white/[0.06];
+  }
+  .settings-pane button[aria-pressed] {
+    @apply bg-transparent px-2 text-xs text-[var(--text-secondary)] aria-pressed:bg-black/10 aria-pressed:text-[var(--text-primary)] dark:aria-pressed:bg-white/10;
+  }
 }
 .settings-pane kbd {
   @apply inline-block rounded border border-current/10 bg-black/5 px-1.5 py-0.5 font-sans text-xs text-[var(--text-secondary)] dark:bg-white/[0.06];
@@ -738,8 +740,7 @@ svg.bot-idle:hover .bot-gaze { transform: translate(6px, 4px); }
 .speech-row.cloud { grid-template-columns: minmax(0, 1fr) 6rem 7.25rem; }
 .speech-row .compact-metric { display: none; }
 .settings-pane .speech-settings button:not([role="switch"]) { padding: .4rem .55rem; }
-.speech-settings button:enabled:hover { background: var(--bg-hover); }
-.speech-settings fieldset:disabled { opacity: .7; }
+
 @container (max-width: 32rem) {
   .speech-row, .speech-row.cloud { grid-template-columns: minmax(0, 1fr) auto; padding: .75rem; }
   .speech-row .metric { display: none; }
