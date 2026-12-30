@@ -3,6 +3,7 @@ import { act, createElement as h, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../../api/client';
+import { toast } from 'sonner';
 import * as streams from '../../../sse/stream';
 import * as realtime from '../../../utils/realtimeVoice';
 import type { Bot, BotBundleView, InboxItem, VoiceCall } from '../../../api/types';
@@ -563,6 +564,57 @@ async function mountVoiceWorkbench() {
   await render(h(WorkbenchView));
   return snapshots;
 }
+
+it('keeps the installation preview open on Escape until the write settles', async () => {
+  await mountVoiceWorkbench();
+  const item = { id: 'scout', slug: 'scout', display_name: 'Scout', author: 'Lyon Team', category: 'research',
+    featured: false, description: 'Find sources.', instructions: 'Check sources.' };
+  vi.spyOn(api, 'listBotTemplates').mockResolvedValue({ templates: [item], categories: [] });
+  vi.spyOn(api, 'getBotTemplate').mockResolvedValue(item);
+  let fail!: () => void;
+  vi.spyOn(api, 'installBotTemplate').mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+  act(() => state().setCreateAssistantOpen(true));
+  await click('Start from a template ↗');
+  await click('Add');
+  await click('Add Bot');
+  const escape = () => act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+  escape();
+  expect(host.querySelector('.template-preview')).toBeTruthy();
+  expect(state().createAssistantOpen).toBe(true);
+  await act(async () => fail());
+  escape();
+  expect(host.querySelector('.template-preview')).toBeNull();
+  act(() => history.replaceState(null, '', '/'));
+});
+
+it('Share retries a failed private copy and opens the new main chat', async () => {
+  const error = vi.spyOn(toast, 'error');
+  const success = vi.spyOn(toast, 'success');
+  const copy = { ...club, bot_id: 'copy', main_thread_id: 'fresh', thread_id: 'fresh' };
+  const snapshots = await mountVoiceWorkbench();
+  vi.mocked(api.listBots).mockResolvedValue([bot, club, copy]);
+  const receipt = { bot: { id: 'copy', display_name: 'Club (Copy)', main_thread_id: 'fresh', avatar_shape: 'hexagon',
+    avatar_color: '#F07B32', accent_tint: '#F07B3226' }, thread_id: 'fresh' };
+  const duplicate = vi.spyOn(api, 'duplicateBot').mockRejectedValueOnce(new Error()).mockResolvedValue(receipt);
+  await click('Share');
+  const menu = host.querySelector('[data-popover]')!;
+  expect(menu.textContent).toContain('Copy conversation');
+  const action = [...menu.querySelectorAll('button')].find(b => b.textContent?.startsWith('Create a copy of this Bot'))!;
+  await act(async () => action.click());
+  expect(error).toHaveBeenCalledWith('Couldn’t create a copy. Please try again.');
+  expect(state().selectedBotId).toBe('a');
+  await act(async () => action.click());
+  expect(duplicate).toHaveBeenCalledWith('a', { request_id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/) });
+  expect(api.listBots).toHaveBeenCalledTimes(2);
+  expect(duplicate.mock.calls[1]).toEqual(duplicate.mock.calls[0]);
+  expect(state().selectedBotId).toBe(receipt.bot.id);
+  expect(state().bots.every(b => b.bot_id && b.slug)).toBe(true);
+  expect(location.pathname).toBe('/assistant/copy');
+  expect(snapshots.mock.calls.some(([id]) => id === receipt.thread_id)).toBe(true);
+  expect(success).toHaveBeenCalledWith('Bot copied', undefined);
+  expect(host.querySelector('[data-popover]')).toBeNull();
+  act(() => history.replaceState(null, '', '/'));
+});
 
 it.each(['hangup', 'remove', 'session'])('keeps the owner connection across navigation until %s', async end => {
   vi.useFakeTimers();

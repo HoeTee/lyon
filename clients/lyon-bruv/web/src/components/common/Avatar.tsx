@@ -1,7 +1,7 @@
 import type { Bot } from '../../api/types';
 import { botAppearance } from '../../utils/botAppearance';
 
-const sizes = { mention: 15, xs: 20, sm: 24, md: 38, lg: 58, xl: 64, preview: 72 };
+const sizes = { mention: 15, xs: 20, sm: 24, md: 38, role: 48, lg: 58, xl: 64, preview: 72, hero: 96 };
 const silhouettes = {
   circle: <path d="M31 2C49 1 62 15 62 32S49 62 32 62S2 50 2 33S14 3 31 2Z" />,
   'hex-flower': <path d="M20 10C24 -2 41 -1 44 11C57 6 66 21 56 32C66 44 56 58 44 53C40 66 23 65 20 53C6 58 -2 42 8 32C-2 21 7 6 20 10Z" />,

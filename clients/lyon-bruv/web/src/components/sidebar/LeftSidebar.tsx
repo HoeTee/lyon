@@ -110,7 +110,7 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
   const create = <button type="button" className="sidebar-icon bg-[var(--bg-elevated)]" title={t.sidebar.newAssistant}
     onClick={() => open(() => setCreateAssistantOpen(true))}><Plus size={20} /></button>;
   const utilities = <>
-    <button type="button" className="sidebar-icon bg-[var(--bg-elevated)]" title={t.sidebar.marketplace}
+    <button type="button" className="sidebar-icon bg-[var(--bg-elevated)]" title={t.templates.connect}
       onClick={() => open(() => setMarketplaceOpen(true))}><LayoutGrid size={17} /></button>
     <button type="button" className="sidebar-icon bg-[var(--bot-accent)] text-black" title={`${t.drawer.computer.cloudTitle} · ${cloudStatus}`}
       onClick={() => open(() => { useAppStore.getState().setManageBotId(null); setDrawerOpen(true, 'computer'); })}><CloudCog size={18} /></button>

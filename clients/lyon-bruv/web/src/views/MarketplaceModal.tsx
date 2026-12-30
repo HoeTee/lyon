@@ -1,4 +1,5 @@
 import { SheetHeader } from './SheetHeader';
+import { BotTemplatesGallery, useTemplateModal } from './BotTemplatesGallery';
 import { attach, type Knowledge, type Resource } from '../state/botKnowledge';
 import { botDisplayName } from '../components/common/Avatar';
 import React, { useRef, useState } from 'react';
@@ -41,7 +42,9 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const zh = locale === 'zh-CN';
-  const title = t.marketplace.title;
+  const supported = useAppStore(s => s.capabilities?.features?.bot_templates);
+  const title = supported ? t.templates.connect : t.marketplace.title;
+  const { templates, setTemplates, setInstalling, close } = useTemplateModal(setOpen);
   const tags = [...new Set(presets.flatMap(p => p.tags ?? []).filter(Boolean))];
   const q = query.trim().toLowerCase();
   const results = data?.catalog.filter(item => (!category || item.preset?.tags?.includes(category)) &&
@@ -146,27 +149,28 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
   return (
     <div
       className="grok-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-      onClick={() => setOpen(false)}
+      onClick={close}
     >
       <div
-        role="dialog" aria-modal="true" aria-label={title}
-        className="grok-dialog secondary-sheet flex max-h-[85vh] w-full max-w-[850px] flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#202020] dark:ring-white/10"
+        role="dialog" aria-modal="true" aria-label={templates ? t.templates.title : title}
+        className="grok-dialog secondary-sheet flex h-[85dvh] w-full max-w-[1040px] flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl ring-1 ring-black/10 dark:bg-[#202020] dark:ring-white/10"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
+        {templates ? <BotTemplatesGallery back={() => setTemplates(false)} onBusyChange={setInstalling} close={close} /> : <>
         <SheetHeader title={`${title} · ${count}`} back={() => setOpen(false)} />
-        <div className="hidden sm:flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-4">
-          <div>
+        <div className={`${supported === false ? 'hidden sm:flex' : 'flex'} items-center justify-between gap-4 border-b border-[var(--border-hairline)] px-4 sm:px-6 py-3 sm:py-4`}>
+          <div className="hidden sm:block">
             <h2 className="text-lg font-semibold text-[var(--text-primary)]">
               {title} <span className="ml-2 rounded-full bg-current/5 px-2 py-1 text-xs font-normal">{count}</span>
             </h2>
 
           </div>
+          {supported !== false && <button className="tpl-pill ml-auto" disabled={uploading || !!busyId} onClick={() => setTemplates(true)}>{t.templates.title} ↗</button>}
           <button
             type="button"
-            onClick={() => setOpen(false)}
+            onClick={close}
             aria-label={t.common.close}
-            className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+            className="hidden rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] sm:block"
           >
             <X className="h-4.5 w-4.5" />
           </button>
@@ -349,6 +353,7 @@ export function MarketplaceModal({ targetBotId, knowledge }: { targetBotId?: str
             </div>
           )}
         </div>
+        </>}
       </div>
     </div>
   );
