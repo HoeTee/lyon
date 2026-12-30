@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, expectTypeOf, vi } from 'vitest';
 import { LyonClient } from '../client';
 
 const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -130,7 +130,13 @@ describe('speech and per-Bot bundle contracts', () => {
     const requests = mockGateway();
     const client = new LyonClient();
     try {
-      const body = { call_id: 'c?', started_at: new Date().toISOString(), turn_ids: ['a'] };
+      type Save = Parameters<typeof client.saveVoiceCall>[1];
+      expectTypeOf<Save['utterances']>().toEqualTypeOf<{
+        id: string; role: 'user' | 'assistant'; text: string; interrupted?: boolean; played_ms?: number; offset_ms?: number;
+      }[] | undefined>();
+      expectTypeOf<Awaited<ReturnType<typeof client.saveVoiceCall>>['title_status']>().toEqualTypeOf<'pending' | 'ready' | 'failed' | undefined>();
+      const body: Save = { call_id: 'c?', started_at: new Date().toISOString(), turn_ids: ['a'],
+        utterances: [{ id: 'u', role: 'assistant', text: 'Hello', interrupted: true, played_ms: 200, offset_ms: 50 }] };
       await client.listVoiceCalls('t/1');
       await client.saveVoiceCall('t/1', body);
       await client.updateVoiceCall('t/1', 'c?', { feedback: 'down' });
@@ -154,6 +160,8 @@ describe('speech and per-Bot bundle contracts', () => {
       await client.deleteSpeechModel('a/b');
       await client.listSpeechProviders();
       const config = { name: 'Speech', protocol: 'openai_compatible' as const, base_url: 'https://example.org' };
+      await client.testSpeechProviderConfig(config);
+      await client.testSpeechProvider('a/b', { voice: 'Luna' });
       await client.createSpeechProvider(config);
       await client.deleteSpeechProvider('p?');
       expect(requests).toEqual([
@@ -162,6 +170,8 @@ describe('speech and per-Bot bundle contracts', () => {
         { method: 'PUT', path: '/v1/speech/models/a%2Fb/activate', body: { language: 'ja' } },
         { method: 'DELETE', path: '/v1/speech/models/a%2Fb' },
         { method: 'GET', path: '/v1/speech/providers' },
+        { method: 'POST', path: '/v1/speech/providers/test', body: config },
+        { method: 'POST', path: '/v1/speech/providers/a%2Fb/test', body: { voice: 'Luna' } },
         { method: 'POST', path: '/v1/speech/providers', body: config },
         { method: 'DELETE', path: '/v1/speech/providers/p%3F' },
       ]);

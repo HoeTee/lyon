@@ -73,11 +73,24 @@ it('renders the full speed range, language selector and separate preview/selecti
   useAppStore.setState({ voiceEngine: 'cloud', localTts: true });
   const route = await resolveSpeech('tts');
   const selected = { id: '3', name: 'Installed', description: 'Local speaker' };
-  const html = renderToStaticMarkup(createElement(VoiceSpeedPicker, { choices: { route, selected, voices: [selected], loading: false, failed: false, retry: vi.fn() } }));
+  const html = renderToStaticMarkup(createElement(VoiceSpeedPicker, { choices: { route, callRoute: undefined, synthesis: route, selected, voices: [selected], loading: false, failed: false, retry: vi.fn() } }));
   expect(html).toContain('type="range" min="0.5" max="2" step="0.05"');
   expect(html).toContain('value="auto"');
   expect(html).toContain('aria-pressed="true"');
   expect(html).toContain('Local speaker');
   expect(html.match(/<button/g)).toHaveLength(2);
   expect(html).not.toContain('alloy');
+});
+
+
+it('isolates server speaker choices by bot without overwriting shared TTS', async () => {
+  useAppStore.setState({ localTts: true, selectedBotId: null });
+  const shared = await resolveSpeech('tts');
+  selectVoice(shared, { id: '3', name: 'Shared' });
+  useAppStore.setState({ selectedBotId: 'a' });
+  selectVoice(await resolveSpeech('tts'), { id: '4', name: 'A' });
+  expect((await resolveSpeech('tts')).voice).toBe('4');
+  useAppStore.setState({ selectedBotId: 'b' });
+  expect((await resolveSpeech('tts')).voice).toBeUndefined();
+  expect(useAppStore.getState().voiceSelections[shared.scope]).toBe('3');
 });

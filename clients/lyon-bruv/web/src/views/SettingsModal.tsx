@@ -430,6 +430,7 @@ export function SettingsModal() {
                             <button
                               key={pr.id}
                               type="button"
+                              aria-pressed={provPreset === pr.id}
                               onClick={() => handleApplyPreset(pr)}
                               className={`rounded-lg border px-2 py-1 text-[11px] transition ${
                                 provPreset === pr.id
@@ -486,7 +487,7 @@ export function SettingsModal() {
                           type="button"
                           disabled={savingProv || !provName.trim() || !provUrl.trim()}
                           onClick={handleSaveProvider}
-                          className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-40"
+                          className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] enabled:hover:opacity-90 disabled:bg-neutral-600 disabled:text-white dark:disabled:bg-neutral-300 dark:disabled:text-neutral-900"
                         >
                           {savingProv && <Loader2 className="h-3 w-3 animate-spin" />}
                           <span>{t.settings.saveProvider}</span>
@@ -566,7 +567,7 @@ export function SettingsModal() {
                     type="button"
                     disabled={savingWh || !whChannel.trim() || !whUrl.trim()}
                     onClick={() => void mutateHook('save')}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-fg)] enabled:hover:opacity-90 disabled:bg-neutral-600 disabled:text-white dark:disabled:bg-neutral-300 dark:disabled:text-neutral-900"
                   >
                     {savingWh && <Loader2 className="h-3 w-3 animate-spin" />}
                     <span>{t.settings.webhookSave}</span>

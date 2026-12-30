@@ -14,7 +14,7 @@ import type {
   CreateTurnResp,
   FSReadResp,
   FSTreeEntry,
-  HistoryResp, Reaction, ReplyTo, SpeechProviderPatch,
+  HistoryResp, Reaction, ReplyTo, SpeechProviderPatch, SpeechProviderTestResult,
   ArtifactKind,
   ThreadArtifactsPage,
   InboxItem,
@@ -768,6 +768,14 @@ export class LyonClient {
     return new WebSocket(url.href, token ? ['bearer', token] : []);
   }
 
+  testSpeechProvider(id: string, overrides?: SpeechProviderPatch) {
+    return this.request<SpeechProviderTestResult>('POST', `/v1/speech/providers/${encodeURIComponent(id)}/test`, { body: overrides ?? {} });
+  }
+
+  testSpeechProviderConfig(body: CreateSpeechProvider) {
+    return this.request<SpeechProviderTestResult>('POST', '/v1/speech/providers/test', { body });
+  }
+
   createSpeechProvider(input: CreateSpeechProvider) {
     return this.request<SpeechProvider>('POST', '/v1/speech/providers', { body: input });
   }
@@ -800,14 +808,15 @@ export class LyonClient {
     return this.request<{ calls: VoiceCall[] }>('GET', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls`, { signal });
   }
 
-  saveVoiceCall(threadId: string, body: Pick<VoiceCall, 'call_id' | 'started_at' | 'turn_ids'> & Partial<VoiceCall>) {
+  saveVoiceCall(threadId: string, body: Pick<VoiceCall, 'call_id' | 'started_at' | 'turn_ids'> &
+    Partial<Pick<VoiceCall, 'ended_at' | 'summary' | 'utterances'>>) {
     return this.request<VoiceCall>('POST', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls`, {
       keepalive: !!body.ended_at, signal: AbortSignal.timeout(15000),
       body: { ...body, request_id: uuidv7() },
     });
   }
 
-  updateVoiceCall(threadId: string, callId: string, body: Partial<Pick<VoiceCall, 'feedback' | 'title' | 'summary'>>) {
+  updateVoiceCall(threadId: string, callId: string, body: Partial<Pick<VoiceCall, 'feedback' | 'feedback_comment' | 'title' | 'summary'>>) {
     return this.request<VoiceCall>('PATCH', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls/${encodeURIComponent(callId)}`, {
       body: { ...body, request_id: uuidv7() },
     });

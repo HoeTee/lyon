@@ -7,7 +7,9 @@ import type { Bot, SpeechCapabilities, SpeechProvider, VoiceCall } from '../../a
 import { VoiceSession } from '../../components/chat/VoiceSession';
 import { voiceTimeline } from '../../components/chat/voiceTimeline';
 import { createEmptyThreadProjection, useAppStore } from '../../state/store';
-import { realtimeRoute, realtimeVoice } from '../realtimeVoice';
+import { selectVoice } from '../../components/chat/VoiceSpeedPicker';
+import { resolveSpeech } from '../speechRoute';
+import { callVoiceScope, realtimeRoute, realtimeVoice } from '../realtimeVoice';
 import { streamVoice, unlockAudio } from '../audioOutput';
 
 class Socket {
@@ -147,7 +149,7 @@ it('streams PCM16, meters both legs, schedules adjacent audio and cancels immedi
   socket.onopen();
   await Promise.resolve();
   expect(call.connected).not.toHaveBeenCalled();
-  expect(socket.sent[0]).toMatchObject({ type: 'session.update', session: { type: 'realtime', output_modalities: ['audio', 'text'],
+  expect(socket.sent[0]).toMatchObject({ type: 'session.update', session: { type: 'realtime', output_modalities: ['audio'],
     audio: { input: { format: { type: 'audio/pcm', rate: 24000 }, turn_detection: { type: 'server_vad' } }, output: { voice: 'alloy' } } } });
   expect(socket.sent[0].session).not.toHaveProperty('modalities');
   socket.receive('session.updated');
@@ -193,7 +195,7 @@ it('uses the advertised Plan 023 bearer handshake without putting credentials in
 
 it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz, closing on transport errors', async () => {
   const run = new AbortController();
-  useAppStore.setState({ speechProviderId: 'selected', voiceEngine: 'cloud' });
+  useAppStore.setState({ realtimeProviderId: 'selected', speechProviderId: 'dictation', voiceEngine: 'browser' });
   vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: 'selected', protocol: 'realtime_ws',
     realtime_model: 'gpt-realtime', voice: 'alloy' } as SpeechProvider] });
   const probe = vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ready: true,
@@ -361,4 +363,36 @@ it('supports 24 kHz Qwen MaaS PCM without input transcription', async () => {
   expect(call.transcript).not.toHaveBeenCalled();
   run.abort();
   await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+});
+
+
+it.each(['qwen3.8-omni-flash-realtime', 'qwen-omni-turbo-realtime', 'gpt-realtime'])('sends picked voice and speed to %s independently of dictation', async model => {
+  const run = new AbortController();
+  useAppStore.setState({ selectedBotId: 'bot-a', realtimeProviderId: route.provider_id, voiceSpeed: 1.25, speechProviderId: 'rest' });
+  const scope = callVoiceScope(useAppStore.getState(), { ...route, model });
+  const voice = model.startsWith('gpt') ? 'ash' : 'Serena';
+  useAppStore.setState({ voiceSelections: { [scope]: voice } });
+  useAppStore.getState().setVoiceConfig({ browserStt: true, browserTts: true, speechProviderId: '' });
+  useAppStore.setState({ selectedBotId: 'bot-b' });
+  const done = realtimeVoice({ ...route, model }, stream, run.signal, { botId: 'bot-a', meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  socket.onopen();
+  const output = { voice, speed: 1.25 };
+  expect(socket.sent[0].session).toMatchObject(model.startsWith('gpt') ? { audio: { output } } : output);
+  run.abort();
+  await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+});
+
+
+it.each(['gpt-realtime', 'qwen-omni-turbo-realtime', 'glm-realtime'])('keeps Kokoro speakers out of %s sessions', async model => {
+  const run = new AbortController();
+  const legacy = JSON.stringify([initial.user?.user_id, 'realtime', route.provider_id, 'bot']);
+  useAppStore.setState({ selectedBotId: 'bot', realtimeProviderId: route.provider_id, localTts: true, voiceSelections: { [legacy]: '3' } });
+  selectVoice(await resolveSpeech('tts'), { id: '3', name: 'Kokoro' });
+  const voice = model.startsWith('gpt') ? 'alloy' : model.startsWith('glm') ? 'tongtong' : 'Cherry';
+  const done = realtimeVoice({ ...route, model, voice }, stream, run.signal, { botId: 'bot', meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  socket.onopen();
+  const { session } = socket.sent[0];
+  run.abort();
+  await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+  expect(session).toMatchObject(model.startsWith('gpt') ? { audio: { output: { voice } } } : { voice });
 });

@@ -1,16 +1,18 @@
 import { api } from '../api/client';
-import { useAppStore, type ChatMessage } from '../state/store';
+import { useAppStore, type AppState, type ChatMessage } from '../state/store';
 import { audioContext, audioSchedule } from './audioOutput';
 import { deadline } from './speechRoute';
 
 export type Route = { provider_id: string; provider_name?: string; model: string; voice?: string; openAI?: boolean };
 export type TranscriptLine = { role: 'user' | 'assistant'; text: string; id?: string };
 
+// The old “realtime” key also held TTS speakers. Only read dedicated call selections.
+export function callVoiceScope(state: AppState, route: Route, botId = state.selectedBotId) {
+  return JSON.stringify([state.user?.user_id, 'realtime_ws', route.provider_id, route.model, botId]);
+}
+
 export async function realtimeRoute(signal: AbortSignal): Promise<Route | undefined> {
-  const state = useAppStore.getState();
-  if (state.voiceEngine === 'browser' || state.browserStt || state.browserTts || state.localStt || state.localTts) return;
-  const id = state.speechProviderId;
-  if (!id && (state.voiceProviderId || state.voiceEngine !== 'auto')) return;
+  const id = useAppStore.getState().realtimeProviderId;
   const probe = deadline(signal, 15000);
   const caps = await api.getSpeechCapabilities(probe, id || undefined).catch(() => undefined);
   const rt = caps?.realtime;
@@ -20,7 +22,7 @@ export async function realtimeRoute(signal: AbortSignal): Promise<Route | undefi
   const provider = list?.providers.find(p => p.id === (id || rt?.provider_id));
   if (!id && !provider?.is_default) return;
   if (provider?.protocol !== 'realtime_ws') {
-    if (id && id === state.realtimeProviderId) throw new Error('Realtime provider unavailable');
+    if (id) throw new Error('Realtime provider unavailable');
     return;
   }
   if (!rt?.ready || rt.provider_id !== provider.id || !rt.model) throw new Error('Realtime provider unavailable');
@@ -28,6 +30,7 @@ export async function realtimeRoute(signal: AbortSignal): Promise<Route | undefi
 }
 
 type VoiceContext = {
+  botId?: string;
   botName?: string;
   description?: string;
   instructions?: string;
@@ -67,14 +70,18 @@ function voiceInstructions({ botName, description, instructions, messages = [] }
 function sessionConfig(route: Route, ga: boolean, qwen: boolean, context: VoiceContext) {
   const instructions = voiceInstructions(context);
   const turn_detection = { type: 'server_vad' };
-  const voice = route.voice || undefined;
+  const state = useAppStore.getState();
+  const { voiceSpeed } = state;
+  const selected = state.voiceSelections[callVoiceScope(state, route, context.botId)];
+  const voice = selected?.trim() || route.voice?.trim() || undefined;
+  const speed = Math.min(ga ? 1.5 : 2, Math.max(ga ? 0.25 : 0.5, voiceSpeed));
   const format = { type: 'audio/pcm', rate: 24000 };
   if (ga) return {
-    type: 'realtime', output_modalities: ['audio', 'text'], instructions,
-    audio: { input: { format, turn_detection, transcription: { model: 'whisper-1' } }, output: { format, voice } },
+    type: 'realtime', output_modalities: ['audio'], instructions,
+    audio: { input: { format, turn_detection, transcription: { model: 'whisper-1' } }, output: { format, voice, speed } },
   };
   return {
-    modalities: ['text', 'audio'], voice, instructions, turn_detection,
+    modalities: ['text', 'audio'], voice, speed, instructions, turn_detection,
     input_audio_format: 'pcm16', output_audio_format: 'pcm16',
     ...(!/^(glm|qwen3\.8-omni-flash-realtime)/i.test(route.model) && { input_audio_transcription: { model: qwen ? 'gummy-realtime-v1' : 'whisper-1' } }),
   };

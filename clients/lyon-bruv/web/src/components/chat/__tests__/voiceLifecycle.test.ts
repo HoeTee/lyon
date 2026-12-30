@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as output from '../../../utils/audioOutput';
 import { api } from '../../../api/client';
 import type { VoiceCall } from '../../../api/types';
@@ -9,6 +9,10 @@ import { useAppStore } from '../../../state/store';
 import { VoiceSession } from '../VoiceSession';
 
 const initial = useAppStore.getState();
+beforeEach(() => {
+  // No server speech legs: the default call uses the browser fallback.
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({} as Awaited<ReturnType<typeof api.getSpeechCapabilities>>);
+});
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();

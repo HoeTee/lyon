@@ -15,6 +15,8 @@ export interface CapabilitiesResp {
     reply_to?: boolean;
     message_reactions?: boolean;
     speech_provider_patch?: boolean;
+    speech_provider_test?: boolean;
+    voice_call_v2?: boolean;
     cookie_auth?: boolean;
     session_delete?: boolean;
     peer_bots?: boolean;
@@ -581,6 +583,15 @@ interface SpeechConfig {
   voice?: string;
 }
 
+export interface SpeechProviderTestResult {
+  ok: boolean;
+  latency_ms: number;
+  protocol?: string;
+  model?: string;
+  detail?: string;
+  error?: string;
+}
+
 export interface SpeechProvider extends SpeechConfig {
   id: string;
   base_url: string;
@@ -636,7 +647,21 @@ export interface SpeechCapabilities {
   };
 }
 
+export interface VoiceUtterance {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  interrupted?: boolean;
+  played_ms?: number;
+  offset_ms?: number;
+}
+
 export interface VoiceCall {
+  utterances?: VoiceUtterance[];
+  feedback_comment?: string;
+  title_status?: 'pending' | 'ready' | 'failed';
+  revision?: number;
+  job_turn_ids?: string[];
   call_id: string;
   thread_id: string;
   bot_id: string;

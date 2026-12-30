@@ -11,21 +11,21 @@ export function speechLocale(locale: string, language: string) {
   return ({ zh: 'zh-CN', en: 'en-US', ja: 'ja-JP', ko: 'ko-KR' } as Record<string, string>)[language] || locale;
 }
 
-export async function resolveSpeech(kind: 'stt' | 'tts', signal?: AbortSignal): Promise<{
+export async function resolveSpeech(kind: 'stt' | 'tts', signal?: AbortSignal, serverDefault = false): Promise<{
   browser: boolean; scope: string; params: AudioRoute; model: string; voice?: string; override?: string;
 }> {
   signal?.throwIfAborted();
   const state = useAppStore.getState();
-  const { voiceEngine, voiceProviderId, browserVoice } = state;
-  // A native call provider has no REST dictation, read-aloud or preview legs.
-  const realtime = !!state.speechProviderId && state.speechProviderId === state.realtimeProviderId;
-  const speechProviderId = realtime ? '' : state.speechProviderId;
-  const native = { browser: true, scope: 'browser', params: {}, model: '', voice: browserVoice };
-  if (voiceEngine === 'browser' || (kind === 'stt' ? state.browserStt : state.browserTts)) return native;
+  const { browserVoice, selectedBotId, voiceSelections } = state;
+  const browserScope = selectedBotId ? JSON.stringify([state.user?.user_id, 'browser', selectedBotId]) : 'browser';
+  const { voiceEngine, voiceProviderId, speechProviderId, localStt, localTts, browserStt, browserTts } = serverDefault
+    ? { voiceEngine: 'auto' as const } : state;
+  const native = { browser: true, scope: browserScope, params: {}, model: '', voice: selectedBotId ? voiceSelections[browserScope] : browserVoice };
+  if (voiceEngine === 'browser' || (kind === 'stt' ? browserStt : browserTts)) return native;
   let params: AudioRoute;
   let model = '';
   let legacy = false;
-  if (kind === 'stt' ? state.localStt : state.localTts) {
+  if (kind === 'stt' ? localStt : localTts) {
     params = { mode: 'local' };
     model = kind === 'tts' ? 'kokoro-zh' : '';
   } else if (speechProviderId) {
@@ -35,7 +35,7 @@ export async function resolveSpeech(kind: 'stt' | 'tts', signal?: AbortSignal): 
     params = { providerId: voiceProviderId };
     model = kind === 'stt' ? state.voiceSttModel : state.voiceTtsModel;
     if (model === 'gpt-4o-mini-tts' || model === 'gpt-4o-mini-transcribe') model = '';
-  } else if (!realtime && voiceEngine === 'cloud' && !state.localStt && !state.localTts) {
+  } else if (voiceEngine === 'cloud' && !localStt && !localTts) {
     params = { mode: 'cloud' };
   } else {
     const leg = await api.getSpeechCapabilities(deadline(signal, 15000)).then(caps => caps[kind], error => {
@@ -49,7 +49,7 @@ export async function resolveSpeech(kind: 'stt' | 'tts', signal?: AbortSignal): 
       : leg.effective_engine === 'dedicated' ? { mode: 'cloud', speechProviderId: leg.active_provider_id }
       : { mode: 'llm', providerId: leg.active_provider_id };
   }
-  const scope = JSON.stringify([state.user?.user_id, params.mode, params.speechProviderId || params.providerId, model]);
-  const voice = state.voiceSelections[scope] ?? (legacy && state.voiceTtsVoice !== 'alloy' ? state.voiceTtsVoice : undefined);
+  const scope = JSON.stringify([state.user?.user_id, params.mode, params.speechProviderId || params.providerId, model, ...(selectedBotId ? [selectedBotId] : [])]);
+  const voice = voiceSelections[scope] ?? (!selectedBotId && legacy && state.voiceTtsVoice !== 'alloy' ? state.voiceTtsVoice : undefined);
   return { browser: false, scope, params, model, voice, override: legacy ? model : undefined };
 }
