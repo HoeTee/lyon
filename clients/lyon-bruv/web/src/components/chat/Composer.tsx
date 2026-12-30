@@ -43,6 +43,7 @@ function Thumbnail({ file }: { file: File }) {
 }
 
 export function Composer({
+  ref,
   bot,
   threadId,
   activeTurnId,
@@ -52,6 +53,7 @@ export function Composer({
   voiceSessionOpen,
   onSent,
 }: {
+  ref?: React.Ref<{ insert: (quote: string) => void }>;
   bot: Bot;
   threadId: string;
   activeTurnId: string | null;
@@ -87,6 +89,10 @@ export function Composer({
   const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
   const mentionOptionsRef = useRef<MentionOption[]>([]);
 
+  React.useImperativeHandle(ref, () => ({ insert(quote) {
+    edit(draft.current ? `${draft.current}\n\n${quote}` : quote);
+    textareaRef.current?.focus();
+  } }));
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);

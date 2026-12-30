@@ -304,13 +304,13 @@ it('waits for actual browser audio capture and never replays the chime on unmute
   try {
     await act(async () => root.render(createElement(VoiceSession, { threadId: 'test', onClose: vi.fn() })));
     expect(notes).toEqual([]);
-    ready();
+    act(() => ready());
     expect(notes).toEqual([660, 988]);
     const mute = host.querySelector<HTMLButtonElement>('.voice-actions button[aria-pressed]')!;
     await act(async () => mute.click());
     expect(mute.querySelector('.lucide-mic-off')).toBeTruthy();
     await act(async () => mute.click());
-    ready();
+    act(() => ready());
     expect(notes).toEqual([660, 988]);
   } finally { await act(async () => root.unmount()); }
 });

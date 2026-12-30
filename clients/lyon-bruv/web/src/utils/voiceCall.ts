@@ -1,7 +1,7 @@
 import { toast } from 'sonner';
 import { api } from '../api/client';
 import { uuidv7 } from '../api/uuidv7';
-import type { Plane2DurableFrame, VoiceCall } from '../api/types';
+import type { Plane2DurableFrame, VoiceCall, VoiceUtterance } from '../api/types';
 import { startSSEStream } from '../sse/stream';
 import { createEmptyThreadProjection, settleVoiceCall, upsertVoiceCall, useAppStore, type ThreadProjection } from '../state/store';
 
@@ -50,10 +50,28 @@ export function voiceEcho(thread: Pick<ThreadProjection, 'messages' | 'voiceSubm
   return thread.messages.find(m => m.seq > pending.afterSeq && m.role === 'user' && m.request_id === pending.requestId);
 }
 
+// Allow for the gateway's explicit zero fields and Go JSON escaping.
+function boundedTranscript(lines: VoiceUtterance[]) {
+  const encoder = new TextEncoder();
+  let remaining = 128 * 1024 - 2;
+  const result = [];
+  for (const line of lines.slice(0, 500)) {
+    const json = JSON.stringify({ interrupted: false, played_ms: 0, ...line }).replace(/[<>&\u2028\u2029]/g, 'xxxxxx');
+    remaining -= encoder.encode(json).length + 1;
+    if (remaining < 0) break;
+    result.push(line);
+  }
+  return result;
+}
+
 export function createVoiceCall(threadId: string) {
   const account = useAppStore.getState().user?.user_id;
   const call_id = uuidv7();
-  const started_at = new Date().toISOString();
+  const botId = useAppStore.getState().selectedBotId;
+  const jobs = new Set<string>();
+  const utterances: VoiceUtterance[] = [];
+  let ready = false;
+  let started_at = new Date().toISOString();
   const turns = new Set<string>();
   let summary = '';
   let ended_at: string | undefined;
@@ -65,12 +83,15 @@ export function createVoiceCall(threadId: string) {
   // A closing keepalive must start synchronously, even during a pending membership POST.
   function persist(closeNow = false) {
     const state = useAppStore.getState();
-    if ((!turns.size && !summary) || account !== state.user?.user_id) return pending;
+    if ((!ready && !turns.size && !jobs.size && !summary) || account !== state.user?.user_id) return pending;
     const version = ++revision;
-    const body = { call_id, started_at, ended_at, turn_ids: [...turns], ...(summary && { summary }) };
+    const caps = api.getCachedCapabilities();
+    const body = { call_id, started_at, ended_at, turn_ids: [...turns], ...(summary && { summary }),
+      ...((!caps || caps.features.voice_call_v2) && { job_turn_ids: [...jobs], utterances: boundedTranscript(utterances) }),
+    };
     const previous = state.threads[threadId]?.voiceCalls?.find(c => c.call_id === call_id);
     const optimistic: VoiceCall = {
-      ...body, thread_id: threadId, bot_id: previous?.bot_id ?? state.selectedBotId ?? '',
+      ...body, thread_id: threadId, bot_id: previous?.bot_id ?? botId ?? '',
       ended_at: ended_at ?? null, status: ended_at ? 'completed' : 'active', duration_sec: 0,
       title: previous?.title ?? '', feedback: previous?.feedback ?? '', summary: summary || previous?.summary || '',
     };
@@ -113,6 +134,25 @@ export function createVoiceCall(threadId: string) {
 
   return {
     id: call_id,
+    markReady() {
+      if (!ready && !revision) started_at = new Date().toISOString();
+      ready = true;
+      return Date.parse(started_at);
+    },
+    job(id: string) {
+      if (jobs.has(id)) return pending;
+      jobs.add(id);
+      return persist();
+    },
+    record(line: Omit<VoiceUtterance, 'id'> & { id?: string }) {
+      const id = line.id || uuidv7();
+      const index = utterances.findIndex(u => u.id === id && u.role === line.role);
+      const offset_ms = utterances[index]?.offset_ms ?? Math.max(0, Date.now() - Date.parse(started_at));
+      const next = { ...line, id, offset_ms };
+      if (index < 0) utterances.push(next);
+      else utterances[index] = next;
+      return [...utterances];
+    },
     submitting(text: string, requestId: string) {
       useAppStore.setState(({ threads }) => {
         const thread = threads[threadId] ?? createEmptyThreadProjection(threadId);

@@ -4,13 +4,13 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../api/client';
 import type { Bot, SpeechCapabilities, SpeechProvider, VoiceCall } from '../../api/types';
-import { VoiceSession } from '../../components/chat/VoiceSession';
+import { finalReply, VoiceSession } from '../../components/chat/VoiceSession';
 import { voiceTimeline } from '../../components/chat/voiceTimeline';
 import { createEmptyThreadProjection, useAppStore } from '../../state/store';
 import { selectVoice } from '../../components/chat/VoiceSpeedPicker';
 import { resolveSpeech } from '../speechRoute';
 import { callVoiceScope, realtimeRoute, realtimeVoice } from '../realtimeVoice';
-import { streamVoice, unlockAudio } from '../audioOutput';
+import { audioContext, streamVoice, unlockAudio } from '../audioOutput';
 
 class Socket {
   static OPEN = 1;
@@ -395,4 +395,178 @@ it.each(['gpt-realtime', 'qwen-omni-turbo-realtime', 'glm-realtime'])('keeps Kok
   run.abort();
   await expect(done).rejects.toMatchObject({ name: 'AbortError' });
   expect(session).toMatchObject(model.startsWith('gpt') ? { audio: { output: { voice } } } : { voice });
+});
+
+it('counts completed PCM and the current fraction, excluding gaps and queued chunks', async () => {
+  const ctx = audioContext() as unknown as Context;
+  const run = new AbortController();
+  const transcript = vi.fn();
+  const done = realtimeVoice(route, stream, run.signal, { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript });
+  try {
+    socket.receive('response.audio_transcript.delta', { delta: 'Answer' });
+    socket.receive('response.audio.delta', audio);
+    ctx.currentTime = 3.01;
+    sources[0].onended();
+    ctx.currentTime = 4;
+    socket.receive('response.audio.delta', audio);
+    socket.receive('response.audio.delta', audio);
+    ctx.currentTime = 4.004;
+    socket.receive('input_audio_buffer.speech_started');
+    expect(transcript.mock.lastCall?.[0]).toMatchObject({ interrupted: true, played_ms: 14 });
+  } finally { ctx.currentTime = 3; run.abort(); await expect(done).rejects.toThrow(); }
+});
+
+it('appends id-less replies across native retries in the same call', async () => {
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
+  const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id } as VoiceCall));
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    for (const delta of ['first', 'second']) {
+      await act(async () => { socket.onopen(); socket.receive('session.updated'); });
+      await act(async () => {
+        socket.receive('response.audio_transcript.delta', { delta });
+        socket.receive('response.audio_transcript.delta', { delta: '!' });
+        socket.receive('error');
+      });
+      if (delta === 'first') await act(async () => host.querySelector<HTMLButtonElement>('.voice-wave')!.click());
+    }
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
+    expect(save.mock.calls.at(-1)?.[1].utterances?.map(u => u.text)).toEqual(['first!', 'second!']);
+  } finally { await act(async () => root.unmount()); }
+});
+
+it.each([true, false])('retries busy creates and announces snapshot results once (tagged: %s)', async tagged => {
+  vi.useFakeTimers();
+  const state = useAppStore.getState;
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  const creates = () => socket.sent.filter(e => e.type === 'response.create');
+  const busy = () => socket.receive('error', { error: { code: 'conversation_already_has_active_response' } });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    socket.receive('response.function_call_arguments.done', { call_id: 'c', name: 'run_bot_task', arguments: { instruction: 'work', mode: 'background' } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(creates()).toHaveLength(1);
+    socket.receive('response.created', { response: { id: 'competing' } });
+    busy();
+    socket.receive('response.done');
+    expect(creates()).toHaveLength(2);
+    socket.receive('response.created'); socket.receive('response.done');
+    const snap = { thread_id: 't', session_id: 's', applied_seq: 3, last_seq: 3, turn_id: 'job', delta_cursor: '0-0' };
+    state().applyThreadSnapshot('t', { ...snap, status: 'RUNNING' });
+    const history = [{ role: 'user', seq: 1, turn_id: 'job', content: 'work' },
+      { role: 'assistant', seq: 2, turn_id: tagged ? 'job' : undefined, content: 'snapshot result' },
+      { role: 'user', seq: 3, turn_id: 'other', content: 'next' }, { role: 'assistant', seq: 4, content: 'unrelated' }];
+    if (tagged) state().hydrateThreadHistory('t', history, 0);
+    vi.advanceTimersByTime(1000);
+    expect(creates()).toHaveLength(2);
+    state().applyThreadSnapshot('t', { ...snap, status: 'IDLE' });
+    if (!tagged) state().hydrateThreadHistory('t', history, 0);
+    vi.advanceTimersByTime(1000);
+    expect(JSON.stringify(creates()[2])).toContain('snapshot result');
+    busy(); vi.advanceTimersByTime(1000);
+    expect(creates()).toHaveLength(3);
+    socket.receive('response.done'); vi.advanceTimersByTime(1000);
+    expect(creates()[3]?.response).toEqual(creates()[2].response);
+    socket.receive('response.created'); socket.receive('response.done'); vi.advanceTimersByTime(1000);
+    expect(creates()).toHaveLength(4);
+    socket.receive('response.function_call_arguments.done', { call_id: 'status', name: 'check_task_status', arguments: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    const item = socket.sent.find(e => (e.item as { call_id?: string })?.call_id === 'status')?.item as { output: string };
+    expect(JSON.parse(item.output).latest).toEqual({ turn_id: 'job', result: 'snapshot result' });
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
+});
+
+it('co-executes once per call_id, keeps jobs in chat and waits for silence before reporting background results', async () => {
+  vi.useFakeTimers();
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') }, locale: 'en-US' });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
+  const save = vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id, title: '', summary: body.summary ?? '' } as VoiceCall));
+  const submit = vi.spyOn(api, 'submitTurn').mockImplementation(async (thread_id, { text }) => ({ thread_id, turn_id: text, status: 'QUEUED', cursor: 0 }));
+  const control = vi.spyOn(api, 'controlTurn');
+  const thread = () => useAppStore.getState().threads.t;
+  const invoke = (call_id: string, args: string, name = 'run_bot_task') => {
+    const item = { type: 'function_call', name, call_id, arguments: args };
+    socket.receive('response.output_item.done', { item });
+    socket.receive('response.function_call_arguments.done', item);
+  };
+  const outputs = () => socket.sent.flatMap(({ item }) => {
+    const result = item as { output?: string };
+    return result?.output ? [JSON.parse(result.output)] : [];
+  });
+  const finish = (id: string) => useAppStore.setState({ threads: { t: { ...thread(), activeTurnStatus: 'IDLE', activeTurnId: null,
+    lastFinishedTurn: { id, reply: `done ${id}` } } } });
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    vi.advanceTimersByTime(5000);
+    await act(async () => { socket.onopen(); socket.receive('session.updated'); });
+    const start = new Date().toISOString();
+    expect(socket.sent[0].session).toMatchObject({ tools: [{ name: 'run_bot_task' }, { name: 'check_task_status' }] });
+    await act(async () => {
+      socket.receive('response.created', { response: { id: 'r' } });
+      invoke('a', JSON.stringify({ instruction: 'search', mode: 'wait' }));
+      invoke('b', JSON.stringify({ instruction: 'build', mode: 'background' }));
+      useAppStore.getState().applyPlane2Durable({ thread_id: 't', kind: 'user.message', seq: 1, turn_id: 'build', payload: { text: 'build', request_id: 'tool' } });
+    });
+    expect(thread().activeTurnStatus).toBe('RUNNING');
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(outputs()).toMatchObject([{ status: 'started', turn_id: 'build' }]);
+    expect(socket.sent.some(e => e.type === 'response.create')).toBe(false);
+    await act(async () => { invoke('c', '{}', 'check_task_status'); });
+    expect(outputs()[1]).toMatchObject({ status: 'RUNNING', turn_id: 'build' });
+    await act(async () => { finish('search'); });
+    expect(outputs()[2]).toEqual({ status: 'completed', turn_id: 'search', result: 'done search' });
+    await act(async () => { invoke('bad', '{'); });
+    expect(outputs()).toHaveLength(4);
+    expect(outputs()[3].status).toBe('error');
+    await act(async () => {
+      socket.receive('response.done');
+      socket.receive('response.created', { response: { id: 'second' } });
+      socket.receive('response.audio_transcript.delta', { delta: 'partial', item_id: 'line' });
+      socket.receive('response.audio.delta', audio);
+      socket.receive('input_audio_buffer.speech_started');
+      socket.receive('response.done', { response: { id: 'second' } });
+      finish('build');
+      vi.advanceTimersByTime(2000);
+    });
+    const announcements = () => socket.sent.filter(e => e.type === 'response.create' && e.response);
+    expect(announcements()).toHaveLength(0);
+    await act(async () => {
+      socket.receive('input_audio_buffer.speech_stopped');
+      vi.advanceTimersByTime(1000);
+      finish('build');
+      socket.receive('response.done');
+      vi.advanceTimersByTime(1000);
+    });
+    expect(announcements()).toHaveLength(1);
+    expect(JSON.stringify(announcements())).toContain('done build');
+    await act(async () => {
+      useAppStore.getState().appendOptimisticUserMessage('t', 'typed', undefined, undefined, undefined, { id: 'req', preserveTurn: false });
+      expect(JSON.stringify(socket.sent)).not.toContain('Typed in chat');
+      for (let i = 0; i < 2; i++) useAppStore.getState().applyPlane2Durable({ thread_id: 't', kind: 'user.message', seq: 2, turn_id: 'typed', payload: { text: 'typed', request_id: 'req' } });
+    });
+    expect(socket.sent.filter(e => JSON.stringify(e).includes('Typed in chat'))).toHaveLength(1);
+    expect(submit).toHaveBeenCalledTimes(2);
+    await act(async () => { invoke('slow', '{"instruction":"slow"}'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+    expect(outputs().at(-1)).toMatchObject({ status: 'running', turn_id: 'slow' });
+    await act(async () => { invoke('pending', '{"instruction":"pending"}'); });
+    await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
+    expect(control).not.toHaveBeenCalled();
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(save.mock.calls.at(-1)?.[1]).toMatchObject({ started_at: start, turn_ids: [], job_turn_ids: ['search', 'build', 'slow', 'pending'],
+      utterances: [{ role: 'assistant', text: 'partial', interrupted: true, played_ms: 0 }] });
+    expect(voiceTimeline(thread()).rows.map(row => row.id)).toContain('seq-1');
+  } finally { await act(async () => root.unmount()); vi.useRealTimers(); }
 });

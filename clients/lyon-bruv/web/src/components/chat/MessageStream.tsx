@@ -254,19 +254,29 @@ export function MessageBubble({
   );
 }
 
-function VoiceCallRow({ entering, threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
+function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
   threadId: string;
   entering: boolean;
   row: CallRow;
   expanded: boolean;
   toggle: () => void;
   saving: boolean;
-  rate: (value: 'up' | 'down') => void;
-} & Pick<StreamProps, 'onQuote' | 'onLongPress'>) {
+  rate: (value: 'up' | 'down', comment?: string) => Promise<boolean>;
+} & Pick<StreamProps, 'onQuote' | 'onLongPress' | 'onAddToChat'>) {
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
   const [animate] = useState(entering);
   const { call, transcript } = row;
+  const [rating, setRating] = useState<'up' | 'down'>();
+  const [comment, setComment] = useState('');
+  const title = (call.title_status !== 'pending' && call.title.trim()) || getMessages(locale).voiceSession.title;
+  const quote = expanded && (call.summary.trim() || call.utterances?.map(u => `${u.role}: ${u.text}`).join('\n') ||
+    transcript.map(m => `${m.role}: ${m.content}`).join('\n'));
+  const send = async (value: string) => {
+    if (!rating || !await rate(rating, value)) return;
+    setRating(undefined);
+    setComment('');
+  };
   const groups = expanded ? messageGrouping(transcript) : [];
   return (
     <div className={`mt-2 ${animate ? 'grok-msg-enter' : ''}`}>
@@ -274,31 +284,46 @@ function VoiceCallRow({ entering, threadId, row, expanded, toggle, saving, rate,
         <button type="button" aria-expanded={expanded} onClick={toggle}
           className="flex min-h-8 min-w-0 items-center gap-1.5 px-2">
           <AudioLines size={14} className="shrink-0" />
-          <span className="truncate">{call.title.trim() || getMessages(locale).voiceSession.title}</span>
+          <span className="truncate">{title}</span>
           <span className="shrink-0 tabular-nums">· {call.ended_at ? callDuration(call) : zh ? '通话中' : 'In progress'}</span>
         </button>
         {call.ended_at && (['up', 'down'] as const).map(value => {
           const Icon = value === 'up' ? ThumbsUp : ThumbsDown;
           const label = value === 'up' ? (zh ? '赞' : 'Thumbs up') : (zh ? '踩' : 'Thumbs down');
           return <button key={value} type="button" aria-label={label} title={label} disabled={saving}
-            aria-pressed={call.feedback === value} onClick={() => rate(value)}
+            aria-pressed={(rating ?? call.feedback) === value} onClick={() => {
+              if (call.feedback === value) { setRating(undefined); rate(value, ''); }
+              else setRating(rating === value ? undefined : value);
+            }}
             className="grid size-8 shrink-0 place-items-center aria-pressed:text-[var(--bot-accent)] disabled:opacity-50">
             <Icon size={13} fill={call.feedback === value ? 'currentColor' : 'none'} />
           </button>;
         })}
       </div>
-      {expanded && <div className="pb-2">
+      {rating && <div className="mx-auto my-2 flex max-w-md flex-wrap justify-end gap-3 text-xs">
+        <textarea disabled={saving} className="w-full rounded-xl border border-white/10 p-2" maxLength={1000} value={comment}
+          placeholder={zh ? '补充反馈（可选）' : 'Optional comment'} onChange={e => setComment(e.target.value)} />
+        <button disabled={saving} onClick={() => send('')}>{zh ? '跳过评论' : 'Skip comment'}</button>
+        <button disabled={saving} onClick={() => send(comment.trim())}>{zh ? '发送' : 'Send'}</button>
+      </div>}
+      {expanded && <div className="flex flex-col gap-2 pb-2">
+        {call.utterances?.length ? call.utterances.map(u => <p key={`${u.role}-${u.id}`} className="voice-bubble whitespace-pre-wrap"
+          data-role={u.role} data-interrupted={u.role === 'assistant' && u.interrupted}>{u.text}</p>) : <>
         {call.summary.trim() && <p className="mt-2 text-sm whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{call.summary}</p>}
         {!transcript.length && !call.summary && <p className="mt-2 text-center text-xs text-[var(--text-muted)]">{zh ? '暂无文字记录' : 'No transcript available'}</p>}
         {transcript.map((message, index) => <MessageBubble threadId={threadId} key={message.id} message={message}
           group={groups[index]} streaming={message.id === 'stream'} entering={false}
           onQuote={onQuote} onLongPress={onLongPress} />)}
+        </>}
+        {quote && onAddToChat && <button className="mt-2 text-xs text-[var(--text-secondary)] hover:underline"
+          onClick={() => onAddToChat(`> ${title}\n> ${quote.replace(/\n/g, '\n> ')}`)}>{zh ? '添加到聊天' : 'Add to chat'}</button>}
       </div>}
     </div>
   );
 }
 
 interface StreamProps {
+  onAddToChat?: (quote: string) => void;
   hiddenCall?: string;
   bot: Bot;
   thread: ThreadProjection;
@@ -317,6 +342,7 @@ export function MessageStream(props: StreamProps) {
 }
 
 function ThreadStream({
+  onAddToChat,
   hiddenCall,
   bot,
   thread,
@@ -336,14 +362,16 @@ function ThreadStream({
 
   const [expanded, setExpanded] = useState(new Set<string>());
   const [saving, setSaving] = useState(new Set<string>());
-  async function rate(call: VoiceCall, value: 'up' | 'down') {
+  async function rate(call: VoiceCall, value: 'up' | 'down', comment?: string) {
     const id = call.call_id;
-    if (saving.has(id)) return;
+    if (saving.has(id)) return false;
     setSaving(ids => new Set(ids).add(id));
     try {
-      await saveCallFeedback(call, value);
+      await saveCallFeedback(call, value, comment);
+      return true;
     } catch {
       toast.error(locale === 'zh-CN' ? '反馈保存失败，请重试。' : 'Could not save feedback. Please try again.');
+      return false;
     } finally {
       setSaving(ids => {
         const next = new Set(ids);
@@ -537,13 +565,13 @@ function ThreadStream({
                         <span className="h-px flex-1 bg-current opacity-25" />
                       </div>
                     )}
-                    {'call' in message ? <VoiceCallRow entering={enteringCall === message.call.call_id} threadId={thread.threadId} row={message} expanded={expanded.has(message.id)}
+                    {'call' in message ? <VoiceCallRow onAddToChat={onAddToChat} entering={enteringCall === message.call.call_id} threadId={thread.threadId} row={message} expanded={expanded.has(message.id)}
                       toggle={() => setExpanded(ids => {
                         const next = new Set(ids);
                         if (!next.delete(message.id)) next.add(message.id);
                         return next;
                       })}
-                      saving={saving.has(message.call.call_id)} rate={value => void rate(message.call, value)}
+                      saving={saving.has(message.call.call_id)} rate={(value, comment) => rate(message.call, value, comment)}
                       onQuote={onQuote} onLongPress={onLongPress} /> : message.peer ? <RelayRow peer={message.peer} /> : message.failure ? (
                         <div role="alert" className="my-4 text-sm text-rose-400">
                           {locale === 'zh-CN' ? '回复失败' : 'Reply failed'} · {message.failure}
