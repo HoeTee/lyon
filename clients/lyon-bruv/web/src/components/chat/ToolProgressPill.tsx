@@ -13,7 +13,7 @@ export function BotIndicator({ bot, indicator, size = 'md' }: { bot: Bot; indica
 }
 
 export function ToolProgressPill({ live }: {
-  live?: { bot: Bot; label: string; indicator: Indicator; badge?: string };
+  live?: { bot: Bot; label: string; indicator: Indicator };
 }) {
   if (!live) return null;
 
@@ -23,7 +23,6 @@ export function ToolProgressPill({ live }: {
       <span className="min-w-0 truncate">
         <span key={live.label} className={live.indicator !== 'static' ? 'grok-live-status' : undefined}>{live.label}</span>
       </span>
-      {live.badge && <span className="grok-cloud-badge">{live.badge}</span>}
     </div>
   );
 }

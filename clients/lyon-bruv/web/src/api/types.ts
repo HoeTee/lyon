@@ -229,6 +229,7 @@ export interface BotProfile {
 }
 
 export interface BotProgress {
+  progress_detail?: { operation: string; subject?: string };
   last_reply_seq?: number;
   last_reply_at?: string;
   turn_id?: string;
@@ -399,6 +400,7 @@ export interface InboxItem {
 }
 
 export interface UserMemory {
+  kind?: 'FACT' | 'RULE';
   memory_id: string;
   user_id: string;
   scope: 'USER' | 'BOT' | string;
@@ -727,7 +729,7 @@ export interface BotBundleView {
   tool_permissions_json?: Record<string, ToolRule>;
   tool_permissions?: Record<string, ToolRule>;
   id: string;
-  kind: 'package' | 'skill' | 'mcp';
+  kind: 'package' | 'skill' | 'mcp' | 'reference' | 'document';
   display_name: string;
   description: string;
   version: string;

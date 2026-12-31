@@ -102,22 +102,22 @@ it('keeps public previews independent of live phases and suppresses stale termin
   ];
   const progress = { turn_id: 'current', current_action: 'synthesizing', status: 'RUNNING', summary: 'Summary', updated_at: '2026-01-01' };
   const live = { ...bot, progress_json: progress };
-  expect(botView(live, thread, 'en-US')).toMatchObject({ indicator: 'dots', preview: 'Done report' });
+  expect(botView(live, thread, 'en-US')).toMatchObject({ indicator: 'avatar', preview: 'Done report' });
   act(() => root.render(h(FloatingTaskBar, { bot: live, thread })));
   expect(host.querySelectorAll('.grok-dot')).toHaveLength(0);
   expect(host.querySelector('svg')).toBeTruthy();
-  expect(host.querySelector('.grok-live-status')?.textContent).toBe('Putting it together');
+  expect(host.querySelector('.grok-live-status')?.textContent).toBe('Organizing results');
   act(() => root.render(h(FloatingTaskBar, { bot: { ...bot, progress_json: { status: 'RUNNING' } }, thread })));
   expect(host.querySelectorAll('.grok-dot')).toHaveLength(3);
   expect(host.querySelector('.grok-live-status')?.textContent).toBe('Mulling it over');
   expect(host.querySelector('button, svg')).toBeNull();
   progress.updated_at = '2026-01-03';
   progress.current_action = 'writing_file';
-  expect(botView(live, thread, 'zh-CN')).toMatchObject({ indicator: 'avatar', preview: 'Summary', label: '正在保存文件…' });
+  expect(botView(live, thread, 'zh-CN')).toMatchObject({ indicator: 'avatar', preview: 'Summary', label: '正在写入文件' });
   thread.activeTurnId = 'current';
   thread.activeTurnStatus = 'RUNNING';
   progress.current_action = 'waiting_peers';
-  expect(botView(live, thread, 'en-US')).toMatchObject({ indicator: 'dots', label: 'Waiting for other bots' });
+  expect(botView(live, thread, 'en-US')).toMatchObject({ indicator: 'avatar', label: 'Waiting for bots' });
   progress.status = 'IDLE';
   expect(botView(live, thread, 'en-US').indicator).toBe('static');
 });
@@ -127,21 +127,51 @@ it('renders no progress line without a live turn', () => {
   expect(host.firstChild).toBeNull();
 });
 
-it('removes Stop alongside the live avatar, phase and cloud badge during tool execution', () => {
+it('keeps greeting previews out of thinking, cloud preparation and tool labels', () => {
   const thread = createEmptyThreadProjection('chat');
   thread.activeTurnId = 'current';
   thread.activeTurnStatus = 'RUNNING';
+  const live = { ...bot, progress_json: { turn_id: 'current', summary: 'Hello!', status: 'RUNNING' } };
+  act(() => root.render(h(FloatingTaskBar, { bot: live, thread })));
+  expect(host.textContent).toBe('Mulling it over');
+  expect(host.querySelectorAll('.grok-dot')).toHaveLength(3);
+  thread.cloudWaking = true;
+  act(() => root.render(h(FloatingTaskBar, { bot: live, thread })));
+  expect(host.textContent).toBe('Waking cloud computer…');
+  expect(host.querySelector('.grok-cloud-badge')).toBeNull();
+  expect(host.querySelector('svg')).toBeTruthy();
   thread.activeTools = [
     { stepId: '1', toolName: 'search', status: 'failed' },
     { stepId: '2', toolName: 'exec', status: 'running', executionKind: 'CLOUD' },
   ];
   act(() => root.render(h(FloatingTaskBar, { bot, thread })));
   expect(host.querySelector('svg')).toBeTruthy();
-  expect(host.querySelector('.grok-live-status')?.textContent).toBe('Running a command on cloud computer…');
-  expect(host.querySelector('.grok-cloud-badge')?.textContent).toBe('Cloud');
+  expect(host.querySelector('.grok-live-status')?.textContent).toBe('Running command');
+  expect(host.querySelector('.grok-cloud-badge')).toBeNull();
   expect(host.textContent).not.toMatch(/\bsteps?\b/i);
   expect(host.querySelector('button')).toBeNull();
   expect(host.querySelector('[aria-expanded], [class*="chevron"], [class*="triangle"]')).toBeNull();
+});
+
+it.each([
+  ['weather_lookup', 'Paris', '正在查询Paris天气', 'Checking weather in Paris'],
+  ['social_search', 'Ada', '正在搜索Ada的动态', "Searching Ada's posts"],
+  ['web_search', 'cats', '正在搜索cats', 'Searching cats'],
+  ['web_search', '', '正在搜索网页', 'Searching the web'],
+  ['calculate', '', '正在计算算术题', 'Calculating'],
+  ['voice_history', '', '查找通话记录', 'Looking up call history'],
+])('uses only current turn detail for %s', (operation, subject, zh, en) => {
+  const thread = createEmptyThreadProjection('chat');
+  thread.activeTurnId = 'active';
+  thread.activeTurnStatus = 'RUNNING';
+  thread.activeTools = [{ stepId: '1', status: 'running', toolName: 'exec' }];
+  const live = { ...bot, progress_json: { turn_id: 'active', summary: 'Hello', progress_detail: { operation, subject } } };
+  expect(botView(live, thread, 'zh-CN')).toMatchObject({ label: zh, indicator: 'avatar' });
+  act(() => root.render(h(FloatingTaskBar, { bot: live, thread })));
+  expect(host.textContent).toBe(en);
+  expect(host.querySelector('svg')).toBeTruthy();
+  thread.activeTurnId = 'next';
+  expect(botView(live, thread, 'en-US').label).toBe('Running command');
 });
 
 it('keeps body, gaze and blink independent and restarts the switch animation on identity change', () => {

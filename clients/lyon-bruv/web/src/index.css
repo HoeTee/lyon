@@ -613,24 +613,6 @@ svg.bot-idle:hover .bot-gaze { transform: translate(6px, 4px); }
   --shimmer-peak: var(--text-primary);
   color: var(--shimmer-base);
 }
-.grok-cloud-badge {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 4px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  color: color-mix(in srgb, var(--bot-accent) 65%, var(--text-primary));
-  background: color-mix(in srgb, var(--bot-accent) 13%, transparent);
-}
-.grok-cloud-badge::before {
-  content: '';
-  width: 5px;
-  height: 5px;
-  background: var(--bot-accent);
-  border-radius: 50%;
-}
 .grok-computer-preview {
   position: relative;
   display: grid;
@@ -681,7 +663,6 @@ svg.bot-idle:hover .bot-gaze { transform: translate(6px, 4px); }
   .grok-dot { animation: grok-dot-bounce 1067ms ease-in-out infinite; animation-delay: 0ms; }
   .grok-dot:nth-child(2) { animation-delay: 167ms; }
   .grok-dot:nth-child(3) { animation-delay: 334ms; }
-  .grok-cloud-badge::before { animation: grok-pulse 1.8s ease-in-out infinite; }
   .grok-computer-preview[data-state='waking'] {
     animation: grok-text-shimmer 1.8s linear infinite, grok-pulse 1.8s ease-in-out infinite;
   }

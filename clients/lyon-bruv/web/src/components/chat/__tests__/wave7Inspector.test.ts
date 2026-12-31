@@ -4,7 +4,7 @@ import { act, createElement as h, Fragment } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api, LyonClient } from '../../../api/client';
-import type { Bot, BotBundleView, InstalledPackage, Reaction, ThreadArtifactsPage } from '../../../api/types';
+import type { Bot, BotBundleView, InstalledPackage, Reaction, ThreadArtifactsPage, UserMemory } from '../../../api/types';
 import { classifyKnowledge } from '../../../state/botKnowledge';
 import { setReplyTarget, toggleReaction, useAppStore, visibleReactions } from '../../../state/store';
 import { KnowledgeCard } from '../../../views/KnowledgeCard';
@@ -23,6 +23,7 @@ let root: Root;
 const find = (label: string) => [...document.querySelectorAll('button')].find(b => b.textContent === label || b.title === label || b.ariaLabel === label)!;
 const click = (label: string) => act(async () => find(label).click());
 beforeEach(() => {
+  vi.spyOn(api, 'listMemories').mockResolvedValue([]);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
   useAppStore.setState({ locale: 'en-US', user: { user_id: 'me', username: 'me', role: 'user' }, threads: {} });
@@ -80,6 +81,72 @@ it('ignores late artifacts from another thread', async () => {
   expect(document.querySelector('input,button')).toBeNull();
 });
 
+it('shows only bound documents and bot rules, and creates, edits and deletes rules inline', async () => {
+  const rule: UserMemory = { memory_id: 'r', user_id: 'me', scope: 'BOT', bot_id: 'b', kind: 'RULE',
+    key: 'Style', content: 'Be brief', revision: 1, created_at: '', updated_at: 'noisy timestamp' };
+  vi.mocked(api.listMemories).mockResolvedValueOnce([{ ...rule, kind: 'FACT', content: 'private fact' },
+    { ...rule, bot_id: 'other', content: 'other rule' }]);
+  const create = vi.spyOn(api, 'createMemory').mockResolvedValue(rule);
+  const edit = vi.spyOn(api, 'updateMemory').mockResolvedValue({ ...rule, content: 'Use bullets' });
+  const remove = vi.spyOn(api, 'deleteMemory').mockResolvedValue();
+  const data = classifyKnowledge({ skills: [], servers: [], packages: [], presets: [] }, 'me', {
+    bot_id: 'b', available: [], mounted: [{ id: 'doc', kind: 'document', display_name: 'Handbook' } as BotBundleView],
+  });
+  const knowledge = { data, busy: false, failed: false, update: vi.fn(), refresh: vi.fn() };
+  await act(async () => root.render(h(KnowledgeCard, { bot, knowledge })));
+  expect([...document.querySelectorAll('section')].map(s => s.querySelector('h3')?.textContent)).toEqual(['Skills', 'References', 'Rules']);
+  expect(document.body.textContent).toContain('Handbook');
+  expect(document.body.textContent).toContain('No rules yet');
+  expect(document.body.textContent).not.toMatch(/other rule|private fact/);
+  expect(api.listMemories).toHaveBeenCalledWith({ scope: 'BOT', botId: 'b' });
+  function input(selector: string, value: string) {
+    const field = document.querySelector(selector)!;
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')!.set!.call(field, value);
+    act(() => { field.dispatchEvent(new Event('input', { bubbles: true })); });
+  }
+  await click('Add Rule');
+  input('input', 'Style');
+  input('textarea', 'Be brief');
+  await click('Save');
+  expect(create).toHaveBeenCalledWith({ scope: 'BOT', botId: 'b', kind: 'RULE', key: 'Style', content: 'Be brief' });
+  expect(document.body.textContent).toContain('Be brief');
+  expect(document.body.textContent).not.toContain(rule.updated_at);
+  await click('Edit');
+  input('textarea', 'Use bullets');
+  await click('Save');
+  expect(edit).toHaveBeenCalledWith('r', { key: 'Style', content: 'Use bullets', kind: 'RULE', expectedRevision: 1 });
+  expect(document.body.textContent).toContain('Use bullets');
+  await click('Delete');
+  expect(remove).toHaveBeenCalledWith('r');
+  expect(document.body.textContent).toContain('No rules yet');
+  await act(async () => root.render(h(KnowledgeCard, { bot: { ...bot, bot_id: 'next' }, knowledge: { ...knowledge, data: undefined } })));
+  expect(api.listMemories).toHaveBeenLastCalledWith({ scope: 'BOT', botId: 'next' });
+  expect(document.body.textContent).not.toContain('No references yet');
+});
+
+it('distinguishes pending, failed and empty knowledge, and displays legacy Bot rules', async () => {
+  let reject!: () => void;
+  vi.mocked(api.listMemories).mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+    .mockResolvedValueOnce([{ memory_id: 'legacy', scope: 'BOT', bot_id: 'b', key: 'Style', content: 'Keep it short' } as UserMemory]);
+  const knowledge = { data: undefined, busy: true, failed: false, update: vi.fn(), refresh: vi.fn() };
+  const emptyCopy = /No (skills|references|rules) yet/;
+  await act(async () => root.render(h(KnowledgeCard, { bot, knowledge })));
+  expect(document.body.textContent).not.toMatch(emptyCopy);
+  expect(document.querySelectorAll('[role=status]')).toHaveLength(3);
+  await act(async () => {
+    reject();
+    root.render(h(KnowledgeCard, { bot, knowledge: { ...knowledge, busy: false, failed: true } }));
+  });
+  expect(document.body.textContent).not.toMatch(emptyCopy);
+  expect(document.querySelectorAll('[role=alert]')).toHaveLength(3);
+  await act(async () => document.querySelector<HTMLButtonElement>('section:last-child [role=alert] button')!.click());
+  expect(document.body.textContent).toContain('Keep it short');
+  const data = classifyKnowledge({ skills: [], servers: [], packages: [], presets: [] }, 'me');
+  await act(async () => root.render(h(KnowledgeCard, { bot, knowledge: { ...knowledge, busy: false, data } })));
+  expect(document.body.textContent).toContain('No skills yet');
+  expect(document.body.textContent).toContain('No references yet');
+});
+
 it('removes inherited skills through the package and restores disabled siblings individually', async () => {
   const data = classifyKnowledge({ skills: ['active', 'off', 'implicit'].map(name => ({ skill_id: name, name, package_id: 'p' })),
     servers: [], presets: [], packages: [{ package_id: 'p', display_name: 'Pack' } as InstalledPackage] }, 'me', {
@@ -132,7 +199,7 @@ it('previews 8 actual skills independently per group and attaches package childr
   await act(async () => root.render(h(KnowledgeCard, { bot, knowledge: { data, update, busy: false, failed: false, refresh: vi.fn() } })));
   expect(document.body.textContent).toContain('No skills yet');
   expect(document.body.textContent).not.toContain('Connector');
-  const sections = [...document.querySelectorAll('section')];
+  const sections = [...document.querySelectorAll('[data-skill-group]')];
   expect(sections).toHaveLength(3);
   for (const section of sections) {
     expect(section.textContent).toContain('9');

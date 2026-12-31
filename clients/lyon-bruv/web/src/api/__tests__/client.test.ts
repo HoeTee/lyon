@@ -4,6 +4,27 @@ import { LyonClient } from '../client';
 const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe('LyonClient protocol guarantees', () => {
+  it.each(['POST', 'PATCH'])('retries %s only for an unknown memory kind field', async method => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ message: 'json: unknown field "kind"' }, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ memory_id: 'saved' }))
+      .mockResolvedValueOnce(Response.json({ message: 'unknown field "key"' }, { status: 400 }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const client = new LyonClient();
+      const fields = { kind: 'RULE' as const, key: 'Style', content: 'Brief' };
+      const write = () => method === 'POST' ? client.createMemory({ ...fields, scope: 'BOT', botId: 'b' })
+        : client.updateMemory('m', { ...fields, expectedRevision: 2 });
+      await expect(write()).resolves.toEqual({ memory_id: 'saved' });
+      const [first, retry] = fetch.mock.calls.map(([, init]) => JSON.parse(init.body));
+      expect(first).toMatchObject(fields);
+      const { kind, request_id, ...rest } = first;
+      expect(retry).toEqual({ ...rest, request_id: expect.stringMatching(UUIDV7_RE) });
+      expect(retry.request_id).not.toBe(request_id);
+      await expect(write()).rejects.toMatchObject({ status: 400 });
+      expect(fetch).toHaveBeenCalledTimes(3);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('passes signals through speech negotiation, WAV upload, voice discovery and synthesis', async () => {
     const client = new LyonClient();
     const { signal } = new AbortController();

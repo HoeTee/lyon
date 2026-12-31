@@ -129,7 +129,7 @@ describe('voice feedback', () => {
       const result = saveCallFeedback(prior, value);
       expect(useAppStore.getState().threads.t.voiceCalls).toEqual([prior]);
       await result;
-      expect(patch).toHaveBeenCalledWith('t', 'abc', { feedback });
+      expect(patch).toHaveBeenCalledWith('t', 'abc', feedback ? { feedback } : { feedback: '', feedback_comment: '' });
       expect(useAppStore.getState().threads.t.voiceCalls).toEqual([receipt]);
     },
   );

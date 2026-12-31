@@ -16,7 +16,7 @@ import {
 import { toast } from 'sonner';
 import type { Bot, InboxItem, ReplyTo, VoiceCall } from '../../api/types';
 import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
-import { callDuration, saveCallFeedback, voiceTimeline, type CallRow } from './voiceTimeline';
+import { callDuration, saveCallFeedback, supportsCallComments, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
 import { messageGrouping } from '../../utils/messageGrouping';
 import { preserveNativeMenu } from '../../utils/contextMenu';
@@ -311,6 +311,8 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   const { call, transcript } = row;
   const [rating, setRating] = useState<'up' | 'down'>();
   const [comment, setComment] = useState('');
+  const commentBox = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => { if (rating) commentBox.current?.focus(); }, [rating]);
   const title = voiceTitle(call, getMessages(locale).voiceSession.title);
   const { refs, floatingStyles } = useFloating<HTMLButtonElement>({ placement: 'bottom-start', strategy: 'fixed', whileElementsMounted: autoUpdate,
     middleware: [offset(6), flip(), shift({ padding: 8, crossAxis: true })] });
@@ -332,7 +334,6 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   function toggleCard() {
     previousHeight.current = card.current?.offsetHeight ?? 0;
     menu.setOpen(false);
-    setRating(undefined);
     toggle();
   }
   const send = async (value: string) => {
@@ -343,6 +344,7 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   const groups = expanded ? messageGrouping(transcript) : [];
   return (
     <div ref={card} className={`mt-2 w-full overflow-hidden ${expanded ? 'voice-archive rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]' : ''} ${animate ? 'grok-msg-enter' : ''}`}>
+      <div className={rating ? 'mx-auto my-2 max-w-md rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2 shadow-sm' : undefined}>
       <div className="relative flex h-10 items-center justify-center gap-0.5 px-10 text-xs text-[var(--text-muted)] [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)]">
         {expanded && <div ref={menu.ref} className="absolute left-2 z-10">
           <button ref={refs.setReference} type="button" aria-expanded={menu.open} aria-label={zh ? '更多操作' : 'More actions'} title={zh ? '更多操作' : 'More actions'}
@@ -372,22 +374,25 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
           const label = value === 'up' ? (zh ? '赞' : 'Good') : (zh ? '踩' : 'Bad');
           return <button key={value} type="button" aria-label={label} title={label} disabled={saving}
             aria-pressed={(rating ?? call.feedback) === value} onClick={() => {
-              if (call.feedback === value) { setRating(undefined); rate(value, ''); }
+              if (!supportsCallComments() || (!rating && call.feedback === value)) void rate(value);
               else setRating(rating === value ? undefined : value);
             }}
-            className="grid size-[23px] shrink-0 place-items-center aria-pressed:text-[var(--bot-accent)] disabled:opacity-50">
-            <Icon size={13} fill={call.feedback === value ? 'currentColor' : 'none'} />
+            className="grid size-7 shrink-0 place-items-center aria-pressed:bg-[var(--bg-hover)] aria-pressed:text-[var(--bot-accent)] disabled:opacity-50">
+            <Icon size={14} fill={(rating ?? call.feedback) === value ? 'currentColor' : 'none'} />
           </button>;
         })}
         {expanded && <button type="button" aria-label={zh ? '收起' : 'Collapse'} onClick={toggleCard}
           className="absolute right-2 grid size-[27px] place-items-center"><X size={16} /></button>}
       </div>
-      {rating && <div className="mx-auto my-2 flex max-w-md flex-wrap justify-end gap-3 px-4 text-xs">
-        <textarea disabled={saving} className="w-full rounded-xl border border-white/10 p-2" maxLength={1000} value={comment}
+      {rating && <div className="flex flex-wrap items-center justify-end gap-2 p-1 text-xs">
+        <label className="grid w-full gap-2 text-[var(--text-secondary)]">{zh ? '添加评论' : 'Add a comment'}
+        <textarea ref={commentBox} disabled={saving} className="w-full resize-none rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 text-sm text-[var(--text-primary)] focus:border-[var(--bot-accent)] focus:outline-none" maxLength={1000} value={comment}
           placeholder={zh ? '补充反馈（可选）' : 'Optional comment'} onChange={e => setComment(e.target.value)} />
-        <button disabled={saving} onClick={() => send('')}>{zh ? '跳过评论' : 'Skip comment'}</button>
-        <button disabled={saving} onClick={() => send(comment.trim())}>{zh ? '发送' : 'Send'}</button>
+        </label>
+        <button className="rounded-full px-3 py-2 hover:bg-[var(--bg-hover)]" disabled={saving} onClick={() => send('')}>{zh ? '跳过评论' : 'Skip comment'}</button>
+        <button className="rounded-full bg-[var(--text-primary)] px-4 py-2 font-medium text-[var(--bg-surface)] disabled:opacity-50" disabled={saving} onClick={() => send(comment.trim())}>{zh ? '发送' : 'Send'}</button>
       </div>}
+      </div>
       {expanded && <div className={`voice-archive-body flex max-h-[300px] flex-col gap-2 overflow-y-auto overscroll-contain px-4 py-3 text-sm [overflow-wrap:anywhere] ${menu.open ? 'min-h-24' : ''}`}>
         {call.utterances?.length ? call.utterances.map(u => <p key={`${u.role}-${u.id}`} className="voice-bubble whitespace-pre-wrap"
           data-role={u.role} data-interrupted={u.role === 'assistant' && u.interrupted}>{u.text}</p>) : <>
@@ -621,6 +626,8 @@ function ThreadStream({
           {virtualizer.getVirtualItems().map(({ index, key, start }) => {
             const row = rows[index];
             const message = row && !('item_id' in row) ? row : undefined;
+            const prompt = message && 'failure' in message && message.failure
+              ? thread.messages.find(m => m.turnId === message.turnId && m.role === 'user') : undefined;
             return (
               <div
                 key={key}
@@ -655,8 +662,7 @@ function ThreadStream({
                       onQuote={onQuote} onLongPress={onLongPress} /> : message.peer ? <RelayRow peer={message.peer} /> : message.failure ? (
                         <div role="alert" className="my-4 text-sm text-rose-400">
                           {locale === 'zh-CN' ? '回复失败' : 'Reply failed'} · {message.failure}
-                          <button disabled={!!thread.activeTurnId || thread.activeTurnStatus === 'QUEUED'} className="ml-3 underline" onClick={() => {
-                            const prompt = thread.messages.find(m => m.turnId === message.turnId && m.role === 'user');
+                          <button disabled={!prompt || !!thread.activeTurnId || thread.activeTurnStatus === 'QUEUED'} className="ml-3 underline disabled:opacity-50" onClick={() => {
                             if (prompt) onStarterClick(prompt.content, prompt.reply_to);
                           }}>{t.common.retry}</button>
                         </div>

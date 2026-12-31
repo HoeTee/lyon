@@ -209,6 +209,75 @@ describe('voice rows in MessageStream', () => {
       vi.unstubAllGlobals();
     }
   });
+  it.each([true, false])('negotiates rating clears and comment entry with voice_call_v2=%s', async enabled => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    vi.spyOn(api, 'getCachedCapabilities').mockReturnValue({ api_major: 1, contract_version: '1', features: { voice_call_v2: enabled } });
+    const patch = vi.spyOn(api, 'updateVoiceCall').mockResolvedValue(call);
+    try {
+      const node = stream('spoken');
+      node.props.thread.voiceCalls = [{ ...call, feedback_comment: 'old' }];
+      await act(async () => root.render(node));
+      const [up, down] = host.querySelectorAll<HTMLButtonElement>('button[aria-pressed]');
+      await act(async () => up.click());
+      expect(patch).toHaveBeenCalledWith('t', 'c', enabled ? { feedback: '', feedback_comment: '' } : { feedback: '' });
+      await act(async () => down.click());
+      expect(!!host.querySelector('textarea')).toBe(enabled);
+      expect(patch).toHaveBeenCalledTimes(enabled ? 1 : 2);
+      if (!enabled) expect(patch).toHaveBeenLastCalledWith('t', 'c', { feedback: 'down' });
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('focuses pending feedback, toggles cleanly and keeps the draft through switches and retry', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const patch = vi.spyOn(api, 'updateVoiceCall').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(call);
+    try {
+      const node = stream('spoken');
+      node.props.thread.voiceCalls = [{ ...call, feedback: '' }];
+      await act(async () => root.render(node));
+      const [up, down] = host.querySelectorAll<HTMLButtonElement>('button[aria-pressed]');
+      const box = () => host.querySelector('textarea')!;
+      await act(async () => up.click());
+      expect(document.activeElement).toBe(box());
+      await act(async () => up.click());
+      expect(box()).toBeNull();
+      expect(up.ariaPressed).toBe('false');
+      await act(async () => down.click());
+      expect(document.activeElement).toBe(box());
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box(), 'draft');
+        box().dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => up.click());
+      expect(up.ariaPressed).toBe('true');
+      expect(down.ariaPressed).toBe('false');
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click());
+      expect(box().value).toBe('draft');
+      const send = [...host.querySelectorAll('button')].find(b => /^(Send|发送)$/.test(b.textContent || ''))!;
+      await act(async () => send.click());
+      expect(box().value).toBe('draft');
+      expect(up.ariaPressed).toBe('true');
+      await act(async () => send.click());
+      expect(patch).toHaveBeenLastCalledWith('t', 'c', { feedback: 'up', feedback_comment: 'draft' });
+      expect(box()).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('renders one collapsed call with independent feedback and suppresses only its own stream', () => {
     const html = render('spoken');
     expect(html).toContain('aria-expanded="false"');
