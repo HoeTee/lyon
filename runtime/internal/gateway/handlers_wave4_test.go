@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -137,15 +140,17 @@ func TestWave4Usage(t *testing.T) {
 }
 
 func TestWave4Preferences(t *testing.T) {
-	f := newSpeechFixture(t)
+	f, _ := waveFixture(t)
 	const path = "/v1/me/preferences"
-	get := func() userPreferences { return waveDecode[userPreferences](t, f.request("GET", path, "", 200)) }
+	get := func() seams.AccountPreferences {
+		return waveDecode[seams.AccountPreferences](t, f.request("GET", path, "", 200))
+	}
 	defaults := get()
 	if defaults.Timezone != "auto" || defaults.Language != "auto" || defaults.Accent != "bot_color" || !defaults.SpellCheck {
 		t.Fatal(defaults)
 	}
 	body := `{"request_id":"` + uuid.Must(uuid.NewV7()).String() + `","timezone":"Asia/Shanghai","accent":"#ABC123","language":"zh-CN","spell_check":false}`
-	saved := waveDecode[userPreferences](t, f.request("PUT", path, body, 200))
+	saved := waveDecode[seams.AccountPreferences](t, f.request("PUT", path, body, 200))
 	if _, err := time.Parse(time.RFC3339, saved.UpdatedAt); err != nil || saved.Timezone != "Asia/Shanghai" || saved.SpellCheck || saved.Accent != "#ABC123" || saved.Language != "zh-CN" {
 		t.Fatal(saved)
 	}
@@ -153,18 +158,136 @@ func TestWave4Preferences(t *testing.T) {
 	f.request("PUT", path, `{"accent":"url(bad)"}`, 400)
 	f.request("PUT", path, `{"language":"invalid"}`, 400)
 	f.request("PUT", path, strings.Replace(body, "false", "true", 1), 409)
-	f.server = NewPublicServer(PublicConfig{Auth: speechTestAuth{}})
+	f.server = NewPublicServer(PublicConfig{Auth: speechTestAuth{}, Repo: f.server.repo})
 	f.handler = f.server.Handler()
-	if get() != saved {
+	if !reflect.DeepEqual(get(), saved) {
 		t.Fatal("preferences lost on restart")
 	}
 	f.request("PUT", path, `{"timezone":"UTC"}`, 200)
-	if waveDecode[userPreferences](t, f.request("PUT", path, body, 200)) != saved || get().Timezone != "UTC" {
+	if !reflect.DeepEqual(waveDecode[seams.AccountPreferences](t, f.request("PUT", path, body, 200)), saved) || get().Timezone != "UTC" {
 		t.Fatal("replay overwrote newer preferences")
 	}
 	f.user = rand.Text()
-	if get() != defaults {
+	if !reflect.DeepEqual(get(), defaults) {
 		t.Fatal("preferences crossed users")
+	}
+}
+
+func TestSidebarPreferences(t *testing.T) {
+	f, _ := waveFixture(t)
+	const path = "/v1/me/preferences"
+	put := func(body string) seams.AccountPreferences {
+		return waveDecode[seams.AccountPreferences](t, f.request("PUT", path, body, 200))
+	}
+	get := func() seams.AccountPreferences {
+		return waveDecode[seams.AccountPreferences](t, f.request("GET", path, "", 200))
+	}
+	if p := get(); !reflect.DeepEqual(p.Sidebar, seams.SidebarPreferences{Sections: []seams.SidebarSection{}, PinnedBotIDs: []string{}}) {
+		t.Fatal(p)
+	}
+	body := `{"request_id":"` + uuid.Must(uuid.NewV7()).String() + `","expected_sidebar_revision":0,"sidebar":{"sections":[{"id":" x ","name":" Work ","bot_ids":["a","b","a"],"collapsed":true}],"pinned_bot_ids":["b","b"]}}`
+	first := put(body)
+	want := seams.SidebarPreferences{Revision: 1, Sections: []seams.SidebarSection{{ID: "x", Name: "Work", BotIDs: []string{"a", "b"}, Collapsed: true}}, PinnedBotIDs: []string{"b"}}
+	if !reflect.DeepEqual(first.Sidebar, want) {
+		t.Fatal(first)
+	}
+	badCAS := `{"expected_sidebar_revision":null,"sidebar":{"pinned_bot_ids":["x"]}}`
+	if e := waveDecode[APIError](t, f.request("PUT", path, badCAS, 400)); e.Code != "INVALID" || !reflect.DeepEqual(get(), first) {
+		t.Fatal("null CAS must fail without changing preferences", e)
+	}
+	if p := put(`{"accent":"red","sidebar":{}}`); p.Accent != "red" || !reflect.DeepEqual(p.Sidebar, want) {
+		t.Fatal(p)
+	}
+	latest := put(`{"sidebar":{"pinned_bot_ids":[]},"expected_sidebar_revision":1}`)
+	want.Revision = 2
+	want.PinnedBotIDs = []string{}
+	if latest.Accent != "red" || !reflect.DeepEqual(latest.Sidebar, want) {
+		t.Fatal(latest)
+	}
+	type conflict struct {
+		APIError
+		Preferences seams.AccountPreferences `json:"preferences"`
+	}
+	for _, stale := range []string{`{"expected_sidebar_revision":1,"sidebar":{"sections":[]}}`, `{"expected_sidebar_revision":0,"accent":"blue"}`} {
+		c := waveDecode[conflict](t, f.request("PUT", path, stale, 409))
+		if c.Code != "STALE_REVISION" || c.Message != "sidebar revision conflict" || c.TraceID == "" || !reflect.DeepEqual(c.Preferences, latest) {
+			t.Fatal(c)
+		}
+	}
+	if !reflect.DeepEqual(put(body), first) || !reflect.DeepEqual(get(), latest) {
+		t.Fatal("replay changed state")
+	}
+	c := waveDecode[APIError](t, f.request("PUT", path, strings.Replace(body, "Work", "Other", 1), 409))
+	if c.Code != "CONFLICT" || c.Message != "request_id already used" || c.TraceID == "" {
+		t.Fatal(c)
+	}
+	if p := put(`{"sidebar":{"sections":[]}}`); p.Sidebar.Revision != 3 || p.Sidebar.Sections == nil || len(p.Sidebar.Sections) != 0 {
+		t.Fatal(p)
+	}
+}
+
+func TestSidebarInvalid(t *testing.T) {
+	f, _ := waveFixture(t)
+	const path = "/v1/me/preferences"
+	sections := make([]seams.SidebarSection, 101)
+	for i := range sections {
+		sections[i] = seams.SidebarSection{ID: fmt.Sprint(i), Name: "n", BotIDs: []string{}}
+	}
+	tooMany, _ := json.Marshal(sections)
+	ids := func(n int) string { return `[` + strings.Repeat(`"x",`, n-1) + `"x"]` }
+	for _, payload := range []string{
+		`{"request_id":null}`, `{"timezone":null}`, `{"accent":null}`, `{"language":null}`, `{"spell_check":null}`,
+		`{"sidebar":null}`, `{"sidebar":{"sections":null}}`, `{"sidebar":{"pinned_bot_ids":null}}`,
+		`{"expected_sidebar_revision":-1}`, `{"request_id":"bad"}`, `{"sidebar":{"revision":1}}`,
+		`{"sidebar":{"sections":` + string(tooMany) + `}}`,
+		`{"sidebar":{"sections":[{"id":"s","name":"n","bot_ids":[]},{"id":" s ","name":"n","bot_ids":[]}]}}`,
+		`{"sidebar":{"sections":[{"id":"s","name":"n"}]}}`,
+		`{"sidebar":{"sections":[{"id":" ","name":"x","bot_ids":[]}]}}`,
+		`{"sidebar":{"sections":[{"id":"` + strings.Repeat("a", 129) + `","name":"x","bot_ids":[]}]}}`,
+		`{"sidebar":{"sections":[{"id":"x","name":"` + strings.Repeat("界", 81) + `","bot_ids":[]}]}}`,
+		`{"sidebar":{"sections":[{"id":"x","name":" ","bot_ids":[]}]}}`,
+		`{"sidebar":{"sections":[{"id":"x","name":"n","bot_ids":` + ids(501) + `}]}}`,
+		`{"sidebar":{"sections":[{"id":"x","name":"n","bot_ids":[""]}]}}`,
+		`{"sidebar":{"pinned_bot_ids":` + ids(101) + `}}`,
+		`{"sidebar":{"pinned_bot_ids":["` + strings.Repeat("x", 129) + `"]}}`,
+		`{"sidebar":{"pinned_bot_ids":["a\u0000b"]}}`,
+	} {
+		if e := waveDecode[APIError](t, f.request("PUT", path, payload, 400)); e.Code != "INVALID" {
+			t.Fatal(e)
+		}
+	}
+	if _, err := f.server.repo.GetAccountPreferences(t.Context(), f.user); err != seams.ErrNotFound {
+		t.Fatal("invalid update persisted", err)
+	}
+	sections[0].ID = strings.Repeat("a", 128)
+	sections[0].Name = strings.Repeat("界", 80)
+	sections[0].BotIDs = make([]string, 500)
+	for i := range sections[0].BotIDs {
+		sections[0].BotIDs[i] = fmt.Sprint(i)
+	}
+	valid, _ := json.Marshal(seams.SidebarUpdate{Sections: sections[:100], PinnedBotIDs: sections[0].BotIDs[:100]})
+	f.request("PUT", path, `{"sidebar":`+string(valid)+`}`, 200)
+}
+
+func TestLegacyAccountPreferences(t *testing.T) {
+	f, _ := waveFixture(t)
+	const path = "/v1/me/preferences"
+	file := filepath.Join(f.server.speech.dir, "preferences", sha256Hex([]byte(f.user))+".json")
+	id := uuid.Must(uuid.NewV7()).String()
+	digest := sha256Hex([]byte(`{"request_id":"` + id + `","timezone":"UTC","accent":null,"language":null,"spell_check":null}`))
+	if err := saveSpeechJSON(file, map[string]any{"timezone": "Asia/Shanghai", "accent": "pink", "language": "zh-CN", "spell_check": false, "receipts": map[string]any{id: map[string]any{"digest": digest, "value": map[string]any{"timezone": "UTC", "accent": "blue", "language": "auto", "spell_check": true}}}}); err != nil {
+		t.Fatal(err)
+	}
+	p := waveDecode[seams.AccountPreferences](t, f.request("GET", path, "", 200))
+	if p.Timezone != "Asia/Shanghai" || p.Accent != "pink" || p.Language != "zh-CN" || p.SpellCheck || p.Sidebar.Sections == nil {
+		t.Fatal(p)
+	}
+	if err := os.WriteFile(file, []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	replay := waveDecode[seams.AccountPreferences](t, f.request("PUT", path, `{"request_id":"`+id+`","timezone":"UTC"}`, 200))
+	if replay.Timezone != "UTC" || replay.Sidebar.PinnedBotIDs == nil || !reflect.DeepEqual(p, waveDecode[seams.AccountPreferences](t, f.request("GET", path, "", 200))) {
+		t.Fatal(replay)
 	}
 }
 
