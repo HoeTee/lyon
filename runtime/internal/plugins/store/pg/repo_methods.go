@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -1476,7 +1477,38 @@ SELECT feed_seq, session_id, kind, payload, created_at
 
 // --- Tool Steps & Codemode Journal & UNKNOWN ---
 
+var errInvalidToolResult = errors.New("internal: invalid tool result JSONB")
+
+func validateToolResult(step seams.ToolStep) error {
+	raw := step.ResultJSON
+	if len(raw) == 0 {
+		return nil
+	}
+	if json.Valid(raw) && utf8.Valid(raw) && !hasNULescape(raw) {
+		return nil
+	}
+	return fmt.Errorf("%w: tool_name=%q step_id=%q payload_byte_count=%d", errInvalidToolResult, step.ToolName, step.StepID, len(raw))
+}
+
+// Skip escaped backslashes so a literal `\u0000` remains legal. Scan keys
+// and duplicate members too, which unmarshalling into a map would lose.
+func hasNULescape(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		if i+6 <= len(raw) && string(raw[i:i+6]) == `\u0000` {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
 func (s *Store) CreateToolStep(ctx context.Context, guard *seams.LeaseGuard, step seams.ToolStep) error {
+	if err := validateToolResult(step); err != nil {
+		return err
+	}
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		if err := verifyGuardPGX(ctx, tx, guard); err != nil {
 			return err
@@ -1550,6 +1582,9 @@ func (s *Store) GetCodemodeJournalStep(ctx context.Context, parentStepID string,
 }
 
 func (s *Store) UpdateToolStep(ctx context.Context, guard *seams.LeaseGuard, step seams.ToolStep) error {
+	if err := validateToolResult(step); err != nil {
+		return err
+	}
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		if err := verifyGuardPGX(ctx, tx, guard); err != nil {
 			return err

@@ -689,6 +689,51 @@ func TestSearchMultiProviderParallelMergeAndDedup(t *testing.T) {
 	}
 }
 
+func TestSearchAutoSlowProviders(t *testing.T) {
+	for _, fast := range []string{"configured", "bing"} {
+		t.Run(fast, func(t *testing.T) {
+			canceled := make(chan struct{})
+			started := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/brave":
+					close(started)
+					<-r.Context().Done()
+					close(canceled)
+				case "/search":
+					select {
+					case <-started:
+					case <-r.Context().Done():
+						return
+					}
+					io.WriteString(w, `{"results":[{"title":"Forecast","url":"https://example.org","content":"Sunny"}]}`)
+				case "/ddg":
+					if fast == "configured" {
+						t.Error("unexpected fallback")
+					}
+					<-r.Context().Done()
+				case "/bing":
+					io.WriteString(w, `<li class="b_algo"><h2><a href="https://example.org/">Forecast</a></h2><p>Sunny</p></li>`)
+				}
+			}))
+			defer srv.Close()
+			cfg := Config{HTTPTimeout: time.Second, SearchHTTPClient: srv.Client(), BraveAPIKey: "test", BraveURL: srv.URL + "/brave", DuckDuckGoURL: srv.URL + "/ddg", BingURL: srv.URL + "/bing"}
+			if fast == "configured" {
+				cfg.SearxngURL = srv.URL
+			}
+			hits, err := NewService(cfg).SearchWithOptions(t.Context(), SearchRequest{Query: "北京今天天气怎么样？"})
+			if err != nil || len(hits) != 1 || hits[0].Snippet != "Sunny" {
+				t.Fatalf("hits=%v err=%v", hits, err)
+			}
+			select {
+			case <-canceled:
+			case <-time.After(time.Second):
+				t.Fatal("slow request not canceled")
+			}
+		})
+	}
+}
+
 func TestSearchAuto(t *testing.T) {
 	for _, tc := range []struct {
 		name, provider, ddg, bing, title string

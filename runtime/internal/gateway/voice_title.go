@@ -67,14 +67,15 @@ func (s *PublicServer) ensureVoiceTitle(user string, call voiceCall, tail int64)
 }
 
 func (s *PublicServer) generateVoiceTitle(ctx context.Context, user string, call voiceCall, tail int64) string {
+	var transcript strings.Builder
+	for _, u := range call.Utterances {
+		transcript.WriteString(u.Text)
+		transcript.WriteByte('\n')
+	}
+	source := strings.TrimSpace(transcript.String())
 	text := strings.TrimSpace(call.Summary)
 	if text == "" {
-		var b strings.Builder
-		for _, u := range call.Utterances {
-			b.WriteString(u.Text)
-			b.WriteByte('\n')
-		}
-		text = strings.TrimSpace(b.String())
+		text = source
 	}
 	if text == "" && len(call.TurnIDs) > 0 {
 		turns := make(map[string]bool, len(call.TurnIDs))
@@ -103,7 +104,7 @@ func (s *PublicServer) generateVoiceTitle(ctx context.Context, user string, call
 			}
 		}
 	}
-	return s.voiceTitle(ctx, user, call, text)
+	return s.voiceTitle(ctx, user, call, text, source)
 }
 
 func (s *PublicServer) finishVoiceTitle(user string, call voiceCall, title string) {
@@ -138,9 +139,17 @@ func (s *PublicServer) finishVoiceTitle(user string, call voiceCall, title strin
 	}
 }
 
-func (s *PublicServer) voiceTitle(ctx context.Context, user string, call voiceCall, text string) string {
+func (s *PublicServer) voiceTitle(ctx context.Context, user string, call voiceCall, text, source string) string {
 	if text == "" {
 		return "Voice call on " + call.StartedAt.Format("Jan 2, 2006")
+	}
+	// A generated summary can itself be translated. Prefer the spoken language.
+	if source == "" {
+		source = text
+	}
+	script := voiceTitleScript(source)
+	if script != nil && !strings.ContainsFunc(text, script) {
+		text = source
 	}
 	runes := []rune(text)
 	text = string(runes[:min(len(runes), 4096)])
@@ -154,7 +163,7 @@ func (s *PublicServer) voiceTitle(ctx context.Context, user string, call voiceCa
 			}}
 			resp, err := s.models.StreamChat(ctx, req, func(seams.ModelChunk) error { return ctx.Err() })
 			if err == nil && resp != nil {
-				if title := cleanVoiceTitle(resp.Text); title != "" {
+				if title := cleanVoiceTitle(resp.Text); title != "" && (script == nil || strings.ContainsFunc(title, script)) {
 					return title
 				}
 			}
@@ -163,18 +172,43 @@ func (s *PublicServer) voiceTitle(ctx context.Context, user string, call voiceCa
 	}
 	for _, u := range call.Utterances {
 		if u.Role == "user" {
-			if title := voiceTitleExcerpt(u.Text); title != "" {
+			if title := voiceTitleExcerpt(u.Text, script); title != "" {
 				return title
 			}
 		}
 	}
-	if title := voiceTitleExcerpt(text); title != "" {
+	if title := voiceTitleExcerpt(text, script); title != "" {
+		return title
+	}
+	if title := voiceTitleExcerpt(source, script); title != "" {
 		return title
 	}
 	return "Voice call on " + call.StartedAt.Format("Jan 2, 2006")
 }
 
 var voiceSpeakerPrefix = regexp.MustCompile(`(?i)\b(?:user|assistant)\s*[:：]`)
+
+func voiceTitleScript(source string) func(rune) bool {
+	var han, latin, letters int
+	for _, r := range voiceSpeakerPrefix.ReplaceAllString(source, "") {
+		if !unicode.IsLetter(r) {
+			continue
+		}
+		letters++
+		if unicode.Is(unicode.Han, r) {
+			han++
+		} else if unicode.Is(unicode.Latin, r) {
+			latin++
+		}
+	}
+	switch {
+	case han*2 > letters:
+		return func(r rune) bool { return unicode.Is(unicode.Han, r) }
+	case latin*2 > letters:
+		return func(r rune) bool { return unicode.Is(unicode.Latin, r) }
+	}
+	return nil
+}
 
 func cleanVoiceTitle(text string) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
@@ -196,9 +230,18 @@ func cleanVoiceTitle(text string) string {
 	return ""
 }
 
-func voiceTitleExcerpt(text string) string {
+func voiceTitleExcerpt(text string, script func(rune) bool) string {
 	for _, part := range voiceSpeakerPrefix.Split(text, -1) {
 		title := strings.Join(strings.Fields(part), " ")
+		if script != nil {
+			idx := strings.IndexFunc(title, script)
+			if idx < 0 {
+				continue
+			}
+			if utf8.RuneCountInString(title[:idx]) >= 31 {
+				title = title[idx:]
+			}
+		}
 		if title == "" {
 			continue
 		}

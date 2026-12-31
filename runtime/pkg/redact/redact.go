@@ -6,6 +6,11 @@ import sdkredact "github.com/king-ly01/lyon-sdk/redact"
 
 const Placeholder = sdkredact.Placeholder
 
+// JSON redacts a single JSON value and strips NULs for PostgreSQL jsonb.
+func JSON(in []byte) ([]byte, error) {
+	return sdkredact.JSON(in)
+}
+
 // Text redacts known secret formats and high-entropy credential-like tokens.
 func Text(in string) string {
 	return sdkredact.Text(in)

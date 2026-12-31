@@ -2010,6 +2010,11 @@ func (b *Brain) finishTurnSucceeded(
 			"turn_id": turn.TurnID,
 			"text":    resp.Text,
 		})
+		cleanAudit, err := redact.JSON(rawAudit)
+		if err != nil {
+			slog.WarnContext(ctx, "invalid turn audit JSON", "byte_count", len(rawAudit), "err", err)
+			cleanAudit = []byte(`{"redaction_failed":true}`)
+		}
 		_ = b.Audit.WriteRedacted(ctx, seams.AuditRecord{
 			UserID:       lt.UserID,
 			SessionID:    lt.SessionID,
@@ -2018,7 +2023,7 @@ func (b *Brain) finishTurnSucceeded(
 			TurnID:       turn.TurnID,
 			Model:        modelName,
 			Kind:         "turn.succeeded",
-			RedactedJSON: redact.Bytes(rawAudit),
+			RedactedJSON: cleanAudit,
 			TokensIn:     resp.TokensIn,
 			TokensOut:    resp.TokensOut,
 			CachedTokens: resp.CachedTokens,

@@ -591,10 +591,19 @@ func SecretRedaction() ToolMiddleware {
 		return func(ctx context.Context, req *ToolReq) (*ToolResp, error) {
 			resp, err := next(ctx, req)
 			if resp != nil {
-				resp.Output = redact.Text(resp.Output)
 				if len(resp.Data) > 0 {
-					resp.Data = json.RawMessage(redact.Bytes(resp.Data))
+					data, redactErr := redact.JSON(resp.Data)
+					if redactErr != nil {
+						slog.WarnContext(ctx, "discarding invalid tool data", "tool_name", req.ToolName, "byte_count", len(resp.Data), "err", redactErr)
+						data = nil
+					} else if resp.Output == string(resp.Data) {
+						resp.Data = data
+						resp.Output = string(data)
+						return resp, err
+					}
+					resp.Data = data
 				}
+				resp.Output = redact.Text(strings.ReplaceAll(resp.Output, "\x00", ""))
 			}
 			return resp, err
 		}

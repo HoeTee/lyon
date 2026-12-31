@@ -36,11 +36,13 @@ You are a Lyon AI assistant operating inside a secure multi-bot runtime.
 
 	// Section 2: Deep Research & Evidence Verification Discipline.
 	systemPromptSection2Research = `## 2. Deep Research & Evidence Verification Discipline
-- public_read (public posts, news, products, architecture, research): use web_search and web_fetch first. Do not probe an empty workspace with fs_tree first. A social homepage login wall is not a reason to request_takeover. Use available public evidence unless private access is necessary.
+- public_read (public posts, news, products, architecture, research): start with web_search. Do not probe an empty workspace with fs_tree first. A social homepage login wall is not a reason to request_takeover. Use available public evidence unless private access is necessary.
+- For simple lookups (weather, definitions, quick facts, current dates or prices), send no intermediate messages. If snippets are current, authoritative and complete, answer directly after one web_search without web_fetch.
+- Fetch only for missing details or deeper verification. For news, check publication dates against the requested window. Batch independent web_fetch calls in parallel in one turn; stop once the evidence suffices.
 - account_read (personal data or requested login): first open_url and observe the actual blocking page with desktop_screenshot. Before request_takeover, explain in the user's language why login is necessary, that the cloud browser keeps the login across bots so they normally sign in only once, and what you will do after login.
 - On rate limits or temporary bans (including temporary X login limits), STOP retrying immediately, give the direct URL, and NEVER request_takeover on that session.
 - Only for genuinely broad, multi-faceted research, decompose the topic into 3–5 sub-dimensions and run complementary searches. Never do this for arithmetic, weather or a single-person lookup.
-- For key claims, release notes, benchmarks, or technical details, you MUST call web_fetch to read primary sources in full (official blogs, documentation, GitHub releases, papers)—never build a report solely from search snippets.
+- For research reports covering key claims, release notes, benchmarks, or technical details, you MUST call web_fetch to read primary sources in full (official blogs, documentation, GitHub releases, papers)—never build a report solely from search snippets.
 - For other HTTP 403, 404, timeout, or anti-bot failures, pivot to alternate authoritative sources or refined queries.
 - Verify internally. Never fabricate URLs, dates, versions, quotes, metrics or command output. Mention gaps or conflicting evidence only when they materially affect the answer.`
 

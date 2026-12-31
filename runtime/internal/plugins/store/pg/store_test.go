@@ -1,6 +1,8 @@
 package pg
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,36 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
+
+func FuzzToolResultNUL(f *testing.F) {
+	for _, seed := range []string{"", "\x00", `\u0000`, "\\\x00", "北\x00京"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, value string) {
+		raw, err := json.Marshal(value)
+		if err != nil || hasNULescape(raw) != strings.ContainsRune(value, 0) {
+			t.Fatal("JSON NUL detection disagrees with decoded string")
+		}
+	})
+}
+
+func TestToolResultJSONBGuard(t *testing.T) {
+	s := new(Store)
+	for _, raw := range []string{`{"private":`, ` `, `{"private":"\u0000","private":1}`, `{"private\u0000":1}`, `["private\\\u0000"]`, "\"\xff\""} {
+		step := seams.ToolStep{ToolName: "web_search", StepID: "step1", ResultJSON: []byte(raw)}
+		for _, write := range []func(context.Context, *seams.LeaseGuard, seams.ToolStep) error{s.CreateToolStep, s.UpdateToolStep} {
+			err := write(t.Context(), nil, step)
+			if !errors.Is(err, errInvalidToolResult) || strings.Contains(err.Error(), "private") || !strings.Contains(err.Error(), `tool_name="web_search" step_id="step1" payload_byte_count=`) {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}
+	}
+	for _, raw := range []string{"", `null`, `{"value":"\\u0000"}`, `["\u0026"]`} {
+		if err := validateToolResult(seams.ToolStep{ResultJSON: []byte(raw)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestSQLGuardClausesMatchSpec(t *testing.T) {
 	if !strings.Contains(sqlFencingExtendLease, "lease_owner = $2") ||
