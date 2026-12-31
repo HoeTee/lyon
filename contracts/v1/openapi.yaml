@@ -115,6 +115,29 @@ components:
             turn_id: { type: string }
             seq: { type: integer, format: int64 }
             created_at: { type: string, format: date-time }
+    SidebarSection:
+      type: object
+      required: [id, name, bot_ids]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 128 }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        bot_ids:
+          type: array
+          maxItems: 500
+          items: { type: string, minLength: 1, maxLength: 128 }
+        collapsed: { type: boolean, default: false }
+    SidebarPreferences:
+      type: object
+      properties:
+        revision: { type: integer, minimum: 0, readOnly: true, description: 'Monotonic server-side revision for optimistic CAS across devices' }
+        sections:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/SidebarSection' }
+        pinned_bot_ids:
+          type: array
+          maxItems: 100
+          items: { type: string, minLength: 1, maxLength: 128 }
     Preferences:
       type: object
       properties:
@@ -122,6 +145,7 @@ components:
         accent: { type: string, pattern: '^(bot_color|blue|purple|green|orange|pink|red|#[0-9a-fA-F]{6})$' }
         language: { type: string, enum: [auto, zh-CN, en-US] }
         spell_check: { type: boolean }
+        sidebar: { $ref: '#/components/schemas/SidebarPreferences' }
         updated_at: { type: string, format: date-time, readOnly: true }
     AccountUsage:
       type: object
@@ -1115,10 +1139,11 @@ paths:
                 - type: object
                   properties:
                     request_id: { type: string, format: uuid }
+                    expected_sidebar_revision: { type: integer, minimum: 0, description: 'Optional CAS guard; when provided and stale, server returns 409 with latest Preferences' }
       responses:
         "200": { $ref: '#/components/responses/Preferences' }
         "400": { description: Invalid preferences }
-        "409": { description: Conflicting request ID }
+        "409": { description: 'Conflicting request_id or stale expected_sidebar_revision. A revision mismatch returns the latest Preferences.' }
 
   /v1/threads/{tid}/events:
     get:
