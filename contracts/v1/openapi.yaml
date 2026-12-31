@@ -261,14 +261,44 @@ components:
             missing_apps: { type: array, items: { type: string } }
             installed_skills: { type: array, items: { type: string } }
             created_routines: { type: integer, minimum: 0 }
+    BotProgressDetail:
+      type: object
+      required: [operation]
+      properties:
+        operation:
+          type: string
+          enum: [calculate, weather_lookup, web_search, social_search, web_fetch, history_search, history_read, voice_history, memory_save, memory_recall, image_read, file_read, file_write, run_command, dispatch_peers, waiting_peers, synthesize, thinking]
+        subject:
+          type: string
+          maxLength: 48
+          description: Server-sanitized display subject; never raw queries, URLs, commands, file paths, or secrets.
     BotProgress:
       type: object
+      description: Terminal states clear both current_action and progress_detail.
       properties:
         turn_id: { type: string }
         status: { type: string }
-        summary: { type: string, maxLength: 200 }
+        summary:
+          type: string
+          maxLength: 200
+          description: Public reply preview only, not a live progress phrase. An explicit empty string clears the previous turn's preview on a new turn.
         updated_at: { type: string, format: date-time }
         current_action: { enum: [thinking, searching, dispatching_peers, waiting_peers, writing_file, synthesizing] }
+        progress_detail: { $ref: '#/components/schemas/BotProgressDetail' }
+    UserMemory:
+      type: object
+      properties:
+        memory_id: { type: string }
+        user_id: { type: string }
+        scope: { type: string }
+        bot_id: { type: string }
+        key: { type: string }
+        content: { type: string }
+        kind: { type: string, enum: [FACT, RULE], default: FACT }
+        revision: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        deleted_at: { type: string, format: date-time }
     ReplyTo:
       type: object
       required: [message_id, excerpt]
@@ -884,7 +914,12 @@ paths:
 
   /v1/bots/{bid}/progress:
     get:
-      description: Plane-1 bot.progress and progress_json include status, turn_id, monotonic updated_at, public summary and optional current_action (thinking, searching, dispatching_peers, waiting_peers, writing_file, synthesizing). WAITING requires input or retry; terminal states clear the action.
+      description: >
+        Plane-1 bot.progress and progress_json carry status, turn_id and monotonic updated_at.
+        The summary is a public reply preview only; an explicit empty string clears a stale
+        preview on a new turn. Render live progress from optional progress_detail (operation
+        and optional sanitized subject), falling back to current_action when available.
+        WAITING requires input or retry. Terminal states clear current_action and progress_detail.
       summary: Cold-read structured Bot progress_json without waking sleeping workspace
       parameters:
         - { name: bid, in: path, required: true, schema: { type: string } }
@@ -1146,21 +1181,65 @@ paths:
 
   /v1/me/memories:
     get:
-      summary: List or search user-level global shared memories
+      summary: List or search user memories
+      parameters:
+        - { name: scope, in: query, schema: { type: string } }
+        - { name: bot_id, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+        - name: kind
+          in: query
+          description: For backward compatibility, omitting kind returns both FACT and RULE memories.
+          schema: { type: string, enum: [FACT, RULE] }
       responses:
-        "200": { description: Memory items }
+        "200":
+          description: Memory items
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  memories: { type: array, items: { $ref: '#/components/schemas/UserMemory' } }
     post:
-      summary: Create a user-level global memory entry
+      summary: Create a user memory
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scope: { type: string }
+                bot_id: { type: string }
+                key: { type: string }
+                content: { type: string }
+                kind: { type: string, enum: [FACT, RULE], default: FACT }
       responses:
-        "201": { description: Created memory }
+        "201":
+          description: Created memory
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserMemory' }
 
   /v1/me/memories/{mid}:
     patch:
       summary: Update a user-level memory entry with expected_revision
       parameters:
         - { name: mid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key: { type: string }
+                content: { type: string }
+                kind: { type: string, enum: [FACT, RULE], description: Omitting kind preserves the existing memory kind. }
+                expected_revision: { type: integer, format: int64 }
       responses:
-        "200": { description: Updated memory }
+        "200":
+          description: Updated memory
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserMemory' }
     delete:
       summary: Forget/delete a user-level memory entry
       parameters:
