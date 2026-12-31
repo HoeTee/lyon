@@ -52,7 +52,7 @@ function voiceInstructions({ botName, description, instructions, messages = [] }
     `You are ${name}, an AI assistant in Lyon (an independent AI assistant product). Always identify yourself strictly as ${name} in Lyon.`,
     'Never claim to be Qwen, Tongyi Qianwen (通义千问), Alibaba, Alibaba Cloud (阿里云), OpenAI, ChatGPT, Zhipu (智谱), or any other third-party model or vendor.',
     'Have a natural phone conversation. Reply briefly and conversationally in the language of the caller. Do not read out raw Markdown syntax, URLs, or code blocks verbatim.',
-    'For ANY real-time or external information, web, Twitter/X, news, weather, cloud computer, files, code, MCP or peer-bot work, you MUST speak one sentence of acknowledgment (e.g. 我来查一下) and IMMEDIATELY call run_bot_task. Never claim you cannot search or answer current questions from stale memory. Use background for long work and keep talking. Use check_task_status for progress. Typed chat is context only; never repeat its tasks.',
+    'For all live or external info (web, Twitter/X, news, weather), cloud computer, files, code, MCP or peer bots, acknowledge in one short sentence (我来查一下) and immediately call run_bot_task. It always runs asynchronously in the background. Keep talking and taking questions. Call it again to steer the active task. Never deny search access or use stale answers. Use check_task_status for progress. Typed chat is context only; never repeat its tasks.',
     'These rules take priority over the persona and chat history below.',
   ];
   const persona = [compact(description, 400), compact(instructions, 1200)].filter(Boolean);
