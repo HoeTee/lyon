@@ -26,7 +26,12 @@ cd "$ROOT"
 changed=()
 if [[ -n "$BASE_REF" ]]; then
   # Include tracked local edits before commit and both sides of cross-zone moves.
-  base=$(git merge-base "$BASE_REF" HEAD) || fail "cannot resolve base $BASE_REF"
+  # A force push can replace history; compare the two actual branch tips.
+  if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
+    base=$BASE_REF
+  else
+    base=$(git merge-base "$BASE_REF" HEAD) || fail "cannot resolve base $BASE_REF"
+  fi
   paths=$(mktemp)
   trap 'rm -f "$paths"' EXIT
   refs=("$base")
@@ -122,6 +127,9 @@ check_contracts_and_sdk() {
   (cd "$ROOT/sdk" && GOWORK=off go vet ./... && GOWORK=off go test -race ./...)
   executed[sdk]=1
   pass "sdk/pluginv1 vet + -race tests"
+  (cd "$ROOT/runtime" && GOWORK=off go test -run '^TestPublicServerV1RouteParityWithOpenAPI$' -count=1 ./internal/gateway)
+  executed[contracts/v1]=1
+  pass "gateway TestPublicServerV1RouteParityWithOpenAPI"
 }
 
 check_platform_core() {
@@ -143,7 +151,7 @@ check_go_plugins() {
       fail "plugin $pname contains forbidden Go cache directory"
     fi
     (cd "$pdir" && GOWORK=off go vet ./... && GOWORK=off go test ./...)
-    executed[plugins]=1
+    executed["plugins/$pname"]=1
     pass "Go plugin plugins/$pname vet + tests + zero-cache check"
   done
 }
@@ -157,7 +165,15 @@ check_harness_tests() {
 declare -A executed=() required=()
 for f in "${changed[@]}"; do
   case "$f" in
-    sdk/*|runtime/*|platform/*|plugins/*|harness/*) required[${f%%/*}]=1 ;;
+    sdk/*|runtime/*|platform/*|harness/*) required[${f%%/*}]=1 ;;
+    contracts/v1/*) required[contracts/v1]=1 ;;
+    plugins/*/*)
+      plugin=${f#plugins/}
+      plugin=plugins/${plugin%%/*}
+      [[ -d $plugin ]] || continue
+      [[ -f $plugin/go.mod ]] || fail "missing $plugin/go.mod"
+      required["$plugin"]=1
+      ;;
     clients/lyon-bruv/web/*) required[web]=1 ;;
     scripts/*.sh) required[scripts]=1 ;;
     e2e/*|formal/*|.agents/skills/verify-lyon/*) required[qa]=1 ;;
@@ -175,18 +191,31 @@ check_ci_coverage_parity() {
 }
 
 check_runtime() {
-  local f dir
+  local f dir pkg
+  local -a core=(./internal/bootstrap ./internal/gateway ./internal/model ./internal/netguard)
   local -A packages=()
   for f in "${changed[@]}"; do
-    [[ $f == runtime/* ]] || continue
-    dir=${f%/*}
-    if compgen -G "$dir/*.go" >/dev/null; then
-      packages[".${dir#runtime}"]=1
-    fi
+    case "$f" in
+      runtime/deploy/*) packages[./deploy/...]=1 ;;
+      runtime/migrations/*)
+        packages[./internal/bootstrap]=1
+        packages[./internal/plugins/store/memory]=1
+        ;;
+      runtime/go.mod|runtime/go.sum)
+        for pkg in "${core[@]}" ./deploy/...; do packages[$pkg]=1; done
+        ;;
+      runtime/*)
+        dir=${f%/*}
+        if compgen -G "$dir/*.go" >/dev/null; then
+          packages[".${dir#runtime}"]=1
+        else
+          for pkg in "${core[@]}"; do packages[$pkg]=1; done
+        fi
+        ;;
+    esac
   done
   if (( ! ${#packages[@]} )); then
-    packages[./internal/netguard]=1
-    packages[./internal/model]=1
+    for pkg in "${core[@]}" ./deploy/...; do packages[$pkg]=1; done
   fi
   (cd runtime && GOWORK=off go vet ./... && GOWORK=off go test "${!packages[@]}")
   executed[runtime]=1

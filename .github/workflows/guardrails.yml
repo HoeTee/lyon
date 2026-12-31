@@ -46,7 +46,16 @@ jobs:
         run: |
           if [[ -f package-lock.json ]]; then npm ci; else npm install; fi
       - name: Run Lyon guardrails
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
           args=(--zone all)
-          if [[ -n "$GITHUB_BASE_REF" ]]; then args+=(--base "origin/$GITHUB_BASE_REF"); fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]] &&
+               git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              args+=(--base "$BEFORE")
+            fi
+          elif [[ -n "$GITHUB_BASE_REF" ]]; then
+            args+=(--base "origin/$GITHUB_BASE_REF")
+          fi
           bash scripts/verify-guardrails.sh "${args[@]}"
