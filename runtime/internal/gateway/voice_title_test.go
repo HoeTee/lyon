@@ -3,9 +3,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,11 +49,14 @@ func TestVoiceReceiptWindow(t *testing.T) {
 	for range 63 {
 		f.request("PATCH", voicePath+"/c", voiceBody(`"feedback":"down"`), 200)
 	}
-	data, err := os.ReadFile(filepath.Join(f.server.speech.dir, "preferences", sha256Hex([]byte(f.user)), "voice-calls", sha256Hex([]byte("t"))+".json"))
+	state, err := f.server.repo.LoadVoiceArchive(t.Context(), f.user, "t")
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := waveDecode[voiceCallState](t, data)
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(state.Receipts) != 64 || bytes.Count(data, []byte(text)) != 1 {
 		t.Fatalf("receipts=%d transcript copies=%d", len(state.Receipts), bytes.Count(data, []byte(text)))
 	}
@@ -163,23 +165,24 @@ func TestVoiceTitleShutdownAndRestart(t *testing.T) {
 	}
 }
 
+type titleFailureRepo struct{ seams.Repository }
+
+func (r titleFailureRepo) SaveVoiceCall(ctx context.Context, user string, c seams.VoiceCall, rev int, id, digest string) (*seams.VoiceCall, error) {
+	if c.TitleStatus == "ready" {
+		return nil, errors.New("write failed")
+	}
+	return r.Repository.SaveVoiceCall(ctx, user, c, rev, id, digest)
+}
 func TestVoiceTitleSaveFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "calls.json")
-	call := voiceCall{CallID: "c", TitleStatus: "pending", Revision: 1}
-	if err := saveSpeechJSON(path, voiceCallState{Calls: []voiceCall{call}}); err != nil {
-		t.Fatal(err)
+	f, _ := waveFixture(t)
+	f.server.repo = titleFailureRepo{f.server.repo}
+	f.request("POST", voicePath, voiceBody(voiceBase+`,"summary":"A generated call title","ended_at":"2026-01-01T00:01:00Z"`), 200)
+	f.server.voiceTitles.Wait()
+	calls, err := f.server.repo.ListVoiceCalls(t.Context(), f.user, "t")
+	if err != nil || len(calls) != 1 {
+		t.Fatal(err, calls)
 	}
-	finishVoiceTitle(path, call, "A generated call title", func(path string, state any) error {
-		if state.(voiceCallState).Calls[0].TitleStatus == "ready" {
-			return errors.New("write failed")
-		}
-		return saveSpeechJSON(path, state)
-	})
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c := waveDecode[voiceCallState](t, data).Calls[0]; c.TitleStatus != "failed" || c.Title != "" || c.Revision != 2 {
+	if c := calls[0]; c.TitleStatus != "failed" || c.Title != "" || c.Revision != 2 {
 		t.Fatal(c)
 	}
 }

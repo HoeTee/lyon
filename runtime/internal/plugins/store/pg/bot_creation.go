@@ -61,7 +61,7 @@ func (s *Store) CommitBotCreation(ctx context.Context, c seams.BotCreation) (res
 			return e
 		}
 		for _, m := range c.Memories {
-			if _, e = tx.Exec(ctx, `INSERT INTO user_memories(memory_id,user_id,scope,bot_id,key,content) VALUES($1,$2,'BOT',$3,$4,$5)`, m.MemoryID, b.UserID, b.BotID, m.Key, m.Content); e != nil {
+			if _, e = tx.Exec(ctx, `INSERT INTO user_memories(memory_id,user_id,scope,bot_id,key,content,kind) VALUES($1,$2,'BOT',$3,$4,$5,COALESCE(NULLIF($6,''),'FACT'))`, m.MemoryID, b.UserID, b.BotID, m.Key, m.Content, m.Kind); e != nil {
 				return mapPGErr(e)
 			}
 		}

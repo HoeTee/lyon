@@ -114,7 +114,14 @@ func (s *PublicServer) handleMemories(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("mid")
 	if r.Method == http.MethodGet {
 		q := r.URL.Query()
-		items, err := s.repo.ListUserMemories(ctx, p.UserID, q.Get("scope"), q.Get("bot_id"), q.Get("q"), 200)
+		kinds := q["kind"]
+		for _, kind := range kinds {
+			if kind != "FACT" && kind != "RULE" {
+				writeError(w, r, 400, "INVALID", "expected FACT or RULE")
+				return
+			}
+		}
+		items, err := s.repo.ListUserMemories(ctx, p.UserID, q.Get("scope"), q.Get("bot_id"), q.Get("q"), 200, kinds...)
 		if err != nil {
 			mapError(w, r, err)
 			return
@@ -138,6 +145,7 @@ func (s *PublicServer) handleMemories(w http.ResponseWriter, r *http.Request) {
 		RequestID string  `json:"request_id"`
 		Scope     *string `json:"scope"`
 		BotID     *string `json:"bot_id"`
+		Kind      *string `json:"kind"`
 		Key       *string `json:"key"`
 		Content   *string `json:"content"`
 		Expected  *int64  `json:"expected_revision"`
@@ -169,6 +177,13 @@ func (s *PublicServer) handleMemories(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		status = 200
+	}
+	if req.Kind != nil {
+		if *req.Kind != "FACT" && *req.Kind != "RULE" {
+			writeError(w, r, 400, "INVALID", "expected FACT or RULE")
+			return
+		}
+		m.Kind = *req.Kind
 	}
 	if req.Scope != nil {
 		m.Scope = cmp.Or(strings.ToUpper(*req.Scope), "USER")

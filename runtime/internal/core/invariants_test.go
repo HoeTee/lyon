@@ -1568,11 +1568,11 @@ func TestBrain_ActiveRunCancelAndSerialGuard(t *testing.T) {
 
 func TestBrain_ContextPrefixAndAutoCompaction85Percent(t *testing.T) {
 	env := setupTestEnv(t, "CLOUD", func(c *BrainConfig) {
-		c.ContextWindowTokens = 200 // tiny window so 85% (170 tokens) triggers deterministically
+		c.ContextWindowTokens = 4096
 	})
 	ctx := t.Context()
 
-	// Seed 6 committed events (> 4 recent kept) totaling > 170 tokens.
+	// Six messages cross 85% with the system and tool prefix; four still fit.
 	bigText := strings.Repeat("这是上下文压缩测试内容 ", 25) // ~300 CJK tokens
 	for i := 0; i < 6; i++ {
 		kind := "user_message"

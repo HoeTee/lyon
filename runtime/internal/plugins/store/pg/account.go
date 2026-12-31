@@ -237,23 +237,29 @@ func (s *Store) ListBotDispatchesBySourceTurn(ctx context.Context, userID, sourc
 	return list[seams.BotDispatch](ctx, s.account(userID), `SELECT `+dispatchColumns+` FROM bot_dispatches WHERE user_id=$1 AND source_turn_id=$2 ORDER BY created_at,dispatch_id`, userID, sourceTurnID)
 }
 
-const memoryColumns = `memory_id,user_id,scope,COALESCE(bot_id,'') AS bot_id,key,content,revision,created_at,updated_at,deleted_at`
+const memoryColumns = `memory_id,user_id,kind,scope,COALESCE(bot_id,'') AS bot_id,key,content,revision,created_at,updated_at,deleted_at`
 
-func (s *Store) ListUserMemories(ctx context.Context, u, scope, bot, q string, limit int) ([]seams.UserMemory, error) {
+func (s *Store) ListUserMemories(ctx context.Context, u, scope, bot, q string, limit int, kinds ...string) ([]seams.UserMemory, error) {
 	return list[seams.UserMemory](ctx, s.account(u), `SELECT `+memoryColumns+` FROM user_memories WHERE user_id=$1 AND deleted_at IS NULL
  AND ($2='' OR scope=$2) AND ($3='' OR bot_id=$3) AND (strpos(lower(key),lower($4))>0 OR strpos(lower(content),lower($4))>0)
- ORDER BY updated_at DESC,memory_id LIMIT $5`, u, scope, bot, q, rowLimit(limit))
+ AND ($6::text[] IS NULL OR kind=ANY($6)) ORDER BY updated_at DESC,memory_id LIMIT $5`, u, scope, bot, q, rowLimit(limit), kinds)
 }
 
 func (s *Store) UpsertUserMemory(ctx context.Context, m seams.UserMemory) (*seams.UserMemory, error) {
+	m.Kind = cmp.Or(m.Kind, "FACT")
+	if m.Kind != "RULE" && m.Kind != "FACT" {
+		return nil, seams.ErrConflict
+	}
+	conflict := "(memory_id)"
 	if m.MemoryID == "" {
 		m.MemoryID = uuid.NewString()
+		conflict = "(user_id,scope,coalesce(bot_id,''),lower(key)) WHERE deleted_at IS NULL"
 	}
-	return one[seams.UserMemory](ctx, s.account(m.UserID), `INSERT INTO user_memories(memory_id,user_id,scope,bot_id,key,content)
- SELECT $1,$2,$3,$4,$5,$6 WHERE $4::text IS NULL OR EXISTS(SELECT 1 FROM bots WHERE bot_id=$4 AND user_id=$2)
- ON CONFLICT(memory_id) DO UPDATE SET scope=EXCLUDED.scope,bot_id=EXCLUDED.bot_id,key=EXCLUDED.key,content=EXCLUDED.content,
+	return one[seams.UserMemory](ctx, s.account(m.UserID), `INSERT INTO user_memories(memory_id,user_id,scope,bot_id,key,content,kind)
+ SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $4::text IS NULL OR EXISTS(SELECT 1 FROM bots WHERE bot_id=$4 AND user_id=$2)
+ ON CONFLICT `+conflict+` DO UPDATE SET scope=EXCLUDED.scope,bot_id=EXCLUDED.bot_id,key=EXCLUDED.key,content=EXCLUDED.content,kind=EXCLUDED.kind,
  revision=user_memories.revision+1,updated_at=now() WHERE user_memories.user_id=EXCLUDED.user_id AND user_memories.deleted_at IS NULL
- RETURNING `+memoryColumns, m.MemoryID, m.UserID, cmp.Or(m.Scope, "USER"), nullStr(m.BotID), m.Key, m.Content)
+ RETURNING `+memoryColumns, m.MemoryID, m.UserID, cmp.Or(m.Scope, "USER"), nullStr(m.BotID), m.Key, m.Content, m.Kind)
 }
 
 func (s *Store) DeleteUserMemory(ctx context.Context, u, id string) error {

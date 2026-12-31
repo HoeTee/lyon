@@ -3,7 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"os"
+	"errors"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,7 +15,7 @@ import (
 )
 
 func sameTitleSource(a, b voiceCall) bool {
-	return a.StartedAt.Equal(b.StartedAt) && a.Summary == b.Summary && slices.Equal(a.Utterances, b.Utterances) && slices.Equal(a.TurnIDs, b.TurnIDs)
+	return a.StartedAt.Truncate(time.Microsecond).Equal(b.StartedAt.Truncate(time.Microsecond)) && a.Summary == b.Summary && slices.Equal(a.Utterances, b.Utterances) && slices.Equal(a.TurnIDs, b.TurnIDs)
 }
 
 type voiceTitleJob struct {
@@ -25,8 +25,8 @@ type voiceTitleJob struct {
 
 // Called under the account lock, so a loaded pending call without a job can
 // be reclaimed even after a crash or an unsuccessful archive write.
-func (s *PublicServer) ensureVoiceTitle(user, path string, call voiceCall, tail int64) {
-	key := path + "/" + call.CallID
+func (s *PublicServer) ensureVoiceTitle(user string, call voiceCall, tail int64) {
+	key := user + "\x00" + call.ThreadID + "\x00" + call.CallID
 	s.voiceTitleMu.Lock()
 	defer s.voiceTitleMu.Unlock()
 	select {
@@ -61,7 +61,7 @@ func (s *PublicServer) ensureVoiceTitle(user, path string, call voiceCall, tail 
 		}
 		s.voiceTitleMu.Unlock()
 		if active && ctx.Err() != context.Canceled {
-			finishVoiceTitle(path, call, title, saveSpeechJSON)
+			s.finishVoiceTitle(user, call, title)
 		}
 	}()
 }
@@ -106,25 +106,33 @@ func (s *PublicServer) generateVoiceTitle(ctx context.Context, user string, call
 	return s.voiceTitle(ctx, user, call, text)
 }
 
-func finishVoiceTitle(path string, call voiceCall, title string, save func(string, any) error) {
-	data, err := os.ReadFile(path)
-	var state voiceCallState
-	if err != nil || json.Unmarshal(data, &state) != nil {
-		return
-	}
-	for i := range state.Calls {
-		current := &state.Calls[i]
-		// Merge onto the latest annotations. A changed transcript has its own worker.
-		if current.CallID != call.CallID || current.Title != "" || current.TitleStatus != "pending" || !sameTitleSource(*current, call) {
-			continue
+func (s *PublicServer) finishVoiceTitle(user string, call voiceCall, title string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for range 3 {
+		calls, err := s.repo.ListVoiceCalls(ctx, user, call.ThreadID)
+		if err != nil {
+			return
+		}
+		idx := slices.IndexFunc(calls, func(c voiceCall) bool { return c.CallID == call.CallID })
+		if idx < 0 {
+			return
+		}
+		current := calls[idx]
+		if current.Title != "" || current.TitleStatus != "pending" || !sameTitleSource(current, call) {
+			return
 		}
 		current.Title = title
 		current.TitleStatus = "ready"
 		current.Revision++
-		if err := save(path, state); err != nil {
+		_, err = s.repo.SaveVoiceCall(ctx, user, current, current.Revision-1, "", "")
+		if errors.Is(err, seams.ErrConflict) {
+			continue
+		}
+		if err != nil {
 			current.Title = ""
 			current.TitleStatus = "failed"
-			_ = save(path, state)
+			_, _ = s.repo.SaveVoiceCall(ctx, user, current, current.Revision-1, "", "")
 		}
 		return
 	}

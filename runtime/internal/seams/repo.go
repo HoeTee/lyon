@@ -209,6 +209,7 @@ type BotDispatch struct {
 }
 
 type UserMemory struct {
+	Kind      string     `json:"kind,omitempty" db:"kind"`
 	MemoryID  string     `json:"memory_id" db:"memory_id"`
 	UserID    string     `json:"user_id" db:"user_id"`
 	Scope     string     `json:"scope" db:"scope"`
@@ -675,6 +676,12 @@ type LeaseGuard struct {
 // Repository is the typed persistence seam backed by PostgreSQL (pgx/v5 with dual roles)
 // or the in-memory store for deterministic unit/invariant testing.
 type Repository interface {
+	// LoadVoiceArchive includes the bounded replay window. ListVoiceCalls omits receipts.
+	LoadVoiceArchive(ctx context.Context, userID, threadID string) (*VoiceArchive, error)
+	ListVoiceCalls(ctx context.Context, userID, threadID string) ([]VoiceCall, error)
+	// SaveVoiceCall checks receipts before CAS. An empty requestID denotes an internal title update.
+	SaveVoiceCall(ctx context.Context, userID string, call VoiceCall, expectedRevision int, requestID, digest string) (*VoiceCall, error)
+	ImportVoiceArchive(ctx context.Context, userID, threadID string, archive VoiceArchive) error
 	// SaveBotBundle commits a profile compare-and-swap and its optional legacy binding together.
 	SaveBotBundle(ctx context.Context, bot Bot, profile json.RawMessage, skill *BotSkillBinding, server *BotMCPBinding) error
 	ListBotsByUser(ctx context.Context, userID string, includeHidden bool) ([]Bot, error)
@@ -691,7 +698,7 @@ type Repository interface {
 	ListBotDispatchesByTarget(ctx context.Context, userID, targetBotID string) ([]BotDispatch, error)
 	ListBotDispatchesBySourceTurn(ctx context.Context, userID, sourceTurnID string) ([]BotDispatch, error)
 	ListExpiredBotDispatches(ctx context.Context, now time.Time, limit int) ([]BotDispatch, error)
-	ListUserMemories(ctx context.Context, userID, scope, botID, query string, limit int) ([]UserMemory, error)
+	ListUserMemories(ctx context.Context, userID, scope, botID, query string, limit int, kinds ...string) ([]UserMemory, error)
 	UpsertUserMemory(ctx context.Context, m UserMemory) (*UserMemory, error)
 	DeleteUserMemory(ctx context.Context, userID, memoryID string) error
 	ListRoutines(ctx context.Context, userID, botID string) ([]Routine, error)
