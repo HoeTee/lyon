@@ -167,7 +167,8 @@ type Call = VoiceContext & (TaskOwner | { threadId?: undefined }) & {
 
 const retryDelays = [500, 1000, 2000, 4000, 6000];
 const pressureLimit = 64 * 1024;
-const fatalAccess = /\b(?:40[13]|4[04]0[13]|1008)\b|NotAllowedError|authenticat|unauthori|permission|api[_ -]?key|quota|forbidden/i;
+const fatalAccess = /\b(?:40[13]|4[04]0[13]|1008)\b|NotAllowedError|\bauth(?:\b|_)|authenticat|unauthori|invalid[_ -]?(?:token|auth)|token[_ -]?expired|authoriz|access[_ -]?denied|permission|api[_ -]?key|quota|forbidden/i;
+const benignRace = /\b(?:response_cancel_not_active|input_audio_buffer_commit_empty|item_truncate_invalid(?:_item_id)?|invalid_audio_buffer)\b/i;
 
 // Capture, controls and task subscriptions belong to the call, not the socket.
 export async function realtimeVoice(route: Route, stream: MediaStream, parent: AbortSignal, call: Call) {
@@ -193,9 +194,6 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
   try {
     signal.throwIfAborted();
     const ctx = audioContext();
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') void ctx.resume().catch(() => {});
-    }, { signal });
     let connected = false;
     let speaking = false;
     function setSpeaking(active: boolean) {
@@ -363,9 +361,29 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       let retries = 0;
       let captureReady: Promise<void> | undefined;
       let announced = false;
+      let parked = false;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        void ctx.resume().catch(() => {});
+        if (!parked) return;
+        parked = false;
+        retries = 0;
+        connect();
+      }, { signal });
+      function retry() {
+        if (document.visibilityState === 'hidden') {
+          parked = true;
+          return;
+        }
+        if (retries >= retryDelays.length) return fail();
+        timer = setTimeout(() => {
+          if (document.visibilityState === 'hidden') parked = true;
+          else connect();
+        }, retryDelays[retries++]);
+      }
       function disconnect(detail = '') {
         if (signal.aborted || !socket) return;
-        if (!announced || fatalAccess.test(detail) || retries >= retryDelays.length) return fail();
+        if (fatalAccess.test(detail)) return fail();
         connected = false;
         releaseSocket();
         clearTimeout(quietTimer);
@@ -383,7 +401,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         partialCalls.clear();
         cancelled.clear();
         manuallyCancelled.clear();
-        timer = setTimeout(connect, retryDelays[retries++]);
+        retry();
       }
       let inputRate = qwen ? 16000 : 24000;
       const encoder = () => pcmEncoder(ctx.sampleRate, inputRate, audio => {
@@ -411,7 +429,10 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         if (signal.aborted) return;
         let ws: WebSocket;
         try { ws = socket = api.realtimeSocket(route.provider_id); }
-        catch (error) { reject(error); return; }
+        catch (error) {
+          if (fatalAccess.test(String(error))) return fail();
+          return retry();
+        }
         timer = setTimeout(disconnect, 15000);
         ws.onclose = event => disconnect(`${event?.code} ${event?.reason}`);
         ws.onerror = event => disconnect(event instanceof ErrorEvent
@@ -496,9 +517,9 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             if (msg.type === 'error') {
               const detail = JSON.stringify(msg.error ?? msg);
               if (fatalAccess.test(detail)) return fail();
-              if (/timeout|timed.out|connection.closed|network.error/i.test(detail)) return disconnect();
-              // Audio can still be scheduled after response.done on the wire.
-              if (String(msg.error?.event_id ?? '').startsWith('typed-')) {
+              if (benignRace.test(msg.error?.code) || benignRace.test(msg.error?.message)) return;
+              const transportError = /timeout|timed.out|connection.closed|network.error|session.expired|server.error|rate.limit/i.test(detail);
+              if (!transportError && String(msg.error?.event_id ?? '').startsWith('typed-')) {
                 contextEnabled = false;
                 return;
               }
@@ -508,9 +529,10 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
                 responding = true;
                 return;
               }
-              if (msg.error?.code === 'response_cancel_not_active') return;
-              if (retryConfig(msg.error?.event_id ?? msg.event_id, JSON.stringify(msg))) return;
-              return fail();
+              if (!transportError && retryConfig(msg.error?.event_id ?? msg.event_id, JSON.stringify(msg))) return;
+              const code = msg.error?.code ?? msg.error?.type;
+              console.warn('Realtime voice reconnecting:', typeof code === 'string' && /^[a-z_]{1,64}$/i.test(code) ? code : msg.type);
+              return disconnect(detail);
             }
             if (msg.type === 'input_audio_buffer.speech_started') {
               beginSpeech();
@@ -544,6 +566,11 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               if (slot.text.trim()) call.transcript({ role: 'user', id: slot.id, text: slot.text });
               return;
             }
+            let frame: AudioBuffer | undefined;
+            if (msg.type === 'response.audio.delta' || msg.type === 'response.output_audio.delta') {
+              if (typeof msg.delta !== 'string' || !msg.delta.trim()) return;
+              frame = decode(ctx, msg.delta);
+            }
             if (msg.type === 'response.created' || (id && id !== response)) {
               lastLine = undefined;
               hasAudio = false;
@@ -561,15 +588,22 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               answered = current;
             }
             if (msg.type === 'response.done') {
-              if (msg.response?.status === 'failed') return fail();
               if (requesting && requesting !== 'followUp') announcements.delete(requesting.announcement);
+              if (msg.response?.status === 'failed') {
+                lastLine = undefined;
+                playback.clear();
+                setSpeaking(false);
+                const detail = JSON.stringify(msg.response?.status_details ?? '');
+                console.warn('Realtime voice response failed');
+                if (fatalAccess.test(detail)) return fail();
+              }
               requesting = undefined;
               responding = false;
-              flush();
-              if (!playback.playing) setSpeaking(false);
               ignored = false;
               assistant = '';
               answerId = '';
+              if (!playback.playing) setSpeaking(false);
+              flush();
               return;
             }
             if (ignored) return;
@@ -578,10 +612,10 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               hasAudio = false;
             }
             if (msg.type.startsWith('response.')) responding = true;
-            if (msg.type === 'response.audio.delta' || msg.type === 'response.output_audio.delta') {
+            if (frame) {
               if (!hasAudio) playback.resetDuration();
               hasAudio = true;
-              playback.play(decode(ctx, msg.delta));
+              playback.play(frame);
               setSpeaking(true);
             } else if (/^response\.(output_)?(audio_transcript|text)\.(delta|done)$/.test(msg.type)) {
               const next = msg.transcript ?? msg.text ?? assistant + (msg.delta ?? '');
@@ -591,7 +625,9 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               lastLine = { role: 'assistant', id: answerId, text: next.trim() };
               call.transcript(lastLine);
             }
-          } catch { fail(); }
+          } catch {
+            console.warn('Realtime voice frame ignored');
+          }
         };
       }
       connect();
