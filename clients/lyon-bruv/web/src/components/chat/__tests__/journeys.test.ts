@@ -19,6 +19,8 @@ import { SettingsModal } from '../../../views/SettingsModal';
 import { PermissionsSettings } from '../../../views/settings/PermissionsSettings';
 import { vaultItems } from '../../../views/settings/settingsHelpers';
 import { FloatingTaskBar } from '../FloatingTaskBar';
+import { Library } from '../../drawer/Library';
+import { captureFile } from '../PointAndChat';
 import { Composer } from '../Composer';
 import { MessageStream } from '../MessageStream';
 import { ArtifactCard, InboxItemCard } from '../InteractiveCards';
@@ -1007,4 +1009,138 @@ it('refreshes a pending title, dims interrupted speech, collects optional feedba
     await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
     expect(list).toHaveBeenCalledTimes(2);
   } finally { vi.useRealTimers(); }
+});
+
+function display() {
+  const stop = vi.fn();
+  const track = Object.assign(new EventTarget(), { stop });
+  const getDisplayMedia = vi.fn().mockResolvedValue({ getTracks: () => [track] });
+  vi.stubGlobal('navigator', { mediaDevices: { getDisplayMedia } });
+  const play = vi.spyOn(HTMLVideoElement.prototype, 'play').mockResolvedValue();
+  vi.spyOn(HTMLVideoElement.prototype, 'videoWidth', 'get').mockReturnValue(1600);
+  vi.spyOn(HTMLVideoElement.prototype, 'videoHeight', 'get').mockReturnValue(900);
+  const drawImage = vi.fn();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 30, 800, 450));
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(cb => cb(new Blob(['png'])));
+  const upload = vi.spyOn(api, 'uploadFile').mockResolvedValueOnce('one').mockResolvedValue('two');
+  return { track, stop, getDisplayMedia, play, drawImage, encode, upload };
+}
+async function selectScreen() {
+  await click('More actions');
+  expect([...host.querySelectorAll('[data-popover] button')].map(el => el.textContent)).toEqual(['Attach files', 'Point and Chat', 'Teach a task']);
+  await click('Point and Chat');
+}
+async function crop(x: number, y: number) {
+  const frame = document.querySelector<HTMLElement>('[data-freeze-frame]')!;
+  frame.setPointerCapture = vi.fn();
+  frame.hasPointerCapture = () => true;
+  for (const [type, clientX, clientY] of [['pointerdown', 110, 80], ['pointermove', x, y], ['pointerup', x, y]] as const) {
+    await act(async () => { frame.dispatchEvent(new MouseEvent(type, { clientX, clientY, bubbles: true })); });
+  }
+}
+it('freezes once, scales drag coordinates, and sends two independent Point and Chat turns with preview badges', async () => {
+  const d = display();
+  state().setSession({ session_id: 's', user_id: 'u', status: 'ACTIVE', last_feed_seq: 0, created_at: '' });
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 'chat', turn_id: 'turn', status: 'QUEUED', cursor: 0 });
+  vi.spyOn(api, 'listThreadArtifacts').mockResolvedValue({ thread_id: 'chat', items: [], has_more: false });
+  await render(h('div', {}, composer(), h(Library, { tid: 'chat' })));
+  await selectScreen();
+  expect(d.getDisplayMedia).toHaveBeenCalledWith({ video: true, audio: false });
+  expect(d.stop).toHaveBeenCalledOnce();
+  expect(d.drawImage).toHaveBeenCalledBefore(d.stop);
+  expect(document.body.textContent).toContain('Click to add · Esc to cancel');
+  await crop(310, 230);
+  expect(d.drawImage).toHaveBeenLastCalledWith(expect.any(HTMLCanvasElement), 200, 100, 400, 300, 0, 0, 400, 300);
+  expect(document.querySelector('[data-freeze-frame]')).toBeNull();
+  expect(document.activeElement).toBe(editor());
+  expect(d.upload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: expect.stringMatching(/^point-and-chat-\d+\.png$/), type: 'image/png' }), 's');
+  expect(host.querySelector('.grok-composer img[width="28"][height="28"]')).toBeTruthy();
+  expect(host.querySelectorAll('button[title^="point-and-chat-"]')).toHaveLength(2);
+  input(editor(), 'project A'); await click('Send');
+  await selectScreen(); await crop(110, 80);
+  expect(d.drawImage).toHaveBeenLastCalledWith(expect.any(HTMLCanvasElement), 0, 0, 640, 420, 0, 0, 640, 420);
+  input(editor(), 'compare B'); await click('Send');
+  expect(submit.mock.calls.map(([, body]) => body.attachmentArtifactIds)).toEqual([['one'], ['two']]);
+  await render(h(MessageStream, { bot, thread: state().threads.chat, threadInboxItems: [],
+    onLoadOlder: vi.fn(), onStarterClick: vi.fn(), onLongPress: vi.fn(), onQuote: vi.fn() }));
+  const badges = host.querySelectorAll<HTMLImageElement>('img[width="28"][height="28"]');
+  expect(badges).toHaveLength(2);
+  act(() => badges[0].click());
+  expect(state().fullscreenFile?.previewUrl).toBe(api.artifactInlineUrl('one'));
+});
+
+it.each(['escape', 'denied', 'ended', 'cancel'])('tears down capture on %s without consuming subsequent Escape', async mode => {
+  const d = display();
+  if (mode === 'denied') d.getDisplayMedia.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
+  if (mode === 'ended') d.play.mockReturnValueOnce(new Promise(() => {}));
+  await render(composer());
+  await selectScreen();
+  if (mode === 'escape') key('Escape');
+  if (mode === 'cancel') act(() => document.querySelector<HTMLButtonElement>('[role=dialog] button')!.click());
+  if (mode === 'ended') await act(async () => { d.track.dispatchEvent(new Event('ended')); });
+  expect(d.stop).toHaveBeenCalledTimes(mode === 'denied' ? 0 : 1);
+  expect(document.querySelector('[data-freeze-frame], [data-popover]')).toBeNull();
+  expect(document.activeElement).toBe(editor());
+  expect(d.upload).not.toHaveBeenCalled();
+  expect(window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))).toBe(true);
+});
+
+it('explains unsupported screen capture and keeps the composer usable', async () => {
+  vi.stubGlobal('navigator', {});
+  const error = vi.spyOn(toast, 'error');
+  await render(composer()); await selectScreen();
+  expect(error).toHaveBeenCalledWith(expect.stringContaining('HTTPS'));
+  expect(document.activeElement).toBe(editor());
+});
+
+it('re-encodes noisy frames down to the PNG budget', async () => {
+  const d = display();
+  d.encode.mockImplementationOnce(cb => cb(new Blob([new Uint8Array(4 * 1024 * 1024)])));
+  const file = await captureFile(document.createElement('canvas'), { x: 0, y: 0, width: 3840, height: 2160 });
+  expect(d.drawImage.mock.calls.map(args => args.slice(-2))).toEqual([[1920, 1080], [1536, 864]]);
+  expect(file.size).toBeLessThanOrEqual(3.5 * 1024 * 1024);
+});
+
+it('opens Library images on left click with Download and Escape, and still previews text', async () => {
+  vi.spyOn(api, 'listThreadArtifacts').mockResolvedValue({ thread_id: 'chat', has_more: false,
+    items: ['point-and-chat-1.png', 'note.txt'].map((filename, seq) => ({ artifact_id: String(seq), filename, seq,
+      origin: seq ? 'assistant' : 'user', created_at: '', turn_id: 't' })) });
+  vi.spyOn(api, 'fetchArtifactText').mockResolvedValue('text preview');
+  await render(h('div', {}, h(Library, { tid: 'chat' }), h(FullscreenFileViewer)));
+  const name = 'point-and-chat-1.png';
+  expect(button(name).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))).toBe(false);
+  expect(state().fullscreenFile).toBeNull();
+  await click(name);
+  expect(host.querySelector('img')?.alt).toBe(name);
+  expect(host.querySelector('a[download]')?.getAttribute('href')).toBe(api.artifactDownloadUrl('0'));
+  act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+  expect(host.querySelector('img')).toBeNull();
+  await click('note.txt');
+  expect(host.textContent).toContain('text preview');
+});
+
+it('keeps the active call open on crop Escape and lets typed chat consume its visual attachment', async () => {
+  const d = display();
+  Object.assign(navigator.mediaDevices, { getUserMedia: async () => ({ getTracks: () => [] }) });
+  vi.spyOn(realtime, 'realtimeRoute').mockResolvedValue({ provider_id: 'p', model: 'gpt-realtime' });
+  const native = vi.spyOn(realtime, 'realtimeVoice').mockImplementation(async (_route, _stream, signal, call) => {
+    call.connected(vi.fn(), vi.fn());
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()));
+  });
+  vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id, revision: 1 } as VoiceCall));
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 'chat', turn_id: 'typed', status: 'QUEUED', cursor: 1 });
+  await mountVoiceWorkbench();
+  await click('Start voice chat');
+  await selectScreen(); key('Escape');
+  const [, , signal, call] = native.mock.calls[0];
+  expect(signal.aborted).toBe(false);
+  await selectScreen(); await crop(110, 80);
+  expect(d.upload).toHaveBeenCalledWith(expect.any(File), 's');
+  expect(call).toMatchObject({ callId: expect.any(String) });
+  expect(state().threads.chat.captures?.[0]).toMatchObject({ pending: true, callId: 'callId' in call && call.callId });
+  input(host.querySelector('.grok-composer textarea')!, 'describe this'); await click('Send');
+  expect(submit).toHaveBeenCalledWith('chat', expect.objectContaining({ text: 'describe this', attachmentArtifactIds: ['one'] }));
+  expect(state().threads.chat.captures?.[0].pending).toBe(false);
+  expect(signal.aborted).toBe(false);
 });

@@ -25,7 +25,7 @@ export async function wire() {
   const phases: VoicePhase[] = [];
   let retry: (() => void) | undefined;
   const done = realtimeVoice({ model: 'gpt-realtime', provider_id: 'p' }, { getTracks: () => [] } as unknown as MediaStream,
-    run.signal, { threadId: 't', botId: 'b', finalReply, job() {}, speaking() {}, meter() {}, transcript() {},
+    run.signal, { threadId: 't', callId: 'live', botId: 'b', finalReply, job() {}, speaking() {}, meter() {}, transcript() {},
       connected(_interrupt, _mute, recover) { retry = recover; }, phase: p => phases.push(p) });
   const frame = (type: string, data = {}) => socket.onmessage({ data: JSON.stringify({ type, ...data }) });
   socket.onopen();

@@ -63,6 +63,7 @@ export async function loadVoiceCalls(id: string, signal: AbortSignal) {
 }
 
 export interface ChatArtifactRef {
+  source?: 'point_and_chat';
   artifactId: string;
   filename: string;
   mimeType?: string;
@@ -117,7 +118,39 @@ export interface SwarmWorkerView {
   reportArtifactId?: string;
 }
 
+export function isPointAndChat(file: ChatArtifactRef) {
+  return file.source === 'point_and_chat' || file.filename.startsWith('point-and-chat-');
+}
+
+export type ScreenCapture = ChatArtifactRef & { createdAt: string; pending: boolean; callId?: string };
+
+export function updateCaptures(threadId: string, update: (files: ScreenCapture[]) => ScreenCapture[]) {
+  useAppStore.setState(({ threads }) => {
+    const thread = threads[threadId] ?? createEmptyThreadProjection(threadId);
+    return { threads: { ...threads, [threadId]: { ...thread, captures: update(thread.captures ?? []) } } };
+  });
+}
+
+export function takeVoiceCaptures(threadId: string, callId?: string) {
+  if (!callId) return;
+  const { threads, sessionEpoch } = useAppStore.getState();
+  const files = threads[threadId]?.captures?.filter(f => f.pending && f.callId === callId);
+  if (!files?.length) return;
+  // Reserve synchronously so concurrent tools and typed chat cannot reuse the same image.
+  const reserved = files.map(f => ({ ...f, pending: false }));
+  updateCaptures(threadId, all => all.map(f => reserved[files.indexOf(f)] ?? f));
+  return {
+    ids: files.map(f => f.artifactId),
+    restore() {
+      const state = useAppStore.getState();
+      if (state.sessionEpoch !== sessionEpoch || !state.threads[threadId]) return;
+      updateCaptures(threadId, all => all.map(f => files[reserved.indexOf(f)] ?? f));
+    },
+  };
+}
+
 export interface ThreadProjection {
+  captures?: ScreenCapture[];
   threadId: string;
   appliedSeq: number;
   deltaCursor: string;
@@ -1401,7 +1434,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             m.reply_to?.message_id === reply_to?.message_id && m.content.trim() === text.trim());
         const ids = Array.isArray(payload.attachment_artifact_ids) ? payload.attachment_artifact_ids : [];
         const attachments = artifactsFor(payload) ?? pending?.artifacts ?? (ids.length ? ids.filter(id => typeof id === 'string')
-          .map(artifactId => ({ artifactId, filename: artifactId })) : undefined);
+          .map(artifactId => existing.captures?.find(f => f.artifactId === artifactId) ?? { artifactId, filename: artifactId }) : undefined);
         const priorCount = messages.length;
         // Legacy steers can share a turn request ID; only seq identifies a durable row.
         const echoed = messages.find(m => frame.seq > 0 && m.seq === frame.seq);

@@ -824,6 +824,7 @@ export function WorkbenchView() {
               </div>}
               <Composer
                 key={activeThreadId}
+                voiceCallId={voiceActive && !collapsing ? voiceCall : undefined}
                 voiceSessionOpen={!!voiceThread && !collapsing}
                 onOpenVoiceSession={openVoice}
                 bot={activeBot}

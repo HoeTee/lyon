@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Bot, InboxItem, ReplyTo, VoiceCall } from '../../api/types';
-import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
+import { isPointAndChat, type ReplyTarget, toggleReaction, visibleReactions, botActivity, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 import { callDuration, saveCallFeedback, supportsCallComments, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
 import { messageGrouping } from '../../utils/messageGrouping';
@@ -25,6 +25,7 @@ import { usePopover } from '../common/usePopover';
 import { botDisplayName } from '../common/Avatar';
 import { AssistantContent } from './WeatherCard';
 import { FloatingTaskBar } from './FloatingTaskBar';
+import { CaptureBadge } from './PointAndChat';
 import { ArtifactCard, InboxItemCard, SwarmProgressCard } from './InteractiveCards';
 
 function ThinkingAccordion({ thinking }: { thinking: string }) {
@@ -159,6 +160,7 @@ export function MessageBubble({
   // Latch only at mount: a later delta must neither cancel nor restart the entrance.
   const [animate] = useState(entering);
   const user = message.role === 'user';
+  const captures = user ? message.artifacts?.filter(isPointAndChat) : undefined;
   const locale = useAppStore((s) => s.locale);
   const t = getMessages(locale);
   const zh = locale === 'zh-CN';
@@ -226,6 +228,7 @@ export function MessageBubble({
   return (
     <div className={`flex flex-col ${user ? 'items-end' : 'items-start'} ${group.gapClass}`}>
       {message.reply_to && <div className="mb-1 max-w-[80%] truncate rounded-full border border-current/15 px-2 py-1 text-xs text-[var(--text-muted)]">{message.reply_to.excerpt}</div>}
+      <div className={captures?.length ? 'flex w-full items-center justify-end gap-2' : 'contents'}>
       <div
         data-role={voice && message.role} data-interrupted={voice?.interrupted}
         style={group.corners}
@@ -281,7 +284,7 @@ export function MessageBubble({
             {message.content && <AssistantContent zh={zh} content={message.content} streaming={streaming} />}
           </>
         )}
-        {message.artifacts?.map(art => <ArtifactCard key={art.artifactId} artifact={art} />)}
+        {message.artifacts?.filter(a => !captures?.includes(a)).map(art => <ArtifactCard key={art.artifactId} artifact={art} />)}
         {message.failed && <p role="status" className="mt-2 text-xs text-rose-500">{locale === 'zh-CN' ? '回复已中断' : 'Reply interrupted'}</p>}
         {message.content && <div className={`message-compact-actions absolute top-1/2 -translate-y-1/2 text-[var(--text-muted)] [&>button]:grid [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] ${user ? 'right-full' : 'left-full'}`}>
           {reactButton}
@@ -316,6 +319,8 @@ export function MessageBubble({
             </div>, document.body)}
           </div>
         )}
+      </div>
+      {!!captures?.length && <div className="flex max-w-[12%] flex-wrap gap-1">{captures.map(file => <CaptureBadge key={file.artifactId} file={file} />)}</div>}
       </div>
     </div>
   );

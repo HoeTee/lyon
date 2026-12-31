@@ -252,3 +252,31 @@ it('pairs ASR arriving without VAD with the preceding answer instead of arming a
   await vi.advanceTimersByTimeAsync(12000);
   expect(w.phases).not.toContain('stalled');
 });
+
+it('notifies realtime of a screen and sends its artifact only on the next run_bot_task', async () => {
+  const post = vi.fn().mockImplementation(async () => Response.json({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 }));
+  vi.stubGlobal('fetch', post);
+  const file = { artifactId: 'screen', filename: 'point-and-chat-1.png', createdAt: '', pending: true, callId: 'live' };
+  useAppStore.setState({ threads: { t: { ...w.thread(), captures: [file, { ...file, artifactId: 'old', callId: 'previous' }] } } });
+  expect(w.sent).toContainEqual(expect.objectContaining({ type: 'conversation.item.create', item: expect.objectContaining({
+    content: [{ type: 'input_text', text: expect.stringMatching(/Point and Chat.*run_bot_task/) }],
+  }) }));
+  for (const instruction of ['read this', 'next']) {
+    w.speak(instruction); w.tool('run_bot_task', { instruction }); w.frame('response.done'); await settle();
+    w.finish('ok'); w.frame('response.created'); w.frame('response.done');
+  }
+  expect(post.mock.calls.map(([, req]) => JSON.parse(req.body).attachment_artifact_ids)).toEqual([['screen'], undefined]);
+  expect(w.thread().captures?.map(f => f.pending)).toEqual([false, true]);
+});
+
+it('restores the pending screen after a rejected task for a subsequent retry', async () => {
+  const submit = vi.spyOn(api, 'submitTurn').mockRejectedValueOnce(new Error('rejected'))
+    .mockResolvedValue({ thread_id: 't', turn_id: 'retry', status: 'QUEUED', cursor: 0 });
+  const file = { artifactId: 'image', filename: 'point-and-chat-2.png', createdAt: '', pending: true, callId: 'live' };
+  useAppStore.setState({ threads: { t: { ...w.thread(), captures: [file] } } });
+  for (const instruction of ['inspect', 'retry']) {
+    w.speak(instruction); w.tool('run_bot_task', { instruction }); w.frame('response.done'); await settle();
+  }
+  expect(submit.mock.calls.map(([, req]) => req.attachmentArtifactIds)).toEqual([['image'], ['image']]);
+  expect(w.thread().captures?.[0].pending).toBe(false);
+});
