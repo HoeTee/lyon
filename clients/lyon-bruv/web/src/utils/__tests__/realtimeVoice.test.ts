@@ -197,7 +197,7 @@ it('uses the advertised Plan 023 bearer handshake without putting credentials in
   expect(socket.url).not.toContain(token);
 });
 
-it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz, closing on transport errors', async () => {
+it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz, closing on fatal errors', async () => {
   const run = new AbortController();
   useAppStore.setState({ realtimeProviderId: 'selected', speechProviderId: 'dictation', voiceEngine: 'browser' });
   vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: 'selected', protocol: 'realtime_ws',
@@ -221,7 +221,7 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
     expect(addModule).toHaveBeenCalledWith('/voice-pcm.js');
     for (let i = 0; i < 8; i++) port.onmessage({ data: new Float32Array(128).fill(.5) });
     expect(socket.sent[1]).toEqual({ type: 'input_audio_buffer.append', audio: btoa('\0\x40'.repeat(320)) });
-    socket.receive('error');
+    socket.receive('error', { error: { code: 'permission_denied' } });
     await expect(done).rejects.toThrow('disconnected');
     expect(port.close).toHaveBeenCalledOnce();
     expect(stop).toHaveBeenCalledOnce();
@@ -474,15 +474,18 @@ it('retries Qwen ASR rejection without dropping tools or restarting capture', as
   } finally { run.abort(); await expect(done).rejects.toMatchObject({ name: 'AbortError' }); }
 });
 
-it('keeps ASR on a tool-only rejection and stops after one flat retry', async () => {
-  const { done } = openQwen();
+it('keeps ASR on a tool-only rejection and reconnects after one flat retry', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { done, run } = openQwen();
   const reject = () => socket.receive('error', { error: { param: 'session.tools[0].function' } });
   reject();
   expect(socket.sent[1].session).toMatchObject({ input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
     tools: [{ name: 'run_bot_task' }, { name: 'check_task_status' }] });
   reject();
-  await expect(done).rejects.toThrow('disconnected');
+  expect(socket.close).toHaveBeenCalledOnce();
   expect(socket.sent).toHaveLength(2);
+  run.abort();
+  await expect(done).rejects.toMatchObject({ name: 'AbortError' });
 });
 
 it('does not retry a config-tagged authentication failure', async () => {
@@ -763,6 +766,152 @@ it('silently reconnects without a second chime, microphone, or transcript reset'
   } finally { vi.useRealTimers(); await act(async () => root.unmount()); }
 });
 
+it.each(['response.audio.delta', 'response.output_audio.delta'])('skips malformed frames and resumes playback for %s', async type => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { run, call, done } = openQwen();
+  try {
+    await Promise.resolve();
+    for (const delta of [undefined, '', '  ', 42]) socket.receive(type, { delta });
+    expect(warn).not.toHaveBeenCalled();
+    socket.receive(type, { delta: btoa('x') });
+    socket.receive(type, { delta: '!!' });
+    const marker = 'SECRET_MARKER';
+    socket.onmessage({ data: `{"k":${marker}}` });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);
+    expect(warn).toHaveBeenLastCalledWith('Realtime voice frame ignored');
+    expect(warn).toHaveBeenCalledTimes(3);
+    expect(call.speaking).not.toHaveBeenCalled();
+    socket.receive(type, audio);
+    expect(sources).toHaveLength(1);
+    expect(call.speaking).toHaveBeenCalledWith(true);
+    expect(socket.close).not.toHaveBeenCalled();
+  } finally { run.abort(); await expect(done).rejects.toMatchObject({ name: 'AbortError' }); }
+});
+
+it('ignores audio and cancellation races reported by code or message', async () => {
+  const { run, done } = openQwen();
+  try {
+    await Promise.resolve();
+    for (const code of ['response_cancel_not_active', 'input_audio_buffer_commit_empty', 'item_truncate_invalid_item_id', 'invalid_audio_buffer']) {
+      socket.receive('error', { error: { code } });
+      socket.receive('error', { error: { message: `Race: ${code}` } });
+      expect(socket.close).not.toHaveBeenCalled();
+    }
+    socket.receive('response.audio.delta', audio);
+    expect(sources).toHaveLength(1);
+  } finally { run.abort(); await expect(done).rejects.toMatchObject({ name: 'AbortError' }); }
+});
+
+it.each(['server_error', 'session_expired', 'rate_limit_exceeded'])('silently reconnects on %s', async code => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { run, call, done } = openQwen();
+  try {
+    await Promise.resolve();
+    const first = socket;
+    socket.receive('error', { error: { code, message: 'private detail' } });
+    expect(warn).toHaveBeenCalledExactlyOnceWith('Realtime voice reconnecting:', code);
+    expect(first.close).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(500);
+    expect(socket).not.toBe(first);
+    socket.onopen(); socket.receive('session.updated');
+    await Promise.resolve();
+    expect(call.connected).toHaveBeenCalledOnce();
+    expect(stop).not.toHaveBeenCalled();
+    socket.receive('response.audio.delta', audio);
+    expect(call.speaking).toHaveBeenCalledWith(true);
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toMatchObject({ name: 'AbortError' }); }
+});
+
+it('recovers from a transient error before the initial handshake', async () => {
+  vi.useFakeTimers();
+  const run = new AbortController();
+  const connected = vi.fn();
+  const done = realtimeVoice(route, stream, run.signal, { connected, meter: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    const first = socket;
+    socket.onerror();
+    vi.advanceTimersByTime(500);
+    expect(socket).not.toBe(first);
+    socket.onopen(); socket.receive('session.updated');
+    await Promise.resolve();
+    expect(connected).toHaveBeenCalledOnce();
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toMatchObject({ name: 'AbortError' }); }
+});
+
+for (const type of ['error', 'response.done']) {
+  it.each(['invalid_token', 'token_expired', 'invalid_auth', 'authorization_failed', 'access_denied'])(`disconnects on ${type} with %s`, async code => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { run, done } = openQwen();
+    await Promise.resolve();
+    const error = { code };
+    socket.receive(type, type === 'error' ? { error } : { response: { status: 'failed', status_details: { error } } });
+    run.abort();
+    await expect(done).rejects.toThrow('disconnected');
+  });
+}
+
+it('resets a failed turn on the same socket but stops on fatal status details', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { call, done } = openQwen();
+  await Promise.resolve();
+  answer('a', 'partial');
+  socket.receive('response.audio.delta', audio);
+  socket.receive('response.audio.delta', audio);
+  const failed = (code: string) => socket.receive('response.done', { response: {
+    status: 'failed', status_details: { error: { code, message: 'private detail' } },
+  } });
+  failed('server_error');
+  expect(sources).toHaveLength(2);
+  for (const source of sources) expect(source.stop).toHaveBeenCalledOnce();
+  expect(call.speaking.mock.calls).toEqual([[true], [false]]);
+  expect(socket.close).not.toHaveBeenCalled();
+  socket.receive('response.audio_transcript.delta', { delta: 'next' });
+  expect(call.transcript.mock.lastCall?.[0].text).toBe('next');
+  failed('invalid_api_key');
+  await expect(done).rejects.toThrow('disconnected');
+  expect(JSON.stringify(warn.mock.calls)).not.toContain('private detail');
+});
+
+it('parks hidden disconnects, resets backoff on foreground and cancels parked retries on abort', async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const { run, call, done } = openQwen();
+  const resume = vi.spyOn(audioContext(), 'resume');
+  try {
+    await Promise.resolve();
+    socket.onclose();
+    vi.advanceTimersByTime(500);
+    const hidden = socket;
+    visibility.mockReturnValue('hidden');
+    socket.onclose();
+    vi.advanceTimersByTime(180000);
+    expect(socket).toBe(hidden);
+    expect(stop).not.toHaveBeenCalled();
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(resume).toHaveBeenCalledOnce();
+    expect(socket).not.toBe(hidden);
+    socket.onopen(); socket.receive('session.updated');
+    await Promise.resolve();
+    expect(call.connected).toHaveBeenCalledOnce();
+    const foreground = socket;
+    socket.onclose();
+    vi.advanceTimersByTime(500);
+    expect(socket).not.toBe(foreground);
+    const last = socket;
+    visibility.mockReturnValue('hidden');
+    socket.onclose();
+    run.abort();
+    await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(socket).toBe(last);
+    expect(resume).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { run.abort(); vi.useRealTimers(); }
+});
+
 it('resumes on foreground, resets healthy retries and bounds repeated transport failures', async () => {
   vi.useFakeTimers();
   const { done, call, run } = openQwen();
@@ -890,6 +1039,32 @@ it.each([true, false])('reports submission errors without overwriting newer prog
     expect(state().threads.t.activeTurnStatus).toBe(newer ? 'RUNNING' : 'IDLE');
     if (!newer) expect(state().threads.t.turnStartedAt).toBeUndefined();
   } finally { run.abort(); await expect(done).rejects.toThrow(); }
+});
+
+it('does not resend a failed background announcement after the quiet period', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  const creates = () => socket.sent.filter(e => e.type === 'response.create');
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    socket.receive('response.function_call_arguments.done', { call_id: 'c', name: 'run_bot_task', arguments: { instruction: 'work', mode: 'background' } });
+    await vi.advanceTimersByTimeAsync(0);
+    useAppStore.setState(({ threads }) => ({ threads: { t: { ...threads.t, activeTurnStatus: 'IDLE', activeTurnId: null,
+      lastFinishedTurn: { id: 'job', reply: 'work finished' } } } }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(creates()).toHaveLength(1);
+    expect(JSON.stringify(creates()[0].response)).toContain('work finished');
+    socket.receive('response.created');
+    socket.receive('response.done', { response: { status: 'failed', status_details: { error: { code: 'server_error' } } } });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(creates()).toHaveLength(1);
+    expect(socket.close).not.toHaveBeenCalled();
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
 });
 
 it.each([true, false])('retries busy creates and announces snapshot results once (tagged: %s)', async tagged => {
