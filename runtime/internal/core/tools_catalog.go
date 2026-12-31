@@ -77,7 +77,7 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 		{
 			Name:        "artifact_read",
 			Description: "Read spilled tool outputs, peer Bot REPORT artifacts, or uploaded text artifacts by artifact_id with line range or keyword search.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"artifact_id":{"type":"string"},"offset_line":{"type":"integer"},"limit_lines":{"type":"integer"},"query":{"type":"string"}},"required":["artifact_id"]}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"artifact_id":{"type":"string"},"offset_bytes":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","maximum":32768},"offset_line":{"type":"integer"},"limit_lines":{"type":"integer"},"query":{"type":"string"}},"required":["artifact_id"]}`),
 		},
 		{
 			Name:        "web_search",
@@ -131,13 +131,13 @@ func FixedBuiltinToolDefs() []seams.ModelToolDef {
 		},
 		{
 			Name:        "bot_read_history",
-			Description: "Read recent conversation history from another Bot or thread owned by the same user.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"target_slug":{"type":"string"},"bot_id":{"type":"string"},"thread_id":{"type":"string"},"limit":{"type":"integer"}}}`),
+			Description: "Search committed history including compacted messages and archived voice calls. Default current thread; target_slug=* searches your Bots.",
+			Parameters:  json.RawMessage(historySchema),
 		},
 		{
 			Name:        "memory_save",
-			Description: "Persist a durable USER (global cross-bot) or BOT (private to this Bot) memory entry.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"key":{"type":"string"},"content":{"type":"string"},"scope":{"type":"string","enum":["USER","BOT"]}},"required":["key","content"]}`),
+			Description: "Persist a FACT or formatting/style RULE. Rules default to this BOT; facts default to USER.",
+			Parameters:  json.RawMessage(memorySaveSchema),
 		},
 		{
 			Name:        "memory_recall",
@@ -175,3 +175,6 @@ func IsIdempotentTool(name string) bool {
 		return false
 	}
 }
+
+const historySchema = `{"type":"object","properties":{"source":{"type":"string","enum":["conversation","voice","all"],"default":"conversation"},"query":{"type":"string"},"before_seq":{"type":"integer","description":"Exclusive conversation event cursor; use with limit=1 to recover an earlier tool result."},"target_slug":{"type":"string"},"bot_id":{"type":"string"},"thread_id":{"type":"string"},"limit":{"type":"integer","default":20}}}`
+const memorySaveSchema = `{"type":"object","properties":{"key":{"type":"string"},"content":{"type":"string"},"scope":{"type":"string","enum":["USER","BOT"]},"kind":{"type":"string","enum":["FACT","RULE"]}},"required":["key","content"]}`

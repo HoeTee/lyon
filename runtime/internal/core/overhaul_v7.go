@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/middleware"
@@ -21,12 +22,24 @@ import (
 
 // --- M2: First-class `artifact_read` & `exec_pty` tools ---
 
+func artifactPrefix(text string, n int) string {
+	if len(text) <= n {
+		return text
+	}
+	for n > 0 && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	return text[:n]
+}
+
 func (b *Brain) execArtifactRead(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
 	var a struct {
-		ArtifactID string `json:"artifact_id"`
-		OffsetLine int    `json:"offset_line"`
-		LimitLines int    `json:"limit_lines"`
-		Query      string `json:"query"`
+		ArtifactID  string `json:"artifact_id"`
+		OffsetBytes int    `json:"offset_bytes"`
+		MaxBytes    int    `json:"max_bytes"`
+		OffsetLine  int    `json:"offset_line"`
+		LimitLines  int    `json:"limit_lines"`
+		Query       string `json:"query"`
 	}
 	if err := json.Unmarshal(req.ArgsJSON, &a); err != nil || strings.TrimSpace(a.ArtifactID) == "" {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "INVALID_ARGS", Output: "artifact_id is required"}, nil
@@ -48,53 +61,88 @@ func (b *Brain) execArtifactRead(ctx context.Context, req *middleware.ToolReq) (
 	if err != nil {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "ARTIFACT_READ_ERROR", Output: err.Error()}, nil
 	}
-	text := redact.Text(string(raw))
+	text := strings.ToValidUTF8(redact.Text(string(raw)), "�")
 	allLines := strings.Split(text, "\n")
 	totalLines := len(allLines)
 
-	var selected []string
-	hasMore := false
-	q := strings.ToLower(strings.TrimSpace(a.Query))
-	if q != "" {
-		matched := 0
-		for i, ln := range allLines {
-			if strings.Contains(strings.ToLower(ln), q) {
-				matched++
-				if matched < a.OffsetLine {
-					continue
-				}
-				if len(selected) >= a.LimitLines {
-					hasMore = true
-					break
-				}
-				selected = append(selected, fmt.Sprintf("L%d: %s", i+1, ln))
-			}
-		}
-	} else {
-		startIdx := a.OffsetLine - 1
-		if startIdx < totalLines {
-			endIdx := startIdx + a.LimitLines
-			if endIdx > totalLines {
-				endIdx = totalLines
-			} else if endIdx < totalLines {
-				hasMore = true
-			}
-			for i := startIdx; i < endIdx; i++ {
-				selected = append(selected, fmt.Sprintf("L%d: %s", i+1, allLines[i]))
-			}
-		}
+	if a.OffsetBytes < 0 {
+		return invalidBrainArgs("offset_bytes must be non-negative")
 	}
-
+	if a.MaxBytes <= 0 {
+		a.MaxBytes = 24 << 10
+	}
+	a.MaxBytes = min(a.MaxBytes, 32<<10)
+	// Byte cursors address the redacted artifact, before adding display labels.
+	q := strings.ToLower(strings.TrimSpace(a.Query))
+	var content strings.Builder
+	matched, returned, pos, next := 0, 0, 0, 0
+	hasMore := false
+	// Account for JSON escaping too: e.g. '<' expands to six bytes.
+	encodedLeft := middleware.DefaultMaxInlineBytes - 1024
+	for i, line := range allLines {
+		start := pos
+		pos += len(line) + 1
+		if q != "" && !strings.Contains(strings.ToLower(line), q) {
+			continue
+		}
+		matched++
+		if matched < a.OffsetLine || pos <= a.OffsetBytes {
+			continue
+		}
+		if returned == a.LimitLines {
+			hasMore = true
+			break
+		}
+		offset := max(0, a.OffsetBytes-start)
+		for offset < len(line) && !utf8.RuneStart(line[offset]) {
+			offset++
+		}
+		label := fmt.Sprintf("L%d: ", i+1)
+		if returned > 0 {
+			label = "\n" + label
+		}
+		if len(label) >= a.MaxBytes-content.Len() {
+			if returned > 0 {
+				hasMore = true
+				next = start
+				break
+			}
+			label = ""
+		}
+		remaining := a.MaxBytes - content.Len() - len(label)
+		part := artifactPrefix(line[offset:], remaining)
+		if part == "" && returned == 0 && label != "" && offset < len(line) {
+			label = ""
+			part = artifactPrefix(line[offset:], a.MaxBytes)
+		}
+		encoded, _ := json.Marshal(label + part)
+		for len(encoded) > encodedLeft && len(part) > 0 {
+			part = artifactPrefix(part, len(part)/2)
+			encoded, _ = json.Marshal(label + part)
+		}
+		if part == "" && offset < len(line) {
+			if returned == 0 {
+				return invalidBrainArgs("max_bytes too small for next character")
+			}
+			hasMore = true
+			next = start
+			break
+		}
+		encodedLeft -= len(encoded)
+		content.WriteString(label)
+		content.WriteString(part)
+		returned++
+		if offset+len(part) < len(line) {
+			hasMore = true
+			next = start + offset + len(part)
+			break
+		}
+		next = pos
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"artifact_id":    art.ArtifactID,
-		"filename":       art.Filename,
-		"kind":           art.Kind,
-		"total_bytes":    len(raw),
-		"total_lines":    totalLines,
-		"offset_line":    a.OffsetLine,
-		"returned_lines": len(selected),
-		"has_more":       hasMore,
-		"content":        strings.Join(selected, "\n"),
+		"artifact_id": art.ArtifactID, "filename": art.Filename, "kind": art.Kind, "total_bytes": len(raw), "total_lines": totalLines,
+		"offset_line": a.OffsetLine, "returned_lines": returned, "has_more": hasMore, "content": content.String(),
+		"offset_bytes": a.OffsetBytes, "next_offset_bytes": min(next, len(text)), "max_bytes": a.MaxBytes,
 	})
 	return &middleware.ToolResp{Output: string(payload), Data: payload}, nil
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/king-ly01/lyon-core/internal/middleware"
 	"github.com/king-ly01/lyon-core/internal/seams"
-	"github.com/king-ly01/lyon-core/pkg/redact"
 )
 
 func (tc *toolExecCtx) botID() string {
@@ -61,8 +60,8 @@ func (b *Brain) parkProposal(ctx context.Context, req *middleware.ToolReq, kind,
 
 func brainTools() []dynamicToolEntry {
 	return []dynamicToolEntry{
-		{"brain.bot_read_history", "brain", "Read recent bot conversation history", json.RawMessage(`{"type":"object","properties":{"target_slug":{"type":"string"},"bot_id":{"type":"string"},"thread_id":{"type":"string"},"limit":{"type":"integer"}}}`)},
-		{"brain.remember", "brain", "Save a user memory", json.RawMessage(`{"type":"object","properties":{"key":{"type":"string"},"content":{"type":"string"},"scope":{"enum":["USER","BOT"]}},"required":["key","content"]}`)},
+		{"brain.bot_read_history", "brain", "Search conversation or archived voice history", json.RawMessage(historySchema)},
+		{"brain.remember", "brain", "Save a user fact or preference rule", json.RawMessage(memorySaveSchema)},
 		{"brain.recall_memory", "brain", "Search user memories", json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"scope":{"enum":["USER","BOT"]},"limit":{"type":"integer"}}}`)},
 		{"brain.load_skill", "brain", "Load an enabled skill by name", json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"},"skill_id":{"type":"string"}}}`)},
 		{"brain.schedule", "brain", "Propose a scheduled routine for human confirmation", json.RawMessage(`{"type":"object","properties":{"cron_expr":{"type":"string"},"prompt":{"type":"string"},"timezone":{"type":"string"},"execution_hint":{"enum":["CLOUD","LOCAL","AUTO"]}},"required":["cron_expr","prompt"]}`)},
@@ -85,24 +84,33 @@ func invalidBrainArgs(msg string) (*middleware.ToolResp, error) {
 
 func (b *Brain) execBrainTool(ctx context.Context, req *middleware.ToolReq) (*middleware.ToolResp, error) {
 	var a struct {
-		Key, Content, Query, Scope, Prompt, Timezone string
-		Limit                                        int
-		Slug                                         string `json:"target_slug"`
-		BotID                                        string `json:"bot_id"`
-		ThreadID                                     string `json:"thread_id"`
-		Cron                                         string `json:"cron_expr"`
-		Hint                                         string `json:"execution_hint"`
+		Key, Content, Query, Scope, Prompt, Timezone, Kind string
+		Source                                             string
+		Before                                             int64 `json:"before_seq"`
+		Limit                                              int
+		Slug                                               string `json:"target_slug"`
+		BotID                                              string `json:"bot_id"`
+		ThreadID                                           string `json:"thread_id"`
+		Cron                                               string `json:"cron_expr"`
+		Hint                                               string `json:"execution_hint"`
 	}
 	if json.Unmarshal(req.ArgsJSON, &a) != nil {
 		return invalidBrainArgs("expected JSON object")
 	}
-	if a.Limit <= 0 || a.Limit > 100 {
+	if a.Limit <= 0 {
 		a.Limit = 20
 	}
+	a.Limit = min(a.Limit, 100)
 	uid := req.UserID
 	botID := getToolExecCtx(ctx).botID()
 	switch req.ToolName {
 	case "brain.remember", "brain.recall_memory":
+		if a.Kind != "" && a.Kind != "FACT" && a.Kind != "RULE" {
+			return invalidBrainArgs("invalid memory kind")
+		}
+		if a.Kind == "RULE" && botID != "" && a.Scope == "" {
+			a.Scope = "BOT"
+		}
 		scope := strings.ToUpper(cmp.Or(a.Scope, "USER"))
 		if scope == "USER" {
 			botID = ""
@@ -115,7 +123,7 @@ func (b *Brain) execBrainTool(ctx context.Context, req *middleware.ToolReq) (*mi
 		if strings.TrimSpace(a.Key) == "" || strings.TrimSpace(a.Content) == "" {
 			return invalidBrainArgs("key and content required")
 		}
-		return brainResult(b.Repo.UpsertUserMemory(ctx, seams.UserMemory{UserID: uid, Scope: scope, BotID: botID, Key: a.Key, Content: a.Content}))
+		return brainResult(b.Repo.UpsertUserMemory(ctx, seams.UserMemory{UserID: uid, Kind: a.Kind, Scope: scope, BotID: botID, Key: a.Key, Content: a.Content}))
 	case "brain.schedule":
 		zone, hint := cmp.Or(a.Timezone, "Asia/Shanghai"), strings.ToUpper(cmp.Or(a.Hint, "CLOUD"))
 		if botID == "" || strings.TrimSpace(a.Prompt) == "" || (hint != "AUTO" && hint != "CLOUD" && hint != "LOCAL") {
@@ -128,46 +136,7 @@ func (b *Brain) execBrainTool(ctx context.Context, req *middleware.ToolReq) (*mi
 	case "brain.load_skill":
 		return b.execSkillLoad(ctx, req)
 	case "brain.bot_read_history":
-		tid := cmp.Or(a.ThreadID, req.ThreadID)
-		if a.BotID != "" || a.Slug != "" {
-			var bot *seams.Bot
-			var err error
-			if a.BotID != "" {
-				bot, err = b.Repo.GetBot(ctx, uid, a.BotID)
-			} else {
-				bot, err = b.resolveBot(ctx, req, a.Slug, false)
-			}
-			if err != nil {
-				return nil, err
-			}
-			if bot.LifecycleStatus != "ACTIVE" || bot.BotID == botID || bot.ThreadID == req.ThreadID {
-				return nil, seams.ErrNotFound
-			}
-			tid = bot.ThreadID
-		}
-		th, err := b.Repo.GetThread(ctx, tid)
-		if err != nil {
-			return nil, err
-		}
-		if th.UserID != uid {
-			return nil, seams.ErrForbidden
-		}
-		if a.ThreadID != "" && (tid == req.ThreadID || (botID != "" && th.OwnerBotID == botID)) {
-			return nil, seams.ErrForbidden
-		}
-		var messages []seams.ChatMessage
-		err = b.walkEvents(ctx, tid, func(ev seams.ThreadEvent) {
-			if ev.Kind != "user_message" && ev.Kind != "assistant_message" && ev.Kind != "bot_message" {
-				return
-			}
-			if msg, ok := eventToChatMessage(ev); ok && msg.Content != "" {
-				messages = append(messages, seams.ChatMessage{Role: msg.Role, Content: redact.Text(msg.Content)})
-				if len(messages) > a.Limit {
-					messages = messages[1:]
-				}
-			}
-		})
-		return brainResult(messages, err)
+		return b.readHistory(ctx, req, historyFilter{source: cmp.Or(a.Source, "conversation"), query: strings.ToLower(strings.TrimSpace(a.Query)), before: a.Before, limit: a.Limit, slug: a.Slug, bot: a.BotID, thread: a.ThreadID})
 	}
 	return nil, seams.ErrNotFound
 }

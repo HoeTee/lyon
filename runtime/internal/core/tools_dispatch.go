@@ -336,7 +336,7 @@ func (b *Brain) dispatchToolCall(
 		switch toolName {
 		case "fs_read", "fs_tree", "fs_search":
 			return workspaceOfflineResponse(), nil
-		case "swarm_spawn", "web_search", "web_fetch", "plugin_invoke", "brain.bot_read_history", "brain.recall_memory", "brain.load_skill":
+		case "swarm_spawn", "web_search", "web_fetch", "plugin_invoke", "bot_read_history", "brain.bot_read_history", "brain.recall_memory", "brain.load_skill":
 			// Control-plane tools do not require a workspace.
 			err = nil
 		}

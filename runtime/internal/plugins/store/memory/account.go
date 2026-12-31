@@ -304,7 +304,7 @@ func (s *Store) ListBotDispatchesBySourceTurn(ctx context.Context, userID, sourc
 	return out, nil
 }
 
-func (s *Store) ListUserMemories(ctx context.Context, u, scope, bot, q string, limit int) ([]seams.UserMemory, error) {
+func (s *Store) ListUserMemories(ctx context.Context, u, scope, bot, q string, limit int, kinds ...string) ([]seams.UserMemory, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -314,6 +314,9 @@ func (s *Store) ListUserMemories(ctx context.Context, u, scope, bot, q string, l
 	q = strings.ToLower(q)
 	for _, m := range s.memories {
 		if m.UserID != u || m.DeletedAt != nil || scope != "" && scope != m.Scope || bot != "" && bot != m.BotID {
+			continue
+		}
+		if len(kinds) > 0 && !slices.Contains(kinds, m.Kind) {
 			continue
 		}
 		if strings.Contains(strings.ToLower(m.Key), q) || strings.Contains(strings.ToLower(m.Content), q) {
@@ -339,10 +342,23 @@ func (s *Store) upsertMemoryLocked(m seams.UserMemory) (*seams.UserMemory, error
 	if m.BotID != "" && !s.ownsBot(m.UserID, m.BotID) {
 		return nil, seams.ErrNotFound
 	}
+	m.Scope = cmp.Or(m.Scope, "USER")
+	m.Kind = cmp.Or(m.Kind, "FACT")
+	if m.Kind != "RULE" && m.Kind != "FACT" {
+		return nil, seams.ErrConflict
+	}
+	for _, old := range s.memories {
+		if old.UserID == m.UserID && old.DeletedAt == nil && old.Scope == m.Scope && old.BotID == m.BotID && strings.ToLower(old.Key) == strings.ToLower(m.Key) {
+			if m.MemoryID != "" && m.MemoryID != old.MemoryID {
+				return nil, seams.ErrConflict
+			}
+			m.MemoryID = old.MemoryID
+			break
+		}
+	}
 	if m.MemoryID == "" {
 		m.MemoryID = uuid.NewString()
 	}
-	m.Scope = cmp.Or(m.Scope, "USER")
 	m.UpdatedAt = s.currentTime()
 	m.CreatedAt = m.UpdatedAt
 	m.Revision = 1

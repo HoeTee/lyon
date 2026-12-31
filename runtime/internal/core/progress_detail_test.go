@@ -13,7 +13,7 @@ import (
 func TestIntentAndToolDetails(t *testing.T) {
 	for input, want := range map[string]ProgressDetail{
 		"12 × 4?": {Operation: "calculate"}, "what is 1 + 2?": {Operation: "calculate"},
-		"北京今天天气怎么样？": {"weather_lookup", "北京"}, "Weather in New York today?": {"weather_lookup", "New York"},
+		"北京今天天气怎么样？": {Operation: "weather_lookup", Subject: "北京"}, "Weather in New York today?": {Operation: "weather_lookup", Subject: "New York"},
 	} {
 		if got := intentDetail(input); got == nil || *got != want {
 			t.Errorf("%s: %+v", input, got)
@@ -33,6 +33,7 @@ func TestIntentAndToolDetails(t *testing.T) {
 		{"bot_read_history", `{"query":"sensitive","source":"voice"}`, "voice_history", ""},
 		{"bot_read_history", `{"query":"sensitive"}`, "history_search", ""},
 		{"bot_read_history", `{}`, "history_read", ""},
+		{"bot_read_history", `{"source":"all","query":"sensitive"}`, "history_search", ""},
 	} {
 		if d := toolDetail(tc.name, json.RawMessage(tc.args)); d == nil || d.Operation != tc.op || d.Subject != tc.subject {
 			t.Errorf("%s: %+v", tc.op, d)
