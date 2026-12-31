@@ -7,7 +7,11 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"image/gif"
+	"image/jpeg"
 	"image/png"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -124,18 +128,19 @@ func TestVisionIsolationAndFallback(t *testing.T) {
 	data := visionPNG(t, 0)
 	e.visionUpload(t, "foreign", "other", "", "image/png", data)
 	e.visionUpload(t, "unrelated", e.userID, "other-session", "image/png", data)
-	m := e.visionPrompt(t, "scope", "foreign", "unrelated", "missing")[0]
+	e.visionUpload(t, "sessionless", e.userID, "", "image/png", data)
+	m := e.visionPrompt(t, "scope", "foreign", "unrelated", "sessionless", "missing")[0]
 	if len(m.ImageDataURLs) != 0 || strings.Contains(m.Content, "private.png") || !strings.Contains(m.Content, "missing") {
 		t.Fatal(m.Content)
 	}
-	e.visionUpload(t, "spoof", e.userID, "", "image/png", []byte("not a png"))
-	e.visionUpload(t, "text", e.userID, "", "text/plain", data)
-	e.visionUpload(t, "mismatch", e.userID, "", "image/jpeg", data)
+	e.visionUpload(t, "spoof", e.userID, e.sessionID, "image/png", []byte("not a png"))
+	e.visionUpload(t, "text", e.userID, e.sessionID, "text/plain", data)
+	e.visionUpload(t, "mismatch", e.userID, e.sessionID, "image/jpeg", data)
 	m = e.visionPrompt(t, "files", "spoof", "text", "mismatch")[1]
 	if len(m.ImageDataURLs) != 0 || strings.Count(m.Content, "artifact_id=") != 3 {
 		t.Fatal(m.Content)
 	}
-	e.visionUpload(t, "offline", e.userID, "", "image/png", data)
+	e.visionUpload(t, "offline", e.userID, e.sessionID, "image/png", data)
 	e.brain.Artifacts = nil
 	m = e.visionPrompt(t, "fallback", "offline")[2]
 	if len(m.ImageDataURLs) != 0 || !strings.Contains(m.Content, "offline") {
@@ -150,7 +155,7 @@ func TestVisionNewestFirst(t *testing.T) {
 	ids := strings.Fields("a b c d e f g h i")
 	for i, id := range ids {
 		data := visionPNG(t, byte(i))
-		e.visionUpload(t, id, e.userID, "", "", data)
+		e.visionUpload(t, id, e.userID, e.sessionID, "", data)
 		urls = append(urls, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(data))
 	}
 	e.visionPrompt(t, "old", ids[:4]...)
@@ -165,10 +170,186 @@ func TestVisionBytes(t *testing.T) {
 	e.brain.Artifacts = s3.NewMemoryArtifactStore("http://mem")
 	data := make([]byte, 4<<20+1)
 	copy(data, visionPNG(t, 0))
-	e.visionUpload(t, "large", e.userID, "", "image/png", data)
-	e.visionUpload(t, "fits", e.userID, "", "image/png", data[:4<<20])
+	e.visionUpload(t, "large", e.userID, e.sessionID, "image/png", data)
+	e.visionUpload(t, "fits", e.userID, e.sessionID, "image/png", data[:4<<20])
 	m := e.visionPrompt(t, "sizes", "large", "fits", "fits", "fits", "fits")[0]
 	if len(m.ImageDataURLs) != 3 || !strings.Contains(m.Content, "large") || strings.Count(m.Content, "artifact_id=") != 2 {
 		t.Fatalf("got %d images: %s", len(m.ImageDataURLs), m.Content)
+	}
+}
+
+type unboundedVisionStore struct{ seams.ArtifactStore }
+
+func (unboundedVisionStore) GetObject(context.Context, string, string) ([]byte, error) {
+	panic("vision must never use unbounded reads")
+}
+
+func TestVisionRequiresBoundedReader(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	e.brain.Artifacts = s3.NewMemoryArtifactStore("http://mem")
+	e.visionUpload(t, "photo", e.userID, e.sessionID, "image/png", visionPNG(t, 0))
+	e.brain.Artifacts = unboundedVisionStore{e.brain.Artifacts}
+	m := e.visionPrompt(t, "unsupported", "photo")[0]
+	if len(m.ImageDataURLs) != 0 || !strings.Contains(m.Content, `artifact_id="photo"`) {
+		t.Fatal(m.Content)
+	}
+}
+
+func TestVisionActiveCheckpointReload(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	e.brain.Artifacts = s3.NewMemoryArtifactStore("http://mem")
+	e.brain.Model = nil
+	data := visionPNG(t, 42)
+	e.visionUpload(t, "original", e.userID, e.sessionID, "image/png", data)
+	seq := e.historyEvent(t, e.threadID, "active", "user_message", ThreadEventPayload{Content: "inspect", AttachmentArtifactIDs: []string{"original"}})
+	for _, id := range []string{"first", "second"} {
+		e.historyEvent(t, e.threadID, "active", "assistant_message", ThreadEventPayload{ToolCalls: []seams.ModelToolCall{{ID: id, Name: "exec", Arguments: json.RawMessage(`{}`)}}})
+		e.historyEvent(t, e.threadID, "active", "tool_result", ThreadEventPayload{ToolCallID: id, Content: "done"})
+	}
+	ctx := t.Context()
+	th, err := e.repo.GetThread(ctx, e.threadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lt := seams.LeasedThread{UserID: e.userID, ThreadID: e.threadID}
+	want := []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(data)}
+	for _, force := range []bool{true, false} {
+		req, compacted, err := e.brain.buildContextAndCompactForTurn(ctx, nil, lt, th, nil, "active", force)
+		if err != nil || compacted != force {
+			t.Fatal(err, compacted)
+		}
+		var got []string
+		for _, msg := range req.Messages {
+			if msg.Role == "user" && strings.Contains(msg.Content, "inspect") {
+				got = append(got, msg.ImageDataURLs...)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("force=%t: got %v", force, got)
+		}
+		cp, err := e.repo.GetLatestCheckpoint(ctx, e.threadID)
+		if err != nil || cp == nil || cp.Seq <= seq || bytes.Contains(cp.StateJSON, []byte("base64,")) {
+			t.Fatalf("invalid checkpoint: %v", err)
+		}
+		var state CheckpointState
+		if err := json.Unmarshal(cp.StateJSON, &state); err != nil || !slices.Equal(state.ActiveAttachmentIDs, []string{"original"}) {
+			t.Fatalf("checkpoint IDs: %v, %v", state.ActiveAttachmentIDs, err)
+		}
+	}
+}
+
+func TestVisionDesktopSharesBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		size, want int
+	}{
+		{"count", 1024, 5},
+		{"bytes", 4 << 20, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setupTestEnv(t, "CLOUD", nil)
+			e.brain.Artifacts = s3.NewMemoryArtifactStore("http://mem")
+			data := make([]byte, tc.size)
+			copy(data, visionPNG(t, 1))
+			e.visionUpload(t, "history", e.userID, e.sessionID, "image/png", data)
+			for _, turn := range []string{"old", "recent"} {
+				e.historyEvent(t, e.threadID, turn, "user_message", ThreadEventPayload{Content: turn, AttachmentArtifactIDs: []string{"history", "history", "history"}})
+			}
+			run := &ActiveRun{}
+			shot := "data:image/png;base64," + base64.StdEncoding.EncodeToString(visionPNG(t, 2))
+			run.screenshot.Store(&shot)
+			ctx := withToolExecCtx(t.Context(), &toolExecCtx{activeRun: run})
+			th, err := e.repo.GetThread(ctx, e.threadID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, _, err := e.brain.buildContextAndCompactForTurn(ctx, nil, seams.LeasedThread{UserID: e.userID, ThreadID: e.threadID}, th, nil, "recent", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, msg := range req.Messages {
+				count += len(msg.ImageDataURLs)
+			}
+			if count != tc.want || run.screenshot.Load() != &shot {
+				t.Fatalf("got %d historical images with pending screenshot, want %d", count, tc.want)
+			}
+		})
+	}
+}
+
+type visionTransport struct{ body io.Reader }
+
+func (v visionTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(v.body)}, nil
+}
+
+func TestVisionUnderstatedSize(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	data := make([]byte, (4<<20)+1024)
+	copy(data, visionPNG(t, 1))
+	body := bytes.NewReader(data)
+	store, err := s3.New(s3.Config{Endpoint: "https://store.invalid", Bucket: "test", HTTPClient: &http.Client{Transport: visionTransport{body}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.brain.Artifacts = store
+	art := seams.Artifact{UserID: e.userID, SessionID: e.sessionID, ArtifactID: "small", OSSKey: "users/" + e.userID + "/uploads/small/a.png", MimeType: "image/png", SizeBytes: 100}
+	if err := e.repo.CreateArtifact(t.Context(), art); err != nil {
+		t.Fatal(err)
+	}
+	m := e.visionPrompt(t, "sizes", "small")[0]
+	if n := len(data) - body.Len(); n != (4<<20)+1 || len(m.ImageDataURLs) != 0 || !strings.Contains(m.Content, "artifact_id=") {
+		t.Fatalf("read %d bytes, hydrated %d images: %s", n, len(m.ImageDataURLs), m.Content)
+	}
+}
+
+type visionLookupRepo struct {
+	seams.Repository
+	calls int
+}
+
+func (r *visionLookupRepo) GetArtifact(ctx context.Context, userID, id string) (*seams.Artifact, error) {
+	r.calls++
+	return r.Repository.GetArtifact(ctx, userID, id)
+}
+
+func TestVisionBoundsMissingAttachments(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	r := &visionLookupRepo{Repository: e.repo}
+	e.brain.Repo = r
+	ids := strings.Fields(strings.Repeat("missing ", 5000))
+	m := e.visionPrompt(t, "many", ids...)[0]
+	if r.calls > 16 || strings.Count(m.Content, "Attachment unavailable") != 4 || !strings.HasSuffix(m.Content, "[+4996 more attachments omitted]") {
+		t.Fatalf("%d lookups, %d content bytes", r.calls, len(m.Content))
+	}
+}
+
+func TestVisionFormats(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	e.brain.Artifacts = s3.NewMemoryArtifactStore("http://mem")
+	img := image.NewGray(image.Rect(0, 0, 1, 1))
+	var j, g bytes.Buffer
+	if err := jpeg.Encode(&j, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := gif.Encode(&g, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	webp, err := base64.StdEncoding.DecodeString("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for i, data := range [][]byte{j.Bytes(), webp, g.Bytes()} {
+		id := []string{"jpeg", "webp", "gif"}[i]
+		e.visionUpload(t, id, e.userID, e.sessionID, "image/"+id, data)
+		want = append(want, "data:image/"+id+";base64,"+base64.StdEncoding.EncodeToString(data))
+	}
+	e.visionUpload(t, "svg", e.userID, e.sessionID, "image/svg+xml", []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`))
+	e.visionUpload(t, "html", e.userID, e.sessionID, "text/html", []byte("<html></html>"))
+	m := e.visionPrompt(t, "formats", "jpeg", "webp", "gif", "svg", "html")[0]
+	if !slices.Equal(m.ImageDataURLs, want) || !strings.Contains(m.Content, `artifact_id="svg"`) || !strings.Contains(m.Content, `artifact_id="html"`) {
+		t.Fatal(m.Content)
 	}
 }

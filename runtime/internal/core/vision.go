@@ -11,10 +11,18 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
-const maxImageBytes = 4 << 20
+const (
+	maxImageBytes      = 4 << 20
+	maxAttachmentIDs   = 16
+	maxAttachmentNotes = 4
+)
+
+type boundedArtifactReader interface {
+	GetObjectLimited(ctx context.Context, userID, key string, maxBytes int64) ([]byte, error)
+}
 
 // Only hydrate the retained tail. Checkpoints and summaries never carry image bytes.
-func (b *Brain) hydrateAttachments(ctx context.Context, thread *seams.Thread, history []indexedMessage, msgs []seams.ChatMessage) {
+func (b *Brain) hydrateAttachments(ctx context.Context, thread *seams.Thread, history []indexedMessage, msgs []seams.ChatMessage, noteTokens int) {
 	remaining, bytesLeft := 6, 12<<20
 	// The run loop appends its transient desktop capture after context assembly.
 	if tc := getToolExecCtx(ctx); tc != nil && tc.activeRun != nil {
@@ -29,24 +37,42 @@ func (b *Brain) hydrateAttachments(ctx context.Context, thread *seams.Thread, hi
 		if len(history[i].attachmentIDs) == 0 || msg.Role != "user" {
 			continue
 		}
-		var notes strings.Builder
-		for _, id := range history[i].attachmentIDs {
+		ids := history[i].attachmentIDs
+		var notes []string
+		omitted := len(ids)
+		for _, id := range ids[:min(len(ids), maxAttachmentIDs)] {
 			art, err := b.Repo.GetArtifact(ctx, thread.UserID, id)
-			if err != nil || art == nil || art.UserID != thread.UserID || art.ArtifactID != id || (art.SessionID != "" && art.SessionID != thread.SessionID) {
-				fmt.Fprintf(&notes, "\n[Attachment unavailable: %.128q]", id)
+			if err != nil || art == nil || art.UserID != thread.UserID || art.ArtifactID != id || art.SessionID == "" || art.SessionID != thread.SessionID {
+				if len(notes) < maxAttachmentNotes {
+					notes = append(notes, fmt.Sprintf("\n[Attachment unavailable: %.128q]", id))
+				}
 				continue
 			}
 			if remaining > 0 && len(msg.ImageDataURLs) < 4 && bytesLeft > 0 {
 				if data, mime := b.readPromptImage(ctx, thread.UserID, art, min(bytesLeft, maxImageBytes)); data != nil {
 					msg.ImageDataURLs = append(msg.ImageDataURLs, "data:"+mime+";base64,"+base64.StdEncoding.EncodeToString(data))
 					remaining--
+					omitted--
 					bytesLeft -= len(data)
 					continue
 				}
 			}
-			fmt.Fprintf(&notes, "\n[Attached file: %.96q (artifact_id=%.128q)]", art.Filename, id)
+			if len(notes) < maxAttachmentNotes {
+				notes = append(notes, fmt.Sprintf("\n[Attached file: %.96q (artifact_id=%.128q)]", art.Filename, id))
+			}
 		}
-		msg.Content += notes.String()
+		// Context assembly has already budgeted the text. Drop whole notes until they fit.
+		for n := len(notes); n >= 0; n-- {
+			text := strings.Join(notes[:n], "")
+			if omitted > n {
+				text += fmt.Sprintf("\n[+%d more attachments omitted]", omitted-n)
+			}
+			if cost := (textTokenQuarters(text) + 3) / 4; cost <= noteTokens {
+				msg.Content += text
+				noteTokens -= cost
+				break
+			}
+		}
 	}
 }
 
@@ -69,7 +95,11 @@ func (b *Brain) readPromptImage(ctx context.Context, userID string, art *seams.A
 	default:
 		return nil, ""
 	}
-	data, err := getArtifactObject(ctx, b.Artifacts, userID, art.OSSKey)
+	reader, ok := b.Artifacts.(boundedArtifactReader)
+	if !ok {
+		return nil, ""
+	}
+	data, err := reader.GetObjectLimited(ctx, userID, art.OSSKey, int64(limit))
 	if err != nil || len(data) > limit || http.DetectContentType(data) != mime {
 		return nil, ""
 	}

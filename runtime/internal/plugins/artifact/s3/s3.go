@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -273,6 +274,14 @@ func (s *Store) PutObject(ctx context.Context, userID, key string, data []byte, 
 
 // GetObject downloads an object from S3/MinIO with SigV4 header signing.
 func (s *Store) GetObject(ctx context.Context, userID, key string) ([]byte, error) {
+	return s.GetObjectLimited(ctx, userID, key, math.MaxInt64)
+}
+
+// GetObjectLimited probes one byte beyond the limit without trusting object metadata.
+func (s *Store) GetObjectLimited(ctx context.Context, userID, key string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("negative object size limit")
+	}
 	if err := ValidateUserKey(userID, key, false); err != nil {
 		return nil, err
 	}
@@ -288,11 +297,19 @@ func (s *Store) GetObject(ctx context.Context, userID, key string) ([]byte, erro
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, seams.ErrNotFound
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("s3 get %s: HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
+	var body io.Reader = resp.Body
+	if maxBytes < math.MaxInt64 {
+		body = io.LimitReader(body, maxBytes+1)
 	}
-	return io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail, _ := io.ReadAll(io.LimitReader(body, 4096))
+		return nil, fmt.Errorf("s3 get %s: HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(detail)))
+	}
+	data, err := io.ReadAll(body)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("object exceeds %d bytes", maxBytes)
+	}
+	return data, err
 }
 
 type listObjectsV2Resp struct {
@@ -609,6 +626,10 @@ func (m *MemoryArtifactStore) PutObject(ctx context.Context, userID, key string,
 }
 
 func (m *MemoryArtifactStore) GetObject(ctx context.Context, userID, key string) ([]byte, error) {
+	return m.GetObjectLimited(ctx, userID, key, math.MaxInt64)
+}
+
+func (m *MemoryArtifactStore) GetObjectLimited(ctx context.Context, userID, key string, maxBytes int64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -620,6 +641,9 @@ func (m *MemoryArtifactStore) GetObject(ctx context.Context, userID, key string)
 	b, ok := m.objects[key]
 	if !ok {
 		return nil, seams.ErrNotFound
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("object exceeds %d bytes", maxBytes)
 	}
 	cp := make([]byte, len(b))
 	copy(cp, b)

@@ -878,7 +878,7 @@ func (b *Brain) buildContextAndCompactForTurn(
 	}
 
 	if thread != nil && thread.UserID == lt.UserID && thread.ThreadID == lt.ThreadID {
-		b.hydrateAttachments(ctx, thread, history, msgs[len(msgs)-len(history):])
+		b.hydrateAttachments(ctx, thread, history, msgs[len(msgs)-len(history):], messageBudget-EstimateChatTokens(msgs))
 	}
 	botID := ""
 	if bot != nil {
