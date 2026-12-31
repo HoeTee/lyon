@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -640,14 +641,24 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 	}
 
 	runCtx = withToolExecCtx(runCtx, tc)
-	b.setProgress(runCtx, turn, "RUNNING", b.modelPhase(runCtx, turn, tc.synthesis), "", true)
+	var evidence bool
+	modelProgress := func(claim bool) {
+		phase := b.modelPhase(runCtx, turn, tc.synthesis || evidence)
+		var detail *ProgressDetail
+		if phase == "thinking" && meter.Calls == 0 {
+			detail = intentDetail(meter.request)
+		}
+		b.updateProgress(runCtx, turn, progressUpdate{status: "RUNNING", action: phase, claim: claim, detail: detail, synthesisSource: meter.synthesisSource})
+	}
+	modelProgress(true)
 	// Execute any newly human-approved steps before invoking the model again.
 	for _, st := range plan.approvedStepsToRun {
 		var meta parkedStepMeta
 		_ = json.Unmarshal(st.ResultJSON, &meta)
 		tc.toolCallID = meta.ToolCallID
 		tc.approvedSteps[st.StepID] = meta.ArgsDigest
-		b.setProgress(runCtx, turn, "RUNNING", toolPhase(meta.ToolName), "", false)
+		b.toolProgress(runCtx, turn, []seams.ModelToolCall{{Name: meta.ToolName, Arguments: meta.ArgsJSON}})
+		evidence = evidence || evidenceTool(meta.ToolName)
 		resp, callErr := b.dispatchToolCall(runCtx, guard, tc, st.StepID, st.ParentStepID, st.CallSeq, meta.ToolName, meta.ArgsJSON)
 		delete(tc.approvedSteps, st.StepID)
 		if fenced.Load() || errors.Is(callErr, seams.ErrFenced) {
@@ -769,8 +780,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			promptReq.Messages = append(promptReq.Messages, seams.ChatMessage{
 				Role: "user",
 				Content: fmt.Sprintf("[Runtime Soft-Landing Notice] Only %d step(s) remain in this turn. "+
-					"Stop calling new tools and immediately produce your complete, structured final conclusion from all gathered evidence "+
-					"(preserving primary URLs, dates, versions, metrics, and clearly marking any unverified or unreachable items).", remaining),
+					"Stop calling tools. Answer the actual question first in the user's language. Keep it brief, cite key evidence inline and mention only gaps that materially affect the answer.", remaining),
 			})
 		}
 
@@ -783,7 +793,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			return
 		}
 		var streamed seams.ModelUsage
-		b.setProgress(runCtx, turn, "RUNNING", b.modelPhase(runCtx, turn, tc.synthesis), "", false)
+		modelProgress(false)
 		// Stage 3: Stream through Model Onion Chain; broadcast deltas to rt:delta:{tid}.
 		resp, err := b.modelChain(runCtx, promptReq, func(chunk seams.ModelChunk) error {
 			if !b.ActiveRuns.VerifySerial(lt.ThreadID, activeRun.Serial, lt.LeaseEpoch) {
@@ -948,7 +958,8 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			return
 		}
 
-		b.setProgress(runCtx, turn, "RUNNING", b.modelPhase(runCtx, turn, tc.synthesis), "", false)
+		evidence = slices.ContainsFunc(resp.ToolCalls, func(call seams.ModelToolCall) bool { return evidenceTool(call.Name) })
+		modelProgress(false)
 		// Commit tool_result events in exact tool_calls order.
 		for _, oc := range outcomes {
 			if err := b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, oc.stepID, oc.toolCallID, oc.toolName, oc.output, oc.isError, oc.artifactID); err != nil {
@@ -1808,9 +1819,9 @@ func (b *Brain) executeToolBatch(
 	//  - CLASS_EXCLUSIVE: strictly serial in call order, acting as an ordering barrier.
 	var firstErr error
 	for start := 0; start < len(calls); {
-		b.setProgress(ctx, tc.turn, "RUNNING", toolPhase(calls[start].Name), "", false)
 		class := ClassifyToolConcurrency(calls[start].Name)
 		if len(calls) == 1 || class == ClassExclusive {
+			b.toolProgress(ctx, tc.turn, calls[start:start+1])
 			oc, pk, unk, err := runOne(start, calls[start])
 			outcomes[start] = oc
 			if pk {
@@ -1833,6 +1844,7 @@ func (b *Brain) executeToolBatch(
 		for end < len(calls) && ClassifyToolConcurrency(calls[end].Name) == class {
 			end++
 		}
+		b.toolProgress(ctx, tc.turn, calls[start:end])
 
 		var (
 			wg  sync.WaitGroup
@@ -1967,7 +1979,7 @@ func (b *Brain) finishTurnSucceeded(
 		// must still publish the already committed message.
 		defer func() {
 			if reply != nil && strings.TrimSpace(publicText) != "" {
-				b.updateProgress(ctx, turn, "RUNNING", "", publicText, false, reply)
+				b.updateProgress(ctx, turn, progressUpdate{status: "RUNNING", summary: publicText, reply: reply})
 			}
 		}()
 		// Upsert thread projection snapshot.
@@ -2023,7 +2035,7 @@ func (b *Brain) finishTurnSucceeded(
 	if delegatedTurn(ctx) {
 		b.progress(ctx, turn, "IDLE", "Delegated task completed")
 	} else {
-		b.updateProgress(ctx, turn, "IDLE", "", publicText, false, reply)
+		b.updateProgress(ctx, turn, progressUpdate{status: "IDLE", summary: publicText, reply: reply})
 		reply = nil
 	}
 	donePayload, _ := json.Marshal(map[string]any{
@@ -2441,7 +2453,7 @@ func (b *Brain) appendUserMessageWithID(ctx context.Context, guard *seams.LeaseG
 func (b *Brain) appendAssistantEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) error {
 	reply, err := b.commitAssistantEvent(ctx, guard, lt, turnID, runID, resp)
 	if err == nil && !delegatedTurn(ctx) && strings.TrimSpace(resp.Text) != "" {
-		b.updateProgress(ctx, &seams.Turn{TurnID: turnID, ThreadID: lt.ThreadID, UserID: lt.UserID}, "RUNNING", "", resp.Text, false, reply)
+		b.updateProgress(ctx, &seams.Turn{TurnID: turnID, ThreadID: lt.ThreadID, UserID: lt.UserID}, progressUpdate{status: "RUNNING", summary: resp.Text, reply: reply})
 	}
 	return err
 }

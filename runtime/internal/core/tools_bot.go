@@ -284,7 +284,6 @@ func (b *Brain) execBotDispatch(ctx context.Context, req *middleware.ToolReq) (*
 				}
 				if instr != "" {
 					prof["instructions"] = instr
-					prof["role_prompt"] = instr
 				}
 				profJSON, _ := json.Marshal(prof)
 				now := time.Now().UTC()

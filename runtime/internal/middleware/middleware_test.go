@@ -270,6 +270,24 @@ func TestPrefixCacheGuardCatchesDrift(t *testing.T) {
 		t.Fatalf("turn 2 failed: %v", err)
 	}
 
+	subset := []seams.ModelToolDef{baseTools[0], baseTools[2]}
+	modified := subset[0]
+	modified.Parameters = json.RawMessage(`{"type":"string"}`)
+	if _, err := handler(t.Context(), &seams.ModelReq{Tools: []seams.ModelToolDef{modified, subset[1]}}, nil); !errors.Is(err, middleware.ErrPrefixCacheDrift) {
+		t.Fatalf("first use of a new subset accepted schema drift: %v", err)
+	}
+	for _, tools := range [][]seams.ModelToolDef{subset, baseTools[1:], baseTools, subset, nil} {
+		if _, err := handler(t.Context(), &seams.ModelReq{Tools: tools}, nil); err != nil {
+			t.Fatalf("valid tool subset: %v", err)
+		}
+	}
+	subset[0].Parameters = json.RawMessage(`{"type":"string"}`)
+	for _, invalid := range [][]seams.ModelToolDef{subset, {baseTools[0], baseTools[0]}, {{Name: "unknown"}}} {
+		if _, err := handler(t.Context(), &seams.ModelReq{Tools: invalid}, nil); !errors.Is(err, middleware.ErrPrefixCacheDrift) {
+			t.Fatalf("accepted invalid subset: %v", err)
+		}
+	}
+
 	// Turn 3: dynamic tool injected -> REJECTED
 	injected := append(append([]seams.ModelToolDef{}, baseTools...), seams.ModelToolDef{Name: "mcp_extra"})
 	if _, err := handler(context.Background(), &seams.ModelReq{Tools: injected}, nil); !errors.Is(err, middleware.ErrPrefixCacheDrift) {

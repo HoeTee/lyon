@@ -227,8 +227,15 @@ func (b *Brain) sweepExpiredBotDispatches(ctx context.Context, now time.Time) {
 		fromThreadID := ""
 		if targetBot, bErr := b.Repo.GetBot(ctx, d.UserID, d.TargetBotID); bErr == nil && targetBot != nil {
 			fromThreadID = targetBot.ThreadID
-			if partial == "" && len(targetBot.ProgressJSON) > 2 {
-				partial = fmt.Sprintf("(timed out; last progress: %s)", string(targetBot.ProgressJSON))
+			targetTurnID := d.TargetTurnID
+			if targetTurnID == "" {
+				targetTurnID = "trn_" + d.DispatchID
+			}
+			var progress botProgress
+			if partial == "" && json.Unmarshal(targetBot.ProgressJSON, &progress) == nil && progress.TurnID == targetTurnID {
+				if summary := publicPreview(progress.Summary); summary != "" {
+					partial = fmt.Sprintf("(timed out; last progress: %s)", summary)
+				}
 			}
 		}
 		if partial == "" {

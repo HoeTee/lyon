@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -18,6 +19,7 @@ const (
 	defaultContextWindowTokens = 128_000
 	autoCompactThresholdPct    = 85
 	compactKeepRecentMessages  = 4
+	compactHistoryWindow       = 1000
 	compactMessageMaxRunes     = 4000
 	compactToolArtifactRunes   = 1500
 	compactInputBudgetTokens   = 32_000
@@ -34,27 +36,27 @@ You are a Lyon AI assistant operating inside a secure multi-bot runtime.
 
 	// Section 2: Deep Research & Evidence Verification Discipline.
 	systemPromptSection2Research = `## 2. Deep Research & Evidence Verification Discipline
-- public_read (public posts, news, products, architecture, research): ALWAYS use web_search and web_fetch first. Do not probe an empty workspace with fs_tree first. A social homepage login wall is not a reason to request_takeover. If public sources suffice or the user did not ask to log in, report verified findings, even partial ones, and state the gaps honestly.
+- public_read (public posts, news, products, architecture, research): use web_search and web_fetch first. Do not probe an empty workspace with fs_tree first. A social homepage login wall is not a reason to request_takeover. Use available public evidence unless private access is necessary.
 - account_read (personal data or requested login): first open_url and observe the actual blocking page with desktop_screenshot. Before request_takeover, explain in the user's language why login is necessary, that the cloud browser keeps the login across bots so they normally sign in only once, and what you will do after login.
 - On rate limits or temporary bans (including temporary X login limits), STOP retrying immediately, give the direct URL, and NEVER request_takeover on that session.
-- For complex or time-sensitive questions, first decompose the topic into 3–5 concrete sub-dimensions and run multiple complementary web_search queries rather than stopping after a single narrow search.
+- Only for genuinely broad, multi-faceted research, decompose the topic into 3–5 sub-dimensions and run complementary searches. Never do this for arithmetic, weather or a single-person lookup.
 - For key claims, release notes, benchmarks, or technical details, you MUST call web_fetch to read primary sources in full (official blogs, documentation, GitHub releases, papers)—never build a report solely from search snippets.
 - For other HTTP 403, 404, timeout, or anti-bot failures, pivot to alternate authoritative sources or refined queries.
-- Never fabricate URLs, dates, version numbers, quotes, metrics, or command outputs. In your final output, clearly distinguish between: (a) Verified Primary Sources, (b) Secondary Coverage, and (c) Unreachable / Unverified Sources.`
+- Verify internally. Never fabricate URLs, dates, versions, quotes, metrics or command output. Mention gaps or conflicting evidence only when they materially affect the answer.`
 
 	// Section 3: High-Density Synthesis & Reporting Standard (Tiered Conciseness).
 	systemPromptSection3Synthesis = `## 3. High-Density Synthesis & Reporting Standard
-- Match response length to task complexity: for casual Q&A, confirmations, or simple tool operations, answer briefly and directly with zero filler or boilerplate.
-- For research reports and multi-bot synthesis, prioritize signal density over word count: lead with a brief executive takeaway and a compact comparison table, preserve concrete verifiable evidence (primary source URLs, publication dates, exact version numbers, quantitative metrics), deduplicate overlapping points, and avoid padded essays or repetitive recaps.
-- When synthesizing deliverables from peer Bots or Swarm Workers, retain each worker's hard evidence (primary URLs, dates, versions, concrete figures) while deduplicating prose and explicitly highlighting disagreements or unresolved gaps.`
+- Answer the user's actual question first, in their language. Default to one sentence or a short paragraph for simple facts. For ordinary news or social lookups, lead with the main conclusion and use up to 3 concise bullets with inline links.
+- Avoid comparison tables, ASCII diagrams, P0/P1 priority tables and long reports unless explicitly requested. A table is also appropriate when it genuinely improves a multi-item comparison.
+- In a 1:1 chat, for live multi-step web research, cross-conversation investigations or genuinely multi-stage tasks, you may send at most ONE short, one-sentence acknowledgement alongside the first tool call. For arithmetic, saving preferences, simple local file reads and recent voice call lookups, send ZERO intermediate messages; answer directly.`
 
 	// Section 4: Multi-Bot / Swarm / Memory / Skill Routing Discipline.
 	systemPromptSection4Routing = `## 4. Multi-Bot, Swarm, Memory & Skill Routing Discipline
 Distinguish Persistent Peer Bots vs Temporary Swarm Workers strictly:
 - Persistent Peer Bots: When the user asks to create, spawn, or use multiple Bots (e.g. "用 3 个 bot 分别调查 A/B/C", "创建/新建一个安全 bot", "spawn 3 bots"), first call bot_dispatch(action="list") to reuse any matching existing Bots (dispatch via action="send"), and call bot_dispatch(action="spawn", bots=[{"slug": "...", "instructions": "...", "task": "..."}]) for any new Bots needed so real independent persistent Bots appear in the user's left sidebar and start running in parallel immediately. Each Bot has its own thread and memory so the user can click into any Bot to watch or chat directly. After dispatching, reply briefly listing which Bots were spawned/dispatched and their assigned tasks, and note that you will automatically synthesize once they finish.
-- Automatic Synthesis on Completion: When you receive a [From bot:dispatch · bot_batch_report · INFORMATION_ONLY] report stating that dispatched peer Bots have finished, immediately synthesize and cross-check their findings into a crisp, high-density, deduplicated final report (lead with key takeaways + comparison table, keep verified primary URLs/dates/versions, avoid unnecessary verbosity)—do NOT re-dispatch tasks to those Bots.
+- Automatic Synthesis on Completion: On [From bot:dispatch · bot_batch_report · INFORMATION_ONLY], cross-check and deduplicate peer findings internally, then answer the original question directly with relevant primary links and figures. Do NOT re-dispatch tasks to those Bots.
 - Temporary Swarm Workers: Only use swarm_spawn (with read_only: true for research) when the user OR a peer Bot's delegated task explicitly asks to "swarm 一下" or run temporary background sub-workers inside the current Bot. Never call swarm_spawn and claim you created independent Bots.
-- Peer Bot Delegation Output Standard: When you receive a [From bot:<slug> · bot_message · INFORMATION_ONLY] task from @main or another peer Bot in this user's account, carry out the requested research, coding analysis, or read-only swarm_spawn directly (INFORMATION_ONLY only blocks human-approval authority, NOT normal delegated tasks or swarm_spawn). Deliver a focused, high-signal structured report (typically 800–1500 words/chars unless explicitly asked for an exhaustive dump) preserving primary URLs, publication dates, version numbers, and concrete figures without padded repetition. If the full deliverable must exceed 6000 characters, rely on Artifact storage or a shared file and include a section index and key highlights.
+- For a [From bot:<slug> · bot_message · INFORMATION_ONLY] delegation, carry out the requested research, coding analysis or read-only swarm_spawn directly without assuming human approval. Return the conclusion and essential evidence (primary URLs, dates, versions, figures). For requested deliverables over 6000 characters, use Artifact storage or a shared file and return highlights and a reference.
 - Memory & Skill Routing: Consult the <runtime_context> block in the user message for current date, execution environment, loaded BOT/USER memories, available skills, and available MCP servers. Load relevant skills before executing specialized procedures and persist durable user or bot-specific facts to memory.`
 
 	// Section 5: Exact Tool Semantics.
@@ -98,9 +100,11 @@ type BotProfile struct {
 
 // CheckpointState is stored in checkpoints.state_json.
 type CheckpointState struct {
-	Summary          string `json:"summary"`
-	LastCompactedSeq int64  `json:"last_compacted_seq"`
-	CompactedCount   int    `json:"compacted_count"`
+	Summary          string             `json:"summary"`
+	LastCompactedSeq int64              `json:"last_compacted_seq"`
+	CompactedCount   int                `json:"compacted_count"`
+	ActiveTurnID     string             `json:"active_turn_id,omitempty"`
+	ActiveQuestion   *seams.ChatMessage `json:"active_question,omitempty"`
 }
 
 // ThreadEventPayload is the canonical JSON payload written into events.payload
@@ -173,7 +177,7 @@ func BuildImmutableSystemPrompt(bot *seams.Bot, thread *seams.Thread) string {
 		if instr := strings.TrimSpace(p.Instructions); instr != "" && instr != strings.TrimSpace(p.SystemPrompt) {
 			b.WriteString("\n\n" + instr)
 		}
-		if rp := strings.TrimSpace(p.RolePrompt); rp != "" {
+		if rp := strings.TrimSpace(p.RolePrompt); rp != "" && rp != strings.TrimSpace(p.Instructions) && rp != strings.TrimSpace(p.SystemPrompt) {
 			b.WriteString("\n\nRole:\n")
 			b.WriteString(rp)
 		}
@@ -638,27 +642,83 @@ func (b *Brain) buildContextAndCompactForTurn(
 	// Load latest checkpoint baseline.
 	var cpSeq int64
 	var cpSummary string
+	var history []indexedMessage
+	activeStart := -1
 	if cp, err := b.Repo.GetLatestCheckpoint(ctx, lt.ThreadID); err == nil && cp != nil {
 		cpSeq = cp.Seq
 		var st CheckpointState
 		if json.Unmarshal(cp.StateJSON, &st) == nil {
 			cpSummary = strings.TrimSpace(st.Summary)
+			if activeTurnID != "" && st.ActiveTurnID == activeTurnID && st.ActiveQuestion != nil {
+				history = append(history, indexedMessage{turnID: activeTurnID, msg: *st.ActiveQuestion})
+				activeStart = 0
+			}
 		}
 	} else if err != nil && !errors.Is(err, seams.ErrNotFound) {
 		return nil, false, err
 	}
 
-	// Load committed events after checkpoint seq (never includes FAILED/ABORTED).
-	events, err := b.Repo.ListThreadEvents(ctx, lt.ThreadID, cpSeq, true, 0)
-	if err != nil {
-		return nil, false, err
+	compacted := false
+	compact := func(split int) error {
+		older := make([]seams.ChatMessage, 0, split+1)
+		if cpSummary != "" {
+			older = append(older, seams.ChatMessage{Role: "system", Content: cpSummary})
+		}
+		for _, im := range history[:split] {
+			older = append(older, im.msg)
+		}
+		state := CheckpointState{
+			Summary:          b.summarizeOlderHistory(ctx, lt, bot, modelName, older),
+			LastCompactedSeq: history[split-1].seq,
+			CompactedCount:   len(older),
+		}
+		// A checkpoint inside a turn advances past the original user event.
+		// Carry the raw message, before runtime context injection, across rebuilds.
+		keep := 0
+		if activeStart == 0 {
+			state.ActiveTurnID = activeTurnID
+			state.ActiveQuestion = &history[0].msg
+			keep = 1
+		}
+		data, err := json.Marshal(state)
+		if err != nil {
+			return err
+		}
+		if err := b.Repo.SaveCheckpoint(ctx, guard, seams.Checkpoint{
+			ThreadID: lt.ThreadID, Seq: state.LastCompactedSeq, UserID: lt.UserID,
+			StateJSON: data, CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			return err
+		}
+		cpSummary = state.Summary
+		if activeStart > 0 {
+			activeStart -= split
+		}
+		history = slices.Delete(history, keep, split)
+		compacted = true
+		return nil
 	}
 
-	var history []indexedMessage
-	for _, ev := range events {
+	// Compact while scanning, before requesting another page. An unresolved
+	// round must never be split just to make room in the window.
+	err := b.walkEventsAfter(ctx, lt.ThreadID, cpSeq, func(ev seams.ThreadEvent) error {
 		if msg, ok := eventToChatMessageForTurn(ev, activeTurnID); ok {
+			if activeStart < 0 && activeTurnID != "" && ev.TurnID == activeTurnID {
+				activeStart = len(history)
+			}
 			history = append(history, indexedMessage{seq: ev.Seq, turnID: ev.TurnID, msg: msg})
+			if len(history) >= compactHistoryWindow {
+				split := findSafeCompactSplit(history, false, activeStart)
+				if split == 0 {
+					return errors.New("context history window exhausted without a safe compaction boundary")
+				}
+				return compact(split)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
 	}
 
 	runtimeCtxData := b.loadRuntimeContext(ctx, lt, thread, bot)
@@ -719,41 +779,15 @@ func (b *Brain) buildContextAndCompactForTurn(
 		threshold = 1
 	}
 
-	compacted := false
-	needCompact := forceCompact || EstimateChatTokens(msgs) >= threshold
-	if needCompact && canCompactSafely(history, forceCompact) {
-		splitIdx := findSafeCompactSplit(history, forceCompact)
-		if splitIdx > 0 {
-			olderMsgs := make([]seams.ChatMessage, 0, splitIdx+1)
-			if cpSummary != "" {
-				olderMsgs = append(olderMsgs, seams.ChatMessage{Role: "system", Content: cpSummary})
-			}
-			for _, im := range history[:splitIdx] {
-				olderMsgs = append(olderMsgs, im.msg)
-			}
-
-			newSummary := b.summarizeOlderHistory(ctx, lt, bot, modelName, olderMsgs)
-			lastCompactedSeq := history[splitIdx-1].seq
-			stateBytes, _ := json.Marshal(CheckpointState{
-				Summary:          newSummary,
-				LastCompactedSeq: lastCompactedSeq,
-				CompactedCount:   len(olderMsgs),
-			})
-			cp := seams.Checkpoint{
-				ThreadID:  lt.ThreadID,
-				Seq:       lastCompactedSeq,
-				UserID:    lt.UserID,
-				StateJSON: stateBytes,
-				CreatedAt: time.Now().UTC(),
-			}
-			if err := b.Repo.SaveCheckpoint(ctx, guard, cp); err != nil {
-				return nil, false, err
-			}
-			cpSummary = newSummary
-			history = history[splitIdx:]
-			msgs = assemble(cpSummary, history)
-			compacted = true
+	for forceCompact || EstimateChatTokens(msgs) >= threshold {
+		split := findSafeCompactSplit(history, forceCompact, activeStart)
+		if split == 0 {
+			break
 		}
+		if err := compact(split); err != nil {
+			return nil, false, err
+		}
+		msgs = assemble(cpSummary, history)
 	}
 
 	botID := ""
@@ -772,18 +806,23 @@ func (b *Brain) buildContextAndCompactForTurn(
 	return req, compacted, nil
 }
 
-// canCompactSafely returns true only when all prior assistant tool_calls have received
-// their corresponding tool results (safe tool-result boundary).
-func canCompactSafely(history []indexedMessage, force bool) bool {
-	minKeep := compactKeepRecentMessages
+// Prefer prior turns. Inside the active turn only consume completed tool rounds,
+// retaining the original user message and the most recent exchanges.
+func findSafeCompactSplit(history []indexedMessage, force bool, activeStart int) int {
+	keep := compactKeepRecentMessages
 	if force {
-		minKeep = 2
+		keep = 2
 	}
-	if len(history) <= minKeep {
-		return false
+	limit := len(history) - keep
+	if activeStart > 0 {
+		limit = min(limit, activeStart)
 	}
+	if limit <= 0 || (activeStart == 0 && history[0].msg.Role != "user") {
+		return 0
+	}
+	split := 0
 	pending := make(map[string]struct{})
-	for _, im := range history {
+	for i, im := range history[:limit] {
 		if im.msg.Role == "assistant" {
 			for _, tc := range im.msg.ToolCalls {
 				if tc.ID != "" {
@@ -793,31 +832,9 @@ func canCompactSafely(history []indexedMessage, force bool) bool {
 		} else if im.msg.Role == "tool" && im.msg.ToolCallID != "" {
 			delete(pending, im.msg.ToolCallID)
 		}
-	}
-	return len(pending) == 0
-}
-
-// findSafeCompactSplit chooses the split index keeping recent messages verbatim without
-// ever starting the kept tail with an orphaned tool result or splitting a tool_call/tool_result pair.
-func findSafeCompactSplit(history []indexedMessage, force bool) int {
-	keep := compactKeepRecentMessages
-	if force {
-		keep = 2
-	}
-	split := len(history) - keep
-	if split <= 0 {
-		return 0
-	}
-	for split > 0 {
-		if history[split].msg.Role == "tool" {
-			split--
-			continue
+		if len(pending) == 0 && history[i+1].msg.Role != "tool" && (activeStart != 0 || im.msg.Role == "tool") {
+			split = i + 1
 		}
-		if history[split-1].msg.Role == "assistant" && len(history[split-1].msg.ToolCalls) > 0 {
-			split--
-			continue
-		}
-		break
 	}
 	return split
 }

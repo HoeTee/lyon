@@ -97,14 +97,20 @@ type InboxResolution struct {
 	Events        []SessionFeedEvent
 }
 
+type ProgressDetail struct {
+	Operation string `json:"operation"`
+	Subject   string `json:"subject,omitempty"`
+}
+
 type BotProgress struct {
-	TurnID       string    `json:"turn_id"`
-	Status       string    `json:"status"`
-	Action       string    `json:"current_action,omitempty"`
-	Summary      string    `json:"summary"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	LastReplySeq int64     `json:"last_reply_seq,omitempty"`
-	LastReplyAt  string    `json:"last_reply_at,omitempty"`
+	ProgressDetail *ProgressDetail `json:"progress_detail,omitempty"`
+	TurnID         string          `json:"turn_id"`
+	Status         string          `json:"status"`
+	Action         string          `json:"current_action,omitempty"`
+	Summary        string          `json:"summary"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+	LastReplySeq   int64           `json:"last_reply_seq,omitempty"`
+	LastReplyAt    string          `json:"last_reply_at,omitempty"`
 }
 
 // PublicReply reports whether an appended event advances the bot-wide unread cursor.
@@ -113,13 +119,14 @@ func (e ThreadEvent) PublicReply() bool {
 		return false
 	}
 	var message struct {
-		Private bool
-		Content string
+		Private   bool
+		Content   string
+		ToolCalls []json.RawMessage `json:"tool_calls"`
 	}
-	return json.Unmarshal(e.Payload, &message) == nil && !message.Private && strings.TrimSpace(message.Content) != ""
+	return json.Unmarshal(e.Payload, &message) == nil && !message.Private && len(message.ToolCalls) == 0 && strings.TrimSpace(message.Content) != ""
 }
 
-// PreserveReplyCursor applies a client replacement without trusting cursor fields.
+// PreserveReplyCursor keeps the durable cursor and rejects client-supplied live detail.
 func PreserveReplyCursor(current, replacement json.RawMessage) (json.RawMessage, error) {
 	var old, next map[string]json.RawMessage
 	if json.Unmarshal(replacement, &next) != nil || next == nil {
@@ -127,7 +134,7 @@ func PreserveReplyCursor(current, replacement json.RawMessage) (json.RawMessage,
 	}
 	_ = json.Unmarshal(current, &old)
 	for key := range next {
-		if strings.EqualFold(key, "last_reply_seq") || strings.EqualFold(key, "last_reply_at") {
+		if strings.EqualFold(key, "last_reply_seq") || strings.EqualFold(key, "last_reply_at") || strings.EqualFold(key, "progress_detail") {
 			delete(next, key)
 		}
 	}
