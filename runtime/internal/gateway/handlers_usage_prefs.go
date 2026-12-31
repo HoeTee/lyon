@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,36 +18,40 @@ import (
 	"github.com/king-ly01/lyon-core/pkg/redact"
 )
 
-type userPreferences struct {
-	Timezone   string `json:"timezone"`
-	Accent     string `json:"accent"`
-	Language   string `json:"language"`
-	SpellCheck bool   `json:"spell_check"`
-	UpdatedAt  string `json:"updated_at,omitempty"`
+func (s *PublicServer) loadPreferences(ctx context.Context, u string) (*seams.AccountPreferences, error) {
+	current, err := s.repo.GetAccountPreferences(ctx, u)
+	if !errors.Is(err, seams.ErrNotFound) {
+		return current, err
+	}
+	path := filepath.Join(s.speech.dir, "preferences", sha256Hex([]byte(u))+".json")
+	data, err := os.ReadFile(path)
+	defaults := seams.DefaultAccountPreferences()
+	if os.IsNotExist(err) {
+		return &defaults, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	legacy := seams.PreferenceArchive{AccountPreferences: defaults}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, err
+	}
+	for id, receipt := range legacy.Receipts {
+		receipt.Value.Sidebar = defaults.Sidebar
+		legacy.Receipts[id] = receipt
+	}
+	return s.repo.SaveAccountPreferences(ctx, u, seams.PreferenceUpdate{Initial: &legacy})
 }
-
-type preferenceReceipt struct {
-	Digest string          `json:"digest"`
-	Value  userPreferences `json:"value"`
-}
-
-var validAccent = regexp.MustCompile(`^(bot_color|blue|purple|green|orange|pink|red|#[0-9a-fA-F]{6})$`)
 
 func (s *PublicServer) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFromContext(r.Context())
-	var req struct {
-		RequestID  string  `json:"request_id"`
-		Timezone   *string `json:"timezone"`
-		Accent     *string `json:"accent"`
-		Language   *string `json:"language"`
-		SpellCheck *bool   `json:"spell_check"`
-	}
+	var req *seams.PreferenceUpdate
 	if r.Method == http.MethodPut {
 		if err := s.requireHumanOrigin(p); err != nil {
 			mapError(w, r, err)
 			return
 		}
-		if decodeStrictJSON(r, &req, false) != nil {
+		if decodeStrictJSON(r, &req, false) != nil || req == nil {
 			writeError(w, r, 400, "INVALID", "invalid preferences")
 			return
 		}
@@ -59,64 +62,34 @@ func (s *PublicServer) handlePreferences(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			req.RequestID = id.String()
+			body, _ := json.Marshal(req)
+			req.Digest = sha256Hex(body)
 		}
 	}
-	defer s.lockAccount(p.UserID)()
-	path := filepath.Join(s.speech.dir, "preferences", sha256Hex([]byte(p.UserID))+".json")
-	state := struct {
-		userPreferences
-		Receipts map[string]preferenceReceipt `json:"receipts,omitempty"`
-	}{userPreferences: userPreferences{Timezone: "auto", Accent: "bot_color", Language: "auto", SpellCheck: true}, Receipts: map[string]preferenceReceipt{}}
-	data, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) || err == nil && json.Unmarshal(data, &state) != nil {
+	if s.repo == nil {
+		writeError(w, r, 503, "UNAVAILABLE", "preferences unavailable")
+		return
+	}
+	state, err := s.loadPreferences(r.Context(), p.UserID)
+	if err != nil {
 		writeError(w, r, 500, "INTERNAL", "cannot read preferences")
 		return
 	}
-	if r.Method == http.MethodGet {
-		writeJSON(w, 200, state.userPreferences)
-		return
+	if req != nil {
+		state, err = s.repo.SaveAccountPreferences(r.Context(), p.UserID, *req)
 	}
-	body, _ := json.Marshal(req)
-	digest := sha256Hex(body)
-	if receipt, ok := state.Receipts[req.RequestID]; ok {
-		if receipt.Digest != digest {
-			writeError(w, r, 409, "CONFLICT", "request_id already used")
-			return
-		}
-		writeJSON(w, 200, receipt.Value)
-		return
-	}
-	if req.Timezone != nil {
-		state.Timezone = cmp.Or(*req.Timezone, "auto")
-	}
-	if req.Language != nil {
-		state.Language = *req.Language
-	}
-	if req.Accent != nil {
-		state.Accent = *req.Accent
-	}
-	if req.SpellCheck != nil {
-		state.SpellCheck = *req.SpellCheck
-	}
-	if state.Timezone != "auto" {
-		if _, err := time.LoadLocation(state.Timezone); err != nil || state.Timezone == "Local" {
-			writeError(w, r, 400, "INVALID", "invalid timezone")
-			return
-		}
-	}
-	if !validAccent.MatchString(state.Accent) || !slices.Contains([]string{"auto", "zh-CN", "en-US"}, state.Language) {
-		writeError(w, r, 400, "INVALID", "invalid accent or language")
-		return
-	}
-	state.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if req.RequestID != "" {
-		state.Receipts[req.RequestID] = preferenceReceipt{digest, state.userPreferences}
-	}
-	if saveSpeechJSON(path, state) != nil {
+	switch {
+	case err == nil:
+		writeJSON(w, 200, state)
+	case errors.Is(err, seams.ErrConflict):
+		writeError(w, r, 409, "CONFLICT", "request_id already used")
+	case errors.Is(err, seams.ErrStaleRevision):
+		writeJSON(w, 409, map[string]any{"code": "STALE_REVISION", "message": "sidebar revision conflict", "trace_id": traceIDFromContext(r.Context()), "preferences": state})
+	case errors.Is(err, seams.ErrInvalidPreferences):
+		writeError(w, r, 400, "INVALID", "invalid preferences")
+	default:
 		writeError(w, r, 500, "INTERNAL", "cannot save preferences")
-		return
 	}
-	writeJSON(w, 200, state.userPreferences)
 }
 
 type usageGroup struct {

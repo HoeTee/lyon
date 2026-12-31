@@ -673,9 +673,63 @@ type LeaseGuard struct {
 	LeaseEpoch int64
 }
 
+type SidebarSection struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	BotIDs    []string `json:"bot_ids"`
+	Collapsed bool     `json:"collapsed"`
+}
+
+type SidebarPreferences struct {
+	Revision     int              `json:"revision"`
+	Sections     []SidebarSection `json:"sections"`
+	PinnedBotIDs []string         `json:"pinned_bot_ids"`
+}
+
+type AccountPreferences struct {
+	Timezone   string             `json:"timezone"`
+	Accent     string             `json:"accent"`
+	Language   string             `json:"language"`
+	SpellCheck bool               `json:"spell_check"`
+	Sidebar    SidebarPreferences `json:"sidebar"`
+	UpdatedAt  string             `json:"updated_at,omitempty"`
+}
+
+type PreferenceReceipt struct {
+	Digest string             `json:"digest"`
+	Value  AccountPreferences `json:"value"`
+}
+
+type PreferenceArchive struct {
+	AccountPreferences
+	Receipts map[string]PreferenceReceipt `json:"receipts"`
+}
+
+type SidebarUpdate struct {
+	Sections     []SidebarSection `json:"sections"`
+	PinnedBotIDs []string         `json:"pinned_bot_ids"`
+}
+
+// Keep the first five fields in legacy digest order. A nil slice means omitted;
+// a non-nil empty slice clears the corresponding collection.
+type PreferenceUpdate struct {
+	RequestID               string             `json:"request_id"`
+	Timezone                *string            `json:"timezone"`
+	Accent                  *string            `json:"accent"`
+	Language                *string            `json:"language"`
+	SpellCheck              *bool              `json:"spell_check"`
+	Sidebar                 *SidebarUpdate     `json:"sidebar,omitempty"`
+	ExpectedSidebarRevision *int               `json:"expected_sidebar_revision,omitempty"`
+	Digest                  string             `json:"-"`
+	Initial                 *PreferenceArchive `json:"-"` // Insert-only legacy import.
+}
+
 // Repository is the typed persistence seam backed by PostgreSQL (pgx/v5 with dual roles)
 // or the in-memory store for deterministic unit/invariant testing.
 type Repository interface {
+	GetAccountPreferences(ctx context.Context, userID string) (*AccountPreferences, error)
+	// SaveAccountPreferences checks receipts before CAS and returns current preferences on ErrStaleRevision.
+	SaveAccountPreferences(ctx context.Context, userID string, req PreferenceUpdate) (*AccountPreferences, error)
 	// LoadVoiceArchive includes the bounded replay window. ListVoiceCalls omits receipts.
 	LoadVoiceArchive(ctx context.Context, userID, threadID string) (*VoiceArchive, error)
 	ListVoiceCalls(ctx context.Context, userID, threadID string) ([]VoiceCall, error)

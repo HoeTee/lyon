@@ -19,6 +19,7 @@ const defaultLeaseTTL = 20 * time.Second
 // Store is a thread-safe in-memory implementation of seams.Repository
 // enforcing user_id isolation (PG RLS semantics) and all 4 concurrent SQL guards.
 type Store struct {
+	preferences   map[string]seams.PreferenceArchive
 	voice         map[[2]string]seams.VoiceArchive
 	feeds         map[string][]seams.UserFeedEvent
 	computers     map[string]seams.UserComputer
@@ -88,6 +89,7 @@ var _ seams.PackageStore = (*Store)(nil)
 // New creates a new in-memory Repository.
 func New() *Store {
 	return &Store{
+		preferences:   make(map[string]seams.PreferenceArchive),
 		feeds:         make(map[string][]seams.UserFeedEvent),
 		computers:     make(map[string]seams.UserComputer),
 		dispatches:    make(map[string]seams.BotDispatch),
