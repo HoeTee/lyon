@@ -3,6 +3,7 @@ package redact
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -29,7 +30,9 @@ func TestJSONValues(t *testing.T) {
 		{` [9223372036854775807,0.12345678901234567890,1.20e+30,true,false,null,{},[]] `, `[9223372036854775807,0.12345678901234567890,1.20e+30,true,false,null,{},[]]`},
 		{`"\"C:\\tmp\\\u96ea\""`, `"\"C:\\tmp\\雪\""`},
 		{`{"a\u0000b":["x\u0000y","\\u0000",{"to\u0000ken":"abc"}]}`, `{"ab":["xy","\\u0000",{"token":"[REDACTED]"}]}`},
-		{`{"credentials":["short",{"value":"tiny"},null,42,false]}`, `{"credentials":["[REDACTED]",{"value":"[REDACTED]"},null,42,false]}`},
+		{`{"credentials":["short",{"value":"tiny"},null,42,false]}`, `{"credentials":["[REDACTED]",{"value":"[REDACTED]"},null,"[REDACTED]","[REDACTED]"]}`},
+		{`{"Authorization: Bea\u0000rer sk-` + queryToken + `":"x"}`, `{"Authorization: Bearer [REDACTED]":"[REDACTED]"}`},
+		{`{"sk-b` + queryToken + `":2,"sk-a` + queryToken + `":1}`, `{"[REDACTED]":2}`},
 		{`[{"note":"Authorization: Bea\u0000rer abc"}]`, `[{"note":"Authorization: Bearer [REDACTED]"}]`},
 		{`null`, `null`},
 	} {
@@ -41,10 +44,31 @@ func TestJSONValues(t *testing.T) {
 }
 
 func TestJSONSensitiveKeys(t *testing.T) {
-	for _, key := range []string{"secret", "accessToken", "password", "API_KEY", "apikey", "Authorization", "Set-Cookie", "credential", "private_key", "client_secret"} {
+	for _, key := range []string{"secret", "accessToken", "password", "passwd", "pwd", "API_KEY", "api_key", "api key", "apikey", "Authorization", "Set-Cookie", "credential", "private_key", "client_secret", "userAPIKey", "OAuthToken"} {
 		out, err := JSON([]byte(`{"` + key + `":"x"}`))
 		if err != nil || string(out) != `{"`+key+`":"[REDACTED]"}` {
 			t.Errorf("failed to redact %s", key)
+		}
+	}
+	for _, key := range []string{"tokenizer", "tokens_used", "tokenized", "accessTokenized", "secretary"} {
+		input := `{"` + key + `":"x"}`
+		if out, err := JSON([]byte(input)); err != nil || string(out) != input {
+			t.Errorf("unexpected redaction of %s", key)
+		}
+	}
+}
+
+func TestJSONNumberLimits(t *testing.T) {
+	integer := strings.Repeat("9", 131072)
+	fraction := "0." + strings.Repeat("0", 16383)
+	for _, input := range []string{integer, fraction, "1E+16000", "-1e-16000", integer + "0e-1", fraction + "1e1"} {
+		if out, err := JSON([]byte(input)); err != nil || string(out) != input {
+			t.Error("in-range number did not round-trip")
+		}
+	}
+	for _, input := range []string{"1e131072", "1E+16001", "1e-16001", "1e999999999999999999999", integer + "0", integer + "e1", fraction + "0", fraction + "e-1", `{"pwd":[1e131072]}`} {
+		if out, err := JSON([]byte(input)); err == nil || out != nil {
+			t.Errorf("accepted out-of-range number: %.20s", input)
 		}
 	}
 }
