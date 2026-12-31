@@ -96,15 +96,38 @@ func TestVoiceTitleModelOutput(t *testing.T) {
 		{"查询 Lauren Tan 近24小时推文", "查询 Lauren Tan 近24小时推文"},
 		{"查询天气", "查询天气"},
 		{" \n 「《天气》」 \r\nextra text", "天气"},
-		{"あしたのてんき", "あしたのてんき"},
-		{"날씨", "날씨"},
-		{"'Weather forecast'", "Weather forecast"},
+		{"あしたのてんき", "请帮我查一下"},
+		{"날씨", "请帮我查一下"},
+		{"'Weather forecast'", "请帮我查一下"},
 		{"user: 查询天气 assistant: 好的", "请帮我查一下"},
 		{strings.Repeat("天", 37), "请帮我查一下"},
 	} {
 		s.models = voiceTitleResult{text: tc.response}
 		if got := s.generateVoiceTitle(t.Context(), "u", call, 0); got != tc.want {
 			t.Errorf("response %q: got %q, want %q", tc.response, got, tc.want)
+		}
+	}
+}
+
+func TestVoiceTitleTranscriptLanguage(t *testing.T) {
+	for _, tc := range []struct{ transcript, response, want string }{
+		{"嗯，好的", "A Brief Verbal Acknowledgment", "嗯，好的"},
+		{"北京今天会不会下雨", "北京天气", "北京天气"},
+		{"查一下 GitHub Copilot", "代码助手查询", "代码助手查询"},
+		{"查查 GitHub Copilot", "代码助手查询", "代码助手查询"},
+		{"查 GitHub Copilot", "代码助手查询", "代码助手查询"},
+		{"東京にいきたい", "とうきょうへのたび", "とうきょうへのたび"},
+		{"東京ホテル", "ホテルのよやく", "ホテルのよやく"},
+		{"Will it rain today?", "北京天气A", "Will it rain today?"},
+		{"Will it rain today?", "'Weather forecast'", "Weather forecast"},
+		{"Will it rain today?", "北京天气", "Will it rain today?"},
+		{"あしたのてんき", "あしたのてんき", "あしたのてんき"},
+		{"날씨", "날씨", "날씨"},
+	} {
+		s := &PublicServer{voiceTitleSlots: make(chan struct{}, 1), models: voiceTitleResult{text: tc.response}}
+		call := voiceCall{Summary: "Call summary", Utterances: []voiceUtterance{{Role: "user", Text: tc.transcript}}}
+		if got := s.generateVoiceTitle(t.Context(), "u", call, 0); got != tc.want {
+			t.Errorf("%q: got %q want %q", tc.transcript, got, tc.want)
 		}
 	}
 }

@@ -678,7 +678,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			content = resp.Output
 			artifactID = resp.ArtifactID
 		} else if callErr != nil {
-			content = callErr.Error()
+			content = redact.Error(callErr).Error()
 		}
 		isErr := callErr != nil || (resp != nil && resp.IsError)
 		_ = b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, st.StepID, meta.ToolCallID, meta.ToolName, content, isErr, artifactID)
@@ -710,7 +710,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			st.ResultJSON = resp.Data
 		} else if callErr != nil {
 			st.Status = "FAILED"
-			st.ResultSummary = callErr.Error()
+			st.ResultSummary = redact.Error(callErr).Error()
 		}
 		st.UpdatedAt = time.Now().UTC()
 		_ = b.Repo.UpdateToolStep(runCtx, guard, st)
@@ -886,7 +886,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			}
 			if turn.SameErrorStreak >= 3 {
 				runFinalStatus = "FAILED"
-				b.failTurnStalled(runCtx, guard, lt, th, turn, "3 consecutive identical model errors: "+err.Error())
+				b.failTurnStalled(runCtx, guard, lt, th, turn, "3 consecutive identical model errors: "+redact.Error(err).Error())
 				return
 			}
 			runFinalStatus = "FAILED"
@@ -1774,7 +1774,7 @@ func (b *Brain) executeToolBatch(
 			if isUnknownOutcomeErr(err) {
 				return toolCallOutcome{}, false, true, err
 			}
-			errMsg := err.Error()
+			errMsg := redact.Error(err).Error()
 			return toolCallOutcome{
 				stepID:     stepID,
 				toolCallID: call.ID,
@@ -2010,6 +2010,11 @@ func (b *Brain) finishTurnSucceeded(
 			"turn_id": turn.TurnID,
 			"text":    resp.Text,
 		})
+		cleanAudit, err := redact.JSON(rawAudit)
+		if err != nil {
+			slog.WarnContext(ctx, "invalid turn audit JSON", "byte_count", len(rawAudit), "err", err)
+			cleanAudit = []byte(`{"redaction_failed":true}`)
+		}
 		_ = b.Audit.WriteRedacted(ctx, seams.AuditRecord{
 			UserID:       lt.UserID,
 			SessionID:    lt.SessionID,
@@ -2018,7 +2023,7 @@ func (b *Brain) finishTurnSucceeded(
 			TurnID:       turn.TurnID,
 			Model:        modelName,
 			Kind:         "turn.succeeded",
-			RedactedJSON: redact.Bytes(rawAudit),
+			RedactedJSON: cleanAudit,
 			TokensIn:     resp.TokensIn,
 			TokensOut:    resp.TokensOut,
 			CachedTokens: resp.CachedTokens,
@@ -2156,7 +2161,7 @@ func (b *Brain) recordFailureWithSettlement(ctx context.Context, guard *seams.Le
 	}
 	fields := map[string]any{
 		"revision":        turn.Revision,
-		"reason":          reason,
+		"reason":          redact.Error(errors.New(reason)).Error(),
 		"usage":           meter.Usage,
 		"settlement_code": string(settlement),
 	}
@@ -2231,19 +2236,20 @@ func (b *Brain) handleTransientFailure(ctx context.Context, guard *seams.LeaseGu
 		if err := b.Repo.UpdateTurn(ctx, guard, *turn); err != nil {
 			return
 		}
-		settlement := ClassifySettlementCode(cause.Error(), "")
+		reason := redact.Error(cause).Error()
+		settlement := ClassifySettlementCode(reason, "")
 		if errors.Is(cause, context.DeadlineExceeded) {
 			settlement = SettlementEpisodeTimeout
 		} else if errors.Is(cause, context.Canceled) {
 			settlement = SettlementCancelled
 		}
-		b.recordFailureWithSettlement(ctx, guard, turn, cause.Error(), "", settlement)
+		b.recordFailureWithSettlement(ctx, guard, turn, reason, "", settlement)
 		_ = b.Repo.CancelPendingInteractionsForThread(ctx, lt.ThreadID)
 		_ = b.Repo.CancelOpenInboxItemsForThread(ctx, lt.ThreadID)
 		if th != nil && th.Kind == "SWARM_WORKER" {
-			b.finalizeSwarmWorker(ctx, lt, th, "FAILED", cause.Error(), "")
+			b.finalizeSwarmWorker(ctx, lt, th, "FAILED", reason, "")
 		} else {
-			b.finalizeBotDispatches(ctx, lt, th, nil, turn.TurnID, "FAILED", cause.Error())
+			b.finalizeBotDispatches(ctx, lt, th, nil, turn.TurnID, "FAILED", reason)
 		}
 		_ = b.Repo.ReleaseLease(ctx, lt.ThreadID, b.cfg.NodeID, lt.LeaseEpoch, nil)
 		return
@@ -2459,6 +2465,8 @@ func (b *Brain) appendAssistantEvent(ctx context.Context, guard *seams.LeaseGuar
 }
 
 func (b *Brain) commitAssistantEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) (*seams.ThreadEvent, error) {
+	// The final projection reuses this text after the event commits.
+	resp.Text = strings.ReplaceAll(resp.Text, "\x00", "")
 	var deltaCursor string
 	if tc := getToolExecCtx(ctx); tc != nil && !tc.delegated {
 		deltaCursor = tc.lastDeltaID

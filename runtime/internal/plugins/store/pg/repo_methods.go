@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -1476,7 +1478,56 @@ SELECT feed_seq, session_id, kind, payload, created_at
 
 // --- Tool Steps & Codemode Journal & UNKNOWN ---
 
+var errInvalidToolResult = errors.New("internal: invalid tool result JSONB")
+
+func validateToolResult(step seams.ToolStep) error {
+	raw := step.ResultJSON
+	if len(raw) == 0 {
+		return nil
+	}
+	if validateJSONBBytes(raw) {
+		return nil
+	}
+	return fmt.Errorf("%w: tool_name=%q step_id=%q payload_byte_count=%d", errInvalidToolResult, step.ToolName, step.StepID, len(raw))
+}
+
+// Scan escapes before decoding loses duplicate keys or replaces lone surrogates.
+func validateJSONBBytes(raw []byte) bool {
+	if !json.Valid(raw) || !utf8.Valid(raw) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if raw[i] != 'u' {
+			continue
+		}
+		// json.Valid guarantees four hexadecimal digits after each unescaped \u.
+		unit, _ := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		i += 4
+		switch {
+		case unit == 0 || (unit >= 0xdc00 && unit <= 0xdfff):
+			return false
+		case unit >= 0xd800 && unit <= 0xdbff:
+			if i+7 > len(raw) || string(raw[i+1:i+3]) != `\u` {
+				return false
+			}
+			low, _ := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+			if low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			i += 6
+		}
+	}
+	return true
+}
+
 func (s *Store) CreateToolStep(ctx context.Context, guard *seams.LeaseGuard, step seams.ToolStep) error {
+	if err := validateToolResult(step); err != nil {
+		return err
+	}
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		if err := verifyGuardPGX(ctx, tx, guard); err != nil {
 			return err
@@ -1550,6 +1601,9 @@ func (s *Store) GetCodemodeJournalStep(ctx context.Context, parentStepID string,
 }
 
 func (s *Store) UpdateToolStep(ctx context.Context, guard *seams.LeaseGuard, step seams.ToolStep) error {
+	if err := validateToolResult(step); err != nil {
+		return err
+	}
 	return s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
 		if err := verifyGuardPGX(ctx, tx, guard); err != nil {
 			return err

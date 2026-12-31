@@ -10,6 +10,15 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestQuickLookupPrompt(t *testing.T) {
+	prompt := BuildImmutableSystemPrompt(nil, nil)
+	for _, rule := range []string{"weather, definitions, quick facts, current dates or prices", "authoritative and complete", "one web_search", "without web_fetch", "independent web_fetch calls in parallel", "no intermediate messages", "read primary sources in full"} {
+		if !strings.Contains(prompt, rule) {
+			t.Errorf("missing research guidance: %q", rule)
+		}
+	}
+}
+
 func TestIntentAndToolDetails(t *testing.T) {
 	for input, want := range map[string]ProgressDetail{
 		"12 × 4?": {Operation: "calculate"}, "what is 1 + 2?": {Operation: "calculate"},

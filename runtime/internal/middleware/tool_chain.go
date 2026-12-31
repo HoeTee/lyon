@@ -301,6 +301,7 @@ func EffectSandwich(repo seams.Repository) ToolMiddleware {
 
 			// Execute side effect completely OUTSIDE any DB transaction.
 			resp, callErr := next(ctx, req)
+			callErr = redact.Error(callErr)
 
 			// Parked turns remain PENDING until user/swarm resumes them.
 			if errors.Is(callErr, seams.ErrParked) {
@@ -591,12 +592,13 @@ func SecretRedaction() ToolMiddleware {
 		return func(ctx context.Context, req *ToolReq) (*ToolResp, error) {
 			resp, err := next(ctx, req)
 			if resp != nil {
-				resp.Output = redact.Text(resp.Output)
-				if len(resp.Data) > 0 {
-					resp.Data = json.RawMessage(redact.Bytes(resp.Data))
+				output, data, redactErr := redact.ToolOutput(resp.Output, resp.Data)
+				if redactErr != nil {
+					slog.WarnContext(ctx, "discarding invalid tool data", "tool_name", req.ToolName, "byte_count", len(resp.Data), "err", redactErr)
 				}
+				resp.Output, resp.Data = output, data
 			}
-			return resp, err
+			return resp, redact.Error(err)
 		}
 	}
 }
@@ -790,6 +792,7 @@ func ToolOtelMiddleware(logger *slog.Logger, hook func(context.Context, ToolOtel
 			start := time.Now()
 			resp, err := next(ctx, req)
 			dur := time.Since(start)
+			err = redact.Error(err)
 
 			evt := ToolOtelEvent{
 				Duration: dur,

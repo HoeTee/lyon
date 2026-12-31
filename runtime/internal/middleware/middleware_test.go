@@ -463,6 +463,72 @@ func TestJsonSchemaValidate(t *testing.T) {
 	}
 }
 
+func TestToolErrorRedaction(t *testing.T) {
+	repo := newFakeRepo()
+	cause := errors.New("password=secret123\x00")
+	h := middleware.ChainTool(func(context.Context, *middleware.ToolReq) (*middleware.ToolResp, error) {
+		return nil, errors.Join(cause, middleware.ErrStepOutcomeUnknown)
+	}, middleware.EffectSandwich(repo), middleware.SecretRedaction())
+	_, err := h(t.Context(), &middleware.ToolReq{StepID: "failed", ToolName: "write", ArgsJSON: json.RawMessage(`{}`)})
+	step, readErr := repo.GetToolStep(t.Context(), "failed")
+	if readErr != nil || step.Status != "UNKNOWN" || !errors.Is(err, cause) || !errors.Is(err, middleware.ErrStepOutcomeUnknown) {
+		t.Fatal("lost error identity or unknown outcome")
+	}
+	if step.ResultSummary != err.Error() || strings.Contains(err.Error(), "secret123") || strings.ContainsRune(err.Error(), 0) || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatal("unsafe tool error")
+	}
+}
+
+func TestMalformedMirroredToolData(t *testing.T) {
+	h := middleware.SecretRedaction()(func(context.Context, *middleware.ToolReq) (*middleware.ToolResp, error) {
+		const raw = `{"cookie":"private"`
+		return &middleware.ToolResp{Data: []byte(raw), Output: raw}, nil
+	})
+	resp, err := h(t.Context(), &middleware.ToolReq{})
+	if err != nil || len(resp.Data) != 0 || resp.Output != "[REDACTED]" {
+		t.Fatal("malformed data exposed")
+	}
+}
+
+func TestWebSearchRedactionBeforeStepUpdate(t *testing.T) {
+	token := strings.Repeat("aBcDeFgHiJkLmNoPqRsTuVwXyZ012345", 2)
+	raw, err := json.Marshal([]map[string]string{{"url": "https://example.org/?q=weather&key=" + token, "snippet": "北\x00京"}})
+	if err != nil || !strings.Contains(string(raw), `\u0026`) {
+		t.Fatal("bad fixture")
+	}
+	for _, malformed := range []bool{false, true} {
+		repo := newFakeRepo()
+		h := middleware.ChainTool(func(context.Context, *middleware.ToolReq) (*middleware.ToolResp, error) {
+			if malformed {
+				return &middleware.ToolResp{Output: "weather\x00 " + token, Data: []byte("invalid " + token)}, nil
+			}
+			return &middleware.ToolResp{Output: string(raw), Data: raw}, nil
+		}, middleware.EffectSandwich(repo), middleware.SecretRedaction())
+		req := &middleware.ToolReq{StepID: "weather", ToolName: "web_search", ArgsJSON: json.RawMessage(`{}`)}
+		resp, err := h(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, err := repo.GetToolStep(t.Context(), req.StepID)
+		if err != nil || repo.updateCount != 1 || step.Status != "COMPLETED" || step.ResultSummary != resp.Output || string(step.ResultJSON) != string(resp.Data) {
+			t.Fatal("missing completed step update")
+		}
+		if strings.Contains(step.ResultSummary, token) || strings.ContainsRune(step.ResultSummary, 0) || !strings.Contains(step.ResultSummary, "[REDACTED]") {
+			t.Fatal("unsafe summary")
+		}
+		if malformed {
+			if len(step.ResultJSON) != 0 || !strings.Contains(resp.Output, "weather") {
+				t.Fatal("invalid data retained or output lost")
+			}
+			continue
+		}
+		var hits []map[string]string
+		if !json.Valid(step.ResultJSON) || json.Unmarshal(step.ResultJSON, &hits) != nil || len(hits) != 1 || hits[0]["snippet"] != "北京" || hits[0]["url"] != "https://example.org/?q=weather&[REDACTED]" || string(step.ResultJSON) != step.ResultSummary {
+			t.Fatal("unsafe or corrupted search JSON")
+		}
+	}
+}
+
 func TestEffectSandwichCachingAndUnknown(t *testing.T) {
 	repo := newFakeRepo()
 	var execCount int

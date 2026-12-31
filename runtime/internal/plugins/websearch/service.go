@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -35,6 +34,7 @@ const (
 	defaultSearchLimit      = 10
 	maxSearchLimit          = 20
 	defaultProviderTimeout  = 8 * time.Second
+	providerMergeWindow     = 150 * time.Millisecond
 	jsShellRawHTMLThreshold = 15 * 1024
 	jsShellCleanMDThreshold = 200
 
@@ -172,7 +172,14 @@ func (s *Service) Search(ctx context.Context, req seams.WebSearchReq) ([]seams.W
 type searchProviderEntry struct {
 	name   string
 	config string
-	search func(context.Context, SearchRequest, int) ([]SearchHit, error)
+	fetch  func(context.Context, SearchRequest, int) ([]SearchHit, error)
+}
+
+func (p searchProviderEntry) search(ctx context.Context, req SearchRequest, limit int) ([]SearchHit, error) {
+	hits, err := p.fetch(ctx, req, limit)
+	return slices.DeleteFunc(hits, func(h SearchHit) bool {
+		return strings.TrimSpace(h.URL) == "" && strings.TrimSpace(h.Title) == "" && strings.TrimSpace(h.Snippet) == ""
+	}), err
 }
 
 // SearchWithOptions executes web search with optional TimeRange ("day"|"week"|"month"|"year")
@@ -218,7 +225,8 @@ func (s *Service) SearchWithOptions(ctx context.Context, req SearchRequest) ([]S
 		return out, nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.HTTPTimeout)
+	// Search shares one deadline across all attempts; page fetches retain HTTPTimeout.
+	ctx, cancel := context.WithTimeout(ctx, min(s.cfg.HTTPTimeout, defaultProviderTimeout))
 	defer cancel()
 
 	configuredProviders := []searchProviderEntry{
@@ -250,11 +258,6 @@ func (s *Service) SearchWithOptions(ctx context.Context, req SearchRequest) ([]S
 		return nil, fmt.Errorf("unsupported web search provider %q", provider)
 	}
 
-	perProviderTimeout := defaultProviderTimeout
-	if s.cfg.HTTPTimeout > 0 && s.cfg.HTTPTimeout < perProviderTimeout {
-		perProviderTimeout = s.cfg.HTTPTimeout
-	}
-
 	var activeConfigured []searchProviderEntry
 	for _, p := range configuredProviders {
 		if strings.TrimSpace(p.config) != "" {
@@ -264,55 +267,26 @@ func (s *Service) SearchWithOptions(ctx context.Context, req SearchRequest) ([]S
 
 	var failures []error
 
-	// Query configured high-quality providers in parallel when >1 are configured,
-	// merging and deduplicating by canonical URL while preserving PublishedDate.
+	// Reserve half the remaining budget for keyless fallback, even with a short caller deadline.
+	deadline, _ := ctx.Deadline()
 	if len(activeConfigured) > 0 {
-		results := make([][]SearchHit, len(activeConfigured))
-		errs := make([]error, len(activeConfigured))
-
-		if len(activeConfigured) == 1 {
-			p := activeConfigured[0]
-			pctx, pcancel := context.WithTimeout(ctx, perProviderTimeout)
-			results[0], errs[0] = p.search(pctx, req, limit)
-			pcancel()
-		} else {
-			var wg sync.WaitGroup
-			for i, p := range activeConfigured {
-				wg.Add(1)
-				go func(idx int, entry searchProviderEntry) {
-					defer wg.Done()
-					pctx, pcancel := context.WithTimeout(ctx, perProviderTimeout)
-					defer pcancel()
-					results[idx], errs[idx] = entry.search(pctx, req, limit)
-				}(i, p)
-			}
-			wg.Wait()
-		}
-
+		hits, errs := searchConfigured(ctx, activeConfigured, req, limit, time.Until(deadline)/2)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-
-		merged := mergeSearchHits(results, limit)
-		if len(merged) > 0 {
-			return merged, nil
+		if len(hits) > 0 {
+			return hits, nil
 		}
-
-		for i, p := range activeConfigured {
-			err := errs[i]
-			if err == nil {
-				err = errors.New("no results")
-			}
-			failures = append(failures, fmt.Errorf("%s: %w", p.name, err))
-		}
+		failures = append(failures, errs...)
 	}
 
 	// Keyless fallback: DuckDuckGo then Bing. NEVER silently fall back to Wikipedia.
-	for _, p := range keylessProviders {
+	for i, p := range keylessProviders {
 		if strings.TrimSpace(p.config) == "" {
 			continue
 		}
-		pctx, pcancel := context.WithTimeout(ctx, perProviderTimeout)
+		budget := time.Until(deadline) / time.Duration(len(keylessProviders)-i)
+		pctx, pcancel := context.WithTimeout(ctx, budget)
 		hits, err := p.search(pctx, req, limit)
 		pcancel()
 		if ctx.Err() != nil {
@@ -331,6 +305,48 @@ func (s *Service) SearchWithOptions(ctx context.Context, req SearchRequest) ([]S
 		return nil, errors.New("no web search providers configured")
 	}
 	return nil, errors.Join(failures...)
+}
+
+// Merge near-simultaneous hits in provider order without waiting for stragglers.
+func searchConfigured(parent context.Context, providers []searchProviderEntry, req SearchRequest, limit int, budget time.Duration) ([]SearchHit, []error) {
+	ctx, cancel := context.WithTimeout(parent, budget)
+	defer cancel()
+	type result struct {
+		index int
+		hits  []SearchHit
+		err   error
+	}
+	done := make(chan result, len(providers))
+	for i, p := range providers {
+		go func() {
+			hits, err := p.search(ctx, req, limit)
+			done <- result{i, hits, err}
+		}()
+	}
+	lists := make([][]SearchHit, len(providers))
+	var failures []error
+	var cutoff <-chan time.Time
+	for range providers {
+		select {
+		case r := <-done:
+			if r.err != nil || len(r.hits) == 0 {
+				if r.err == nil {
+					r.err = errors.New("no results")
+				}
+				failures = append(failures, fmt.Errorf("%s: %w", providers[r.index].name, r.err))
+				continue
+			}
+			lists[r.index] = r.hits
+			if cutoff == nil {
+				cutoff = time.After(providerMergeWindow)
+			}
+		case <-cutoff:
+			return mergeSearchHits(lists, limit), nil
+		case <-ctx.Done():
+			return mergeSearchHits(lists, limit), append(failures, ctx.Err())
+		}
+	}
+	return mergeSearchHits(lists, limit), failures
 }
 
 func normalizeTimeRange(tr string) string {

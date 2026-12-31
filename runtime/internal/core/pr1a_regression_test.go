@@ -81,11 +81,15 @@ func TestSecretRedactionRunsInnerToSpillPolicy(t *testing.T) {
 		t.Fatalf("CreateTurn: %v", err)
 	}
 
+	payload, err := json.Marshal(map[string]string{"content": bigOutput})
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := NewBrain(BrainConfig{NodeID: "brain-spill-test"}, BrainDeps{
 		Repo:      repo,
 		Cache:     cache,
 		Artifacts: artifacts,
-		ExecHost:  &staticExecHost{payload: []byte(bigOutput)},
+		ExecHost:  &staticExecHost{payload: payload},
 	})
 
 	tc := &toolExecCtx{
