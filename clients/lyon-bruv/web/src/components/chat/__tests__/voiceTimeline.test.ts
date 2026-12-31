@@ -250,3 +250,8 @@ describe('voice timeline', () => {
     expect(callDuration({ ...call, ended_at: at(10 + seconds) })).toBe(expected);
   });
 });
+
+it('suppresses voice control echoes by request even on a page containing only a steer', () => {
+  const rows = [{ ...message(50, 'job'), request_id: 'voice' }, { ...message(51, 'job'), request_id: 'typed' }];
+  expect(voiceTimeline({ ...source, voiceCalls: [], messages: rows, voiceSteerByRequest: { voice: 'job' } }).rows).toEqual([rows[1]]);
+});

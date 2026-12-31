@@ -346,3 +346,15 @@ it('stops waiting after three minutes without cancelling a pending voice turn du
     vi.restoreAllMocks();
   }
 });
+
+it('signals receipt before the cascade starts waiting for speech', async () => {
+  const run = new AbortController();
+  const accepted = vi.fn();
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 'test', turn_id: 'accepted', status: 'QUEUED', cursor: 1 });
+  vi.spyOn(api, 'controlTurn').mockResolvedValue({ thread_id: 'test', turn_id: 'accepted', status: 'CANCELLED', kind: 'CANCEL', revision: 1, serial: 1 });
+  const reply = submitVoice('test', '查天气', run.signal, undefined, undefined, accepted);
+  await vi.waitFor(() => expect(accepted).toHaveBeenCalledOnce());
+  run.abort();
+  await expect(reply).rejects.toThrow();
+  vi.restoreAllMocks();
+});

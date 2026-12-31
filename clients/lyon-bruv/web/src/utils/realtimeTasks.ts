@@ -3,23 +3,27 @@ import { uuidv7 } from '../api/uuidv7';
 import { resolveProgress } from '../components/chat/FloatingTaskBar';
 import { createEmptyThreadProjection, retired, useAppStore, type ThreadProjection } from '../state/store';
 
+const string = { type: 'string' };
 export const voiceTools = [
-  {
-    type: 'function', name: 'run_bot_task',
-    description: "Run a real task with Lyon's full tools (web search, cloud files and commands, MCP/skills, peer bots). Acknowledge in one short sentence and call immediately. All modes run asynchronously in the background without blocking conversation. Stay ready for new questions or refinements; call again to steer the active task.",
-    parameters: { type: 'object', properties: {
-      instruction: { type: 'string' }, mode: { type: 'string', enum: ['wait', 'background'] },
-    }, required: ['instruction'] },
-  },
-  {
-    type: 'function', name: 'check_task_status',
-    description: 'Check the current progress or latest completed result of any running or recently finished task in this chat.',
-    parameters: { type: 'object', properties: {} },
-  },
+  { type: 'function', name: 'run_bot_task',
+    description: 'Start a new background task or retry a finished/failed search with corrected spelling.',
+    parameters: { type: 'object', properties: { instruction: string }, required: ['instruction'] } },
+  { type: 'function', name: 'steer_bot_task',
+    description: 'Correct an active task. For speech-only changes supply speech_constraint and an empty instruction. Never repeat a search just to change speech.',
+    parameters: { type: 'object', properties: { instruction: string, speech_constraint: string, target_turn_id: string }, required: ['instruction'] } },
+  { type: 'function', name: 'check_task_status', description: 'Inspect actual progress or a finished result.',
+    parameters: { type: 'object', properties: { target_turn_id: string } } },
+  { type: 'function', name: 'save_voice_rule', description: 'Save an explicitly requested lasting preference for this bot.',
+    parameters: { type: 'object', properties: { rule: string }, required: ['rule'] } },
 ];
+
+export type SpeechPolicy = { generation: number; constraint: string };
 
 export type TaskOwner = {
   threadId: string;
+  botId?: string;
+  ruleSaved?: (rule: string) => void;
+  supersede?: (id: string) => void;
   job: (id: string) => void;
   finalReply: (thread: ThreadProjection | undefined, id: string) => string | null | undefined;
 };
@@ -28,10 +32,12 @@ function brief(text: string) {
   return text.slice(0, 2000).replace(/[\uD800-\uDBFF]$/, '');
 }
 
-export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id: string, result: string) => void,
+export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id: string, result: string, policy: SpeechPolicy) => void,
   typed: (text: string) => void) {
   const thread = () => useAppStore.getState().threads[owner.threadId];
-  const jobs = new Set<string>();
+  const policies = new Map<string, SpeechPolicy>();
+  let speechPolicy = { generation: 0, constraint: '' };
+  const policy = (id: string) => policies.get(id) ?? speechPolicy;
   const background = new Set<string>();
   const delivered = new Set<string>();
   let latestResult: { id: string; reply: string | null } | undefined;
@@ -49,9 +55,8 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
       delivered.add(id);
       latestResult = { id, reply };
       const result = reply ? brief(reply) : 'Task failed. Check chat for details.';
-      // A result that beat its receipt belongs in the tool output only.
+      notify(id, result, policy(id));
       if (id === submitting) immediate = { status: reply ? 'completed' : 'failed', turn_id: id, result };
-      else notify(id, result);
     }
     return immediate;
   }
@@ -78,6 +83,10 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
           } } };
         });
         owner.job(turnId);
+        if (!delivered.has(turnId)) {
+          background.add(turnId);
+          observe();
+        }
         continue;
       }
       if (!requests.delete(requestId) || seen.has(m.seq)) continue;
@@ -87,13 +96,24 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
   });
   signal.addEventListener('abort', unsubscribe, { once: true });
 
-  function status() {
-    const current = thread();
-    const latest = latestResult ?? current?.finishedTurns?.find(t => jobs.has(t.id)) ?? current?.lastFinishedTurn;
-    const step = current?.activeTools.find(t => t.status === 'running');
-    return { status: current?.activeTurnStatus ?? 'IDLE', turn_id: current?.activeTurnId,
-      progress: current?.activeTurnId ? resolveProgress(current, useAppStore.getState().locale).label : undefined,
-      tool: step?.toolName, latest: latest && { turn_id: latest.id, result: brief(latest.reply ?? '') } };
+  async function status(target?: string) {
+    let current = thread();
+    const stale = current?.turnStartedAt && Date.now() - current.turnStartedAt > 30000;
+    if ((target && target !== current?.activeTurnId && owner.finalReply(current, target) === undefined) || (stale && current?.activeTurnId)) {
+      const snapshot = await api.getThreadSnapshot(owner.threadId).catch(() => undefined);
+      if (snapshot && !signal.aborted && current === thread()) useAppStore.getState().applyThreadSnapshot(owner.threadId, snapshot);
+      current = thread();
+    }
+    const latest = latestResult ?? current?.lastFinishedTurn;
+    const id = target || current?.activeTurnId || latest?.id;
+    const active = !!id && current?.activeTurnId === id && current.activeTurnStatus !== 'IDLE' && current.activeTurnStatus !== 'FAILED';
+    const reply = id ? (id === latest?.id ? latest.reply : owner.finalReply(current, id)) : undefined;
+    const tools = active ? current.activeTools.filter(t => t.status === 'running').map(t => t.toolName) : [];
+    return { status: active ? current.activeTurnStatus : reply !== undefined ? (reply ? 'completed' : 'failed') :
+        target ? 'unknown' : current?.activeTurnStatus === 'QUEUED' ? 'QUEUED' : 'IDLE',
+      turn_id: id, active, active_tools: tools, generation: policy(id ?? '').generation,
+      progress: active ? resolveProgress(current, useAppStore.getState().locale).label : undefined,
+      latest: id && reply !== undefined ? { turn_id: id, result: brief(reply ?? '') } : undefined };
   }
 
   return async (name: string, raw: unknown) => {
@@ -101,14 +121,58 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     try { args = typeof raw === 'string' ? JSON.parse(raw) : raw; }
     catch { return { status: 'error', error: 'Invalid JSON' }; }
     if (!args || typeof args !== 'object' || Array.isArray(args)) return { status: 'error', error: 'Expected an object' };
-    if (name === 'check_task_status') return status();
-    const instruction = args.instruction ?? args.task ?? args.query ?? args.prompt;
-    if (name !== 'run_bot_task' || typeof instruction !== 'string' || !instruction.trim()) {
-      return { status: 'error', error: 'Invalid task or arguments' };
-    }
+    const target = args.target_turn_id;
+    if (target !== undefined && (typeof target !== 'string' || !target.trim())) return { status: 'error', error: 'Invalid target' };
+    if (name === 'check_task_status') return status(target);
     const { sessionEpoch } = useAppStore.getState();
     const requestId = uuidv7();
+    if (name === 'save_voice_rule') {
+      if (!owner.botId || typeof args.rule !== 'string' || !args.rule.trim()) return { status: 'error', error: 'Missing bot or rule' };
+      const content = args.rule.trim();
+      const saved = await api.createMemory({ scope: 'BOT', botId: owner.botId, kind: 'RULE', key: `voice-${requestId}`, content });
+      if (signal.aborted || sessionEpoch !== useAppStore.getState().sessionEpoch) return;
+      if (saved.kind !== 'RULE' || saved.scope !== 'BOT' || saved.bot_id !== owner.botId) return { status: 'error', error: 'Rule not confirmed' };
+      owner.ruleSaved?.(content);
+      return { status: 'saved' };
+    }
     const before = thread() ?? createEmptyThreadProjection(owner.threadId);
+    const instruction = args.instruction ?? args.task ?? args.query ?? args.prompt;
+    const steer = name === 'steer_bot_task';
+    const constraint = steer && typeof args.speech_constraint === 'string' ? args.speech_constraint.trim() : '';
+    if (instruction != null && typeof instruction !== 'string') return { status: 'error', error: 'Invalid instruction' };
+    if ((!steer && name !== 'run_bot_task') || (!constraint && (typeof instruction !== 'string' || !instruction.trim()))) {
+      return { status: 'error', error: 'Invalid task or arguments' };
+    }
+    if (steer) {
+      const active = before.activeTurnStatus === 'IDLE' || before.activeTurnStatus === 'FAILED' ? null : before.activeTurnId;
+      const id = target || active || latestResult?.id || before.lastFinishedTurn?.id;
+      const reply = id ? owner.finalReply(before, id) : undefined;
+      if (target && target !== active && (reply === undefined || (active && !constraint))) return { status: 'error', error: 'Unknown target' };
+      speechPolicy = { generation: speechPolicy.generation + 1, constraint: constraint || speechPolicy.constraint };
+      const { generation } = speechPolicy;
+      if (id && (id === active || constraint)) {
+        policies.set(id, speechPolicy);
+        owner.supersede?.(id);
+      }
+      if (active && active === id) {
+        const voiceSteerByRequest = { ...before.voiceSteerByRequest, [requestId]: active };
+        useAppStore.setState(({ threads }) => ({ threads: { ...threads, [owner.threadId]: { ...before, voiceSteerByRequest } } }));
+        background.add(active);
+        const receipt = await api.controlTurn(owner.threadId, active, { kind: 'STEER', text: instruction?.trim() || constraint,
+          requestId, expectedRevision: before.activeTurnRevision || undefined });
+        if (signal.aborted || sessionEpoch !== useAppStore.getState().sessionEpoch) return;
+        if (receipt.turn_id !== active || receipt.thread_id !== owner.threadId || receipt.kind !== 'STEER') {
+          return { status: 'error', error: 'Unconfirmed steer' };
+        }
+        useAppStore.getState().reconcileControl(owner.threadId, active, receipt);
+        return { status: 'steered', turn_id: active, generation };
+      }
+      if (constraint) {
+        if (id && reply !== undefined) notify(id, reply ? brief(reply) : 'Task failed. Check chat for details.', speechPolicy);
+        return { status: 'policy_updated', turn_id: id, generation };
+      }
+      if (before.activeTurnStatus === 'QUEUED') return { status: 'error', error: 'Awaiting task receipt' };
+    }
     const started = Date.now();
     const idle = (t: ThreadProjection) => !t.activeTurnId && (t.activeTurnStatus === 'IDLE' || t.activeTurnStatus === 'FAILED');
     const optimistic = idle(before);
@@ -151,10 +215,10 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     if (!turn_id) return { status: 'error', error: 'Task submission failed', submissionFailed: true };
     if (turn_id !== echoed) owner.job(turn_id);
     if (signal.aborted) return;
-    jobs.add(turn_id);
+    if (!policies.has(turn_id)) policies.set(turn_id, speechPolicy);
     if (delivered.has(turn_id)) return { status: 'already_reported', turn_id };
     background.add(turn_id);
-    return observe(turn_id) ?? { status: 'started', turn_id,
+    return observe(turn_id) ?? { status: 'started', turn_id, generation: policy(turn_id).generation,
       message: 'Task running in background. Continue conversing naturally with the caller; the result will be announced when ready.' };
   };
 }
