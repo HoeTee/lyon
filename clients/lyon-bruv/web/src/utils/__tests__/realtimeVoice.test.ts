@@ -951,7 +951,7 @@ it.each(['401', '403', 'NotAllowedError', 'invalid api key', 'quota', 'forbidden
 });
 
 it.each([
-  ['instruction', null], ['query', ''], ['prompt', 'sync'], ['task', 'background'],
+  ['instruction', undefined], ['instruction', 'wait'], ['instruction', null], ['query', ''], ['prompt', 'sync'], ['task', 'background'],
 ] as const)('keeps %s through Qwen echo and defers speech until results (mode %j)', async (key, mode) => {
   vi.useFakeTimers();
   const state = useAppStore.getState;
@@ -975,18 +975,121 @@ it.each([
     expect(state().threads.t).toMatchObject({ activeTurnStatus: 'QUEUED', activeTurnId: null, turnStartedAt: Date.now() });
     socket.receive('input_audio_buffer.speech_stopped');
     socket.receive('response.done', { response_id: 'r' });
-    await vi.advanceTimersByTimeAsync(44999);
+    await vi.advanceTimersByTimeAsync(0);
     expect(state().threads.t.activeTurnId).toBe('job');
-    if (mode !== 'background') expect(socket.sent.some(e => e.item)).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
     const outputs = socket.sent.filter(e => e.item);
     expect(outputs).toHaveLength(1);
-    expect(outputs[0].item).toMatchObject({ type: 'function_call_output', output: expect.stringContaining(mode === 'background' ? 'started' : 'running') });
+    expect(outputs[0].item).toMatchObject({ type: 'function_call_output', call_id: 'c' });
+    expect(JSON.parse((outputs[0].item as { output: string }).output)).toMatchObject({ status: 'started', turn_id: 'job' });
     expect(socket.sent.some(e => e.type === 'response.create')).toBe(false);
     answer('manual', 'Stop');
     connected.mock.calls[0][0]();
     socket.receive('response.function_call_arguments.done', { response_id: 'manual', name: item.name, call_id: 'stop', arguments: args });
     expect(submit).toHaveBeenCalledOnce();
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
+});
+
+it.each(['第一句。第二句。', null])('keeps Qwen open for a steer and waits for quiet before announcing %j', async reply => {
+  vi.useFakeTimers();
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  const run = new AbortController();
+  const transcript = vi.fn();
+  const done = realtimeVoice({ ...route, model: 'qwen3.8-omni-flash-realtime' }, stream, run.signal,
+    { threadId: 't', job: vi.fn(), finalReply, meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript });
+  const creates = () => socket.sent.filter(e => e.type === 'response.create');
+  const invoke = async (call_id: string, instruction: string) => {
+    socket.receive('response.created', { response: { id: call_id } });
+    socket.receive('response.function_call_arguments.done', { call_id, name: 'run_bot_task', arguments: { instruction } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.sent.at(-1)?.item).toMatchObject({ type: 'function_call_output', call_id, output: expect.stringContaining('"status":"started"') });
+    socket.receive('response.done', { response_id: call_id });
+  };
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    await vi.advanceTimersByTimeAsync(0);
+    await invoke('first', '查一下最近的推文');
+    useAppStore.getState().applyPlane2Durable({ thread_id: 't', turn_id: 'job', seq: 1, kind: 'turn.started', payload: {} });
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(.5) } });
+    expect(socket.sent.at(-1)?.type).toBe('input_audio_buffer.append');
+    socket.receive('input_audio_buffer.speech_started');
+    socket.receive('input_audio_buffer.speech_stopped');
+    socket.receive(asr + 'completed', { transcript: '总结成两句话' });
+    expect(transcript).toHaveBeenCalledWith(expect.objectContaining({ role: 'user', text: '总结成两句话' }));
+    await invoke('steer', '总结成两句话');
+    expect(submit.mock.calls.map(([, body]) => body.text)).toEqual(['查一下最近的推文', '总结成两句话']);
+    expect(useAppStore.getState().threads.t.activeTurnStatus).toBe('RUNNING');
+    socket.receive('input_audio_buffer.speech_started');
+    useAppStore.setState(({ threads }) => ({ threads: { t: { ...threads.t, activeTurnStatus: reply ? 'IDLE' : 'FAILED',
+      activeTurnId: null, lastFinishedTurn: { id: 'job', reply } } } }));
+    vi.advanceTimersByTime(1000);
+    expect(creates()).toHaveLength(0);
+    socket.receive('input_audio_buffer.speech_stopped');
+    vi.advanceTimersByTime(649);
+    expect(creates()).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(creates()).toHaveLength(1);
+    expect(JSON.stringify(creates()[0].response)).toContain(reply ?? 'Task failed. Check chat');
+    socket.receive('response.created'); socket.receive('response.done');
+    vi.advanceTimersByTime(1000);
+    expect(creates()).toHaveLength(1);
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
+});
+
+it.each(['Done', null])('announces %j once when the same-turn steer receipt arrives after completion', async reply => {
+  vi.useFakeTimers();
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  const receipt = { thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 } as const;
+  let resolveSteer!: () => void;
+  vi.spyOn(api, 'submitTurn').mockResolvedValueOnce(receipt)
+    .mockImplementationOnce(() => new Promise(resolve => { resolveSteer = () => resolve(receipt); }));
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  const invoke = (call_id: string) => socket.receive('response.function_call_arguments.done', {
+    call_id, name: 'run_bot_task', arguments: { instruction: call_id },
+  });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    invoke('first');
+    await vi.advanceTimersByTimeAsync(0);
+    useAppStore.getState().applyPlane2Durable({ thread_id: 't', turn_id: 'job', seq: 1, kind: 'turn.started', payload: {} });
+    invoke('steer');
+    useAppStore.setState(({ threads }) => ({ threads: { t: { ...threads.t, activeTurnStatus: reply ? 'IDLE' : 'FAILED',
+      activeTurnId: null, lastFinishedTurn: { id: 'job', reply } } } }));
+    resolveSteer();
+    await vi.advanceTimersByTimeAsync(650);
+    socket.receive('response.created'); socket.receive('response.done');
+    await vi.advanceTimersByTimeAsync(1000);
+    const creates = socket.sent.filter(e => e.type === 'response.create');
+    expect(creates).toHaveLength(1);
+    expect(JSON.stringify(creates[0].response)).toContain(reply ?? 'Task failed. Check chat');
+    expect(socket.sent.map(e => e.item)).toContainEqual(expect.objectContaining({
+      type: 'function_call_output', call_id: 'steer', output: expect.stringContaining('"status":"already_reported"'),
+    }));
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
+});
+
+it('returns a result that beat its receipt without a second announcement', async () => {
+  vi.useFakeTimers();
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'submitTurn').mockImplementation(async thread_id => {
+    useAppStore.setState(({ threads }) => ({ threads: { t: { ...threads.t, activeTurnStatus: 'IDLE',
+      lastFinishedTurn: { id: 'job', reply: 'done search' } } } }));
+    return { thread_id, turn_id: 'job', status: 'QUEUED', cursor: 0 };
+  });
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    socket.receive('response.function_call_arguments.done', { call_id: 'c', name: 'run_bot_task', arguments: { instruction: 'search' } });
+    await vi.advanceTimersByTimeAsync(0);
+    const item = socket.sent.find(e => e.item)?.item as { output: string };
+    expect(JSON.parse(item.output)).toEqual({ status: 'completed', turn_id: 'job', result: 'done search' });
+    socket.receive('response.created'); socket.receive('response.done');
+    vi.advanceTimersByTime(1000);
+    expect(socket.sent.filter(e => e.type === 'response.create')).toHaveLength(1);
   } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
 });
 
@@ -1152,13 +1255,17 @@ it('co-executes once per call_id, keeps jobs in chat and waits for silence befor
     expect(thread().activeTurnStatus).toBe('RUNNING');
     expect(socket.close).not.toHaveBeenCalled();
     expect(submit).toHaveBeenCalledTimes(2);
-    expect(outputs()).toMatchObject([{ status: 'started', turn_id: 'build' }]);
+    expect(outputs()).toMatchObject([{ status: 'started', turn_id: 'search' }, { status: 'started', turn_id: 'build' }]);
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+    expect(socket.sent.at(-1)?.type).toBe('input_audio_buffer.append');
+    expect(stop).not.toHaveBeenCalled();
     expect(socket.sent.some(e => e.type === 'response.create')).toBe(false);
     await act(async () => { invoke('c', '{}', 'check_task_status'); });
-    expect(outputs()[1]).toMatchObject({ status: 'RUNNING', turn_id: 'build' });
-    await act(async () => { finish('search'); });
-    expect(outputs()[2]).toEqual({ status: 'completed', turn_id: 'search', result: 'done search' });
+    expect(outputs()[2]).toMatchObject({ status: 'RUNNING', turn_id: 'build' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     await act(async () => { invoke('bad', '{'); });
+    expect(warn).toHaveBeenCalledWith('Voice task failed:', 'Invalid JSON');
+    warn.mockRestore();
     expect(outputs()).toHaveLength(4);
     expect(outputs()[3].status).toBe('error');
     await act(async () => {
@@ -1190,8 +1297,7 @@ it('co-executes once per call_id, keeps jobs in chat and waits for silence befor
     expect(socket.sent.filter(e => JSON.stringify(e).includes('Typed in chat'))).toHaveLength(1);
     expect(submit).toHaveBeenCalledTimes(2);
     await act(async () => { invoke('slow', '{"instruction":"slow"}'); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(45000); });
-    expect(outputs().at(-1)).toMatchObject({ status: 'running', turn_id: 'slow' });
+    expect(outputs().at(-1)).toMatchObject({ status: 'started', turn_id: 'slow' });
     await act(async () => { invoke('pending', '{"instruction":"pending"}'); });
     await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
     expect(control).not.toHaveBeenCalled();

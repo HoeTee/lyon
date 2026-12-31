@@ -484,7 +484,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
   useLayoutEffect(() => {
     if (closing) return;
     if (native.current) return native.current.mute(muted);
-    if ((muted || settings || (busy && state.phase !== 'connecting') || output) && capturing && !playback.current) {
+    if ((muted || settings || (busy && cascade.current && state.phase !== 'connecting') || output) && capturing && !playback.current) {
       current.current?.abort();
       current.current = null;
       native.current = null;

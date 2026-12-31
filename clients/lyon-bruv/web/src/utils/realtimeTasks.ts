@@ -6,7 +6,7 @@ import { createEmptyThreadProjection, retired, useAppStore, type ThreadProjectio
 export const voiceTools = [
   {
     type: 'function', name: 'run_bot_task',
-    description: "Run a real task with Lyon's full tools (web search, reading/writing files on the cloud computer, running commands, MCP/skills, or delegating to peer bots). Always give a brief spoken acknowledgment first before or while invoking. Use mode='wait' for quick lookups like web search; use mode='background' for longer cloud-computer or multi-step work so you can keep talking.",
+    description: "Run a real task with Lyon's full tools (web search, cloud files and commands, MCP/skills, peer bots). Acknowledge in one short sentence and call immediately. All modes run asynchronously in the background without blocking conversation. Stay ready for new questions or refinements; call again to steer the active task.",
     parameters: { type: 'object', properties: {
       instruction: { type: 'string' }, mode: { type: 'string', enum: ['wait', 'background'] },
     }, required: ['instruction'] },
@@ -33,20 +33,27 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
   const thread = () => useAppStore.getState().threads[owner.threadId];
   const jobs = new Set<string>();
   const background = new Set<string>();
+  const delivered = new Set<string>();
   let latestResult: { id: string; reply: string | null } | undefined;
   const requests = new Set<string>();
   // Only claim late echoes submitted by this call, not a prior call on the thread.
   const unresolved = new Set<string>();
   const seen = new Set<number>();
-  function observe() {
+  function observe(submitting?: string) {
     const current = thread();
+    let immediate: { status: string; turn_id: string; result: string } | undefined;
     for (const id of background) {
       const reply = owner.finalReply(current, id);
       if (reply === undefined) continue;
       background.delete(id);
+      delivered.add(id);
       latestResult = { id, reply };
-      notify(id, reply ? brief(reply) : 'Task ended without a reply. Check chat.');
+      const result = reply ? brief(reply) : 'Task failed. Check chat for details.';
+      // A result that beat its receipt belongs in the tool output only.
+      if (id === submitting) immediate = { status: reply ? 'completed' : 'failed', turn_id: id, result };
+      else notify(id, result);
     }
+    return immediate;
   }
   const unsubscribe = useAppStore.subscribe((state, previous) => {
     const current = state.threads[owner.threadId];
@@ -89,24 +96,6 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
       tool: step?.toolName, latest: latest && { turn_id: latest.id, result: brief(latest.reply ?? '') } };
   }
 
-  function wait(id: string) {
-    return new Promise<string | null | undefined>(resolve => {
-      const stop = useAppStore.subscribe(check);
-      const timer = setTimeout(finish, 45000);
-      function finish() {
-        stop();
-        clearTimeout(timer);
-        signal.removeEventListener('abort', finish);
-        resolve(owner.finalReply(thread(), id));
-      }
-      function check() {
-        if (owner.finalReply(thread(), id) !== undefined) finish();
-      }
-      signal.addEventListener('abort', finish, { once: true });
-      check();
-    });
-  }
-
   return async (name: string, raw: unknown) => {
     let args;
     try { args = typeof raw === 'string' ? JSON.parse(raw) : raw; }
@@ -117,8 +106,6 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     if (name !== 'run_bot_task' || typeof instruction !== 'string' || !instruction.trim()) {
       return { status: 'error', error: 'Invalid task or arguments' };
     }
-    const mode = args.mode === 'background' ? 'background' : 'wait';
-    // The receipt may arrive after hangup. Only cancel the local wait, never the turn.
     const { sessionEpoch } = useAppStore.getState();
     const requestId = uuidv7();
     const before = thread() ?? createEmptyThreadProjection(owner.threadId);
@@ -164,20 +151,10 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     if (!turn_id) return { status: 'error', error: 'Task submission failed', submissionFailed: true };
     if (turn_id !== echoed) owner.job(turn_id);
     if (signal.aborted) return;
-    const duplicate = jobs.has(turn_id);
     jobs.add(turn_id);
-    if (mode === 'wait') {
-      const result = await wait(turn_id);
-      if (signal.aborted) return;
-      if (result !== undefined) {
-        latestResult = { id: turn_id, reply: result };
-        return { status: result === null ? 'failed' : 'completed', turn_id, result: brief(result ?? '') };
-      }
-    }
-    if (!duplicate) background.add(turn_id);
-    observe();
-    return mode === 'background'
-      ? { status: 'started', turn_id, message: 'Task started in background; results will appear in chat.' }
-      : { status: 'running', turn_id, progress: status().progress ?? 'Queued' };
+    if (delivered.has(turn_id)) return { status: 'already_reported', turn_id };
+    background.add(turn_id);
+    return observe(turn_id) ?? { status: 'started', turn_id,
+      message: 'Task running in background. Continue conversing naturally with the caller; the result will be announced when ready.' };
   };
 }
