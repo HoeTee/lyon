@@ -373,7 +373,8 @@ func (inv *Invoker) runHook(ctx context.Context, hook pluginv1.HookSpec, event s
 		Payload:     payload,
 		Timestamp:   time.Now().UTC(),
 	}
-	return inv.hookDispatch(hookCtx, hook, hreq)
+	resp, err := inv.hookDispatch(hookCtx, hook, hreq)
+	return resp, redact.Error(err)
 }
 
 func (inv *Invoker) defaultWebhookHookDispatch(ctx context.Context, hook pluginv1.HookSpec, hreq pluginv1.HookRequest) (pluginv1.HookResponse, error) {
@@ -404,7 +405,7 @@ func (inv *Invoker) defaultWebhookHookDispatch(ctx context.Context, hook pluginv
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return pluginv1.HookResponse{}, fmt.Errorf("hook HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return pluginv1.HookResponse{}, redact.Error(fmt.Errorf("hook HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet))))
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHookBodyBytes+1))
 	if err != nil {

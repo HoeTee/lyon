@@ -191,6 +191,9 @@ var voiceSpeakerPrefix = regexp.MustCompile(`(?i)\b(?:user|assistant)\s*[:：]`)
 func voiceTitleScript(source string) *unicode.RangeTable {
 	var han, latin, letters int
 	for _, r := range voiceSpeakerPrefix.ReplaceAllString(source, "") {
+		if unicode.In(r, unicode.Hiragana, unicode.Katakana) {
+			return nil
+		}
 		if !unicode.IsLetter(r) {
 			continue
 		}
@@ -202,7 +205,7 @@ func voiceTitleScript(source string) *unicode.RangeTable {
 		}
 	}
 	switch {
-	case han >= 2 || han*2 > letters:
+	case han >= 1:
 		return unicode.Han
 	case latin*2 > letters:
 		return unicode.Latin

@@ -297,7 +297,7 @@ func TestHookSpecPrePostModifyDenyAndFailOpenClosed(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(pluginv1.HookResponse{Allow: false, Action: "deny", Reason: "policy blocked"})
 		case "error":
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte("hook exploded"))
+			_, _ = w.Write([]byte("hook exploded: password=sentinel"))
 		case "slow":
 			time.Sleep(250 * time.Millisecond)
 			_ = json.NewEncoder(w).Encode(pluginv1.HookResponse{Allow: true})
@@ -354,6 +354,9 @@ func TestHookSpecPrePostModifyDenyAndFailOpenClosed(t *testing.T) {
 	resp, _ = inv.Invoke(ctx, pluginv1.InvokeReq{UserID: "u1", Target: "writer.say", Arguments: json.RawMessage(`{"text":"orig"}`)})
 	if !resp.IsError || resp.ErrorCode != ErrCodeHookFailed {
 		t.Fatalf("expected HOOK_FAILED for fail-closed hook, got %+v", resp)
+	}
+	if strings.Contains(resp.Output, "sentinel") || !strings.Contains(resp.Output, "hook HTTP 500: hook exploded: password=[REDACTED]") {
+		t.Fatal("expected hook failure to retain HTTP context and redact the password")
 	}
 
 	// 4. Fail-open hook timeout allows execution to proceed!

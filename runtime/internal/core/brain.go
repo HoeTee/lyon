@@ -886,7 +886,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			}
 			if turn.SameErrorStreak >= 3 {
 				runFinalStatus = "FAILED"
-				b.failTurnStalled(runCtx, guard, lt, th, turn, "3 consecutive identical model errors: "+err.Error())
+				b.failTurnStalled(runCtx, guard, lt, th, turn, "3 consecutive identical model errors: "+redact.Error(err).Error())
 				return
 			}
 			runFinalStatus = "FAILED"
@@ -2161,7 +2161,7 @@ func (b *Brain) recordFailureWithSettlement(ctx context.Context, guard *seams.Le
 	}
 	fields := map[string]any{
 		"revision":        turn.Revision,
-		"reason":          reason,
+		"reason":          redact.Error(errors.New(reason)).Error(),
 		"usage":           meter.Usage,
 		"settlement_code": string(settlement),
 	}
@@ -2236,19 +2236,20 @@ func (b *Brain) handleTransientFailure(ctx context.Context, guard *seams.LeaseGu
 		if err := b.Repo.UpdateTurn(ctx, guard, *turn); err != nil {
 			return
 		}
-		settlement := ClassifySettlementCode(cause.Error(), "")
+		reason := redact.Error(cause).Error()
+		settlement := ClassifySettlementCode(reason, "")
 		if errors.Is(cause, context.DeadlineExceeded) {
 			settlement = SettlementEpisodeTimeout
 		} else if errors.Is(cause, context.Canceled) {
 			settlement = SettlementCancelled
 		}
-		b.recordFailureWithSettlement(ctx, guard, turn, cause.Error(), "", settlement)
+		b.recordFailureWithSettlement(ctx, guard, turn, reason, "", settlement)
 		_ = b.Repo.CancelPendingInteractionsForThread(ctx, lt.ThreadID)
 		_ = b.Repo.CancelOpenInboxItemsForThread(ctx, lt.ThreadID)
 		if th != nil && th.Kind == "SWARM_WORKER" {
-			b.finalizeSwarmWorker(ctx, lt, th, "FAILED", cause.Error(), "")
+			b.finalizeSwarmWorker(ctx, lt, th, "FAILED", reason, "")
 		} else {
-			b.finalizeBotDispatches(ctx, lt, th, nil, turn.TurnID, "FAILED", cause.Error())
+			b.finalizeBotDispatches(ctx, lt, th, nil, turn.TurnID, "FAILED", reason)
 		}
 		_ = b.Repo.ReleaseLease(ctx, lt.ThreadID, b.cfg.NodeID, lt.LeaseEpoch, nil)
 		return
