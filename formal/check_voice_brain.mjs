@@ -1,13 +1,14 @@
 // Node 24+. State and action names mirror voice_brain.tla. Each action costs one beat.
-const inject = process.argv.includes('--inject-fault');
+const injectGeneration = process.argv.includes('--inject-fault');
+const injectPolicy = process.argv.includes('--inject-fault=policy');
 const initial = {
-  phase: 'Idle', age: 0, gen: 0, receipt: 0, policy: 'Default', ready: [], log: [],
+  phase: 'Idle', age: 0, gen: 0, receipt: 0, policy: 'Default', preparedPolicy: {}, log: [],
 };
 const generations = [1, 2];
 const deadline = 3;
 
 function* actions(t, online) {
-  const { phase, gen, ready, log } = t;
+  const { phase, gen, preparedPolicy, log } = t;
   if (phase === 'Idle') yield ['Detect', { phase: 'Detected' }];
   if (phase === 'Detected') {
     yield ['DirectAnswer', { phase: 'Direct', age: 0 }];
@@ -20,10 +21,15 @@ function* actions(t, online) {
   if (t.policy === 'Default') yield ['SetPolicy', { policy: 'Top1Sentence' }];
   for (const g of generations) {
     if (g > gen) continue;
-    if (!ready.includes(g)) {
-      yield [`Terminal(${g})`, { ready: [...ready, g].sort() }];
-    } else if (online && (inject || g === gen) && !log.some(entry => entry.g === g)) {
-      const entry = { g, current: gen, required: t.policy, spoken: t.policy };
+    const draft = { preparedPolicy: { ...preparedPolicy, [g]: t.policy } };
+    if (!preparedPolicy[g]) {
+      yield [`Terminal(${g})`, draft];
+    } else if (online && (injectGeneration || g === gen) && !log.some(entry => entry.g === g)) {
+      if (!injectPolicy && preparedPolicy[g] !== t.policy) {
+        yield [`Reprepare(${g})`, draft];
+        continue;
+      }
+      const entry = { g, current: gen, required: t.policy, spoken: preparedPolicy[g] };
       yield [`Announce(${g})`, { phase: 'Announced', log: [...log, entry] }];
     }
   }

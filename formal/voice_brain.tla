@@ -4,9 +4,10 @@ VARIABLES online, turns
 Ids == 1..2
 Generations == 1..2
 Deadline == 3
-InjectFault == FALSE
+InjectGeneration == FALSE
+InjectPolicy == FALSE
 EmptyTurn == [phase |-> "Idle", age |-> 0, gen |-> 0, receipt |-> 0,
-              policy |-> "Default", ready |-> {}, log |-> <<>>]
+              policy |-> "Default", preparedPolicy |-> [g \in Generations |-> "None"], log |-> <<>>]
 Init == online = TRUE /\ turns = [i \in Ids |-> EmptyTurn]
 
 \* Every step counts, including network changes. At the deadline the
@@ -21,12 +22,15 @@ DisconnectOrReconnect == online' = ~online /\ turns' = Aged
 
 \* A slot is a turnId. Receipt is the accepted generation for that slot.
 \* History snapshots the generation and policy at speech time, not replay time.
+Prepare(t, g) == [t EXCEPT !.preparedPolicy[g] = t.policy]
 Announce(t, g, u) ==
-  /\ online /\ g \in t.ready /\ (InjectFault \/ g = t.gen)
+  /\ online /\ t.preparedPolicy[g] # "None" /\ (InjectGeneration \/ g = t.gen)
   /\ \A k \in DOMAIN t.log : t.log[k].g # g
-  /\ u = [t EXCEPT !.phase = "Announced",
-          !.log = Append(@, [g |-> g, current |-> t.gen,
-                             required |-> t.policy, spoken |-> t.policy])]
+  /\ IF ~InjectPolicy /\ t.preparedPolicy[g] # t.policy
+     THEN u = Prepare(t, g)  \* Reprepare; recheck eligibility next step
+     ELSE u = [t EXCEPT !.phase = "Announced",
+               !.log = Append(@, [g |-> g, current |-> t.gen,
+                                  required |-> t.policy, spoken |-> t.preparedPolicy[g]])]
 
 Action(t, u) ==
   \/ /\ t.phase = "Idle"
@@ -45,8 +49,8 @@ Action(t, u) ==
      /\ u = [t EXCEPT !.policy = "Top1Sentence"]
   \/ \E g \in Generations :
        /\ g <= t.gen
-       /\ \/ /\ g \notin t.ready  \* Terminal may arrive late or offline
-             /\ u = [t EXCEPT !.ready = @ \cup {g}]
+       /\ \/ /\ t.preparedPolicy[g] = "None"  \* Terminal may arrive late or offline
+             /\ u = Prepare(t, g)
           \/ Announce(t, g, u)
 
 Step(i) == /\ UNCHANGED online

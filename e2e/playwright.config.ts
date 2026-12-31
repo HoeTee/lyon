@@ -7,7 +7,8 @@ export default defineConfig({
   outputDir: '../.shipwright/evidence/e2e',
   reporter: 'list',
   use: {
-    browserName: 'chromium', headless: true, screenshot: 'only-on-failure',
+    browserName: 'chromium', headless: true,
+    screenshot: live ? 'off' : 'only-on-failure',
     baseURL: live || local,
     storageState: live ? process.env.LYON_E2E_STORAGE_STATE : undefined,
   },

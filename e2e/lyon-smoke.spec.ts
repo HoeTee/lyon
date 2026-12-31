@@ -16,10 +16,11 @@ const test = base.extend({
   },
 });
 
-test('health', async ({ page }) => {
-  const response = await page.goto('/healthz');
-  expect(response?.status()).toBe(200);
-  await expect(page.locator('body')).toContainText(/\S/);
+test('health', async ({ request }) => {
+  const response = await request.get('/healthz', { maxRedirects: 0 });
+  expect(response.status()).toBe(200);
+  expect(response.headers()['content-type']).toBe('application/json; charset=utf-8');
+  expect(await response.text()).toBe('{"status":"ok"}\n');
 });
 
 test('workbench boot', async ({ page }) => {

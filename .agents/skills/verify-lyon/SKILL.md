@@ -51,7 +51,7 @@ For the full run, set `LYON_E2E_STORAGE_STATE` to the absolute path of a protect
 
 ## Evidence
 
-Keep masked results under `.shipwright/evidence/` only, never in Git. Record SHA, target, steps, resulting state and error counts. Playwright writes failure screenshots under `.shipwright/evidence/e2e/`; protect and redact before sharing, and move retained evidence into a per-run directory before another run clears the output. Use synthetic data; exclude credentials, cookies, raw voice, private transcripts and auth state.
+Keep masked results under `.shipwright/evidence/` only, never in Git. Record SHA, target, steps, resulting state and error counts. Only the synthetic mock saves automatic failure screenshots. With `LYON_E2E_URL` set, leave screenshots, traces and video off. Never capture a live page directly, even for later redaction. For layout evidence import `maskedScreenshot` from `./masked-screenshot` in the spec and call `await maskedScreenshot(page, test.info())`. It draws only panel outlines in a fresh blank context and saves `masked-layout.png` under `.shipwright/evidence/e2e/`. Move retained evidence into a per-run directory before another run clears the output. Exclude credentials, cookies, raw voice, private transcripts and auth state.
 
 ## Cleanup
 
@@ -64,6 +64,7 @@ From the root:
 ```sh
 node formal/check_voice_brain.mjs
 node formal/check_voice_brain.mjs --inject-fault
+node formal/check_voice_brain.mjs --inject-fault=policy
 ```
 
-Expect 6,044 reachable states with zero violations, then exit 1 with `Inv3 NoStaleGenerationSpeech`. Two turn slots each admit two generations. The three-step watchdog bounds logical transitions, not wall-clock latency. The model checks the protocol assumptions; use staging to measure the implementation.
+Expect 10,076 reachable states with zero violations. Both fault runs must exit 1: `Inv3 NoStaleGenerationSpeech` for a late generation and `Inv4 SpeechPolicyRespected` for speaking a draft after `SetPolicy` without re-preparing it. Two turn slots each admit two generations. The three-step watchdog bounds logical transitions, not wall-clock latency. The model checks the protocol assumptions; use staging to measure the implementation.
