@@ -697,7 +697,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       : labels[state.phase];
   return (
     <>
-      {recovery && !closing ? <div role="status" className="absolute inset-x-0 top-full z-10 mt-2 flex rounded-2xl bg-[#202020] shadow-lg max-w-[calc(100vw-24px)] items-center gap-3 p-3 text-sm">
+      {recovery && !closing ? <div role="status" className="order-first basis-full flex rounded-2xl bg-[#202020] shadow-lg max-w-[calc(100vw-24px)] items-center gap-3 p-3 text-sm">
         <span>{!stalled ? statusText : cascade.current && state.phase === 'thinking'
           ? (locale === 'zh-CN' ? '任务暂无进展。继续等待，或取消并重试。' : 'No task progress. Keep waiting or cancel and retry.')
           : (locale === 'zh-CN' ? '未收到语音响应，请重试或检查麦克风' : 'No response received — retry or check mic')}</span>
@@ -759,7 +759,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       </div>
       {panel === 'voice' && <div className="voice-panel" data-popover><VoiceSpeedPicker /></div>}
       {panel === 'transcript' && (
-        <div ref={scroll} className="voice-panel voice-transcript flex max-h-[50vh] w-[340px] max-w-[calc(100vw-24px)] motion-safe:scroll-smooth flex-col gap-2 overflow-auto p-4 text-sm break-words"
+        <div ref={scroll} className="voice-panel voice-transcript flex motion-safe:scroll-smooth flex-col gap-2 overflow-auto p-4 text-sm break-words"
           onScroll={({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32; }}>
           {!transcript.length && !text && <p className="py-4 text-center text-white/50">
             {locale === 'zh-CN' ? '暂无语音转写' : 'No speech transcribed yet'}

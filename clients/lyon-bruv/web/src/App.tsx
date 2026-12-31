@@ -82,7 +82,7 @@ export function App() {
             }}
           />
         )}
-        <Toaster position="top-center" richColors theme={theme} />
+        <Toaster position="top-center" offset={64} mobileOffset={64} richColors theme={theme} />
       </div>
     </ErrorBoundary>
   );

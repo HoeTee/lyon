@@ -43,7 +43,6 @@ function Thumbnail({ file }: { file: File }) {
 }
 
 export function Composer({
-  ref,
   bot,
   threadId,
   activeTurnId,
@@ -53,7 +52,6 @@ export function Composer({
   voiceSessionOpen,
   onSent,
 }: {
-  ref?: React.Ref<{ insert: (quote: string) => void }>;
   bot: Bot;
   threadId: string;
   activeTurnId: string | null;
@@ -89,10 +87,6 @@ export function Composer({
   const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
   const mentionOptionsRef = useRef<MentionOption[]>([]);
 
-  React.useImperativeHandle(ref, () => ({ insert(quote) {
-    edit(draft.current ? `${draft.current}\n\n${quote}` : quote);
-    textareaRef.current?.focus();
-  } }));
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -452,16 +446,18 @@ export function Composer({
         await steer(content);
       } else {
         // Control accepts text only. Queue rich messages intact through SUBMIT.
+        // Standalone voice lines have no durable chat message ID for reply_to.
+        const quote = reply && !reply.messageId ? `> ${reply.excerpt}\n\n` : '';
         const options: Record<string, unknown> = {};
         if (serialized.mentions.length) {
-          const shift = serialized.text.indexOf(content);
+          const shift = serialized.text.indexOf(content) - quote.length;
           options.mentions = serialized.mentions.map(m => ({ ...m, start: m.start - shift, end: m.end - shift }));
         }
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
         await submitChatTurn(threadId, {
-          text: content || attachments.map(a => `[${a.file.name}]`).join(' '),
-          ...(reply && { reply_to: { message_id: reply.messageId, excerpt: reply.excerpt } }),
+          text: quote + (content || attachments.map(a => `[${a.file.name}]`).join(' ')),
+          ...(reply?.messageId && { reply_to: { message_id: reply.messageId, excerpt: reply.excerpt } }),
           attachmentArtifactIds: attachments.map(a => a.artifactId),
           options,
         }, attachments.map(({ artifactId, file }) => ({

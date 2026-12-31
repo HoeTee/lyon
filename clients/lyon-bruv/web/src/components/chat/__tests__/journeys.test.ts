@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../../api/client';
 import { toast } from 'sonner';
 import * as streams from '../../../sse/stream';
+import * as audio from '../../../utils/audioOutput';
+import * as store from '../../../state/store';
 import * as realtime from '../../../utils/realtimeVoice';
 import type { Bot, BotBundleView, InboxItem, VoiceCall } from '../../../api/types';
 import { createEmptyThreadProjection, refreshInbox, setReplyTarget, useAppStore } from '../../../state/store';
@@ -486,22 +488,23 @@ it('anchors one desktop copy portal at the cursor, switches bubbles and dismisse
   const actions = () => popup()!.querySelectorAll('button');
   expect(await contextMenu(user)).toBe(true);
   expect(popup()!.style.position).toBe('fixed');
-  expect([...actions()].map(b => b.textContent)).toEqual(['Copy', 'Copy request ID', 'Reply']);
-  expect(actions()[1].disabled).toBe(true);
-  await act(async () => actions()[0].click());
+  expect([...actions()].map(b => b.textContent)).toEqual(['👍', '❤️', '😂', '😮', '🙏', '', 'Reply', 'Copy', 'Copy request ID']);
+  expect(actions()[8].disabled).toBe(true);
+  expect(actions()[5].ariaLabel).toBe('More emoji');
+  await act(async () => actions()[7].click());
   expect(writeText).toHaveBeenLastCalledWith('hello');
   expect(popup()).toBeNull();
   await contextMenu(user);
   expect(await contextMenu(assistant.querySelector('p')!, 320, 215)).toBe(true);
   expect(document.querySelectorAll('body > [data-popover]')).toHaveLength(1);
   expect(popup()!.style.transform).toContain('320px, 221px');
-  expect([...actions()].map(b => b.textContent)).toEqual(expect.arrayContaining(['Reply', '👍', '❤️']));
+  expect([...actions()].map(b => b.textContent)).toEqual(['👍', '❤️', '😂', '😮', '🙏', '', 'Reply', 'Copy', 'Copy request ID', 'Read aloud']);
   expect(actions()[2].disabled).toBe(false);
   await contextMenu(assistant, 500, 400);
   expect(popup()!.style.transform).toContain('500px, 406px');
   expect(await contextMenu(actions()[0])).toBe(true);
   expect(popup()!.style.transform).toContain('500px, 406px');
-  await act(async () => actions()[1].click());
+  await act(async () => actions()[8].click());
   expect(writeText).toHaveBeenLastCalledWith('answer-id');
   expect(popup()).toBeNull();
   await contextMenu(user);
@@ -521,6 +524,38 @@ it('anchors one desktop copy portal at the cursor, switches bubbles and dismisse
   expect(actions()[1].disabled).toBe(true);
 });
 
+const reactionsOff = { api_major: 1, contract_version: '1', features: { message_reactions: false } };
+
+it('blocks an already open picker and disables More emoji when reactions are revoked', async () => {
+  const [, assistant] = await renderContextChat();
+  const toggle = vi.spyOn(store, 'toggleReaction').mockResolvedValue(undefined);
+  const more = () => document.querySelector<HTMLButtonElement>('[data-popover] [aria-label="More emoji"]')!;
+  const { capabilities } = state();
+  try {
+    await contextMenu(assistant);
+    await act(async () => { more().click(); await vi.dynamicImportSettled(); });
+    act(() => useAppStore.setState({ capabilities: reactionsOff }));
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-popover] section button')!.click());
+    expect.soft(toggle).not.toHaveBeenCalled();
+    await contextMenu(assistant);
+    expect(more().disabled).toBe(true);
+    expect(document.querySelectorAll('[data-popover] div > button:disabled')).toHaveLength(6);
+  } finally { act(() => useAppStore.setState({ capabilities })); }
+});
+
+it('starts and stops reading the bot response from the context menu', async () => {
+  const speak = vi.spyOn(audio, 'speakVoice').mockImplementation(() => new Promise(() => {}));
+  const [, assistant] = await renderContextChat();
+  await contextMenu(assistant);
+  const last = () => document.querySelector<HTMLButtonElement>('body > [data-popover] > button:last-child')!;
+  await act(async () => last().click());
+  expect(speak.mock.calls[0][0]).toContain('answer');
+  await contextMenu(assistant);
+  expect(last().textContent).toBe('Stop reading');
+  await act(async () => last().click());
+  expect(speak.mock.calls[0][1].aborted).toBe(true);
+});
+
 it('opens the message menu for a mouse right-click on a coarse-pointer device', async () => {
   const [user] = await renderContextChat();
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }));
@@ -534,6 +569,9 @@ it('keeps native selection, link and editing menus and leaves coarse pointers to
   selection.selectAllChildren(user.firstElementChild!);
   expect(await contextMenu(user)).toBe(false);
   expect(selection.toString()).toBe('hello');
+  expect(await contextMenu(host.querySelector('aside nav')!)).toBe(true);
+  expect(await contextMenu(assistant)).toBe(true);
+  expect(document.querySelector('[data-popover]')?.textContent).toContain('Read aloud');
   selection.removeAllRanges();
   expect(await contextMenu(assistant.querySelector('a')!)).toBe(false);
   expect(await contextMenu(editor())).toBe(false);
@@ -694,6 +732,24 @@ async function mountVoiceWorkbench() {
   return snapshots;
 }
 
+it('refreshes account sidebar on bootstrap, focus and visibility changes', async () => {
+  state().setAuthState({ user_id: 'focus-test', username: 'test', role: 'user' });
+  let revision = 1;
+  const get = vi.spyOn(api, 'getPreferences').mockImplementation(async () => ({
+    language: 'en-US', timezone: 'auto', accent: 'bot_color', spell_check: true,
+    sidebar: { revision, sections: [], pinned_bot_ids: revision === 2 ? ['b'] : [] },
+  }));
+  await mountVoiceWorkbench();
+  expect(state().pinnedBotIds).toEqual([]);
+  revision++;
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(state().pinnedBotIds).toEqual(['b']);
+  revision++;
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(state().pinnedBotIds).toEqual([]);
+  expect(get).toHaveBeenCalledTimes(3);
+});
+
 it('limits the desktop sidebar on resize, locks the narrow rail and restores the preferred width', async () => {
   vi.stubGlobal('innerWidth', 1400);
   state().setSidebarWidth(440);
@@ -707,9 +763,25 @@ it('limits the desktop sidebar on resize, locks the narrow rail and restores the
     });
     expect(workspace.style.getPropertyValue('--sidebar-width'), String(width)).toBe(`${expected}px`);
     const divider = workspace.querySelector('[role=separator]');
-    if (expected === 96) expect(divider).toBeNull();
+    if (expected === 96) {
+      expect(divider).toBeNull();
+      expect(button('Expand sidebar')).toBeTruthy();
+      expect(localStorage.getItem('lyon-bruv:sidebarCollapsed')).toBe('false');
+    }
     else expect(divider?.getAttribute('aria-valuemax')).toBe(String(expected));
   }
+});
+
+it('expands both manual and automatic rails from the top button', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  state().setSidebarCollapsed(true);
+  await mountVoiceWorkbench();
+  await click('Expand sidebar');
+  expect(state().sidebarCollapsed).toBe(false);
+  act(() => { window.innerWidth = 700; window.dispatchEvent(new Event('resize')); });
+  await click('Expand sidebar');
+  expect(button('Expand sidebar')).toBeUndefined();
+  expect(host.querySelector('[role=separator]')?.getAttribute('aria-valuenow')).not.toBe('96');
 });
 
 it('clamps both desktop panels without transitions while resizing and releases the clamp for an overlay', async () => {
@@ -818,6 +890,11 @@ it.each(['hangup', 'remove', 'session'])('keeps the owner connection across navi
     const snapshots = await mountVoiceWorkbench();
     await click('Start voice chat');
     expect(native).toHaveBeenCalledOnce();
+    const dock = host.querySelector('.voice-dock')!;
+    expect(dock.nextElementSibling?.querySelector('.composer-shell')).toBeTruthy();
+    await click('Show transcript');
+    expect(dock.querySelector('.voice-transcript')).toBeTruthy();
+    await click('Hide transcript');
     const signal = native.mock.calls[0][2];
     await act(async () => state().applyPlane2Durable({ thread_id: 'chat', turn_id: 'work', seq: 1, kind: 'user.message', payload: { text: 'work' } }));
     expect(state().threads.chat.activeTurnStatus).toBe('RUNNING');
@@ -856,11 +933,34 @@ it.each(['hangup', 'remove', 'session'])('keeps the owner connection across navi
   } finally { vi.useRealTimers(); act(() => history.replaceState(null, '', '/')); }
 });
 
-it('refreshes a pending title, dims interrupted speech, collects optional feedback and quotes into the current draft', async () => {
+it('shows a disabled missing voice request ID and keeps standalone reactions local', async () => {
+  vi.spyOn(api, 'listVoiceCalls').mockResolvedValue({ calls: [{ call_id: 'voice', thread_id: 'chat', bot_id: 'a',
+    started_at: '2026-01-01T00:00:00Z', ended_at: '2026-01-01T00:00:23Z', duration_sec: 23, status: 'completed',
+    title: 'Talk', summary: '', turn_ids: [], feedback: '', utterances: [{ role: 'assistant', id: 'a', text: 'Hi' }] }] });
+  const toggle = vi.spyOn(store, 'toggleReaction').mockResolvedValue(undefined);
+  const { capabilities } = state();
+  try {
+    useAppStore.setState({ capabilities: reactionsOff });
+    await mountVoiceWorkbench();
+    await act(async () => host.querySelector('.lucide-audio-lines')!.closest('button')!.click());
+    await click('More actions');
+    const actions = document.querySelectorAll<HTMLButtonElement>('[data-popover] button');
+    expect(actions[1].textContent).toBe('Copy request ID');
+    expect(actions[1].disabled).toBe(true);
+    await click('More actions');
+    await contextMenu(host.querySelector('.voice-archive [data-role=assistant]')!);
+    expect(document.querySelector<HTMLButtonElement>('[aria-label="More emoji"]')!.disabled).toBe(false);
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-popover] button')!.click());
+    expect(host.querySelector('.reaction-pill')?.textContent).toBe('👍');
+    expect(toggle).not.toHaveBeenCalled();
+  } finally { act(() => useAppStore.setState({ capabilities })); }
+});
+
+it('refreshes a pending title, dims interrupted speech, collects optional feedback and exposes scoped transcript actions', async () => {
   vi.useFakeTimers();
   const call: VoiceCall = { call_id: 'voice', thread_id: 'chat', bot_id: 'a', title: '', title_status: 'pending',
     started_at: '2026-01-01T00:00:00Z', ended_at: '2026-01-01T00:00:23Z', duration_sec: 23, status: 'completed',
-    summary: 'Trip to Paris', turn_ids: [], feedback: '', utterances: [{ role: 'assistant', id: 'a', text: 'Interrupted answer', interrupted: true }] };
+    summary: 'Trip to Paris', request_id: 'call-request', turn_ids: [], feedback: '', utterances: [{ role: 'user', id: 'u', text: 'Hi' }, { role: 'assistant', id: 'a', text: 'Interrupted answer', interrupted: true }] };
   const ready = { ...call, title: 'Paris plans', title_status: 'ready' as const };
   const list = vi.spyOn(api, 'listVoiceCalls').mockResolvedValueOnce({ calls: [call] }).mockResolvedValue({ calls: [ready] });
   const patch = vi.spyOn(api, 'updateVoiceCall').mockImplementation(async (_thread, _call, body) => ({ ...ready, ...body }));
@@ -869,6 +969,8 @@ it('refreshes a pending title, dims interrupted speech, collects optional feedba
     await mountVoiceWorkbench();
     expect(host.textContent).toContain('Voice chat· 00:23');
     const toggle = host.querySelector<HTMLButtonElement>('.lucide-audio-lines')!.closest('button')!;
+    expect(await contextMenu(toggle)).toBe(true);
+    expect(document.querySelector('[data-popover]')).toBeNull();
     await act(async () => toggle.click());
     expect(host.querySelector('[data-interrupted=true]')?.textContent).toBe('Interrupted answer');
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
@@ -878,13 +980,17 @@ it('refreshes a pending title, dims interrupted speech, collects optional feedba
     await act(async () => host.querySelector<HTMLButtonElement>('.voice-archive [title="More actions"]')!.click());
     const menu = document.body.querySelector<HTMLElement>(':scope > [data-popover]')!;
     expect(menu.style.position).toBe('fixed');
-    expect(menu.textContent).toContain('Copy transcript');
-    const add = [...menu.querySelectorAll('button')].find(b => b.textContent === 'Add to chat')!;
-    act(() => { add.dispatchEvent(new Event('pointerdown', { bubbles: true })); add.focus(); });
-    expect(menu.isConnected).toBe(true);
-    await act(async () => add.click());
-    expect(menu.isConnected).toBe(false);
-    expect(editor().value).toBe('Existing\n\n> Paris plans\n> Trip to Paris');
+    expect([...menu.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Copy', 'Copy request ID', 'Read aloud']);
+    await act(async () => menu.querySelector('button')!.click());
+    for (const role of ['user', 'assistant']) {
+      await contextMenu(host.querySelector(`.voice-archive [data-role=${role}]`)!);
+      const popup = document.querySelector('body > [data-popover]')!;
+      expect(popup.textContent).toContain('👍❤️😂😮🙏ReplyCopyCopy request ID');
+      expect(popup.textContent?.includes('Read aloud')).toBe(role === 'assistant');
+      await act(async () => [...popup.querySelectorAll('button')].find(b => b.textContent === 'Reply')!.click());
+      expect(state().threads.chat.replyTarget?.excerpt).toBe(role === 'user' ? 'Hi' : 'Interrupted answer');
+    }
+    expect(editor().value).toBe('Existing');
     expect(submit).not.toHaveBeenCalled();
     await click('Good');
     input(host.querySelector<HTMLTextAreaElement>('[placeholder="Optional comment"]')!, 'helpful');
