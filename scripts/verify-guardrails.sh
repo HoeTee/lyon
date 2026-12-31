@@ -140,13 +140,17 @@ check_platform_core() {
   fi
 }
 
+is_go_plugin() {
+  local dir=$1
+  [[ -d $dir && -n $(find "$dir" -type f -name '*.go' -print -quit) ]] || return 1
+  [[ -f $dir/go.mod ]] || fail "missing $dir/go.mod"
+}
+
 check_go_plugins() {
-  for gomod in "$ROOT"/plugins/*/go.mod; do
-    [[ -f "$gomod" ]] || continue
-    local pdir
-    pdir="$(dirname "$gomod")"
-    local pname
-    pname="$(basename "$pdir")"
+  local pdir pname
+  for pdir in plugins/*; do
+    is_go_plugin "$pdir" || continue
+    pname=${pdir##*/}
     if [[ -n $(find "$pdir" -maxdepth 3 \( -name go-build -o -name GOMODCACHE -o -name pkg \) -print -quit) ]]; then
       fail "plugin $pname contains forbidden Go cache directory"
     fi
@@ -170,8 +174,7 @@ for f in "${changed[@]}"; do
     plugins/*/*)
       plugin=${f#plugins/}
       plugin=plugins/${plugin%%/*}
-      [[ -d $plugin ]] || continue
-      [[ -f $plugin/go.mod ]] || fail "missing $plugin/go.mod"
+      is_go_plugin "$plugin" || continue
       required["$plugin"]=1
       ;;
     clients/lyon-bruv/web/*) required[web]=1 ;;
@@ -191,8 +194,7 @@ check_ci_coverage_parity() {
 }
 
 check_runtime() {
-  local f dir pkg
-  local -a core=(./internal/bootstrap ./internal/gateway ./internal/model ./internal/netguard)
+  local f dir
   local -A packages=()
   for f in "${changed[@]}"; do
     case "$f" in
@@ -200,22 +202,19 @@ check_runtime() {
       runtime/migrations/*)
         packages[./internal/bootstrap]=1
         packages[./internal/plugins/store/memory]=1
+        packages[./internal/plugins/store/pg]=1
         ;;
-      runtime/go.mod|runtime/go.sum)
-        for pkg in "${core[@]}" ./deploy/...; do packages[$pkg]=1; done
-        ;;
-      runtime/*)
+      runtime/*.go)
         dir=${f%/*}
-        if compgen -G "$dir/*.go" >/dev/null; then
-          packages[".${dir#runtime}"]=1
-        else
-          for pkg in "${core[@]}"; do packages[$pkg]=1; done
-        fi
+        compgen -G "$dir/*.go" >/dev/null || { packages=(); break; }
+        packages[".${dir#runtime}"]=1
         ;;
+      # Module changes and unmapped inputs can affect any runtime package.
+      runtime/*) packages=(); break ;;
     esac
   done
   if (( ! ${#packages[@]} )); then
-    for pkg in "${core[@]}" ./deploy/...; do packages[$pkg]=1; done
+    packages[./...]=1
   fi
   (cd runtime && GOWORK=off go vet ./... && GOWORK=off go test "${!packages[@]}")
   executed[runtime]=1
