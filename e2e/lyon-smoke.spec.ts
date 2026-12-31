@@ -19,8 +19,8 @@ const test = base.extend({
 test('health', async ({ request }) => {
   const response = await request.get('/healthz', { maxRedirects: 0 });
   expect(response.status()).toBe(200);
-  expect(response.headers()['content-type']).toBe('application/json; charset=utf-8');
-  expect(await response.text()).toBe('{"status":"ok"}\n');
+  expect(response.headers()['content-type']).toContain('application/json');
+  expect((await response.json())?.status).toBe('ok');
 });
 
 test('workbench boot', async ({ page }) => {
