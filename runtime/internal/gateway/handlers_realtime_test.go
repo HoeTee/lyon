@@ -179,6 +179,91 @@ func TestRealtimeBridge(t *testing.T) {
 	}
 }
 
+func TestRealtimeRelayReadDeadline(t *testing.T) {
+	oldRead, oldPing := realtimeReadTimeout, realtimePingInterval
+	realtimeReadTimeout, realtimePingInterval = 160*time.Millisecond, 40*time.Millisecond
+	defer func() { realtimeReadTimeout, realtimePingInterval = oldRead, oldPing }()
+
+	accepted := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var upgrader websocket.Upgrader
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		accepted <- c
+	}))
+	defer srv.Close()
+	pair := func() (*websocket.Conn, *websocket.Conn) {
+		t.Helper()
+		c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, <-accepted
+	}
+	client, relayClient := pair()
+	relayUp, upstream := pair()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		relayRealtime(t.Context(), relayClient, relayUp, []byte(rand.Text()))
+	}()
+	defer func() {
+		client.Close()
+		upstream.Close()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Error("relay did not return")
+		}
+	}()
+
+	// Neither side answers pings. The client sends only pings, upstream only data.
+	client.SetPingHandler(func(string) error { return nil })
+	upstream.SetPingHandler(func(string) error { return nil })
+	gotPong := false
+	client.SetPongHandler(func(data string) error {
+		gotPong = data == "probe"
+		return nil
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	_ = upstream.SetReadDeadline(deadline)
+	_ = client.SetReadDeadline(deadline)
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	start := time.Now()
+	for time.Since(start) < 3*realtimeReadTimeout {
+		<-tick.C
+		if err := client.WriteControl(websocket.PingMessage, []byte("probe"), deadline); err != nil {
+			t.Fatal(err)
+		}
+		if err := upstream.WriteMessage(websocket.BinaryMessage, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		kind, data, err := client.ReadMessage()
+		if err != nil || kind != websocket.BinaryMessage || !bytes.Equal(data, []byte{1}) {
+			t.Fatalf("active stream interrupted: %v", err)
+		}
+	}
+	if !gotPong {
+		t.Fatal("relay did not echo the ping payload")
+	}
+	// Resume automatic client pongs so only upstream is silent.
+	client.SetPingHandler(nil)
+	last := time.Now()
+	for _, c := range []*websocket.Conn{client, upstream} {
+		_, _, err := c.ReadMessage()
+		if !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+			t.Fatalf("expected idle close: %v", err)
+		}
+	}
+	if time.Since(last) < realtimeReadTimeout/2 {
+		t.Fatal("relay closed before upstream went idle")
+	}
+}
+
 func TestRealtimeUpstreamCloseAndLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name string
