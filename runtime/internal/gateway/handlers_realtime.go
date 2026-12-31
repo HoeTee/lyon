@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +16,12 @@ import (
 )
 
 const realtimePath = "/v1/audio/realtime"
+
+var (
+	realtimeReadTimeout  = 120 * time.Second
+	realtimePingInterval = 25 * time.Second
+	realtimeWriteTimeout = 15 * time.Second
+)
 
 type realtimeCapability struct {
 	Ready        bool   `json:"ready"`
@@ -120,36 +128,76 @@ func dialRealtime(ctx context.Context, u *url.URL, key string) (*websocket.Conn,
 }
 
 func relayRealtime(ctx context.Context, client, up *websocket.Conn, key []byte) {
+	readTimeout, writeTimeout := realtimeReadTimeout, realtimeWriteTimeout
+	refresh := func(c *websocket.Conn) error { return c.SetReadDeadline(time.Now().Add(readTimeout)) }
 	peers := []*websocket.Conn{client, up}
 	for _, c := range peers {
 		c.SetReadLimit(2 << 20)
-		refresh := func(string) error { return c.SetReadDeadline(time.Now().Add(60 * time.Second)) }
-		_ = refresh("")
-		c.SetPongHandler(refresh)
+		_ = refresh(c)
+		c.SetPongHandler(func(string) error { return refresh(c) })
+		handlePing := c.PingHandler()
+		c.SetPingHandler(func(data string) error {
+			if err := refresh(c); err != nil {
+				return err
+			}
+			return handlePing(data)
+		})
+	}
+	type result struct {
+		conn *websocket.Conn
+		err  error
+	}
+	closeCode := func(conn *websocket.Conn, err error) int {
+		peer := "client"
+		if conn == up {
+			peer = "upstream"
+		}
+		code, safeClass := websocket.CloseGoingAway, "relay_error"
+		var ce *websocket.CloseError
+		var ne net.Error
+		switch {
+		case errors.As(err, &ce):
+			code, safeClass = ce.Code, "close"
+		case errors.As(err, &ne) && ne.Timeout():
+			safeClass = "timeout"
+		case errors.Is(err, websocket.ErrReadLimit):
+			code, safeClass = websocket.CloseMessageTooBig, "read_limit"
+		}
+		if code != websocket.CloseNormalClosure {
+			slog.Warn("realtime relay closed", "peer", peer, "code", code, "err", safeClass)
+		}
+		if code == websocket.CloseAbnormalClosure {
+			return websocket.CloseGoingAway // 1006 cannot be sent on the wire.
+		}
+		return code
 	}
 	// Each connection has one reader and one data writer. Control writes are concurrent-safe.
-	done := make(chan error, 2)
+	done := make(chan result, 2)
 	pump := func(src, dst *websocket.Conn) {
 		for {
 			kind, data, err := src.ReadMessage()
 			if err != nil {
-				done <- err
+				done <- result{src, err}
+				return
+			}
+			if err := refresh(src); err != nil {
+				done <- result{src, err}
 				return
 			}
 			if src == up && bytes.Contains(data, key) {
-				done <- errors.New("credential in upstream frame")
+				done <- result{src, errors.New("credential in upstream frame")}
 				return
 			}
-			_ = dst.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err := dst.WriteMessage(kind, data); err != nil {
-				done <- err
+				done <- result{dst, err}
 				return
 			}
 		}
 	}
 	go pump(client, up)
 	go pump(up, client)
-	tick := time.NewTicker(20 * time.Second)
+	tick := time.NewTicker(realtimePingInterval)
 	defer tick.Stop()
 	remaining, code := 2, websocket.CloseGoingAway
 loop:
@@ -157,18 +205,14 @@ loop:
 		select {
 		case <-ctx.Done():
 			break loop
-		case err := <-done:
+		case r := <-done:
 			remaining--
-			var ce *websocket.CloseError
-			if errors.As(err, &ce) && ce.Code != websocket.CloseAbnormalClosure {
-				code = ce.Code
-			} else if errors.Is(err, websocket.ErrReadLimit) {
-				code = websocket.CloseMessageTooBig
-			}
+			code = closeCode(r.conn, r.err)
 			break loop
 		case <-tick.C:
 			for _, c := range peers {
-				if c.WriteControl(websocket.PingMessage, nil, time.Now().Add(3*time.Second)) != nil {
+				if err := c.WriteControl(websocket.PingMessage, nil, time.Now().Add(3*time.Second)); err != nil {
+					code = closeCode(c, err)
 					break loop
 				}
 			}
