@@ -3,7 +3,6 @@ package redact
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"regexp"
 	"strings"
 	"testing"
@@ -21,18 +20,40 @@ func checkRedactedJSON(t *testing.T, out []byte) {
 	// Token visits decoded keys and values, including literal backslash escapes.
 	dec := json.NewDecoder(bytes.NewReader(out))
 	dec.UseNumber()
-	for {
+	next := func() json.Token {
 		token, err := dec.Token()
-		if err == io.EOF {
-			return
-		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		if s, ok := token.(string); ok && (strings.ContainsRune(s, 0) || rawSecret.MatchString(s)) {
 			t.Fatal("decoded NUL or secret survived in a key or value")
 		}
+		return token
 	}
+	var checkValue func(bool)
+	checkValue = func(sensitive bool) {
+		switch token := next(); token {
+		case json.Delim('{'):
+			for dec.More() {
+				key := next().(string)
+				checkValue(sensitive || sensitiveKey(key))
+			}
+			next() // }
+		case json.Delim('['):
+			for dec.More() {
+				checkValue(sensitive)
+			}
+			next() // ]
+		default:
+			if n, ok := token.(json.Number); ok && !validNumber(n) {
+				t.Fatal("out-of-range number survived redaction")
+			}
+			if sensitive && token != nil && token != Placeholder {
+				t.Fatal("sensitive key retained an unredacted scalar")
+			}
+		}
+	}
+	checkValue(false)
 }
 
 func FuzzRedactJSON(f *testing.F) {
@@ -42,6 +63,7 @@ func FuzzRedactJSON(f *testing.F) {
 	f.Fuzz(func(t *testing.T, title, url, snippet string) {
 		raw, err := json.Marshal(map[string]any{
 			"tool":     "web_search",
+			"query":    "?id=" + queryToken,
 			"hits":     []map[string]string{{"title": title, "url": url, "snippet": snippet + " " + fuzzSecret, "api_key": snippet}},
 			"metadata": map[string]string{title + " " + fuzzSecret: snippet},
 		})
@@ -53,8 +75,8 @@ func FuzzRedactJSON(f *testing.F) {
 			t.Fatal(err)
 		}
 		checkRedactedJSON(t, out)
-		if bytes.Contains(out, []byte(fuzzSecret)) {
-			t.Fatal("injected secret survived redaction")
+		if bytes.Contains(out, []byte(queryToken)) {
+			t.Fatal("injected query token survived redaction")
 		}
 		var result struct{ Hits []map[string]string }
 		if err := json.Unmarshal(out, &result); err != nil || len(result.Hits) != 1 || result.Hits[0]["api_key"] != Placeholder {

@@ -66,7 +66,11 @@ func TestJSONNumberLimits(t *testing.T) {
 			t.Error("in-range number did not round-trip")
 		}
 	}
-	for _, input := range []string{"1e131072", "1E+16001", "1e-16001", "1e999999999999999999999", integer + "0", integer + "e1", fraction + "0", fraction + "e-1", `{"pwd":[1e131072]}`} {
+	for _, input := range []string{
+		"1e131072", "1E+16001", "1e-16001", "1e999999999999999999999",
+		integer + "0", integer + "e1", fraction + "0", fraction + "e-1",
+		`{"pwd":[1e131072]}`, `{"n":1e131072,"n":0}`,
+	} {
 		if out, err := JSON([]byte(input)); err == nil || out != nil {
 			t.Errorf("accepted out-of-range number: %.20s", input)
 		}
