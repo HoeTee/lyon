@@ -9,7 +9,7 @@ import { toast } from 'sonner';
 import { uuidv7 } from '../../api/uuidv7';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
-import { type ChatArtifactRef, updateCaptures, setReplyTarget, submitChatTurn, useAppStore } from '../../state/store';
+import { type ChatArtifactRef, reserveCaptures, updateCaptures, setReplyTarget, submitChatTurn, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
 import { usePopover } from '../common/usePopover';
@@ -69,9 +69,9 @@ export function Composer({
   const [transcribing, setTranscribing] = useState(false);
   const [uploads, setUploads] = useState<UploadedAttachment[]>([]);
   const captures = useAppStore(s => s.threads?.[threadId]?.captures);
-  const pending = captures?.filter(f => f.pending) ?? [];
+  const pending = captures?.filter(f => f.pending && (!f.callId || f.callId === voiceCallId)) ?? [];
   const attachments = [...uploads, ...pending];
-  const [frame, setFrame] = useState<HTMLCanvasElement | null>();
+  const [frame, setFrame] = useState<{ image: HTMLCanvasElement; callId?: string } | null>();
   const capture = useRef<AbortController | null>(null);
   const dictation = useRef<Run | null>(null);
   const draft = useRef('');
@@ -387,7 +387,7 @@ export function Composer({
     }, { capture: true, signal: run.signal });
     try {
       const image = await freezeScreen(run.signal);
-      if (!run.signal.aborted) setFrame(image);
+      if (!run.signal.aborted) setFrame({ image, callId: voiceCallId });
     } catch (error) {
       if (run.signal.aborted) return;
       closeCapture();
@@ -397,7 +397,7 @@ export function Composer({
     }
   }
 
-  const stageFiles = async (files: File[] | Promise<File>) => {
+  const stageFiles = async (files: File[] | Promise<File>, callId?: string) => {
     if (dictation.current || upload.current || capture.current || (Array.isArray(files) && !files.length)) return;
     const id = Symbol();
     upload.current = id;
@@ -409,8 +409,9 @@ export function Composer({
         if (upload.current !== id) return;
         const ref = { artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size };
         if (!Array.isArray(files)) {
+          if (callId && useAppStore.getState().threads[threadId]?.activeVoiceCallId !== callId) return;
           updateCaptures(threadId, prev => [...prev, { ...ref, source: 'point_and_chat', pending: true,
-            createdAt: new Date().toISOString(), callId: voiceCallId }]);
+            createdAt: new Date().toISOString(), callId }]);
         } else setUploads(prev => [...prev, { ...ref, file }]);
       }
     } catch (err) {
@@ -489,7 +490,9 @@ export function Composer({
     setMentionOpen(false);
     edit('');
     if (uploads.length) setUploads([]);
-    if (pending.length) updateCaptures(threadId, all => all.map(f => pending.includes(f) ? { ...f, pending: false } : f));
+    const requestId = pending.length ? uuidv7() : undefined;
+    const reservation = requestId ? reserveCaptures(threadId, requestId, f => pending.includes(f)) : undefined;
+    const sent = [...uploads, ...pending.filter(f => reservation?.ids.includes(f.artifactId))];
     if (reply) setReplyTarget(threadId);
     try {
       if (plainSteer) {
@@ -506,11 +509,12 @@ export function Composer({
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
         await submitChatTurn(threadId, {
-          text: quote + (content || attachments.map(a => `[${a.filename}]`).join(' ')),
+          ...(requestId && { requestId }),
+          text: quote + (content || sent.map(a => `[${a.filename}]`).join(' ')),
           ...(reply?.messageId && { reply_to: { message_id: reply.messageId, excerpt: reply.excerpt } }),
-          attachmentArtifactIds: attachments.map(a => a.artifactId),
+          attachmentArtifactIds: sent.map(a => a.artifactId),
           options,
-        }, attachments.map(({ artifactId, filename, mimeType, sizeBytes, source }) => ({
+        }, sent.map(({ artifactId, filename, mimeType, sizeBytes, source }) => ({
           artifactId, filename, mimeType, sizeBytes, source,
         })));
       }
@@ -518,6 +522,7 @@ export function Composer({
     } catch (err) {
       if (epoch !== useAppStore.getState().sessionEpoch) return;
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
+      reservation?.restore(err);
       const currentReply = useAppStore.getState().threads[threadId]?.replyTarget;
       if (latest.current.threadId !== threadId || currentReply ||
           (reply && (draft.current || latest.current.attachments.length || upload.current))) return;
@@ -525,7 +530,6 @@ export function Composer({
       edit(prefix + draft.current, prefix.length);
       tokens.current = [...sentTokens, ...tokens.current];
       if (uploads.length) setUploads(files => [...uploads, ...files]);
-      if (pending.length) updateCaptures(threadId, all => all.map(f => pending.some(p => p.artifactId === f.artifactId) ? { ...f, pending: true } : f));
       if (reply) setReplyTarget(threadId, reply);
     }
   };
@@ -611,9 +615,9 @@ export function Composer({
       }}
     >
       {frame === null && <span hidden data-popover />}
-      {frame && <CropOverlay frame={frame} zh={zh} cancel={closeCapture} confirm={region => {
+      {frame && <CropOverlay frame={frame.image} zh={zh} cancel={closeCapture} confirm={region => {
         closeCapture();
-        void stageFiles(captureFile(frame, region));
+        void stageFiles(captureFile(frame.image, region), frame.callId);
       }} />}
       {diagnostic && <div className="mb-2 rounded-xl bg-[var(--bg-subtle)] p-3 text-sm" role="alert">
         <button className="float-right" title={t.common.close} onClick={() => setDiagnostic('')}><X size={15} /></button>

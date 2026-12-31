@@ -35,6 +35,7 @@ export async function freezeScreen(signal: AbortSignal) {
       }
       const timer = setTimeout(cancel, 10000);
       cleanup.signal.addEventListener('abort', () => clearTimeout(timer));
+      video.addEventListener('error', () => reject(new Error('video error')), { ...options, once: true });
       video.play().then(resolve, reject);
     });
     signal.throwIfAborted();

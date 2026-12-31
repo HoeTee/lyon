@@ -189,14 +189,13 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
       ...before, voiceJobByRequest: tracked,
       ...(optimistic && { activeTurnStatus: 'QUEUED' as const, turnStartedAt: started }),
     } } }));
-    const captures = !steer ? takeVoiceCaptures(owner.threadId, owner.callId) : undefined;
+    const captures = !steer ? takeVoiceCaptures(owner.threadId, requestId, owner.callId) : undefined;
     const receipt = await api.submitTurn(owner.threadId, { text: instruction.trim(), requestId,
-      ...(captures && { attachmentArtifactIds: captures.ids }) }).catch(() => undefined);
+      ...(captures && { attachmentArtifactIds: captures.ids }) }).catch(error => { captures?.restore(error); return undefined; });
     if (useAppStore.getState().sessionEpoch !== sessionEpoch) return;
     const echoed = thread()?.voiceJobByRequest?.[requestId];
     const turn_id = receipt?.turn_id || echoed || thread()?.messages.find(m => m.role === 'user' && m.request_id === requestId)?.turnId;
     if (turn_id) unresolved.delete(requestId);
-    else captures?.restore();
     useAppStore.setState(state => {
       const current = state.threads[owner.threadId];
       if (!current) return state;

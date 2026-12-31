@@ -381,10 +381,13 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         send('response.cancel');
       }
     }
+    const announcedCaptureIds = new Set<string>();
     function shareScreen() {
       if (!connected || !call.threadId || !call.callId) return;
       const files = useAppStore.getState().threads[call.threadId]?.captures;
-      if (!files?.some(f => f.pending && f.callId === call.callId)) return;
+      const fresh = files?.filter(f => f.pending && f.callId === call.callId && !announcedCaptureIds.has(f.artifactId));
+      if (!fresh?.length) return;
+      for (const file of fresh) announcedCaptureIds.add(file.artifactId);
       send('conversation.item.create', { event_id: `typed-${++typedSerial}`, item: { type: 'message', role: 'user',
         content: [{ type: 'input_text', text: 'The user just shared a Point and Chat screen capture. Call run_bot_task to inspect it with vision when answering their question.' }] } });
     }

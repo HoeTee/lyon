@@ -50,7 +50,6 @@ function ArtifactRow({ item }: { item: Item }) {
   const content = <><Icon size={18} className="shrink-0 text-[var(--text-secondary)]" /><span className="truncate">{item.filename}</span></>;
   const className = 'flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-[var(--bg-hover)]';
   if (type === 'image') return <button className={className} title={item.filename} onContextMenu={e => e.preventDefault()} onClick={() => {
-    previewVersion++;
     useAppStore.getState().setFullscreenFile({ path: item.filename, content: '', previewUrl: api.artifactInlineUrl(item.artifactId), downloadUrl });
   }}>{content}</button>;
   if (type !== 'text' || (item.sizeBytes ?? 0) > 2 * 1024 * 1024) {
@@ -59,10 +58,10 @@ function ArtifactRow({ item }: { item: Item }) {
   return <button className={className} title={item.filename} onClick={async () => {
     try {
       const version = ++previewVersion;
-      const { session, selectedBotId } = useAppStore.getState();
+      const { session, selectedBotId, fullscreenPreviewVersion } = useAppStore.getState();
       const text = await api.fetchArtifactText(item.artifactId);
       const state = useAppStore.getState();
-      if (version !== previewVersion || session !== state.session || selectedBotId !== state.selectedBotId) return;
+      if (version !== previewVersion || fullscreenPreviewVersion !== state.fullscreenPreviewVersion || session !== state.session || selectedBotId !== state.selectedBotId) return;
       state.setFullscreenFile({ path: item.filename, content: text, downloadUrl });
     } catch { toast.error(t.common.unknownError); }
   }}>{content}</button>;
@@ -108,7 +107,7 @@ function ThreadLibrary({ tid }: { tid: string }) {
         do {
           const page = await api.listThreadArtifacts(tid, { kind, q, limit: 100, beforeSeq: next });
           if (!active) return;
-          const rows = page.items.filter(a => a.origin !== 'user' || a.filename?.startsWith('point-and-chat-'));
+          const rows = page.items.filter(a => a.origin !== 'user' || isPointAndChat({ source: a.source, artifactId: a.artifact_id, filename: a.filename || '', mimeType: a.mime_type }));
           if (rows.length) { found = true; setHasOutputs(true); }
           setItems(prev => prev.concat(rows));
           const cursor = page.has_more ? page.next_before_seq : undefined;

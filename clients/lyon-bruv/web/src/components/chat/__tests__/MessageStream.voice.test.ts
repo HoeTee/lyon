@@ -61,7 +61,7 @@ describe('voice rows in MessageStream', () => {
     useAppStore.setState({ threads: { t: thread } });
     const session = createVoiceCall('t');
     const screen = { artifactId: 'img', filename: 'point-and-chat-1.png', pending: true, callId: session.id, createdAt: '' };
-    useAppStore.setState({ threads: { t: { ...thread, captures: [screen] } } });
+    useAppStore.setState({ threads: { t: { ...thread, activeVoiceCallId: session.id, captures: [screen] } } });
     const run = new AbortController();
     let accept!: () => void, saved!: () => void;
     const submit = vi.spyOn(api, 'submitTurn').mockImplementation((_, __, signal) => new Promise((resolve, reject) => {

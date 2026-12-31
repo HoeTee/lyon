@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { api } from '../../api/client';
+import { api, APIError } from '../../api/client';
 import type { UserMemory } from '../../api/types';
-import { useAppStore } from '../../state/store';
+import { retireVoiceCaptures, updateCaptures, useAppStore } from '../../state/store';
 import { wire } from './voiceWire';
 
 let w: Awaited<ReturnType<typeof wire>>;
@@ -257,7 +257,7 @@ it('notifies realtime of a screen and sends its artifact only on the next run_bo
   const post = vi.fn().mockImplementation(async () => Response.json({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 }));
   vi.stubGlobal('fetch', post);
   const file = { artifactId: 'screen', filename: 'point-and-chat-1.png', createdAt: '', pending: true, callId: 'live' };
-  useAppStore.setState({ threads: { t: { ...w.thread(), captures: [file, { ...file, artifactId: 'old', callId: 'previous' }] } } });
+  useAppStore.setState({ threads: { t: { ...w.thread(), activeVoiceCallId: 'live', captures: [file, { ...file, artifactId: 'old', callId: 'previous' }] } } });
   expect(w.sent).toContainEqual(expect.objectContaining({ type: 'conversation.item.create', item: expect.objectContaining({
     content: [{ type: 'input_text', text: expect.stringMatching(/Point and Chat.*run_bot_task/) }],
   }) }));
@@ -270,13 +270,87 @@ it('notifies realtime of a screen and sends its artifact only on the next run_bo
 });
 
 it('restores the pending screen after a rejected task for a subsequent retry', async () => {
-  const submit = vi.spyOn(api, 'submitTurn').mockRejectedValueOnce(new Error('rejected'))
+  const submit = vi.spyOn(api, 'submitTurn').mockRejectedValueOnce(new APIError(422, {}))
     .mockResolvedValue({ thread_id: 't', turn_id: 'retry', status: 'QUEUED', cursor: 0 });
   const file = { artifactId: 'image', filename: 'point-and-chat-2.png', createdAt: '', pending: true, callId: 'live' };
-  useAppStore.setState({ threads: { t: { ...w.thread(), captures: [file] } } });
+  useAppStore.setState({ threads: { t: { ...w.thread(), activeVoiceCallId: 'live', captures: [file] } } });
   for (const instruction of ['inspect', 'retry']) {
     w.speak(instruction); w.tool('run_bot_task', { instruction }); w.frame('response.done'); await settle();
   }
   expect(submit.mock.calls.map(([, req]) => req.attachmentArtifactIds)).toEqual([['image'], ['image']]);
+  expect(w.thread().captures?.[0].pending).toBe(false);
+});
+
+const screen = { artifactId: 'A', filename: 'point-and-chat-1.png', createdAt: '', pending: true, callId: 'live' };
+function share() {
+  useAppStore.setState({ threads: { t: { ...w.thread(), activeVoiceCallId: 'live', captures: [screen] } } });
+}
+async function ask(instruction: string) {
+  w.speak(instruction);
+  w.tool('run_bot_task', { instruction });
+  w.frame('response.done');
+  await settle();
+}
+
+it('announces only new screen IDs, even when removing, restoring or rebuilding captures', () => {
+  const notes = () => w.sent.filter(e => e.type === 'conversation.item.create' && JSON.stringify(e.item).includes('Point and Chat'));
+  share();
+  expect(notes()).toHaveLength(1);
+  updateCaptures('t', files => [...files, { ...screen, artifactId: 'B' }]);
+  expect(notes()).toHaveLength(2);
+  updateCaptures('t', files => files.filter(f => f.artifactId !== 'B'));
+  expect(notes()).toHaveLength(2);
+  updateCaptures('t', () => [{ ...screen, pending: false }]);
+  updateCaptures('t', () => [{ ...screen }]);
+  updateCaptures('t', files => files.map(f => ({ ...f })));
+  expect(notes()).toHaveLength(2);
+});
+
+it.each(['hangup', 'echo'])('does not resurrect a reserved capture on rejection after %s', async mode => {
+  let reject!: (reason: Error) => void;
+  const submit = vi.spyOn(api, 'submitTurn').mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+  share();
+  await ask('look');
+  expect(submit.mock.calls[0][1].attachmentArtifactIds).toEqual(['A']);
+  if (mode === 'hangup') retireVoiceCaptures('t', 'live');
+  else useAppStore.getState().applyPlane2Durable({ thread_id: 't', seq: 1, kind: 'user_message',
+    payload: { content: 'look', attachment_artifact_ids: ['A'] } });
+  reject(new APIError(500, { code: 'TURN_REJECTED' }));
+  await settle();
+  expect(w.thread().captures?.filter(f => f.pending)).toEqual([]);
+});
+
+it.each(['timeout', 'abort', 'rejection'])('consumes a delayed durable echo after %s before the next task', async mode => {
+  const error = mode === 'rejection' ? new APIError(422, {}) : new DOMException('', mode === 'timeout' ? 'TimeoutError' : 'AbortError');
+  const submit = vi.spyOn(api, 'submitTurn').mockRejectedValueOnce(error)
+    .mockResolvedValue({ thread_id: 't', turn_id: 'next', status: 'QUEUED', cursor: 0 });
+  share();
+  await ask('inspect');
+  const request_id = submit.mock.calls[0][1].requestId;
+  expect(w.thread().captures?.[0]).toMatchObject({ pending: mode === 'rejection', reservationId: request_id });
+  useAppStore.getState().applyPlane2Durable({ thread_id: 't', turn_id: 'first', seq: 1, kind: 'user_message',
+    payload: { content: 'inspect', request_id } });
+  expect(w.thread().captures?.[0].pending).toBe(false);
+  expect(w.thread().captures?.[0].reservationId).toBeUndefined();
+  w.finish('ok', 'first');
+  w.frame('response.created'); w.frame('response.done');
+  await ask('another');
+  expect(submit.mock.calls.map(([, body]) => body.attachmentArtifactIds)).toEqual([['A'], undefined]);
+});
+
+it.each([500, 502, 503, 504])('does not retry a screen after an ambiguous HTTP %i', async status => {
+  vi.spyOn(api, 'submitTurn').mockRejectedValueOnce(new APIError(status, {}));
+  share();
+  await ask('inspect');
+  expect(w.thread().captures?.[0].pending).toBe(false);
+});
+
+it.each(['request', 'artifact'])('reconciles a restored screen when history recovers the %s ID', async mode => {
+  const submit = vi.spyOn(api, 'submitTurn').mockRejectedValueOnce(new APIError(503, { code: 'TURN_REJECTED' }));
+  share();
+  await ask('inspect');
+  expect(w.thread().captures?.[0].pending).toBe(true);
+  useAppStore.getState().hydrateThreadHistory('t', [{ role: 'user', seq: 1, content: 'inspect',
+    ...(mode === 'request' ? { request_id: submit.mock.calls[0][1].requestId } : { attachment_artifact_ids: ['A'] }) }], 0);
   expect(w.thread().captures?.[0].pending).toBe(false);
 });
