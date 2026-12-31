@@ -12,6 +12,8 @@ fi
 K3D_CLUSTER=${K3D_CLUSTER:-radar-k3d}
 HEALTH_URL=${HEALTH_URL:-http://100.99.32.117:30808/healthz}
 EXPECTED_BRIDGE_IP=${EXPECTED_BRIDGE_IP-172.18.0.2}
+PROXY_SERVICE=${PROXY_SERVICE-lyon-proxy.service}
+PROXY_BIND_ADDR=${PROXY_BIND_ADDR-172.18.0.1:10809}
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 target=$HOME/.local/bin/lyon-k3d-self-heal.sh
 units=$HOME/.config/systemd/user
@@ -37,7 +39,7 @@ unit() {
 
 environment() {
   local key value
-  for key in K3D_CLUSTER HEALTH_URL EXPECTED_BRIDGE_IP; do
+  for key in K3D_CLUSTER HEALTH_URL EXPECTED_BRIDGE_IP PROXY_SERVICE PROXY_BIND_ADDR; do
     value=${!key}
     if [[ $value == *$'\n'* || $value == *$'\r'* ]]; then
       echo "Invalid newline in $key" >&2

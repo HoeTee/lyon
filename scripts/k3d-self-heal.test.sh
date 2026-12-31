@@ -12,6 +12,7 @@ export HOME=$tmp/home PATH=$tmp:$PATH LOG=$tmp/log
 export LOCK_FILE=$tmp/lock DEPLOY_LOCK_FILE=$tmp/deploy CHECK_RETRY_DELAY=0
 unset K3D_CLUSTER HEALTH_URL EXPECTED_BRIDGE_IP MODE START_TIMEOUT HARD_TIMEOUT DOCKER_WAIT_SECS
 export scenario
+unset PROXY_SERVICE PROXY_BIND_ADDR
 cat > "$tmp/mock" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -47,19 +48,33 @@ case "$cmd $1" in
     if [[ $scenario == rollout ]]; then echo 502; exit 22; fi
     echo 200 ;;
   'loginctl show-user') echo no ;;
-  'systemctl --user') exit 0 ;;
+  'ip -4')
+    echo '    inet 172.18.0.10/16 scope global docker0'
+    if [[ $scenario != no-bridge ]]; then echo '    inet 172.18.0.1/16 scope global br-k3d'; fi ;;
+  'ss -H')
+    echo 'LISTEN 0 4096 127.0.0.1:10809 0.0.0.0:*'
+    echo 'LISTEN 0 4096 172.18.0.1:1080 0.0.0.0:*'
+    if [[ $scenario == healthy || -f $LOG.restarted ]]; then
+      echo 'LISTEN 0 4096 172.18.0.1:10809 0.0.0.0:*'
+    fi ;;
+  'systemctl --user')
+    case $2 in
+      is-active) [[ $scenario != disabled && $scenario != boot ]] ;;
+      is-enabled) [[ $scenario == boot ]] ;;
+      restart) [[ $scenario != restart-failure ]] && touch "$LOG.restarted" ;;
+    esac ;;
   *) exit 2 ;;
 esac
 MOCK
 chmod +x "$tmp/mock"
-for cmd in docker kubectl k3d curl systemctl loginctl; do ln -s mock "$tmp/$cmd"; done
+for cmd in docker kubectl k3d curl systemctl loginctl ip ss; do ln -s mock "$tmp/$cmd"; done
 
 fail() { echo "FAIL: $scenario: $*" >&2; cat "$LOG" "$tmp/output" >&2; exit 1; }
 expect() { grep -Fq -- "$1" "$LOG" || fail "missing $1"; }
 
-for scenario in healthy rollout glitch wedged drift maintenance stale boot; do
+for scenario in healthy loopback disabled no-bridge restart-failure rollout glitch wedged drift maintenance stale boot; do
   : > "$LOG"
-  rm -f "$LOG.started" "$DEPLOY_LOCK_FILE"
+  rm -f "$LOG.started" "$LOG.restarted" "$DEPLOY_LOCK_FILE"
   args=()
   case $scenario in
     maintenance) touch "$DEPLOY_LOCK_FILE" ;;
@@ -69,7 +84,7 @@ for scenario in healthy rollout glitch wedged drift maintenance stale boot; do
   timeout 10s "$heal" "${args[@]}" > "$tmp/output" 2>&1 || fail 'unexpected failure'
   probes=$(grep -c '^kubectl get ' "$LOG" || true)
   case $scenario in
-    healthy|rollout|glitch)
+    healthy|loopback|disabled|no-bridge|restart-failure|rollout|glitch)
       if grep -Eq '^(docker update|k3d )' "$LOG"; then fail 'unexpected mutation'; fi
       expect 'http://100.99.32.117:30808/healthz'
       expect 'docker inspect'
@@ -94,8 +109,29 @@ EOF
         [[ $probes == 3 ]] || fail 'expected two failures and recovery probe'
       fi ;;
   esac
+  case $scenario in
+    healthy|disabled|no-bridge)
+      if [[ $scenario == healthy ]]; then expect 'ss -H -ltn'; fi
+      if grep -q '^systemctl --user restart ' "$LOG" || [[ -s $tmp/output ]]; then fail 'expected silent skip'; fi ;;
+    loopback|boot|restart-failure)
+      expect 'systemctl --user restart lyon-proxy.service'
+      [[ $(grep -c '^systemctl --user restart ' "$LOG") == 1 ]] || fail 'repeated restart'
+      if [[ $scenario == restart-failure ]]; then
+        grep -qi 'restart failed' "$tmp/output" || fail 'missing failure warning'
+      else
+        [[ $(grep -c '^ss ' "$LOG") == 2 ]] || fail 'missing bind verification'
+      fi ;;
+  esac
   echo "PASS $scenario"
 done
+
+scenario=opt-out
+for setting in PROXY_SERVICE= PROXY_BIND_ADDR=; do
+  : > "$LOG"
+  timeout 3s env "$setting" "$heal" > "$tmp/output" 2>&1 || fail "failed with $setting"
+  if grep -Eq '^(systemctl|ip|ss|k3d) ' "$LOG"; then fail "unexpected check with $setting"; fi
+done
+echo 'PASS proxy opt-out'
 
 scenario=invalid
 : > "$LOG"
@@ -124,7 +160,7 @@ echo 'PASS concurrent flock'
 
 scenario=installer
 : > "$LOG"
-K3D_CLUSTER=demo EXPECTED_BRIDGE_IP='' HEALTH_URL=http://example.test/healthz \
+K3D_CLUSTER=demo EXPECTED_BRIDGE_IP='' HEALTH_URL=http://example.test/healthz PROXY_SERVICE='' PROXY_BIND_ADDR=172.20.0.1:8080 \
   "$installer" --dry-run > "$tmp/output"
 [[ ! -e $HOME && ! -s $LOG ]] || fail 'dry-run changed state'
 for unit in lyon-k3d-boot.service lyon-k3d-watchdog.service lyon-k3d-watchdog.timer; do
@@ -135,6 +171,7 @@ for mode in boot watchdog; do
   file=$tmp/lyon-k3d-$mode.service
   grep -Fxq 'Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"' "$file" || fail 'missing service PATH'
   for setting in 'Type=oneshot' 'Environment="K3D_CLUSTER=demo"' 'Environment="EXPECTED_BRIDGE_IP="' \
+    'Environment="PROXY_SERVICE="' 'Environment="PROXY_BIND_ADDR=172.20.0.1:8080"' \
     'Environment="HEALTH_URL=http://example.test/healthz"' "ExecStart=%h/.local/bin/lyon-k3d-self-heal.sh --mode=$mode"; do
     grep -Fxq "$setting" "$file" || fail "$setting missing"
   done
@@ -175,7 +212,7 @@ echo 'PASS missing kubectl preflight'
 scenario=minimal
 rm -f "$LOG.started"
 mkdir -p "$HOME/.local/bin"
-for cmd in docker kubectl k3d curl; do ln -s "$tmp/mock" "$HOME/.local/bin/$cmd"; done
+for cmd in docker kubectl k3d curl systemctl ip ss; do ln -s "$tmp/mock" "$HOME/.local/bin/$cmd"; done
 PATH=/usr/local/bin:/usr/bin:/bin timeout 10s "$heal" > "$tmp/output" 2>&1 || fail 'minimal PATH failed'
 expect 'kubectl get '
 expect 'k3d cluster start '
