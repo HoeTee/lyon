@@ -265,7 +265,7 @@ function Memories() {
 
   useEffect(() => {
     void api
-      .listMemories()
+      .listMemories({ scope: 'USER' })
       .then(list => { if (owner === useAppStore.getState().sessionEpoch && memories === useAppStore.getState().memories) setMemories(list); })
       .catch(() => {});
   }, [setMemories]);

@@ -134,8 +134,8 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
           onClick={() => setSkills(!!i)} className="rounded-full px-2.5 py-1 text-[13px] text-white/60 hover:bg-white/5 aria-pressed:bg-white/5 aria-pressed:text-white">{label}</button>)}
         <DuplicateBot bot={bot} />
       </div>
-      {failed && <button role="alert" className="mb-3 text-orange-300" onClick={refresh}>{t.common.unknownError} · {t.common.retry}</button>}
-      {!data && !failed && <p role="status">{t.common.loading}</p>}
+      {!skills && failed && <button role="alert" className="mb-3 text-orange-300" onClick={refresh}>{t.common.unknownError} · {t.common.retry}</button>}
+      {!skills && !data && !failed && <p role="status">{t.common.loading}</p>}
       <div hidden={skills} className="space-y-3">
         <div className="flex justify-between px-3 text-[13px]"><span className="text-white/65">{zh ? '助手的连接器' : "Bot's connectors"}</span>
           <button disabled={busy || saving} onClick={() => store.setMarketplaceOpen(true, bot.bot_id)}>{t.marketplace.title}</button>
@@ -182,7 +182,7 @@ export function BotManageModal({ bot, knowledge }: { bot: Bot; knowledge: Knowle
           </Disclosure>}
         </Disclosure>
       </div>
-      <div hidden={!skills}>{data && <KnowledgeCard bot={bot} knowledge={knowledge} />}</div>
+      <div hidden={!skills}><KnowledgeCard key={bot.bot_id} bot={bot} knowledge={knowledge} /></div>
     </div>
   </section>;
 }

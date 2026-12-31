@@ -258,6 +258,25 @@ it('defers IME, excludes self, supports two atomic tokens and sends canonical UT
   ] } });
 });
 
+it('keeps Retry visible when a failed snapshot precedes the acknowledgement history', async () => {
+  state().applyThreadSnapshot('chat', { thread_id: 'chat', session_id: 's', status: 'FAILED', turn_id: 't',
+    applied_seq: 2, last_seq: 2, delta_cursor: '0-0' });
+  expect(state().threads.chat.messages).toMatchObject([{ failure: 'failed' }]);
+  state().hydrateThreadHistory('chat', [
+    { seq: 1, role: 'user', content: 'check this', turn_id: 't' },
+    { seq: 2, role: 'assistant', content: 'Checking now', turn_id: 't' },
+  ], 0);
+  const thread = state().threads.chat;
+  expect(thread.lastFinishedTurn).toEqual({ id: 't', reply: null });
+  const retry = vi.fn();
+  await render(h(MessageStream, { bot, thread, threadInboxItems: [],
+    onLoadOlder: vi.fn(), onStarterClick: retry, onLongPress: vi.fn(), onQuote: vi.fn() }));
+  expect(host.textContent).toContain('Checking now');
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Reply failed');
+  await click('Retry');
+  expect(retry).toHaveBeenCalledWith('check this', undefined);
+});
+
 it('retries the original quoted prompt after reopening a failed turn', async () => {
   const reply_to = { message_id: '9007199254740993', excerpt: 'quoted text' };
   state().hydrateThreadHistory('chat', [{ seq: 2, role: 'user', content: 'answer', turn_id: 't', reply_to }], 0);

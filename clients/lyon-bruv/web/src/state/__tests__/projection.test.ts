@@ -228,7 +228,8 @@ describe('turn continuity', () => {
       thread_id: 'chat', session_id: 's', status: 'FAILED', applied_seq: 3, last_seq: 3, delta_cursor: '0-0',
     });
     else emit(3, kind);
-    expect(thread().messages).toMatchObject([{ content: 'partial', failed: true, artifacts: [{ artifactId: 'file' }] }]);
+    expect(thread().messages[0]).toMatchObject({ content: 'partial', failed: true, artifacts: [{ artifactId: 'file' }] });
+    expect(thread().messages.filter(m => m.failure)).toHaveLength(kind === 'turn.cancelled' ? 0 : 1);
     expect(thread().streamingText).toBe('');
     expect(thread().activeTurnId).toBeNull();
   });

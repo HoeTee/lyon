@@ -3,12 +3,17 @@ import type { VoiceCall } from '../../api/types';
 import { voiceEcho } from '../../utils/voiceCall';
 import { upsertVoiceCall, useAppStore, type ChatMessage, type ThreadProjection } from '../../state/store';
 
+export function supportsCallComments() {
+  const caps = api.getCachedCapabilities();
+  return !caps || !!caps.features.voice_call_v2;
+}
+
 export async function saveCallFeedback(call: VoiceCall, value: 'up' | 'down', comment?: string) {
   const account = useAppStore.getState().user?.user_id;
-  const feedback = call.feedback === value ? '' : value;
-  const caps = api.getCachedCapabilities();
+  const feedback = comment === undefined && call.feedback === value ? '' : value;
+  const feedback_comment = feedback === '' ? '' : comment;
   const receipt = await api.updateVoiceCall(call.thread_id, call.call_id, { feedback,
-    ...(comment !== undefined && (!caps || caps.features.voice_call_v2) && { feedback_comment: comment }),
+    ...(feedback_comment !== undefined && supportsCallComments() && { feedback_comment }),
   });
   if (account === useAppStore.getState().user?.user_id) upsertVoiceCall(receipt);
 }

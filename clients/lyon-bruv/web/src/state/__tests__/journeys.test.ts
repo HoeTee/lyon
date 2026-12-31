@@ -134,6 +134,24 @@ it('merges buffered reaction additions and removals into only the matching older
   expect(chat().messages[0].reactions).toEqual([original]);
 });
 
+it('shows a failed snapshot after an acknowledgement and refines its reason on replay', () => {
+  emit(1, 'turn.started');
+  emit(2, 'assistant.message', { text: 'Checking' });
+  state().applyThreadSnapshot('chat', { turn_id: 't', turn_status: 'FAILED', applied_seq: 3 } as ThreadSnapshotResp);
+  expect(chat().messages).toMatchObject([{ content: 'Checking' }, { failure: 'failed' }]);
+  emit(3, 'turn.failed', { reason: 'timeout' });
+  expect(chat().messages).toMatchObject([{ content: 'Checking' }, { failure: 'timeout' }]);
+});
+
+it('keeps an acknowledgement separate from the terminal failure and never returns it as a reply', () => {
+  emit(1, 'turn.started');
+  emit(2, 'assistant.message', { text: 'I will check' });
+  emit(3, 'turn.failed', { reason: 'timeout' });
+  emit(4, 'turn.failed');
+  expect(chat().messages).toMatchObject([{ content: 'I will check' }, { failed: true, failure: 'timeout' }]);
+  expect(chat().lastFinishedTurn).toEqual({ id: 't', reply: null });
+});
+
 it('shows a safe keyed failure before any output, never raw upstream diagnostics', () => {
   emit(1, 'user_message', { content: 'hello' });
   emit(2, 'turn.failed', { reason: 'internal diagnostics' });
@@ -219,13 +237,21 @@ it('reconciles early feed progress, stale refreshes, out of order actions and te
   state().setBots([{ ...bot, progress_json: { status: 'IDLE' } }]);
   progress(1, 'first', { status: 'IDLE' });
   expect(current()).toMatchObject({ turn_id: 'first', current_action: 'writing_file', summary: 'Public' });
-  progress(3, 'second', { status: 'RUNNING' });
+  progress(3, 'second', { status: 'RUNNING', summary: ' Public ' });
+  expect(current()?.summary).toBeUndefined();
   expect(current()?.current_action).toBeUndefined();
-  progress(4, 'second', { current_action: 'waiting_peers' });
+  progress(4, 'second', { current_action: 'waiting_peers', summary: 'Public' });
+  expect(current()?.summary).toBeUndefined();
   progress(5, 'first', { status: 'IDLE' });
   state().upsertBot({ ...bot, progress_json: { status: 'IDLE', updated_at: '2026-01-01T00:00:02Z' } });
   expect(current()).toMatchObject({ turn_id: 'second', current_action: 'waiting_peers' });
   progress(6, 'second', { status: 'IDLE' });
   expect(current()?.current_action).toBeUndefined();
-  expect(current()?.summary).toBe('Public');
+  expect(current()?.summary).toBeUndefined();
+  progress(7, 'third', { status: 'RUNNING', summary: 'Hello' });
+  progress(8, 'third', { progress_detail: { operation: 'weather_lookup', subject: 'Paris' } });
+  expect(current()).toMatchObject({ summary: 'Hello', progress_detail: { operation: 'weather_lookup', subject: 'Paris' } });
+  progress(9, 'third', { summary: '', status: 'IDLE' });
+  expect(current()?.summary).toBeUndefined();
+  expect(current()?.progress_detail).toBeUndefined();
 });

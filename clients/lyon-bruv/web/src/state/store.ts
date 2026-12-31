@@ -265,7 +265,7 @@ export function isBotWorking(bot: Bot, thread?: ThreadProjection) {
   return ['RUNNING', 'QUEUED'].includes(botActivity(bot, thread).status);
 }
 
-interface ProgressEntry { value: BotProgress; retired: string[]; feedSeq: number }
+interface ProgressEntry { value: BotProgress; staleSummary?: string; retired: string[]; feedSeq: number }
 
 function mergeProgress(previous: ProgressEntry | undefined, incoming: BotProgress, feedSeq?: number): ProgressEntry {
   const snapshot = feedSeq === undefined;
@@ -279,12 +279,16 @@ function mergeProgress(previous: ProgressEntry | undefined, incoming: BotProgres
   const status = incoming.status ?? (changed ? undefined : old?.status);
   const active = status === 'RUNNING' || status === 'QUEUED';
   if (previous && turn && !changed && active && ['IDLE', 'SUCCEEDED', 'COMPLETED', 'CANCELLED', 'CANCELED', 'FAILED'].includes(old?.status ?? '')) return previous;
+  const summary = !changed && incoming.summary === undefined ? old?.summary : incoming.summary?.trim() || undefined;
+  const staleSummary = active ? (changed ? old?.summary?.trim() : previous?.staleSummary) : undefined;
   const action = incoming.current_action ?? (changed || snapshot ? undefined : old?.current_action);
   return {
     feedSeq: feedSeq || previous?.feedSeq || 0,
+    staleSummary,
     retired: retire(previous?.retired, changed ? old?.turn_id : null),
     value: { ...old, ...incoming, status, turn_id: turn, current_action: active && action ? action : undefined,
-      summary: incoming.summary?.trim() || old?.summary },
+      progress_detail: active ? incoming.progress_detail : undefined,
+      summary: summary === staleSummary ? undefined : summary },
   };
 }
 
@@ -312,10 +316,14 @@ function toolArtifacts(payload: Record<string, unknown>) {
 }
 
 function appendFailure(messages: ChatMessage[], turnId: string, seq: number, rawReason: unknown): ChatMessage[] {
-  if (messages.some(m => m.turnId === turnId && m.role === 'assistant')) return messages;
   const reason = String(rawReason || '').toLowerCase();
-  return [...messages, { id: `failure-${turnId}`, seq, turnId, role: 'assistant', content: '', failed: true,
-    failure: ['timeout', 'rate_limit', 'unavailable'].includes(reason) ? reason : 'failed' }];
+  const failure = ['timeout', 'rate_limit', 'unavailable'].includes(reason) ? reason : 'failed';
+  const prior = messages.find(m => m.turnId === turnId && m.failure);
+  if (prior) {
+    if (prior.failure !== 'failed' || failure === 'failed') return messages;
+    return messages.map(m => m === prior ? { ...m, failure, seq } : m);
+  }
+  return [...messages, { id: `failure-${turnId}`, seq, turnId, role: 'assistant', content: '', failed: true, failure }];
 }
 
 function flushTurn(thread: ThreadProjection, seq: number, failed: boolean, turnId?: string,
@@ -325,9 +333,7 @@ function flushTurn(thread: ThreadProjection, seq: number, failed: boolean, turnI
   const artifacts = files && turnId ? files.filter(file => !messages.some(m => m.turnId === turnId &&
     m.artifacts?.some(previous => previous.artifactId === file.artifactId))) : files;
   if (!streamingText.trim() && !streamingThinking && !activeTools.length && !artifacts?.length) {
-    if (!failed || !turnId) return messages;
-    const last = messages.slice().reverse().find(m => m.turnId === turnId && m.role === 'assistant');
-    return last ? messages.map(m => m === last ? { ...m, failed } : m) : messages;
+    return messages;
   }
   const sameSeq = messages.find(m => m.seq === seq && seq > 0);
   if (sameSeq?.role === 'assistant' && (!turnId || !sameSeq.turnId || turnId === sameSeq.turnId)) {
@@ -976,7 +982,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           artifacts: artifactsFor({ ...m }),
         };
       });
-      const combined = [...mapped, ...existing.messages];
+      // Synthetic alerts can share the snapshot cursor with a real history row.
+      const alerts = existing.messages.filter(m => m.failure);
+      const combined = [...mapped, ...existing.messages.filter(m => !m.failure)];
       const bySeq = new Map<number, ChatMessage>();
       const optimistic: ChatMessage[] = [];
       for (const msg of combined) {
@@ -1014,7 +1022,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         bufferedReactions.delete(message.message_id);
       }
       const deliveries = new Set<string>();
-      const ordered = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      const ordered = [...bySeq.values(), ...alerts].sort((a, b) => a.seq - b.seq);
       // History can omit turn IDs. Link a tool-only row to the live result by
       // source sequence and artifact ID, never by filename or message text.
       const outputs = new Map<string, ChatArtifactRef>();
@@ -1066,6 +1074,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const bot = !existing.historyLoaded && state.bots.find(b => (b.main_thread_id || b.thread_id) === threadId);
       const replySeq = bot && mapped.reduce((seq, m) => m.role === 'assistant' && !m.toolOutput && !m.failed ? Math.max(seq, m.seq) : seq, 0);
       const maxSeq = ordered.at(-1)?.seq ?? existing.appliedSeq;
+      const failedTurn = existing.activeTurnStatus === 'FAILED' && existing.lastFinishedTurn;
+      const messages = failedTurn ? appendFailure(deduped, failedTurn.id, existing.appliedSeq, undefined) : deduped;
       return {
         ...(bot && replySeq && replySeq > (state.seenReplySeqByBot[bot.bot_id] ?? 0) && {
           seenReplySeqByBot: { ...state.seenReplySeqByBot, [bot.bot_id]: replySeq },
@@ -1075,7 +1085,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           [threadId]: {
             ...existing,
             appliedSeq: Math.max(existing.appliedSeq, maxSeq),
-            messages: [...deduped, ...pending],
+            messages: [...messages, ...pending],
             bufferedReactions,
             historyLoaded: true,
             paginated: prepend || existing.paginated,
@@ -1145,7 +1155,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
       // Snapshot application owns the cursor; resyncHistory owns page insertion.
       const ids = new Map(snap.messages?.filter(m => m.client_request_id || m.request_id).map(m => [m.seq, m.client_request_id || m.request_id]));
-      const messages = ids.size ? existing.messages.map(m => !m.request_id && ids.has(m.seq)
+      let messages = ids.size ? existing.messages.map(m => !m.request_id && ids.has(m.seq)
         ? { ...m, request_id: ids.get(m.seq) } : m) : existing.messages;
       const statusUpper = (snap.turn_status || snap.status || 'IDLE').toUpperCase();
       const mappedStatus: ThreadProjection['activeTurnStatus'] =
@@ -1160,6 +1170,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       const interrupted = ['FAILED', 'CANCELLED', 'CANCELED'].includes(statusUpper);
       const turnId = snap.turn_id || existing.activeTurnId || undefined;
       const nextSeq = typeof snap.applied_seq === 'number' ? snap.applied_seq : snap.last_seq ?? 0;
+      if (interrupted && (!snap.turn_id || sameTurn)) messages = flushTurn({ ...existing, messages }, nextSeq, true, turnId);
+      if (mappedStatus === 'FAILED' && turnId) {
+        messages = appendFailure(messages, turnId, nextSeq, undefined);
+      }
       return {
         ...(terminal && turnId && inboxUpdate(state, state.inboxItems.filter(item => item.kind === 'UNKNOWN_RECONCILE' ||
           (item.turn_id || item.payload_json?.turn_id || item.lineage_json?.turn_id) !== turnId))),
@@ -1182,7 +1196,6 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...(terminal && {
               cloudWaking: false, livePhase: undefined, activeTools: [], swarmWorkers: [], swarmRunId: undefined,
               streamingText: '', streamingThinking: '',
-              messages: interrupted && (!snap.turn_id || sameTurn) ? flushTurn({ ...existing, messages }, nextSeq, true, turnId) : messages,
               ...(interrupted && turnId && { lastFinishedTurn: { id: turnId, reply: null }, finishedAt: Date.now() }),
             }),
           },
@@ -1439,10 +1452,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             return owner ? owner !== id : item.thread_id !== tid;
           });
           if (failed) messages = appendFailure(messages, id, frame.seq, payload.reason);
-          const finalText = extractText(payload).trim() || messages.slice().reverse().find(
-            (m) => m.turnId === id && m.role === 'assistant' && m.content.trim(),
-          )?.content.trim();
-          lastFinishedTurn = { id, reply: succeeded && finalText ? finalText : null };
+          const reply = succeeded && (extractText(payload).trim() || messages.slice().reverse().find(
+            (m) => m.turnId === id && m.role === 'assistant' && !m.failed && !m.toolOutput && m.content.trim(),
+          )?.content.trim());
+          lastFinishedTurn = { id, reply: reply || null };
         }
         activeTurnId = null;
         activeTurnStatus = failed ? 'FAILED' : 'IDLE';
@@ -1524,7 +1537,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         const seq = typeof p.last_reply_seq === 'number' && Number.isSafeInteger(p.last_reply_seq) ? p.last_reply_seq : 0;
         const advance = seq > (state.seenReplySeqByBot[id] ?? 0);
         const newReply = advance && state.bots.some(bot => bot.bot_id === id);
+        const detail = p.progress_detail;
         const entry = mergeProgress(previous, {
+          progress_detail: detail && typeof detail === 'object' && 'operation' in detail && typeof detail.operation === 'string'
+            ? { operation: detail.operation, subject: 'subject' in detail && typeof detail.subject === 'string' ? detail.subject : undefined }
+            : undefined,
           ...(advance && { last_reply_seq: seq, last_reply_at: typeof p.last_reply_at === 'string' ? p.last_reply_at : undefined }),
           updated_at: typeof p.updated_at === 'string' && Number.isFinite(Date.parse(p.updated_at))
             ? p.updated_at : event.occurred_at || event.created_at || new Date().toISOString(),

@@ -451,8 +451,9 @@ export class LyonClient {
     return this.request<McpBinding>('PUT', `/v1/bots/${encodeURIComponent(botId)}/mcp/${encodeURIComponent(serverId)}`, { body });
   }
 
-  async listMemories(opts?: { scope?: string; botId?: string; q?: string }): Promise<UserMemory[]> {
+  async listMemories(opts?: { scope?: string; botId?: string; q?: string; kind?: UserMemory['kind'] }): Promise<UserMemory[]> {
     const qs = new URLSearchParams();
+    if (opts?.kind) qs.set('kind', opts.kind);
     if (opts?.scope) qs.set('scope', opts.scope);
     if (opts?.botId) qs.set('bot_id', opts.botId);
     if (opts?.q) qs.set('q', opts.q);
@@ -461,35 +462,45 @@ export class LyonClient {
     return res.memories || [];
   }
 
+  private async writeMemory(method: 'POST' | 'PATCH', path: string, fields: Record<string, unknown>, kind?: UserMemory['kind']) {
+    const send = (body: Record<string, unknown>) => this.request<UserMemory>(method, path, {
+      body: { request_id: uuidv7(), ...body },
+    });
+    try {
+      return await send({ ...fields, kind });
+    } catch (error) {
+      if (!kind || !(error instanceof APIError) || error.status !== 400) throw error;
+      const unknownKind = /\bunknown field[\s:]+["'`]?kind\b/i.test(error.message) ||
+        (error.field === 'kind' && (error.code === 'UNKNOWN_FIELD' || /\bunknown field\b/i.test(error.message)));
+      if (!unknownKind) throw error;
+      return send(fields);
+    }
+  }
+
   async createMemory(input: {
+    kind?: UserMemory['kind'];
     key: string;
     content: string;
     scope?: 'USER' | 'BOT';
     botId?: string;
   }): Promise<UserMemory> {
-    return this.request<UserMemory>('POST', '/v1/me/memories', {
-      body: {
-        request_id: uuidv7(),
-        scope: input.scope || 'USER',
-        bot_id: input.scope === 'BOT' ? input.botId : undefined,
-        key: input.key,
-        content: input.content,
-      },
-    });
+    return this.writeMemory('POST', '/v1/me/memories', {
+      scope: input.scope || 'USER',
+      bot_id: input.scope === 'BOT' ? input.botId : undefined,
+      key: input.key,
+      content: input.content,
+    }, input.kind);
   }
 
   async updateMemory(
     memoryId: string,
-    input: { key?: string; content?: string; expectedRevision?: number },
+    input: { key?: string; content?: string; expectedRevision?: number; kind?: UserMemory['kind'] },
   ): Promise<UserMemory> {
-    return this.request<UserMemory>('PATCH', `/v1/me/memories/${encodeURIComponent(memoryId)}`, {
-      body: {
-        request_id: uuidv7(),
-        key: input.key,
-        content: input.content,
-        expected_revision: input.expectedRevision,
-      },
-    });
+    return this.writeMemory('PATCH', `/v1/me/memories/${encodeURIComponent(memoryId)}`, {
+      key: input.key,
+      content: input.content,
+      expected_revision: input.expectedRevision,
+    }, input.kind);
   }
 
   async deleteMemory(memoryId: string): Promise<void> {
