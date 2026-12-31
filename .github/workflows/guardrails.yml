@@ -11,6 +11,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect web changes
+        id: web
+        if: hashFiles('clients/lyon-bruv/web/package.json') != ''
+        run: |
+          if [[ -n "$GITHUB_BASE_REF" ]]; then
+            changes=$(git diff --no-renames --name-only "origin/$GITHUB_BASE_REF...HEAD" -- clients/lyon-bruv/web/)
+            if [[ -z "$changes" ]]; then exit 0; fi
+          fi
+          echo 'install=true' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
@@ -24,5 +35,27 @@ jobs:
         if: hashFiles('platform/package.json') != ''
         working-directory: platform
         run: pnpm install --frozen-lockfile || pnpm install
+      - uses: actions/cache@v4
+        if: steps.web.outputs.install == 'true'
+        with:
+          path: ~/.npm
+          key: npm-web-${{ runner.os }}-${{ hashFiles('clients/lyon-bruv/web/package*.json') }}
+      - name: Install web dependencies
+        if: steps.web.outputs.install == 'true'
+        working-directory: clients/lyon-bruv/web
+        run: |
+          if [[ -f package-lock.json ]]; then npm ci; else npm install; fi
       - name: Run Lyon guardrails
-        run: bash scripts/verify-guardrails.sh --zone all
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          args=(--zone all)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]] &&
+               git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              args+=(--base "$BEFORE")
+            fi
+          elif [[ -n "$GITHUB_BASE_REF" ]]; then
+            args+=(--base "origin/$GITHUB_BASE_REF")
+          fi
+          bash scripts/verify-guardrails.sh "${args[@]}"
