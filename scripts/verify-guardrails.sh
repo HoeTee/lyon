@@ -148,7 +148,7 @@ is_go_plugin() {
 
 check_go_plugins() {
   local pdir pname
-  for pdir in plugins/*; do
+  for pdir in plugins/* plugins/.[!.]* plugins/..?*; do
     is_go_plugin "$pdir" || continue
     pname=${pdir##*/}
     if [[ -n $(find "$pdir" -maxdepth 3 \( -name go-build -o -name GOMODCACHE -o -name pkg \) -print -quit) ]]; then
