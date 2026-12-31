@@ -119,17 +119,50 @@ it.each(['以后语音只用粤语', 'Always announce results in French'])('appl
   expect(w.announcements()).toEqual([expect.stringContaining(rule)]);
 });
 
-it('retires the previous speech watchdog on transport reconnect', async () => {
-  w.frame('input_audio_buffer.speech_started');
+async function queueBehindCorrection() {
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  w.tool('run_bot_task', { instruction: 'lookup' }); await settle();
+  const item_id = 'caller';
+  w.frame('input_audio_buffer.speech_started', { item_id });
+  w.frame('input_audio_buffer.speech_stopped', { item_id });
+  w.frame('conversation.item.input_audio_transcription.completed', { item_id, transcript: '只说第一条' });
+  w.finish('1. Lyon\n2. Paris');
+  expect(w.announcements()).toHaveLength(0);
+}
+
+it.each(['failed', 'incomplete'])('holds a queued result after a delayed %s response', async status => {
+  await queueBehindCorrection();
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(w.phases.at(-1)).toBe('stalled');
+  w.frame('response.created', { response: { id: 'late' } });
+  w.frame('response.done', { response: { id: 'late', status } });
+  await settle();
+  expect(w.announcements()).toHaveLength(0);
+  w.frame('response.created', { response: { id: 'retry' } });
+  w.tool('steer_bot_task', { instruction: '', speech_constraint: '只说第一条' });
+  w.frame('response.done', { response: { id: 'retry', status: 'completed' } });
+  await settle();
+  expect(w.announcements()).toEqual([expect.stringMatching(/只说第一条.*Lyon/)]);
+  expect(w.announcements()[0]).not.toContain('Paris');
+});
+
+it('retires the previous speech watchdog but holds the queued result on transport reconnect', async () => {
+  await queueBehindCorrection();
   w.frame('error', { error: { code: 'server_error' } });
   await vi.advanceTimersByTimeAsync(500);
   w.frame('session.updated');
   await vi.advanceTimersByTimeAsync(12000);
   expect(w.phases).not.toContain('stalled');
+  expect(w.announcements()).toHaveLength(0);
+  w.speak('只说第一条');
+  w.tool('steer_bot_task', { instruction: '', speech_constraint: '只说第一条' });
+  w.frame('response.done'); await settle();
+  expect(w.announcements()).toEqual([expect.stringMatching(/只说第一条.*Lyon/)]);
+  expect(w.announcements()[0]).not.toContain('Paris');
 });
 
-it.each(['我来查', '我去查', '我这就查', '我再查', '再查一遍', '马上查', '正在查',
-  'let me check', 'I will check', "I'll check", 'checking now'])('flags an unfulfilled commitment: %s', text => {
+it.each(['我查查天气', '我查给你看', '我帮你查', '我查一下', '我来查', '我去查', '我这就查', '我再查', '再查一遍', '马上查', '正在查',
+  'let me check', 'I will check', "I'll check", 'checking now', 'searching now', "I'm searching", 'I am checking'])('flags an unfulfilled commitment: %s', text => {
   w.speak('帮我查天气');
   w.frame('response.text.done', { text });
   w.frame('response.done');
@@ -137,7 +170,8 @@ it.each(['我来查', '我去查', '我这就查', '我再查', '再查一遍', 
 });
 
 it.each([
-  ...['我查清楚了', '我查明了', '我查的时候', '我查过了', '我查了一下'].map(text => ['帮我查天气', text]),
+  ...['我查清楚了', '我查明了', '我查的时候', '我查过了', '我查了一下', '已经查过了', '之前查了',
+    'I was searching earlier', 'I was checking'].map(text => ['帮我查天气', text]),
   ['你不用查了', '好的，我查过了，今天星期四'], ['别查了', '我来查一下'], ['cancel search', 'Let me check'],
   ['帮我查天气', '我查过了，已经查完了'], ['查一下今天星期几', '今天星期四'], ['帮我查天气', '我不再查天气了'],
 ])('does not infer an unfulfilled lookup from %s / %s', async (caller, text) => {

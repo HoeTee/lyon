@@ -491,7 +491,8 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         if (signal.aborted || !socket) return;
         if (fatalAccess.test(detail)) return fail();
         connected = false;
-        resetUtterance();
+        // The watchdog belongs to this socket; the caller's pending correction survives reconnect.
+        clearTimeout(stallTimer);
         releaseSocket();
         byResponse.clear();
         itemCalls.clear();
@@ -566,7 +567,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             if (!announced) {
               announced = true;
               call.connected(() => interrupt(true), mute, () => {
-                clearTimeout(stallTimer);
+                resetUtterance();
                 call.phase?.('listening');
                 disconnect();
               });
@@ -742,14 +743,17 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             if (msg.type === 'response.done') {
               if (id) finishedResponses.add(id);
               const slot = byResponse.get(id || response) ?? unpairedReply ?? current;
-              if (!callerSpeaking && pendingCallerResponse && (slot === pendingCallerResponse || !id && !ignored)) {
+              const unsuccessful = msg.response?.status === 'failed' || msg.response?.status === 'incomplete';
+              const callerReply = !callerSpeaking && pendingCallerResponse &&
+                (slot === pendingCallerResponse || !id && !ignored && current === pendingCallerResponse);
+              if (callerReply && !unsuccessful) {
                 pendingCallerResponse = undefined;
               }
               const text = assistant || output.flatMap((item: { content?: unknown[] }) => item?.content ?? [])
                 .map((part: { text?: string; transcript?: string }) => part?.transcript || part?.text).join('');
               if (!ignored && (!requesting || requesting === 'followUp') && text) {
-                const promised = /(?<!不|别|不用|不要)(?:我(?:来|去|这就|帮你)查|我查一下|再查|马上查|正在查|重新搜)(?!过|完|到|了|好|清楚了|明了|的时候)/.test(text)
-                  || /\b(?:let me check|i(?: will|['’]ll) (?:search|look up|check)|(?<!finished |done |not )(?:searching|checking now))\b/i.test(text);
+                const promised = /(?<!不|别|不用|不要)(?:我(?:来|去|这就|帮你)?查|再查|马上查|正在查|重新搜)(?!过|完|到|了|好|清楚了|明了|的时候)/.test(text)
+                  || /\b(?:let me check|i(?: will|['’]ll) (?:search|look up|check)|i(?: am|['’]m) (?:searching|checking)|(?<!finished |done |not |was |were )(?:searching|checking now))\b/i.test(text);
                 received(slot, speaking ? 'speaking' : slot?.accepted ? 'running' : 'listening');
                 if (slot && promised && !requesting) {
                   slot.promised = true;
@@ -770,8 +774,13 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
               ignored = false;
               assistant = '';
               answerId = '';
+              if (callerReply && unsuccessful) {
+                // Pair the next response with this utterance again, even after partial output.
+                answered = undefined;
+                call.phase?.('stalled');
+              }
               if (!playback.playing) setSpeaking(false);
-              flush();
+              if (!pendingCallerResponse) flush();
               return;
             }
             if (ignored || discardAnnouncement) return;
