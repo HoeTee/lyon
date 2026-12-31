@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -183,6 +184,20 @@ func TestBotBundleTurnIsolation(t *testing.T) {
 	req, _, err := e.brain.buildContextAndCompact(turn, nil, seams.LeasedThread{UserID: e.userID, ThreadID: e.threadID}, th, bot, false)
 	if err != nil || slices.ContainsFunc(req.Tools, func(d seams.ModelToolDef) bool { return d.Name == "fs_read" }) {
 		t.Fatal("disabled tool in model request", err)
+	}
+	peerThread, _ := e.repo.GetThread(ctx, peer.ThreadID)
+	full, _, err := e.brain.buildContextAndCompact(ctx, nil, seams.LeasedThread{UserID: e.userID, ThreadID: peer.ThreadID}, peerThread, peer, false)
+	if err != nil || len(full.Tools) != len(FixedBuiltinToolNames) {
+		t.Fatal("expected full peer toolset", err)
+	}
+	for _, request := range []*seams.ModelReq{full, req, full, req} {
+		if _, err := e.brain.modelChain(ctx, request, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req.Tools[0].Parameters = json.RawMessage(`{"type":"string"}`)
+	if _, err := e.brain.modelChain(ctx, req, nil); !errors.Is(err, middleware.ErrPrefixCacheDrift) {
+		t.Fatalf("schema drift: %v", err)
 	}
 	resp, err := e.brain.dispatchToolCall(turn, nil, &toolExecCtx{bot: bot, thread: th}, "step", "", 1, "fs_read", nil)
 	if err != nil || resp.ErrorCode != "TOOL_DISABLED" {

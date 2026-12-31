@@ -323,6 +323,10 @@ func TestBotDispatchBatchSpawnAndAutoWake(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing spawned bot %q", want)
 		}
+		profile := ParseBotProfile(bt.ProfileJSON)
+		if profile.Instructions == "" || profile.RolePrompt != "" {
+			t.Fatalf("expected only instructions in spawned profile for %s", want)
+		}
 		waitUntil(t, 3*time.Second, "bot "+want+" ran its dispatched task", func() bool {
 			turns, _ := e.repo.ListTurnsByThread(ctx, bt.ThreadID)
 			return len(turns) == 1 && turns[0].Status == string(TurnSucceeded)

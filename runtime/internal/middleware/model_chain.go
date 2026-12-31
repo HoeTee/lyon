@@ -441,17 +441,12 @@ func (k *KeyedCircuitBreaker) Middleware() ModelMiddleware {
 	}
 }
 
-// PrefixCacheGuard verifies that the immutable prefix tool list order, names, and
-// serialized definitions remain byte-identical across turns and rejects accidental
-// dynamic tool injection into the fixed prefix.
+// PrefixCacheGuard allows bots to disable builtins, but pins the serialized
+// definition of each builtin across all ordered subsets, bots and turns.
 func PrefixCacheGuard(fixedToolNames []string) ModelMiddleware {
-	expected := make([]string, len(fixedToolNames))
-	copy(expected, fixedToolNames)
-
-	var (
-		mu         sync.Mutex
-		lockedHash string
-	)
+	expected := append([]string(nil), fixedToolNames...)
+	var mu sync.Mutex
+	pinned := make([]string, len(expected))
 
 	return func(next ModelHandler) ModelHandler {
 		return func(ctx context.Context, req *seams.ModelReq, onChunk func(seams.ModelChunk) error) (*seams.ModelResp, error) {
@@ -459,28 +454,35 @@ func PrefixCacheGuard(fixedToolNames []string) ModelMiddleware {
 				return next(ctx, req, onChunk)
 			}
 
-			if len(expected) > 0 {
-				if len(req.Tools) != len(expected) {
-					return nil, fmt.Errorf("%w: expected %d fixed tools, got %d", ErrPrefixCacheDrift, len(expected), len(req.Tools))
+			digests := make([]string, len(expected))
+			pos := 0
+			for i, tool := range req.Tools {
+				for pos < len(expected) && expected[pos] != tool.Name {
+					pos++
 				}
-				for i, name := range expected {
-					if req.Tools[i].Name != name {
-						return nil, fmt.Errorf("%w: tool[%d] expected %q, got %q", ErrPrefixCacheDrift, i, name, req.Tools[i].Name)
-					}
+				if pos == len(expected) {
+					return nil, fmt.Errorf("%w: unexpected or out-of-order tool[%d] %q", ErrPrefixCacheDrift, i, tool.Name)
 				}
+				digest, err := hashToolDefs([]seams.ModelToolDef{tool})
+				if err != nil {
+					return nil, fmt.Errorf("%w: marshal tool: %v", ErrPrefixCacheDrift, err)
+				}
+				digests[pos] = digest
+				pos++
 			}
 
-			digest, err := hashToolDefs(req.Tools)
-			if err != nil {
-				return nil, fmt.Errorf("%w: marshal tools: %v", ErrPrefixCacheDrift, err)
-			}
-
+			// A rejected request must not pin any previously unseen definitions.
 			mu.Lock()
-			if lockedHash == "" {
-				lockedHash = digest
-			} else if lockedHash != digest {
-				mu.Unlock()
-				return nil, fmt.Errorf("%w: prefix tool definitions changed across turns", ErrPrefixCacheDrift)
+			for i, digest := range digests {
+				if digest != "" && pinned[i] != "" && pinned[i] != digest {
+					mu.Unlock()
+					return nil, fmt.Errorf("%w: definition changed for %q", ErrPrefixCacheDrift, expected[i])
+				}
+			}
+			for i, digest := range digests {
+				if digest != "" {
+					pinned[i] = digest
+				}
 			}
 			mu.Unlock()
 
@@ -490,6 +492,9 @@ func PrefixCacheGuard(fixedToolNames []string) ModelMiddleware {
 }
 
 func hashToolDefs(tools []seams.ModelToolDef) (string, error) {
+	if len(tools) == 0 {
+		tools = nil
+	}
 	b, err := json.Marshal(tools)
 	if err != nil {
 		return "", err

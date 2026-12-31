@@ -14,6 +14,7 @@ import (
 )
 
 type botProgress = seams.BotProgress
+type ProgressDetail = seams.ProgressDetail
 
 func publicPreview(text string) string {
 	for line := range strings.SplitSeq(redact.Text(text), "\n") {
@@ -64,10 +65,18 @@ func (b *Brain) lockProgress(botID string) func() {
 }
 
 func (b *Brain) setProgress(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool) {
-	b.updateProgress(ctx, t, status, action, summary, claim, nil)
+	b.updateProgress(ctx, t, progressUpdate{status: status, action: action, summary: summary, claim: claim})
 }
 
-func (b *Brain) updateProgress(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool, reply *seams.ThreadEvent) {
+type progressUpdate struct {
+	status, action, summary string
+	claim                   bool
+	reply                   *seams.ThreadEvent
+	detail                  *ProgressDetail
+	synthesisSource         string
+}
+
+func (b *Brain) updateProgress(ctx context.Context, t *seams.Turn, update progressUpdate) {
 	if t == nil || t.TurnID == "" {
 		return
 	}
@@ -76,10 +85,11 @@ func (b *Brain) updateProgress(ctx context.Context, t *seams.Turn, status, actio
 		return
 	}
 	defer b.lockProgress(bot.BotID)()
-	b.setProgressLocked(ctx, t, status, action, summary, claim, reply)
+	b.setProgressLocked(ctx, t, update)
 }
 
-func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, action, summary string, claim bool, reply *seams.ThreadEvent) {
+func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, update progressUpdate) {
+	status, claim := update.status, update.claim
 	for range 3 {
 		bot, err := b.Repo.GetBotByThread(ctx, t.ThreadID)
 		if err != nil || bot == nil || bot.UserID != t.UserID {
@@ -105,7 +115,7 @@ func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, ac
 		}
 		// The event append already advanced the durable bot cursor. Publish it even
 		// when another thread owns the live status, without stealing that status.
-		publicReply := reply != nil && reply.PublicReply()
+		publicReply := update.reply != nil && update.reply.PublicReply()
 		owns := claim || status == "QUEUED" || ((old.TurnID == "" || old.TurnID == t.TurnID) && (status != "RUNNING" || old.Status == "RUNNING"))
 		if !owns && !publicReply {
 			return
@@ -113,20 +123,34 @@ func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, ac
 		next := old
 		if owns {
 			next.TurnID, next.Status, next.Action = t.TurnID, status, ""
+			next.ProgressDetail = nil
+			// A batch callback can continue its source task under a new turn ID.
+			continuation := claim && update.action == "synthesizing" && update.synthesisSource != "" && update.synthesisSource == old.TurnID
+			if (old.TurnID != t.TurnID && !continuation) || status == "QUEUED" {
+				next.Summary = ""
+			}
 			if status == "RUNNING" {
-				if action == "" {
-					action = old.Action
+				phase := update.action
+				next.ProgressDetail = update.detail
+				if phase == "" && old.TurnID == t.TurnID {
+					phase, next.ProgressDetail = old.Action, old.ProgressDetail
 				}
-				switch action {
+				switch phase {
 				case "thinking", "searching", "dispatching_peers", "waiting_peers", "writing_file", "synthesizing":
-					next.Action = action
+					next.Action = phase
 				default:
 					return
 				}
+				if phase == "synthesizing" {
+					next.ProgressDetail = &ProgressDetail{Operation: "synthesize"}
+				}
 			}
-			if preview := publicPreview(summary); preview != "" {
+			if preview := publicPreview(update.summary); preview != "" {
 				next.Summary = preview
 			}
+		}
+		if old.ProgressDetail != nil && next.ProgressDetail != nil && *old.ProgressDetail == *next.ProgressDetail {
+			next.ProgressDetail = old.ProgressDetail
 		}
 		if old == next && !publicReply {
 			return
@@ -153,15 +177,26 @@ func (b *Brain) setProgressLocked(ctx context.Context, t *seams.Turn, status, ac
 }
 
 func (b *Brain) walkEvents(ctx context.Context, tid string, visit func(seams.ThreadEvent)) error {
+	return b.walkEventsAfter(ctx, tid, 0, func(ev seams.ThreadEvent) error {
+		visit(ev)
+		return nil
+	})
+}
+
+func (b *Brain) walkEventsAfter(ctx context.Context, tid string, cursor int64, visit func(seams.ThreadEvent) error) error {
 	const page = 500
-	var cursor int64
 	for {
 		events, err := b.Repo.ListThreadEvents(ctx, tid, cursor, true, page)
 		if err != nil {
 			return err
 		}
 		for _, ev := range events {
-			visit(ev)
+			if ev.Seq <= cursor {
+				return errors.New("committed event cursor did not advance")
+			}
+			if err := visit(ev); err != nil {
+				return err
+			}
 			cursor = ev.Seq
 		}
 		if len(events) < page {
@@ -171,15 +206,16 @@ func (b *Brain) walkEvents(ctx context.Context, tid string, visit func(seams.Thr
 }
 
 type turnMeter struct {
-	synthesis bool
-	delegated bool
-	hopCount  int
-	Usage     seams.ModelUsage `json:"usage"`
-	Cost      int64            `json:"cost_micros"`
-	Calls     int              `json:"calls"`
-	Steered   bool             `json:"steered"`
-	request   string
-	cancelled bool
+	synthesis       bool
+	synthesisSource string
+	delegated       bool
+	hopCount        int
+	Usage           seams.ModelUsage `json:"usage"`
+	Cost            int64            `json:"cost_micros"`
+	Calls           int              `json:"calls"`
+	Steered         bool             `json:"steered"`
+	request         string
+	cancelled       bool
 }
 
 // A parked turn can resume on a different node. Recover the last cumulative
@@ -200,7 +236,9 @@ func (b *Brain) loadMeter(ctx context.Context, t *seams.Turn) (turnMeter, error)
 			var p ThreadEventPayload
 			_ = json.Unmarshal(ev.Payload, &p)
 			m.hopCount = max(m.hopCount, p.HopCount)
-			m.synthesis = m.synthesis || p.Subtype == "batch"
+			if p.Subtype == "batch" {
+				m.synthesis, m.synthesisSource = true, p.SourceTurnID
+			}
 			public = public || p.Subtype == "batch"
 			m.delegated = !public
 		case "user_message":

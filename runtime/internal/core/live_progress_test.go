@@ -97,6 +97,9 @@ func TestReplyEdgeOnlyOnCommittedPublicText(t *testing.T) {
 		return th.LastEventSeq
 	}
 	first := appendReply("same", false)
+	if err := e.brain.appendAssistantEvent(ctx, nil, lt, turn.TurnID, "run", &seams.ModelResp{Text: "Checking", ToolCalls: []seams.ModelToolCall{{ID: "pending", Name: "web_search"}}}); err != nil {
+		t.Fatal(err)
+	}
 	appendReply("private", true)
 	appendReply("  ", false)
 	appendReply("", false)
