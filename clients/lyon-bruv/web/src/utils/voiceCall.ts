@@ -3,7 +3,7 @@ import { api } from '../api/client';
 import { uuidv7 } from '../api/uuidv7';
 import type { Plane2DurableFrame, VoiceCall, VoiceUtterance } from '../api/types';
 import { startSSEStream } from '../sse/stream';
-import { createEmptyThreadProjection, settleVoiceCall, upsertVoiceCall, useAppStore, type ThreadProjection } from '../state/store';
+import { createEmptyThreadProjection, retireVoiceCaptures, settleVoiceCall, upsertVoiceCall, useAppStore, type ThreadProjection } from '../state/store';
 
 // Plan 018 history pages carry seq but omit turn_id. Replay only the missing
 // range; never apply old payloads or move the live thread's SSE cursors.
@@ -199,6 +199,7 @@ export function createVoiceCall(threadId: string) {
     member,
     finish() {
       if (ended_at) return pending;
+      retireVoiceCaptures(threadId, call_id);
       const thread = useAppStore.getState().threads[threadId];
       const echo = thread?.voiceSubmission?.callId === call_id && voiceEcho(thread);
       if (echo && echo.turnId) turns.add(echo.turnId);

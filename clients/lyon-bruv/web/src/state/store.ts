@@ -63,6 +63,7 @@ export async function loadVoiceCalls(id: string, signal: AbortSignal) {
 }
 
 export interface ChatArtifactRef {
+  source?: string;
   artifactId: string;
   filename: string;
   mimeType?: string;
@@ -117,7 +118,75 @@ export interface SwarmWorkerView {
   reportArtifactId?: string;
 }
 
+export function isPointAndChat(file: ChatArtifactRef) {
+  return file.source === 'point_and_chat' || (file.source == null && /^point-and-chat-\d+\.png$/i.test(file.filename) &&
+    (!file.mimeType || file.mimeType.toLowerCase() === 'image/png'));
+}
+
+export type ScreenCapture = ChatArtifactRef & { createdAt: string; pending: boolean; callId?: string; reservationId?: string };
+
+export function updateCaptures(threadId: string, update: (files: ScreenCapture[]) => ScreenCapture[]) {
+  useAppStore.setState(({ threads }) => {
+    const thread = threads[threadId] ?? createEmptyThreadProjection(threadId);
+    return { threads: { ...threads, [threadId]: { ...thread, captures: update(thread.captures ?? []) } } };
+  });
+}
+
+export function activateVoiceCaptures(threadId: string, callId: string) {
+  useAppStore.setState(({ threads }) => {
+    const thread = threads[threadId] ?? createEmptyThreadProjection(threadId);
+    return { threads: { ...threads, [threadId]: { ...thread, activeVoiceCallId: callId,
+      captures: thread.captures?.filter(f => !f.pending || !f.callId || f.callId === callId) } } };
+  });
+}
+
+export function retireVoiceCaptures(threadId: string, callId: string) {
+  useAppStore.setState(({ threads }) => {
+    const thread = threads[threadId];
+    if (thread?.activeVoiceCallId !== callId) return {};
+    return { threads: { ...threads, [threadId]: { ...thread, activeVoiceCallId: undefined,
+      captures: thread.captures?.filter(f => !f.pending || f.callId !== callId) } } };
+  });
+}
+
+export function reserveCaptures(threadId: string, requestId: string, include: (file: ScreenCapture) => boolean) {
+  const { threads, sessionEpoch } = useAppStore.getState();
+  const thread = threads[threadId];
+  const files = thread?.captures?.filter(f => f.pending && (!f.callId || f.callId === thread.activeVoiceCallId) && include(f));
+  if (!files?.length) return;
+  updateCaptures(threadId, all => all.map(f => files.includes(f) ? { ...f, pending: false, reservationId: requestId } : f));
+  return {
+    ids: files.map(f => f.artifactId),
+    restore(error: unknown) {
+      // Transport failures leave acceptance unknown. Only retry a definite rejection.
+      if (!(error instanceof APIError)) return;
+      const rejected = error.status >= 400 && error.status < 500 && error.status !== 408;
+      const serverRejected = error.status >= 500 && error.status < 600 && /(^|_)REJECTED$/.test(error.code);
+      if (!rejected && !serverRejected) return;
+      const state = useAppStore.getState();
+      const current = state.threads[threadId];
+      if (state.sessionEpoch !== sessionEpoch || !current) return;
+      updateCaptures(threadId, all => all.map(f => f.reservationId === requestId && (!f.callId || f.callId === current.activeVoiceCallId)
+        ? { ...f, pending: true } : f));
+    },
+  };
+}
+
+function reconcileCaptures(files: ScreenCapture[] | undefined, requestId: string | undefined, ids: unknown[], artifacts?: ChatArtifactRef[]) {
+  if (!files?.length) return files;
+  const accepted = new Set([...ids, ...(artifacts?.map(a => a.artifactId) ?? [])]);
+  const matches = (f: ScreenCapture) => (requestId && f.reservationId === requestId) || accepted.has(f.artifactId);
+  if (!files.some(matches)) return files;
+  return files.map(f => matches(f) ? { ...f, pending: false, reservationId: undefined } : f);
+}
+
+export function takeVoiceCaptures(threadId: string, requestId: string, callId?: string) {
+  if (callId) return reserveCaptures(threadId, requestId, f => f.callId === callId);
+}
+
 export interface ThreadProjection {
+  activeVoiceCallId?: string;
+  captures?: ScreenCapture[];
   threadId: string;
   appliedSeq: number;
   deltaCursor: string;
@@ -224,6 +293,7 @@ function extractArtifact(payload: Record<string, unknown> | undefined): ChatArti
     '';
   if (!id) return undefined;
   return {
+    ...(typeof payload.source === 'string' && { source: payload.source }),
     artifactId: id,
     filename:
       (typeof payload.filename === 'string' && payload.filename) ||
@@ -431,6 +501,7 @@ export interface AppState {
   syncPreferences: (patch?: Partial<Preferences>) => Promise<void>;
   renameBot?: boolean;
   manageBotId: string | null;
+  fullscreenPreviewVersion: number;
   fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
   mobileSidebarOpen: boolean;
   selectedModelOverride: string;
@@ -900,6 +971,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   settingsDetail: false,
   manageBotId: null,
+  fullscreenPreviewVersion: 0,
   fullscreenFile: null,
   mobileSidebarOpen: false,
   selectedModelOverride: '',
@@ -1002,6 +1074,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectBot: (selectedBotId, delegation = null) =>
     set((state) => ({
       selectedBotId, delegation, mobileSidebarOpen: false,
+      fullscreenFile: null, fullscreenPreviewVersion: state.fullscreenPreviewVersion + 1,
       unreadByBot: updateUnread(state, selectedBotId ?? undefined, false),
     })),
 
@@ -1031,7 +1104,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setCreateAssistantOpen: (createAssistantOpen) => set({ createAssistantOpen }),
   setSettingsOpen: (settingsOpen, settingsInitialTab) => set({ settingsOpen, settingsInitialTab, settingsDetail: !!settingsInitialTab }),
   setManageBotId: (manageBotId) => set({ manageBotId, renameBot: false }),
-  setFullscreenFile: (fullscreenFile) => set({ fullscreenFile }),
+  setFullscreenFile: (fullscreenFile) => set(state => ({ fullscreenFile, fullscreenPreviewVersion: state.fullscreenPreviewVersion + 1 })),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
 
   setSelectedModelOverride: (selectedModelOverride) => set({ selectedModelOverride }),
@@ -1076,12 +1149,16 @@ export const useAppStore = create<AppState>((set, get) => ({
   hydrateThreadHistory: (threadId, items, nextBeforeSeq, prepend, requestedAtSeq) =>
     set((state) => {
       const existing = state.threads[threadId] || createEmptyThreadProjection(threadId);
+      let captures = existing.captures;
       const mapped: ChatMessage[] = items.filter(m => !m.private && m.subtype !== 'batch' && !(m.role === 'bot' && m.subtype)).map((m) => {
         const peer = m.role === 'bot' && !m.kind ? marker('message_from_bot', {}) : marker(m.kind, m);
         if (peer) return { id: `seq-${m.seq}`, seq: m.seq, turnId: m.turn_id, createdAt: m.created_at,
           role: 'system', content: '', peer };
+        const artifacts = artifactsFor({ ...m });
+        const request_id = m.client_request_id || m.request_id;
+        if (m.role === 'user') captures = reconcileCaptures(captures, request_id, m.attachment_artifact_ids ?? [], artifacts);
         return {
-          request_id: m.client_request_id || m.request_id,
+          request_id,
           message_id: m.message_id ?? (m.role === 'tool' ? undefined : String(m.seq)),
           reply_to: m.reply_to, reactions: m.reactions ?? [],
           toolOutput: m.role === 'tool',
@@ -1093,7 +1170,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           turnId: m.turn_id,
           botId: m.bot_id,
           failed: m.failed,
-          artifacts: artifactsFor({ ...m }),
+          artifacts,
         };
       });
       // Synthetic alerts can share the snapshot cursor with a real history row.
@@ -1198,6 +1275,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...state.threads,
           [threadId]: {
             ...existing,
+            captures,
             appliedSeq: Math.max(existing.appliedSeq, maxSeq),
             messages: [...messages, ...pending],
             bufferedReactions,
@@ -1387,6 +1465,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       let activeTools = existing.activeTools;
       let usage = existing.usage;
 
+      let captures = existing.captures;
       if (kind === 'user.message' || kind === 'user_message') {
         if (!foreign && frame.turn_id && frame.seq > existing.appliedSeq && !retired(existing, frame.turn_id)) {
           activeTurnId = frame.turn_id;
@@ -1401,7 +1480,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             m.reply_to?.message_id === reply_to?.message_id && m.content.trim() === text.trim());
         const ids = Array.isArray(payload.attachment_artifact_ids) ? payload.attachment_artifact_ids : [];
         const attachments = artifactsFor(payload) ?? pending?.artifacts ?? (ids.length ? ids.filter(id => typeof id === 'string')
-          .map(artifactId => ({ artifactId, filename: artifactId })) : undefined);
+          .map(artifactId => existing.captures?.find(f => f.artifactId === artifactId) ?? { artifactId, filename: artifactId }) : undefined);
+        captures = reconcileCaptures(captures, request_id, ids, attachments);
         const priorCount = messages.length;
         // Legacy steers can share a turn request ID; only seq identifies a durable row.
         const echoed = messages.find(m => frame.seq > 0 && m.seq === frame.seq);
@@ -1582,6 +1662,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...state.threads,
           [tid]: {
             ...existing,
+            captures,
             appliedSeq: nextSeq,
             ...(activeTurnId && activeTurnId !== existing.activeTurnId && { turnStartedAt: Date.parse(frame.occurred_at || '') || Date.now() }),
             ...(foreign && startsTurn && { retiredTurns: retire(existing.retiredTurns, existing.activeTurnId),
@@ -1844,7 +1925,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedBotId: null,
       delegation: null,
       drawerOpen: false,
-      fullscreenFile: null,
+      fullscreenFile: null, fullscreenPreviewVersion: get().fullscreenPreviewVersion + 1,
       drawerTab: 'activity',
       searchOpen: false,
       manageBotId: null,

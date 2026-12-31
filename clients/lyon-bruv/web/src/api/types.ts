@@ -286,6 +286,7 @@ export interface UsageSnapshot {
 export type ArtifactKind = 'all' | 'media' | 'files';
 
 export interface ArtifactRecord {
+  source?: string;
   artifact_id: string;
   filename?: string;
   mime_type?: string;
@@ -319,6 +320,7 @@ export interface ReplyTo { message_id: string; excerpt: string }
 export interface Reaction { message_id: string; emoji: string; user_id: string; active: boolean }
 
 export interface HistoryMessage extends Partial<PeerMarker> {
+  attachment_artifact_ids?: string[];
   client_request_id?: string;
   request_id?: string;
   message_id?: string;

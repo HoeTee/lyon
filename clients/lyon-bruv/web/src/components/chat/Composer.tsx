@@ -1,7 +1,7 @@
 import { Blob, mentionQueryAt, tokenStyle, type Mention } from './mentions';
 import { rebaseTokens, serializeDraft, shiftTokens } from './mentionDraft';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUp, Plus, X, Paperclip, CircleDot, Loader2, AudioLines, Mic, Square } from 'lucide-react';
+import { ArrowUp, Plus, X, Crosshair, Paperclip, CircleDot, Loader2, AudioLines, Mic, Square } from 'lucide-react';
 import { stopOutput, unlockAudio } from '../../utils/audioOutput';
 import { isDictating, setDictating } from '../../utils/localDictation';
 import { DictationDraft, type Selection } from '../../utils/dictationDraft';
@@ -9,15 +9,15 @@ import { toast } from 'sonner';
 import { uuidv7 } from '../../api/uuidv7';
 import { api } from '../../api/client';
 import type { Bot } from '../../api/types';
-import { setReplyTarget, submitChatTurn, useAppStore } from '../../state/store';
+import { type ChatArtifactRef, reserveCaptures, updateCaptures, setReplyTarget, submitChatTurn, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
 import { usePopover } from '../common/usePopover';
 import { captureVoice, SpeechRecovery, voiceError } from './VoiceSession';
 import { MentionPopover, type MentionOption } from './MentionPopover';
+import { CaptureBadge, CropOverlay, captureFile, freezeScreen } from './PointAndChat';
 
-interface UploadedAttachment {
-  artifactId: string;
+interface UploadedAttachment extends ChatArtifactRef {
   file: File;
 }
 
@@ -50,6 +50,7 @@ export function Composer({
   activeTurnStatus,
   onOpenVoiceSession,
   voiceSessionOpen,
+  voiceCallId,
   onSent,
 }: {
   bot: Bot;
@@ -59,13 +60,19 @@ export function Composer({
   activeTurnStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'WAITING' | 'PAUSED' | 'FAILED';
   onOpenVoiceSession: () => void;
   voiceSessionOpen: boolean;
+  voiceCallId?: string;
   onSent?: () => void;
 }) {
   const [text, setText] = useState('');
   const [uploading, setUploading] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
-  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploads, setUploads] = useState<UploadedAttachment[]>([]);
+  const captures = useAppStore(s => s.threads?.[threadId]?.captures);
+  const pending = captures?.filter(f => f.pending && (!f.callId || f.callId === voiceCallId)) ?? [];
+  const attachments = [...uploads, ...pending];
+  const [frame, setFrame] = useState<{ image: HTMLCanvasElement; callId?: string } | null>();
+  const capture = useRef<AbortController | null>(null);
   const dictation = useRef<Run | null>(null);
   const draft = useRef('');
   const upload = useRef<symbol | null>(null);
@@ -148,12 +155,13 @@ export function Composer({
 
   useLayoutEffect(() => {
     edit('');
-    setAttachments([]);
+    setUploads([]);
     setUploading(false);
     setDiagnostic('');
     composing.current = false;
-    return () => { upload.current = null; };
-  }, [threadId]);
+    setFrame(undefined);
+    return () => { upload.current = null; capture.current?.abort(); capture.current = null; };
+  }, [threadId, session?.session_id]);
 
   useLayoutEffect(() => {
     setRecording(false);
@@ -352,17 +360,59 @@ export function Composer({
     };
   });
 
-  const stageFiles = async (files: File[]) => {
-    if (dictation.current || upload.current || !files.length) return;
+  function closeCapture() {
+    capture.current?.abort();
+    capture.current = null;
+    setFrame(undefined);
+    setUploading(false);
+    textareaRef.current?.focus();
+  }
+
+  async function pointAndChat() {
+    menu.setOpen(false);
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      toast.error(zh ? '屏幕捕获需要 HTTPS 和现代桌面浏览器。' : 'Screen capture requires HTTPS and a modern desktop browser.');
+      textareaRef.current?.focus();
+      return;
+    }
+    const run = new AbortController();
+    capture.current = run;
+    setFrame(null);
+    setUploading(true);
+    window.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeCapture();
+    }, { capture: true, signal: run.signal });
+    try {
+      const image = await freezeScreen(run.signal);
+      if (!run.signal.aborted) setFrame({ image, callId: voiceCallId });
+    } catch (error) {
+      if (run.signal.aborted) return;
+      closeCapture();
+      if (!(error instanceof DOMException && ['AbortError', 'NotAllowedError'].includes(error.name))) {
+        toast.error(zh ? '无法捕获屏幕' : 'Could not capture the screen');
+      }
+    }
+  }
+
+  const stageFiles = async (files: File[] | Promise<File>, callId?: string) => {
+    if (dictation.current || upload.current || capture.current || (Array.isArray(files) && !files.length)) return;
     const id = Symbol();
     upload.current = id;
     setUploading(true);
     try {
-      for (const file of files) {
-        if (!textareaRef.current) break;
+      for (const file of Array.isArray(files) ? files : [await files]) {
+        if (upload.current !== id || !textareaRef.current) break;
         const artifactId = await api.uploadFile(file, session?.session_id);
         if (upload.current !== id) return;
-        setAttachments((prev) => [...prev, { artifactId, file }]);
+        const ref = { artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size };
+        if (!Array.isArray(files)) {
+          if (callId && useAppStore.getState().threads[threadId]?.activeVoiceCallId !== callId) return;
+          updateCaptures(threadId, prev => [...prev, { ...ref, source: 'point_and_chat', pending: true,
+            createdAt: new Date().toISOString(), callId }]);
+        } else setUploads(prev => [...prev, { ...ref, file }]);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.chat.uploadFailed);
@@ -432,14 +482,17 @@ export function Composer({
     const serialized = serializeDraft(value, tokens.current, useAppStore.getState().bots ?? [], bot.bot_id);
     const content = finalized === undefined ? serialized.text.trim() : serialized.text;
     if (!content.trim() && (finalized !== undefined || attachments.length === 0)) return;
-    if (upload.current) return;
+    if (upload.current || capture.current) return;
 
     const plainSteer = isRunning && !reply && !attachments.length && !serialized.mentions.length;
     const sentTokens = tokens.current;
     const epoch = useAppStore.getState().sessionEpoch;
     setMentionOpen(false);
     edit('');
-    if (attachments.length) setAttachments([]);
+    if (uploads.length) setUploads([]);
+    const requestId = pending.length ? uuidv7() : undefined;
+    const reservation = requestId ? reserveCaptures(threadId, requestId, f => pending.includes(f)) : undefined;
+    const sent = [...uploads, ...pending.filter(f => reservation?.ids.includes(f.artifactId))];
     if (reply) setReplyTarget(threadId);
     try {
       if (plainSteer) {
@@ -456,25 +509,27 @@ export function Composer({
         if (selectedModelOverride) options.model = selectedModelOverride;
         if (reasoningEffort !== 'medium') options.reasoning_effort = reasoningEffort;
         await submitChatTurn(threadId, {
-          text: quote + (content || attachments.map(a => `[${a.file.name}]`).join(' ')),
+          ...(requestId && { requestId }),
+          text: quote + (content || sent.map(a => `[${a.filename}]`).join(' ')),
           ...(reply?.messageId && { reply_to: { message_id: reply.messageId, excerpt: reply.excerpt } }),
-          attachmentArtifactIds: attachments.map(a => a.artifactId),
+          attachmentArtifactIds: sent.map(a => a.artifactId),
           options,
-        }, attachments.map(({ artifactId, file }) => ({
-          artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size,
+        }, sent.map(({ artifactId, filename, mimeType, sizeBytes, source }) => ({
+          artifactId, filename, mimeType, sizeBytes, source,
         })));
       }
       onSent?.();
     } catch (err) {
       if (epoch !== useAppStore.getState().sessionEpoch) return;
       toast.error(err instanceof Error ? err.message : t.common.unknownError);
+      reservation?.restore(err);
       const currentReply = useAppStore.getState().threads[threadId]?.replyTarget;
       if (latest.current.threadId !== threadId || currentReply ||
           (reply && (draft.current || latest.current.attachments.length || upload.current))) return;
       const prefix = draft.current ? `${value}\n` : value;
       edit(prefix + draft.current, prefix.length);
       tokens.current = [...sentTokens, ...tokens.current];
-      if (attachments.length) setAttachments(files => [...attachments, ...files]);
+      if (uploads.length) setUploads(files => [...uploads, ...files]);
       if (reply) setReplyTarget(threadId, reply);
     }
   };
@@ -559,6 +614,11 @@ export function Composer({
         void stageFiles(images);
       }}
     >
+      {frame === null && <span hidden data-popover />}
+      {frame && <CropOverlay frame={frame.image} zh={zh} cancel={closeCapture} confirm={region => {
+        closeCapture();
+        void stageFiles(captureFile(frame.image, region), frame.callId);
+      }} />}
       {diagnostic && <div className="mb-2 rounded-xl bg-[var(--bg-subtle)] p-3 text-sm" role="alert">
         <button className="float-right" title={t.common.close} onClick={() => setDiagnostic('')}><X size={15} /></button>
         {t.voiceSession.recognition} · {diagnostic}
@@ -583,13 +643,14 @@ export function Composer({
               key={att.artifactId}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
             >
-              {att.file.type.startsWith('image/') && <Thumbnail file={att.file} />}
-              <span className="max-w-40 truncate">{att.file.name}</span>
+              {'file' in att ? att.file.type.startsWith('image/') && <Thumbnail file={att.file} /> : <CaptureBadge file={att} />}
+              <span className="max-w-40 truncate">{att.filename}</span>
               <button
                 type="button"
                 title={t.chat.removeAttachment}
                 onClick={() =>
-                  setAttachments((prev) => prev.filter((x) => x.artifactId !== att.artifactId))
+                  'file' in att ? setUploads((prev) => prev.filter((x) => x.artifactId !== att.artifactId))
+                    : updateCaptures(threadId, all => all.filter(f => f !== att))
                 }
                 className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
@@ -625,6 +686,9 @@ export function Composer({
             <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5"
               onClick={() => { menu.setOpen(false); fileInputRef.current?.click(); }}>
               <Paperclip size={15} />{zh ? '添加文件' : 'Attach files'}
+            </button>
+            <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5" onClick={pointAndChat}>
+              <Crosshair size={15} />{zh ? '指向并对话' : 'Point and Chat'}
             </button>
             <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5" onClick={() => {
               menu.setOpen(false);

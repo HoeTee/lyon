@@ -381,6 +381,23 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         send('response.cancel');
       }
     }
+    const announcedCaptureIds = new Set<string>();
+    function shareScreen() {
+      if (!connected || !call.threadId || !call.callId) return;
+      const files = useAppStore.getState().threads[call.threadId]?.captures;
+      const fresh = files?.filter(f => f.pending && f.callId === call.callId && !announcedCaptureIds.has(f.artifactId));
+      if (!fresh?.length) return;
+      for (const file of fresh) announcedCaptureIds.add(file.artifactId);
+      send('conversation.item.create', { event_id: `typed-${++typedSerial}`, item: { type: 'message', role: 'user',
+        content: [{ type: 'input_text', text: 'The user just shared a Point and Chat screen capture. Call run_bot_task to inspect it with vision when answering their question.' }] } });
+    }
+    if (call.threadId && call.callId) {
+      const { threadId } = call;
+      const unsubscribe = useAppStore.subscribe((state, previous) => {
+        if (state.threads[threadId]?.captures !== previous.threads[threadId]?.captures) shareScreen();
+      });
+      signal.addEventListener('abort', unsubscribe, { once: true });
+    }
     const execute = call.threadId !== undefined && realtimeTasks({ ...call, supersede,
       ruleSaved(rule) { rules.add(rule); refreshRules(); },
     }, signal, announce, text => {
@@ -563,6 +580,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
           void captureReady.then(() => {
             if (signal.aborted || ws !== socket) return;
             connected = true;
+            shareScreen();
             healthyTimer = setTimeout(() => { retries = 0; }, 15000);
             if (!announced) {
               announced = true;

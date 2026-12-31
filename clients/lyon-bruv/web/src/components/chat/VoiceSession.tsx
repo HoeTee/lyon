@@ -14,7 +14,7 @@ import { localDictation } from '../../utils/localDictation';
 import { VoiceSpeedPicker } from './VoiceSpeedPicker';
 import { createVoiceCall } from '../../utils/voiceCall';
 import { hasSpeech } from '../../utils/markdownToSpeech';
-import { useAppStore, type ThreadProjection } from '../../state/store';
+import { activateVoiceCaptures, retireVoiceCaptures, takeVoiceCaptures, useAppStore, type ThreadProjection } from '../../state/store';
 import { startBrowserDictation } from '../../utils/browserSpeech';
 export { speakVoice } from '../../utils/audioOutput';
 
@@ -165,9 +165,12 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   const requestId = uuidv7();
   call?.submitting(text.trim(), requestId);
   let turn_id: string;
+  const captures = takeVoiceCaptures(threadId, requestId, call?.id);
   try {
-    ({ turn_id } = await api.submitTurn(threadId, { text: text.trim(), options, requestId }, submitting));
+    ({ turn_id } = await api.submitTurn(threadId, { text: text.trim(), options, requestId,
+      ...(captures && { attachmentArtifactIds: captures.ids }) }, submitting));
   } catch (error) {
+    captures?.restore(error);
     call?.submitted(requestId);
     if (submitting.aborted && !signal.aborted) throw new DOMException('Unknown submission outcome', 'SubmitTimeout');
     throw error;
@@ -468,6 +471,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
 
   useLayoutEffect(
     () => {
+      activateVoiceCaptures(threadId, call.id);
       const leave = () => {
         current.current?.abort();
         current.current = null;
@@ -476,13 +480,14 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       window.addEventListener('pagehide', leave);
       return () => {
         window.removeEventListener('pagehide', leave);
+        retireVoiceCaptures(threadId, call.id);
         current.current?.abort();
         current.current = null;
         // Strict Mode immediately replays setup before the first capture.
         queueMicrotask(() => { if (!wave.current) void call.finish(); });
       };
     },
-    [call],
+    [call, threadId],
   );
   useLayoutEffect(() => {
     if (closing || !speaking || muted || settings || native.current || !navigator.mediaDevices?.getUserMedia) return;
@@ -556,7 +561,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
           const bot = bots.find(b => b.thread_id === threadId || b.main_thread_id === threadId)
             ?? bots.find(b => b.bot_id === selectedBotId);
           await realtimeVoice(route, stream, signal, {
-            threadId, job: call.job, finalReply,
+            threadId, callId: call.id, job: call.job, finalReply,
             botId: bot?.bot_id,
             botName: bot && botDisplayName(bot),
             description: bot?.profile_json?.description,

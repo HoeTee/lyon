@@ -1,5 +1,5 @@
 import { ArtifactDownload, useArtifactPreview } from '../components/common/ArtifactAccess';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { X, Copy, Check, Download } from 'lucide-react';
 import { useAppStore } from '../state/store';
 import { getMessages } from '../i18n';
@@ -27,6 +27,13 @@ export function FullscreenFileViewer() {
     if (!file || isHtml || isMd) return '';
     return highlightCode(file.content, ext);
   }, [file, ext, isHtml, isMd]);
+
+  useEffect(() => {
+    if (!file) return;
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setFullscreenFile(null); };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [file, setFullscreenFile]);
 
   if (!file) return null;
 
@@ -78,6 +85,7 @@ export function FullscreenFileViewer() {
             )}
             <button
               type="button"
+              aria-label={t.common.close}
               onClick={() => setFullscreenFile(null)}
               className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -92,7 +100,7 @@ export function FullscreenFileViewer() {
               ext === 'pdf' ? (
                 <iframe title={file.path} src={preview} sandbox="" className="h-[78vh] w-full" />
               ) : (
-                <img src={preview} alt={file.path} className="mx-auto max-h-[78vh] object-contain" />
+                <img onContextMenu={e => e.preventDefault()} src={preview} alt={file.path} className="mx-auto max-h-[78vh] object-contain" />
               )
             ) : isHtml ? (
               <iframe

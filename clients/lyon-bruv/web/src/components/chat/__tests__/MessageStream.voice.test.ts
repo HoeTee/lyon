@@ -60,6 +60,8 @@ describe('voice rows in MessageStream', () => {
     thread.appliedSeq = 1;
     useAppStore.setState({ threads: { t: thread } });
     const session = createVoiceCall('t');
+    const screen = { artifactId: 'img', filename: 'point-and-chat-1.png', pending: true, callId: session.id, createdAt: '' };
+    useAppStore.setState({ threads: { t: { ...thread, activeVoiceCallId: session.id, captures: [screen] } } });
     const run = new AbortController();
     let accept!: () => void, saved!: () => void;
     const submit = vi.spyOn(api, 'submitTurn').mockImplementation((_, __, signal) => new Promise((resolve, reject) => {
@@ -82,6 +84,8 @@ describe('voice rows in MessageStream', () => {
     };
     try {
       const reply = submitVoice('t', 'spoken question', run.signal, session);
+      expect(submit.mock.calls[0][1].attachmentArtifactIds).toEqual(['img']);
+      expect(state().threads.t.captures?.[0].pending).toBe(false);
       if (stage === 'save') {
         accept();
         await vi.waitFor(() => expect(api.saveVoiceCall).toHaveBeenCalledOnce());

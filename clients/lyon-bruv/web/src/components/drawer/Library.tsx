@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { api } from '../../api/client';
 import type { ArtifactKind, ThreadArtifact } from '../../api/types';
 import { getMessages } from '../../i18n';
-import { useAppStore, type ChatArtifactRef } from '../../state/store';
+import { isPointAndChat, useAppStore, type ChatArtifactRef } from '../../state/store';
 
 type Item = ChatArtifactRef & { createdAt?: string; seq: number };
 
@@ -49,16 +49,19 @@ function ArtifactRow({ item }: { item: Item }) {
   const downloadUrl = api.artifactDownloadUrl(item.artifactId);
   const content = <><Icon size={18} className="shrink-0 text-[var(--text-secondary)]" /><span className="truncate">{item.filename}</span></>;
   const className = 'flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-[var(--bg-hover)]';
+  if (type === 'image') return <button className={className} title={item.filename} onContextMenu={e => e.preventDefault()} onClick={() => {
+    useAppStore.getState().setFullscreenFile({ path: item.filename, content: '', previewUrl: api.artifactInlineUrl(item.artifactId), downloadUrl });
+  }}>{content}</button>;
   if (type !== 'text' || (item.sizeBytes ?? 0) > 2 * 1024 * 1024) {
     return <ArtifactDownload className={className} href={downloadUrl} filename={item.filename} title={`${t.cards.artifactDownload} · ${item.filename}`}>{content}</ArtifactDownload>;
   }
   return <button className={className} title={item.filename} onClick={async () => {
     try {
       const version = ++previewVersion;
-      const { session, selectedBotId } = useAppStore.getState();
+      const { session, selectedBotId, fullscreenPreviewVersion } = useAppStore.getState();
       const text = await api.fetchArtifactText(item.artifactId);
       const state = useAppStore.getState();
-      if (version !== previewVersion || session !== state.session || selectedBotId !== state.selectedBotId) return;
+      if (version !== previewVersion || fullscreenPreviewVersion !== state.fullscreenPreviewVersion || session !== state.session || selectedBotId !== state.selectedBotId) return;
       state.setFullscreenFile({ path: item.filename, content: text, downloadUrl });
     } catch { toast.error(t.common.unknownError); }
   }}>{content}</button>;
@@ -75,6 +78,7 @@ function ThreadLibrary({ tid }: { tid: string }) {
   const zh = locale === 'zh-CN';
   const t = getMessages(locale);
   const messages = useAppStore(s => s.threads[tid]?.messages);
+  const captures = useAppStore(s => s.threads[tid]?.captures);
   const tools = useAppStore(s => s.threads[tid]?.activeTools);
   const [hasOutputs, setHasOutputs] = useState(false);
   const [query, setQuery] = useState('');
@@ -103,7 +107,7 @@ function ThreadLibrary({ tid }: { tid: string }) {
         do {
           const page = await api.listThreadArtifacts(tid, { kind, q, limit: 100, beforeSeq: next });
           if (!active) return;
-          const rows = page.items.filter(a => a.origin !== 'user');
+          const rows = page.items.filter(a => a.origin !== 'user' || isPointAndChat({ source: a.source, artifactId: a.artifact_id, filename: a.filename || '', mimeType: a.mime_type }));
           if (rows.length) { found = true; setHasOutputs(true); }
           setItems(prev => prev.concat(rows));
           const cursor = page.has_more ? page.next_before_seq : undefined;
@@ -120,9 +124,13 @@ function ThreadLibrary({ tid }: { tid: string }) {
   }, [tid, kind, query, q, before, retry, oldest]);
 
   const files = new Map<string, Item>();
+  for (const a of captures ?? []) files.set(a.artifactId, { ...a, seq: 0 });
   for (const m of messages ?? []) {
-    if (m.role !== 'assistant') continue;
-    for (const a of m.artifacts ?? []) files.set(a.artifactId, { ...a, createdAt: m.createdAt, seq: m.seq });
+    for (const a of m.artifacts ?? []) {
+      if (m.role === 'assistant' || isPointAndChat(a)) {
+        files.set(a.artifactId, { ...a, createdAt: m.createdAt, seq: m.seq });
+      }
+    }
   }
   for (const step of tools ?? []) {
     for (const a of step.artifacts ?? []) files.set(a.artifactId, { ...a, seq: 0 });
