@@ -83,7 +83,7 @@ func TestSchemaValidationRejectsBadInputBeforeDispatchAndBadOutput(t *testing.T)
 	}
 
 	// 3. Valid input AND valid output succeeds!
-	nextOutput = json.RawMessage(`{"name":"Acme","active":true}`)
+	nextOutput = json.RawMessage(`{"name":"Ac\u0000me","active":true,"cookie":"private"}`)
 	resp, err = inv.Invoke(ctx, pluginv1.InvokeReq{
 		UserID:    "u1",
 		Target:    "crm.lookup",
@@ -91,6 +91,9 @@ func TestSchemaValidationRejectsBadInputBeforeDispatchAndBadOutput(t *testing.T)
 	})
 	if err != nil || resp.IsError || !strings.Contains(resp.Output, "Acme") {
 		t.Fatalf("expected success, got resp=%+v err=%v", resp, err)
+	}
+	if !json.Valid(resp.Data) || string(resp.Data) != resp.Output || strings.Contains(resp.Output, "private") || !strings.Contains(resp.Output, "[REDACTED]") {
+		t.Fatal("unsafe plugin output")
 	}
 }
 

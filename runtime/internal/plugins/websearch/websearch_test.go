@@ -537,6 +537,27 @@ func TestSearchProvidersAndGatewayClient(t *testing.T) {
 	}
 }
 
+func TestEmptyHitsDoNotStartMergeWindow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tavily":
+			io.WriteString(w, `{"results":[{}]}`)
+		case "/brave":
+			time.Sleep(200 * time.Millisecond)
+			io.WriteString(w, `{"web":{"results":[{"url":"https://example.org","title":"Found"}]}}`)
+		default:
+			t.Errorf("unexpected fallback %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	svc := NewService(Config{SearchHTTPClient: srv.Client(), TavilyAPIKey: "key", TavilyURL: srv.URL + "/tavily",
+		BraveAPIKey: "key", BraveURL: srv.URL + "/brave", DuckDuckGoURL: srv.URL + "/ddg", BingURL: srv.URL + "/bing"})
+	hits, err := svc.SearchWithOptions(t.Context(), SearchRequest{Query: "example"})
+	if err != nil || len(hits) != 1 || hits[0].Title != "Found" {
+		t.Fatalf("hits=%v err=%v", hits, err)
+	}
+}
+
 func TestSearchMultiProviderParallelMergeAndDedup(t *testing.T) {
 	// Barrier proves Tavily, Brave, and SearXNG execute concurrently (would deadlock if sequential).
 	var arrived atomic.Int32
@@ -781,6 +802,8 @@ func TestSearchAuto(t *testing.T) {
 				mu.Unlock()
 				q := r.URL.Query()
 				switch r.URL.Path {
+				case "/tavily":
+					_, _ = io.WriteString(w, `{"results":[{"title":"  "}]}`)
 				case "/brave":
 					_, _ = io.WriteString(w, `{"web":{"results":[]}}`)
 				case "/ddg":

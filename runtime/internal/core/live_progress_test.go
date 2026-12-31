@@ -75,6 +75,23 @@ func TestProgressPublicationFollowsCAS(t *testing.T) {
 	}
 }
 
+func TestAssistantEventStripsDecodedNUL(t *testing.T) {
+	e := setupTestEnv(t, "CLOUD", nil)
+	lt := seams.LeasedThread{ThreadID: e.threadID, UserID: e.userID}
+	resp := &seams.ModelResp{Text: "a\x00b" + `\u0000`}
+	event, err := e.brain.commitAssistantEvent(t.Context(), nil, lt, "reply", "run", resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload ThreadEventPayload
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Content != `ab\u0000` || resp.Text != payload.Content {
+		t.Fatalf("event=%q projection input=%q", payload.Content, resp.Text)
+	}
+}
+
 func TestReplyEdgeOnlyOnCommittedPublicText(t *testing.T) {
 	e := setupTestEnv(t, "CLOUD", nil)
 	ctx := t.Context()

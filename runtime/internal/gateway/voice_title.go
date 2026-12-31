@@ -148,7 +148,7 @@ func (s *PublicServer) voiceTitle(ctx context.Context, user string, call voiceCa
 		source = text
 	}
 	script := voiceTitleScript(source)
-	if script != nil && !strings.ContainsFunc(text, script) {
+	if script != nil && voiceTitleScript(text) != script {
 		text = source
 	}
 	runes := []rune(text)
@@ -163,7 +163,7 @@ func (s *PublicServer) voiceTitle(ctx context.Context, user string, call voiceCa
 			}}
 			resp, err := s.models.StreamChat(ctx, req, func(seams.ModelChunk) error { return ctx.Err() })
 			if err == nil && resp != nil {
-				if title := cleanVoiceTitle(resp.Text); title != "" && (script == nil || strings.ContainsFunc(title, script)) {
+				if title := cleanVoiceTitle(resp.Text); title != "" && (script == nil || voiceTitleScript(title) == script) {
 					return title
 				}
 			}
@@ -188,7 +188,7 @@ func (s *PublicServer) voiceTitle(ctx context.Context, user string, call voiceCa
 
 var voiceSpeakerPrefix = regexp.MustCompile(`(?i)\b(?:user|assistant)\s*[:：]`)
 
-func voiceTitleScript(source string) func(rune) bool {
+func voiceTitleScript(source string) *unicode.RangeTable {
 	var han, latin, letters int
 	for _, r := range voiceSpeakerPrefix.ReplaceAllString(source, "") {
 		if !unicode.IsLetter(r) {
@@ -202,10 +202,10 @@ func voiceTitleScript(source string) func(rune) bool {
 		}
 	}
 	switch {
-	case han*2 > letters:
-		return func(r rune) bool { return unicode.Is(unicode.Han, r) }
+	case han >= 2 || han*2 > letters:
+		return unicode.Han
 	case latin*2 > letters:
-		return func(r rune) bool { return unicode.Is(unicode.Latin, r) }
+		return unicode.Latin
 	}
 	return nil
 }
@@ -230,11 +230,11 @@ func cleanVoiceTitle(text string) string {
 	return ""
 }
 
-func voiceTitleExcerpt(text string, script func(rune) bool) string {
+func voiceTitleExcerpt(text string, script *unicode.RangeTable) string {
 	for _, part := range voiceSpeakerPrefix.Split(text, -1) {
 		title := strings.Join(strings.Fields(part), " ")
 		if script != nil {
-			idx := strings.IndexFunc(title, script)
+			idx := strings.IndexFunc(title, func(r rune) bool { return unicode.Is(script, r) })
 			if idx < 0 {
 				continue
 			}

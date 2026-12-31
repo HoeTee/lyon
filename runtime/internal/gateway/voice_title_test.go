@@ -113,6 +113,9 @@ func TestVoiceTitleTranscriptLanguage(t *testing.T) {
 	for _, tc := range []struct{ transcript, response, want string }{
 		{"嗯，好的", "A Brief Verbal Acknowledgment", "嗯，好的"},
 		{"北京今天会不会下雨", "北京天气", "北京天气"},
+		{"查一下 GitHub Copilot", "代码助手查询", "代码助手查询"},
+		{"查查 GitHub Copilot", "代码助手查询", "代码助手查询"},
+		{"Will it rain today?", "北京天气A", "Will it rain today?"},
 		{"Will it rain today?", "'Weather forecast'", "Weather forecast"},
 		{"Will it rain today?", "北京天气", "Will it rain today?"},
 		{"あしたのてんき", "あしたのてんき", "あしたのてんき"},

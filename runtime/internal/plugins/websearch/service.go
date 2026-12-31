@@ -172,7 +172,14 @@ func (s *Service) Search(ctx context.Context, req seams.WebSearchReq) ([]seams.W
 type searchProviderEntry struct {
 	name   string
 	config string
-	search func(context.Context, SearchRequest, int) ([]SearchHit, error)
+	fetch  func(context.Context, SearchRequest, int) ([]SearchHit, error)
+}
+
+func (p searchProviderEntry) search(ctx context.Context, req SearchRequest, limit int) ([]SearchHit, error) {
+	hits, err := p.fetch(ctx, req, limit)
+	return slices.DeleteFunc(hits, func(h SearchHit) bool {
+		return strings.TrimSpace(h.URL) == "" && strings.TrimSpace(h.Title) == "" && strings.TrimSpace(h.Snippet) == ""
+	}), err
 }
 
 // SearchWithOptions executes web search with optional TimeRange ("day"|"week"|"month"|"year")

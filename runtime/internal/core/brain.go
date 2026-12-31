@@ -678,7 +678,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			content = resp.Output
 			artifactID = resp.ArtifactID
 		} else if callErr != nil {
-			content = callErr.Error()
+			content = redact.Error(callErr).Error()
 		}
 		isErr := callErr != nil || (resp != nil && resp.IsError)
 		_ = b.appendToolResultEvent(runCtx, guard, lt, turn.TurnID, runID, st.StepID, meta.ToolCallID, meta.ToolName, content, isErr, artifactID)
@@ -710,7 +710,7 @@ func (b *Brain) runLeasedThread(lt seams.LeasedThread, guard *seams.LeaseGuard, 
 			st.ResultJSON = resp.Data
 		} else if callErr != nil {
 			st.Status = "FAILED"
-			st.ResultSummary = callErr.Error()
+			st.ResultSummary = redact.Error(callErr).Error()
 		}
 		st.UpdatedAt = time.Now().UTC()
 		_ = b.Repo.UpdateToolStep(runCtx, guard, st)
@@ -1774,7 +1774,7 @@ func (b *Brain) executeToolBatch(
 			if isUnknownOutcomeErr(err) {
 				return toolCallOutcome{}, false, true, err
 			}
-			errMsg := err.Error()
+			errMsg := redact.Error(err).Error()
 			return toolCallOutcome{
 				stepID:     stepID,
 				toolCallID: call.ID,
@@ -2464,6 +2464,8 @@ func (b *Brain) appendAssistantEvent(ctx context.Context, guard *seams.LeaseGuar
 }
 
 func (b *Brain) commitAssistantEvent(ctx context.Context, guard *seams.LeaseGuard, lt seams.LeasedThread, turnID, runID string, resp *seams.ModelResp) (*seams.ThreadEvent, error) {
+	// The final projection reuses this text after the event commits.
+	resp.Text = strings.ReplaceAll(resp.Text, "\x00", "")
 	var deltaCursor string
 	if tc := getToolExecCtx(ctx); tc != nil && !tc.delegated {
 		deltaCursor = tc.lastDeltaID

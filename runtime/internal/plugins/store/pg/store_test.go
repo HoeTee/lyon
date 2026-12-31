@@ -19,7 +19,7 @@ func FuzzToolResultNUL(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, value string) {
 		raw, err := json.Marshal(value)
-		if err != nil || hasNULescape(raw) != strings.ContainsRune(value, 0) {
+		if err != nil || validateJSONBBytes(raw) != !strings.ContainsRune(value, 0) {
 			t.Fatal("JSON NUL detection disagrees with decoded string")
 		}
 	})
@@ -27,7 +27,10 @@ func FuzzToolResultNUL(f *testing.F) {
 
 func TestToolResultJSONBGuard(t *testing.T) {
 	s := new(Store)
-	for _, raw := range []string{`{"private":`, ` `, `{"private":"\u0000","private":1}`, `{"private\u0000":1}`, `["private\\\u0000"]`, "\"\xff\""} {
+	for _, raw := range []string{
+		`{"private":`, ` `, `{"private":"\u0000","private":1}`, `{"private\u0000":1}`, `["private\\\u0000"]`, "\"\xff\"",
+		`"\uD800"`, `"\udfff"`, `"\uDBFF\uD800"`, `{"\ud800":1}`, `"\ud800\\uDC00"`,
+	} {
 		step := seams.ToolStep{ToolName: "web_search", StepID: "step1", ResultJSON: []byte(raw)}
 		for _, write := range []func(context.Context, *seams.LeaseGuard, seams.ToolStep) error{s.CreateToolStep, s.UpdateToolStep} {
 			err := write(t.Context(), nil, step)
@@ -36,7 +39,7 @@ func TestToolResultJSONBGuard(t *testing.T) {
 			}
 		}
 	}
-	for _, raw := range []string{"", `null`, `{"value":"\\u0000"}`, `["\u0026"]`} {
+	for _, raw := range []string{"", `null`, `{"value":"\\u0000"}`, `["\u0026"]`, `"\uD800\udc00"`, `"\udbff\uDFFF"`, `"\\uD800"`} {
 		if err := validateToolResult(seams.ToolStep{ResultJSON: []byte(raw)}); err != nil {
 			t.Fatal(err)
 		}

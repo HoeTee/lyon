@@ -231,6 +231,7 @@ func (inv *Invoker) InvokeScoped(ctx context.Context, req pluginv1.InvokeReq, al
 
 	resp, err := inv.dispatch(callCtx, tool, req)
 	if err != nil {
+		err = redact.Error(err)
 		return pluginv1.InvokeResp{
 			PluginID:   tool.PluginID,
 			ToolName:   tool.Contract.Name,
@@ -326,10 +327,7 @@ func (inv *Invoker) InvokeScoped(ctx context.Context, req pluginv1.InvokeReq, al
 	}
 
 	// Redact secrets before returning and optionally record audit trail.
-	resp.Output = redact.Text(resp.Output)
-	if len(resp.Data) > 0 {
-		resp.Data = json.RawMessage(redact.Bytes(resp.Data))
-	}
+	resp.Output, resp.Data, _ = redact.ToolOutput(resp.Output, resp.Data)
 	resp.DurationMS = time.Since(start).Milliseconds()
 
 	if inv.audit != nil {
