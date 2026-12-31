@@ -9,6 +9,7 @@ import { getMessages } from '../../../i18n';
 import { MessageStream } from '../MessageStream';
 import { api } from '../../../api/client';
 import { createVoiceCall } from '../../../utils/voiceCall';
+import { realtimeTasks } from '../../../utils/realtimeTasks';
 import { submitVoice } from '../VoiceSession';
 
 vi.mock('../ChunkedMarkdown', () => ({ ChunkedMarkdown: ({ content }: { content: string }) => content }));
@@ -139,6 +140,51 @@ describe('voice rows in MessageStream', () => {
     node.props.thread.activeTurnStatus = 'RUNNING';
     expect(renderToStaticMarkup(createElement(MessageStream, { ...node.props, hiddenCall: call.call_id }))).toContain('grok-dot');
   });
+  it('hides a voice tool echo before and after receipt while showing progress, answers and Composer steers', async () => {
+    const state = useAppStore.getState;
+    const original = state().threads;
+    useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+    const run = new AbortController();
+    const job = vi.fn();
+    const task = realtimeTasks({ threadId: 't', job, finalReply: () => undefined }, run.signal, vi.fn(), vi.fn());
+    const draw = () => renderToStaticMarkup(createElement(MessageStream, { ...stream('').props, thread: state().threads.t }));
+    const instruction = '列出时间、内容摘要和链接';
+    const frame = (seq: number, kind: string, text: string, client_request_id?: string) => state().applyPlane2Durable({
+      thread_id: 't', turn_id: 'job', seq, kind, payload: { text, client_request_id },
+    });
+    let accept!: () => void;
+    const submit = vi.spyOn(api, 'submitTurn').mockImplementation((thread_id, { requestId }) => new Promise(resolve => {
+      frame(1, 'user.message', instruction, requestId);
+      accept = () => resolve({ thread_id, turn_id: 'job', status: 'QUEUED', cursor: 0 });
+    }));
+    try {
+      const result = task('run_bot_task', { instruction, mode: 'background' });
+      expect(submit.mock.calls[0][1].requestId).toBeTruthy();
+      expect(draw()).not.toContain(instruction);
+      expect(draw()).toContain('grok-dot');
+      frame(2, 'assistant.message', 'Checking sources');
+      expect(draw()).toContain('Checking sources');
+      accept();
+      await result;
+      expect(job).toHaveBeenCalledWith('job');
+      expect(draw()).not.toContain(instruction);
+      expect(draw()).toContain('grok-dot');
+      state().appendOptimisticUserMessage('t', 'Also Monday', undefined, undefined, undefined, { id: 'typed', preserveTurn: true });
+      expect(draw()).toContain('Also Monday');
+      frame(3, 'user.message', 'Also Monday', 'typed');
+      frame(4, 'user.message', 'Legacy steer', submit.mock.calls[0][1].requestId);
+      frame(5, 'assistant.message', 'Final results');
+      expect(draw()).toContain('Legacy steer');
+      expect(draw()).toContain('Also Monday');
+      expect(draw()).toContain('Final results');
+      expect(draw()).not.toContain(instruction);
+    } finally {
+      run.abort();
+      submit.mockRestore();
+      useAppStore.setState({ threads: original });
+    }
+  });
+
   it('keeps Brain job progress and its durable result visible even with overlapping voice membership', () => {
     const node = stream('spoken');
     const { thread } = node.props;
@@ -152,7 +198,11 @@ describe('voice rows in MessageStream', () => {
     thread.activeTurnStatus = 'IDLE';
     thread.activeTools = [];
     thread.streamingText = '';
-    expect(renderJob().match(/Fresh results/g)).toHaveLength(1);
+    thread.messages.push({ id: 'd', seq: 4, role: 'user', turnId: 'spoken', content: 'Typed follow-up' });
+    const archive = renderToStaticMarkup(node);
+    expect(archive).not.toContain('hidden question');
+    expect(archive).toContain('Typed follow-up');
+    expect(archive.match(/Fresh results/g)).toHaveLength(1);
   });
   it.each([false, true])('offers only Copy and disabled Copy request ID without an ID (user: %s)', async user => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

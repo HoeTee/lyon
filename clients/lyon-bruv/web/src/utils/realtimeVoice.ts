@@ -165,7 +165,11 @@ type Call = VoiceContext & (TaskOwner | { threadId?: undefined }) & {
   connected: (interrupt: () => void, mute: (muted: boolean) => void) => void;
 };
 
-// Own the microphone until abort, transport failure or remote close.
+const retryDelays = [500, 1000, 2000, 4000, 6000];
+const pressureLimit = 64 * 1024;
+const fatalAccess = /\b(?:40[13]|4[04]0[13]|1008)\b|NotAllowedError|authenticat|unauthori|permission|api[_ -]?key|quota|forbidden/i;
+
+// Capture, controls and task subscriptions belong to the call, not the socket.
 export async function realtimeVoice(route: Route, stream: MediaStream, parent: AbortSignal, call: Call) {
   const run = new AbortController();
   const signal = AbortSignal.any([run.signal, parent]);
@@ -173,9 +177,25 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
   let timer: ReturnType<typeof setTimeout> | undefined;
   let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let healthyTimer: ReturnType<typeof setTimeout> | undefined;
+  let pressureTimer: ReturnType<typeof setTimeout> | undefined;
+  function releaseSocket() {
+    clearTimeout(timer);
+    clearTimeout(handshakeTimer);
+    clearTimeout(healthyTimer);
+    clearTimeout(pressureTimer);
+    pressureTimer = undefined;
+    if (!socket) return;
+    socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+    socket.close();
+    socket = undefined;
+  }
   try {
     signal.throwIfAborted();
     const ctx = audioContext();
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void ctx.resume().catch(() => {});
+    }, { signal });
     let connected = false;
     let speaking = false;
     function setSpeaking(active: boolean) {
@@ -191,9 +211,9 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       else setSpeaking(false);
     });
     signal.addEventListener('abort', playback.clear, { once: true });
-    const ws = socket = api.realtimeSocket(route.provider_id);
     const send = (type: string, payload = {}) => {
-      if (!signal.aborted && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, ...payload }));
+      const ws = socket;
+      if (!signal.aborted && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, ...payload }));
     };
     const qwen = /^qwen/i.test(route.model);
     const ga = !qwen && (!!route.openAI || /^gpt-realtime/i.test(route.model));
@@ -203,14 +223,13 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
     let responding = false;
     const cancelled = new Set<string>();
     const manuallyCancelled = new Set<string>();
-    const attempt = uuidv7();
-    let serial = 0;
+    let typedSerial = 0;
     let assistant = '';
     let answerId = '';
     let lastLine: TranscriptLine | undefined;
     let hasAudio = false;
     let callerSpeaking = false;
-    // The local key never changes when a later commit supplies the provider ID.
+    // Provider IDs may repeat on a new socket. Transcript keys are call-local.
     type Slot = { id: string; text: string; complete: boolean };
     const slots = new Map<string, Slot>();
     let pendingUserSlot: Slot | undefined;
@@ -233,7 +252,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       if (known) return known;
       let slot = itemId ? pendingUserSlot : current;
       if (!slot) {
-        slot = { id: itemId || uuidv7(), text: '', complete: false };
+        slot = { id: uuidv7(), text: '', complete: false };
         if (!itemId) pendingUserSlot = slot;
         current = slot;
         const insertBefore = asr ? unansweredAnchor : undefined;
@@ -273,12 +292,13 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         }, 650);
       }
     }
-    const execute = call.threadId !== undefined && realtimeTasks(call, signal, (id, result) => {
+    function announce(id: string, result: string) {
       announcements.set(id, result);
       flush();
-    }, text => {
+    }
+    const execute = call.threadId !== undefined && realtimeTasks(call, signal, announce, text => {
       if (!connected || !contextEnabled) return;
-      send('conversation.item.create', { event_id: `typed-${++serial}`, item: { type: 'message', role: 'user',
+      send('conversation.item.create', { event_id: `typed-${++typedSerial}`, item: { type: 'message', role: 'user',
         content: [{ type: 'input_text', text: `Typed in chat (already submitted, acknowledge only): ${text}` }] } });
       followUp = true;
       flush();
@@ -297,9 +317,19 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       }
       partialCalls.delete(call_id);
       handled.add(call_id);
+      const originSocket = socket;
       const originResponse = msg.response_id || response;
       const result = await execute(name, args).catch(() => ({ status: 'error', error: 'Task execution failed' }));
       if (signal.aborted || !result) return;
+      const terminal = ['completed', 'failed', 'error'].includes(result.status);
+      if (originSocket !== socket) {
+        // The replacement session has no matching function call to answer.
+        if (name === 'run_bot_task' && terminal) {
+          const text = 'result' in result ? result.result : 'error' in result ? result.error : undefined;
+          if (text?.trim()) announce(('turn_id' in result && result.turn_id) || call_id, text);
+        }
+        return;
+      }
       let output = JSON.stringify(result);
       if (name === 'run_bot_task' && result.status === 'error') {
         console.warn('Voice task failed:', 'error' in result ? result.error : result.status);
@@ -310,7 +340,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       }
       send('conversation.item.create', { item: { type: 'function_call_output', call_id, output } });
       if (originResponse && manuallyCancelled.has(originResponse)) return;
-      if (name === 'check_task_status' || ['completed', 'failed', 'error'].includes(result.status)) followUp = true;
+      if (name === 'check_task_status' || terminal) followUp = true;
       flush();
     }
     const interrupt = (manual: boolean) => {
@@ -330,12 +360,43 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
     await new Promise<never>((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       const fail = () => reject(new Error('Realtime voice disconnected'));
-      timer = setTimeout(fail, 15000);
-      ws.onerror = ws.onclose = fail;
+      let retries = 0;
+      let captureReady: Promise<void> | undefined;
+      let announced = false;
+      function disconnect(detail = '') {
+        if (signal.aborted || !socket) return;
+        if (!announced || fatalAccess.test(detail) || retries >= retryDelays.length) return fail();
+        connected = false;
+        releaseSocket();
+        clearTimeout(quietTimer);
+        quietTimer = undefined;
+        if (speaking) call.speaking(false);
+        interrupt(false);
+        responding = callerSpeaking = false;
+        ignored = hasAudio = followUp = false;
+        requesting = undefined;
+        response = assistant = answerId = '';
+        pendingUserSlot = current = answered = undefined;
+        unansweredAnchor = undefined;
+        slots.clear();
+        handled.clear();
+        partialCalls.clear();
+        cancelled.clear();
+        manuallyCancelled.clear();
+        timer = setTimeout(connect, retryDelays[retries++]);
+      }
       let inputRate = qwen ? 16000 : 24000;
       const encoder = () => pcmEncoder(ctx.sampleRate, inputRate, audio => {
-        if (muted) return;
-        if (ws.bufferedAmount >= 64 * 1024) return fail();
+        if (muted || !connected || !socket) return;
+        if (socket.bufferedAmount >= pressureLimit) {
+          pressureTimer ??= setTimeout(() => {
+            pressureTimer = undefined;
+            if (socket && socket.bufferedAmount >= pressureLimit) disconnect();
+          }, 10000);
+          return;
+        }
+        clearTimeout(pressureTimer);
+        pressureTimer = undefined;
         send('input_audio_buffer.append', { audio });
       });
       let encode = encoder();
@@ -346,185 +407,199 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         stream.getTracks().forEach(track => { track.enabled = !value; });
         encode = encoder(); // Discard any partial frame across a mute boundary.
       };
-      let started = false;
-      const start = () => {
-        if (started || signal.aborted) return;
-        started = true;
-        clearTimeout(timer);
-        void capture(ctx, stream, signal, data => {
-          if (signal.aborted || muted || !data.length) return;
-          if (!playback.playing) call.meter(Math.min(1, 9 * Math.sqrt(data.reduce((sum, n) => sum + n * n, 0) / data.length)));
-          encode(data);
-        }).then(() => {
-          if (signal.aborted) return;
-          connected = true;
-          call.connected(() => interrupt(true), mute);
-          if (speaking) call.speaking(true);
-          flush();
-        }, reject);
-      };
-      let configAttempt = 0;
-      let acknowledged = false;
-      const session = sessionConfig(route, ga, qwen, call);
-      function updateSession() {
-        send('session.update', { event_id: `session-config-${++configAttempt}`, session });
-      }
-      function configure() {
-        if (configAttempt || signal.aborted) return;
-        clearTimeout(handshakeTimer);
-        updateSession();
-        if (!ga) start();
-      }
-      function retryConfig(eventId: string | undefined, detail: string) {
-        if (!qwen || !configAttempt || /auth|api[_ -]?key|permission|forbidden|quota|rate.limit|server.error|fatal|\b40[13]\b/i.test(detail)) return false;
-        const tools = /tools/i.test(detail);
-        if (eventId !== `session-config-${configAttempt}` &&
-            (acknowledged || eventId?.startsWith('session-config-') || !(tools || /transcription|qwen3-asr/i.test(detail)))) return false;
-        if (tools && session.tools !== voiceTools) session.tools = voiceTools;
-        else if (!tools && 'input_audio_transcription' in session) delete session.input_audio_transcription;
-        else return false;
-        updateSession();
-        return true;
-      }
-      ws.onopen = () => {
-        if (!qwen) configure();
-        else handshakeTimer = setTimeout(configure, 1500);
-      };
-      ws.onmessage = event => {
+      function connect() {
         if (signal.aborted) return;
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === 'session.updated' || msg.type === 'session.created') {
-            const rate = msg.session?.input_audio_sample_rate ?? msg.session?.audio?.input?.format?.rate;
-            if (qwen && (rate === 16000 || rate === 24000) && rate !== inputRate) {
-              inputRate = rate;
-              encode = encoder();
+        let ws: WebSocket;
+        try { ws = socket = api.realtimeSocket(route.provider_id); }
+        catch (error) { reject(error); return; }
+        timer = setTimeout(disconnect, 15000);
+        ws.onclose = event => disconnect(`${event?.code} ${event?.reason}`);
+        ws.onerror = event => disconnect(event instanceof ErrorEvent
+          ? `${event.message} ${event.error}` : String(event));
+        inputRate = qwen ? 16000 : 24000;
+        encode = encoder();
+        let started = false;
+        const start = () => {
+          if (started || signal.aborted) return;
+          started = true;
+          clearTimeout(timer);
+          captureReady ??= capture(ctx, stream, signal, data => {
+            if (signal.aborted || !connected || muted || !data.length) return;
+            if (!playback.playing) call.meter(Math.min(1, 9 * Math.sqrt(data.reduce((sum, n) => sum + n * n, 0) / data.length)));
+            encode(data);
+          });
+          void captureReady.then(() => {
+            if (signal.aborted || ws !== socket) return;
+            connected = true;
+            healthyTimer = setTimeout(() => { retries = 0; }, 15000);
+            if (!announced) {
+              announced = true;
+              call.connected(() => interrupt(true), mute);
             }
-            if (qwen) configure();
-            if (msg.type === 'session.updated') {
-              acknowledged = true;
-              start();
-            }
-            return;
-          }
-          const id = msg.response_id || msg.response?.id;
-          // VAD may be speaker echo. Stop playback, but only explicit cancellation vetoes tools.
-          if (msg.type === 'response.function_call_arguments.done' ||
-              ((msg.type === 'response.output_item.added' || msg.type === 'response.output_item.done') &&
-                (msg.item?.type === 'function_call' || msg.call_id || msg.item?.call_id || msg.item?.function?.call_id))) {
-            if (!manuallyCancelled.has(id || response)) void invoke(msg);
-            return;
-          }
-          if (id && cancelled.has(id) && !(msg.type === 'response.done' && id === response)) return;
-          if (msg.type === 'error') {
-            // Audio can still be scheduled after response.done on the wire.
-            if (String(msg.error?.event_id ?? '').startsWith('typed-')) {
-              contextEnabled = false;
-              return;
-            }
-            if (msg.error?.code === 'conversation_already_has_active_response') {
-              if (requesting === 'followUp') followUp = true;
-              requesting = undefined;
-              responding = true;
-              return;
-            }
-            if (msg.error?.code === 'response_cancel_not_active') return;
-            if (retryConfig(msg.error?.event_id ?? msg.event_id, JSON.stringify(msg))) return;
-            return fail();
-          }
-          if (msg.type === 'input_audio_buffer.speech_started') {
-            beginSpeech();
-            userSlot(msg.item_id);
-            callerSpeaking = true;
-            clearTimeout(quietTimer);
-            quietTimer = undefined;
-            return interrupt(false);
-          }
-          if (msg.type === 'input_audio_buffer.speech_stopped' || msg.type === 'input_audio_buffer.committed') {
-            if (msg.type === 'input_audio_buffer.speech_stopped' && current === answered && !callerSpeaking) beginSpeech();
-            userSlot(msg.item_id);
-            callerSpeaking = false;
-            return flush();
-          }
-          if (msg.type === 'conversation.item.input_audio_transcription.delta' ||
-              msg.type === 'conversation.item.input_audio_transcription.completed') {
-            if (!msg.item_id && current?.complete) current = undefined;
-            const slot = userSlot(msg.item_id, true);
-            if (slot.complete) return;
-            slot.complete = msg.type.endsWith('.completed');
-            if (slot.complete && pendingUserSlot === slot) pendingUserSlot = undefined;
-            if (slot.complete && typeof msg.transcript === 'string' && !msg.transcript.trim()) {
-              if (msg.item_id) slots.delete(msg.item_id);
-              return removeSlot(slot);
-            }
-            const partial = (typeof msg.text === 'string' ? msg.text : '') + (typeof msg.stash === 'string' ? msg.stash : '');
-            if (typeof msg.transcript === 'string' && msg.transcript.trim()) slot.text = msg.transcript;
-            else if (partial) slot.text = partial;
-            else if (typeof msg.delta === 'string') slot.text += msg.delta;
-            if (slot.text.trim()) call.transcript({ role: 'user', id: slot.id, text: slot.text });
-            return;
-          }
-          if (msg.type === 'response.created' || (id && id !== response)) {
-            lastLine = undefined;
-            hasAudio = false;
-            responding = true;
-            if (response && response !== id) answerId = '';
-            response = id || '';
-            if (!response) manuallyCancelled.delete('');
-            ignored = false;
-            assistant = '';
-            serial++;
-            if (msg.type === 'response.created') {
-              answerId = response || `answer-${attempt}-${serial}`;
-              unansweredAnchor = !requesting && current === answered ? answerId : undefined;
-              call.transcript({ role: 'assistant', id: answerId, text: '' });
-            }
-            answered = current;
-          }
-          if (msg.type === 'response.done') {
-            if (msg.response?.status === 'failed') return fail();
-            if (requesting && requesting !== 'followUp') announcements.delete(requesting.announcement);
-            requesting = undefined;
-            responding = false;
+            if (speaking) call.speaking(true);
             flush();
-            if (!playback.playing) setSpeaking(false);
-            ignored = false;
-            assistant = '';
-            answerId = '';
-            serial++;
-            return;
-          }
-          if (ignored) return;
-          if (!responding && msg.type.startsWith('response.')) {
-            lastLine = undefined;
-            hasAudio = false;
-          }
-          if (msg.type.startsWith('response.')) responding = true;
-          if (msg.type === 'response.audio.delta' || msg.type === 'response.output_audio.delta') {
-            if (!hasAudio) playback.resetDuration();
-            hasAudio = true;
-            playback.play(decode(ctx, msg.delta));
-            setSpeaking(true);
-          } else if (/^response\.(output_)?(audio_transcript|text)\.(delta|done)$/.test(msg.type)) {
-            const next = msg.transcript ?? msg.text ?? assistant + (msg.delta ?? '');
-            if (!next || next === assistant) return;
-            assistant = next;
-            answerId ||= msg.item_id || response || `answer-${attempt}-${serial}`;
-            lastLine = { role: 'assistant', id: answerId, text: next.trim() };
-            call.transcript(lastLine);
-          }
-        } catch { fail(); }
-      };
+          }, reject);
+        };
+        let configAttempt = 0;
+        let acknowledged = false;
+        const session = sessionConfig(route, ga, qwen, call);
+        function updateSession() {
+          send('session.update', { event_id: `session-config-${++configAttempt}`, session });
+        }
+        function configure() {
+          if (configAttempt || signal.aborted) return;
+          clearTimeout(handshakeTimer);
+          updateSession();
+          if (!ga) start();
+        }
+        function retryConfig(eventId: string | undefined, detail: string) {
+          if (!qwen || !configAttempt || /auth|api[_ -]?key|permission|forbidden|quota|rate.limit|server.error|fatal|\b40[13]\b/i.test(detail)) return false;
+          const tools = /tools/i.test(detail);
+          if (eventId !== `session-config-${configAttempt}` &&
+              (acknowledged || eventId?.startsWith('session-config-') || !(tools || /transcription|qwen3-asr/i.test(detail)))) return false;
+          if (tools && session.tools !== voiceTools) session.tools = voiceTools;
+          else if (!tools && 'input_audio_transcription' in session) delete session.input_audio_transcription;
+          else return false;
+          updateSession();
+          return true;
+        }
+        ws.onopen = () => {
+          if (!qwen) configure();
+          else handshakeTimer = setTimeout(configure, 1500);
+        };
+        ws.onmessage = event => {
+          if (signal.aborted) return;
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'session.updated' || msg.type === 'session.created') {
+              const rate = msg.session?.input_audio_sample_rate ?? msg.session?.audio?.input?.format?.rate;
+              if (qwen && (rate === 16000 || rate === 24000) && rate !== inputRate) {
+                inputRate = rate;
+                encode = encoder();
+              }
+              if (qwen) configure();
+              if (msg.type === 'session.updated') {
+                acknowledged = true;
+                start();
+              }
+              return;
+            }
+            const id = msg.response_id || msg.response?.id;
+            // VAD may be speaker echo. Stop playback, but only explicit cancellation vetoes tools.
+            if (msg.type === 'response.function_call_arguments.done' ||
+                ((msg.type === 'response.output_item.added' || msg.type === 'response.output_item.done') &&
+                  (msg.item?.type === 'function_call' || msg.call_id || msg.item?.call_id || msg.item?.function?.call_id))) {
+              if (!manuallyCancelled.has(id || response)) void invoke(msg);
+              return;
+            }
+            if (id && cancelled.has(id) && !(msg.type === 'response.done' && id === response)) return;
+            if (msg.type === 'error') {
+              const detail = JSON.stringify(msg.error ?? msg);
+              if (fatalAccess.test(detail)) return fail();
+              if (/timeout|timed.out|connection.closed|network.error/i.test(detail)) return disconnect();
+              // Audio can still be scheduled after response.done on the wire.
+              if (String(msg.error?.event_id ?? '').startsWith('typed-')) {
+                contextEnabled = false;
+                return;
+              }
+              if (msg.error?.code === 'conversation_already_has_active_response') {
+                if (requesting === 'followUp') followUp = true;
+                requesting = undefined;
+                responding = true;
+                return;
+              }
+              if (msg.error?.code === 'response_cancel_not_active') return;
+              if (retryConfig(msg.error?.event_id ?? msg.event_id, JSON.stringify(msg))) return;
+              return fail();
+            }
+            if (msg.type === 'input_audio_buffer.speech_started') {
+              beginSpeech();
+              userSlot(msg.item_id);
+              callerSpeaking = true;
+              clearTimeout(quietTimer);
+              quietTimer = undefined;
+              return interrupt(false);
+            }
+            if (msg.type === 'input_audio_buffer.speech_stopped' || msg.type === 'input_audio_buffer.committed') {
+              if (msg.type === 'input_audio_buffer.speech_stopped' && current === answered && !callerSpeaking) beginSpeech();
+              userSlot(msg.item_id);
+              callerSpeaking = false;
+              return flush();
+            }
+            if (msg.type === 'conversation.item.input_audio_transcription.delta' ||
+                msg.type === 'conversation.item.input_audio_transcription.completed') {
+              if (!msg.item_id && current?.complete) current = undefined;
+              const slot = userSlot(msg.item_id, true);
+              if (slot.complete) return;
+              slot.complete = msg.type.endsWith('.completed');
+              if (slot.complete && pendingUserSlot === slot) pendingUserSlot = undefined;
+              if (slot.complete && typeof msg.transcript === 'string' && !msg.transcript.trim()) {
+                if (msg.item_id) slots.delete(msg.item_id);
+                return removeSlot(slot);
+              }
+              const partial = (typeof msg.text === 'string' ? msg.text : '') + (typeof msg.stash === 'string' ? msg.stash : '');
+              if (typeof msg.transcript === 'string' && msg.transcript.trim()) slot.text = msg.transcript;
+              else if (partial) slot.text = partial;
+              else if (typeof msg.delta === 'string') slot.text += msg.delta;
+              if (slot.text.trim()) call.transcript({ role: 'user', id: slot.id, text: slot.text });
+              return;
+            }
+            if (msg.type === 'response.created' || (id && id !== response)) {
+              lastLine = undefined;
+              hasAudio = false;
+              responding = true;
+              if (response && response !== id) answerId = '';
+              response = id || '';
+              if (!response) manuallyCancelled.delete('');
+              ignored = false;
+              assistant = '';
+              if (msg.type === 'response.created') {
+                answerId = uuidv7();
+                unansweredAnchor = !requesting && current === answered ? answerId : undefined;
+                call.transcript({ role: 'assistant', id: answerId, text: '' });
+              }
+              answered = current;
+            }
+            if (msg.type === 'response.done') {
+              if (msg.response?.status === 'failed') return fail();
+              if (requesting && requesting !== 'followUp') announcements.delete(requesting.announcement);
+              requesting = undefined;
+              responding = false;
+              flush();
+              if (!playback.playing) setSpeaking(false);
+              ignored = false;
+              assistant = '';
+              answerId = '';
+              return;
+            }
+            if (ignored) return;
+            if (!responding && msg.type.startsWith('response.')) {
+              lastLine = undefined;
+              hasAudio = false;
+            }
+            if (msg.type.startsWith('response.')) responding = true;
+            if (msg.type === 'response.audio.delta' || msg.type === 'response.output_audio.delta') {
+              if (!hasAudio) playback.resetDuration();
+              hasAudio = true;
+              playback.play(decode(ctx, msg.delta));
+              setSpeaking(true);
+            } else if (/^response\.(output_)?(audio_transcript|text)\.(delta|done)$/.test(msg.type)) {
+              const next = msg.transcript ?? msg.text ?? assistant + (msg.delta ?? '');
+              if (!next || next === assistant) return;
+              assistant = next;
+              answerId ||= uuidv7();
+              lastLine = { role: 'assistant', id: answerId, text: next.trim() };
+              call.transcript(lastLine);
+            }
+          } catch { fail(); }
+        };
+      }
+      connect();
     });
   } finally {
-    clearTimeout(timer);
     clearTimeout(idleTimer);
-    clearTimeout(handshakeTimer);
     run.abort();
-    if (socket) {
-      socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
-      socket.close();
-    }
+    releaseSocket();
     stream.getTracks().forEach(track => track.stop());
   }
 }

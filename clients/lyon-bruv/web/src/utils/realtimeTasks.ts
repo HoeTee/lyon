@@ -1,6 +1,7 @@
 import { api } from '../api/client';
+import { uuidv7 } from '../api/uuidv7';
 import { resolveProgress } from '../components/chat/FloatingTaskBar';
-import { retired, useAppStore, type ThreadProjection } from '../state/store';
+import { createEmptyThreadProjection, retired, useAppStore, type ThreadProjection } from '../state/store';
 
 export const voiceTools = [
   {
@@ -34,6 +35,8 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
   const background = new Set<string>();
   let latestResult: { id: string; reply: string | null } | undefined;
   const requests = new Set<string>();
+  // Only claim late echoes submitted by this call, not a prior call on the thread.
+  const unresolved = new Set<string>();
   const seen = new Set<number>();
   function observe() {
     const current = thread();
@@ -55,9 +58,22 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     // submitTurn, so even a durable echo preceding their receipt is excluded.
     const last = current.messages.at(-1);
     if (last?.optimistic && last.request_id && last.role === 'user') requests.add(last.request_id);
-    if (!requests.size) return;
+    if (!requests.size && !unresolved.size) return;
     for (const m of current.messages) {
-      if (m.role !== 'user' || m.optimistic || m.seq <= 0 || !m.request_id || !requests.delete(m.request_id) || seen.has(m.seq)) continue;
+      if (m.role !== 'user' || m.optimistic || m.seq <= 0 || !m.request_id) continue;
+      const requestId = m.request_id;
+      const turnId = m.turnId;
+      if (turnId && current.voiceJobByRequest?.[requestId] === null && unresolved.delete(requestId)) {
+        useAppStore.setState(({ threads }) => {
+          const t = threads[owner.threadId];
+          return { threads: { ...threads, [owner.threadId]: {
+            ...t, voiceJobByRequest: { ...t.voiceJobByRequest, [requestId]: turnId },
+          } } };
+        });
+        owner.job(turnId);
+        continue;
+      }
+      if (!requests.delete(requestId) || seen.has(m.seq)) continue;
       seen.add(m.seq);
       if (m.content.trim()) typed(brief(m.content));
     }
@@ -104,36 +120,49 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     const mode = args.mode === 'background' ? 'background' : 'wait';
     // The receipt may arrive after hangup. Only cancel the local wait, never the turn.
     const { sessionEpoch } = useAppStore.getState();
-    const before = thread();
+    const requestId = uuidv7();
+    const before = thread() ?? createEmptyThreadProjection(owner.threadId);
     const started = Date.now();
     const idle = (t: ThreadProjection) => !t.activeTurnId && (t.activeTurnStatus === 'IDLE' || t.activeTurnStatus === 'FAILED');
-    const optimistic = before && idle(before);
-    if (optimistic) {
-      useAppStore.setState(({ threads }) => ({ threads: { ...threads, [owner.threadId]: {
-        ...before, activeTurnStatus: 'QUEUED', turnStartedAt: started,
-      } } }));
+    const optimistic = idle(before);
+    // Plane 2 can echo the instruction before the HTTP receipt.
+    const tracked = { ...before.voiceJobByRequest, [requestId]: null };
+    for (const oldest of Object.keys(tracked).slice(0, -64)) {
+      delete tracked[oldest];
     }
-    const receipt = await api.submitTurn(owner.threadId, { text: instruction.trim() }).catch(() => undefined);
-    const turn_id = receipt?.turn_id;
+    for (const id of unresolved) if (tracked[id] !== null) unresolved.delete(id);
+    unresolved.add(requestId);
+    useAppStore.setState(({ threads }) => ({ threads: { ...threads, [owner.threadId]: {
+      ...before, voiceJobByRequest: tracked,
+      ...(optimistic && { activeTurnStatus: 'QUEUED' as const, turnStartedAt: started }),
+    } } }));
+    const receipt = await api.submitTurn(owner.threadId, { text: instruction.trim(), requestId }).catch(() => undefined);
     if (useAppStore.getState().sessionEpoch !== sessionEpoch) return;
+    const echoed = thread()?.voiceJobByRequest?.[requestId];
+    const turn_id = receipt?.turn_id || echoed || thread()?.messages.find(m => m.role === 'user' && m.request_id === requestId)?.turnId;
+    if (turn_id) unresolved.delete(requestId);
     useAppStore.setState(state => {
       const current = state.threads[owner.threadId];
-      if (!current || current.activeTurnId) return state;
-      const pending = optimistic && current.activeTurnStatus === 'QUEUED' && current.turnStartedAt === started;
-      if (!turn_id || retired(current, turn_id)) {
-        if (!pending) return state;
-        return { threads: { ...state.threads, [owner.threadId]: { ...current,
-          activeTurnStatus: before.activeTurnStatus, turnStartedAt: before.turnStartedAt,
-        } } };
+      if (!current) return state;
+      const next = { ...current };
+      // A timeout is ambiguous. Keep the request until an echo or eviction.
+      if (turn_id && current.voiceJobByRequest?.[requestId] === null) {
+        next.voiceJobByRequest = { ...current.voiceJobByRequest, [requestId]: turn_id };
       }
-      if (!pending && !idle(current)) return state;
-      return { threads: { ...state.threads, [owner.threadId]: { ...current,
-        activeTurnId: turn_id, activeTurnStatus: 'QUEUED', turnStartedAt: started, activeTurnRevision: 0,
-        deltaTurnId: turn_id, deltaCursor: '0-0',
-      } } };
+      const pending = optimistic && !current.activeTurnId && current.activeTurnStatus === 'QUEUED' && current.turnStartedAt === started;
+      if (!turn_id || retired(current, turn_id)) {
+        if (pending) {
+          next.activeTurnStatus = before.activeTurnStatus;
+          next.turnStartedAt = before.turnStartedAt;
+        }
+      } else if (pending || idle(current)) {
+        Object.assign(next, { activeTurnId: turn_id, activeTurnStatus: 'QUEUED', turnStartedAt: started, activeTurnRevision: 0,
+          deltaTurnId: turn_id, deltaCursor: '0-0' });
+      }
+      return { threads: { ...state.threads, [owner.threadId]: next } };
     });
     if (!turn_id) return { status: 'error', error: 'Task submission failed', submissionFailed: true };
-    owner.job(turn_id);
+    if (turn_id !== echoed) owner.job(turn_id);
     if (signal.aborted) return;
     const duplicate = jobs.has(turn_id);
     jobs.add(turn_id);

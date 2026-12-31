@@ -4,6 +4,7 @@ import type { VoiceCall } from '../../../api/types';
 import { loadVoiceCalls, useAppStore, upsertVoiceCall, type ChatMessage } from '../../../state/store';
 import { createVoiceCall, recoverHistoryTurns } from '../../../utils/voiceCall';
 import { messageGrouping } from '../../../utils/messageGrouping';
+import { realtimeTasks } from '../../../utils/realtimeTasks';
 import { callDuration, saveCallFeedback, voiceTimeline } from '../voiceTimeline';
 
 const at = (seconds: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
@@ -26,6 +27,33 @@ describe('voice feedback', () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     useAppStore.setState({ threads: original });
+  });
+
+  it('shows a paginated steer after a job reply even when the initial instruction is unloaded', () => {
+    const messages = [message(20, 'a', 'assistant'), message(21, 'a')];
+    const page = { ...source, messages, nextBeforeSeq: 19, voiceCalls: [{ ...call, job_turn_ids: ['a'] }] };
+    expect(voiceTimeline(page).rows).toEqual(messages);
+    expect(voiceTimeline({ ...page, voiceJobByRequest: { reused: 'a' },
+      messages: [messages[0], { ...messages[1], request_id: 'reused' }] }).rows).toHaveLength(2);
+  });
+
+  it('bounds timed-out requests and associates a late durable echo with the voice job', async () => {
+    useAppStore.setState({ threads: {} });
+    const run = new AbortController();
+    const job = vi.fn();
+    const task = realtimeTasks({ threadId: 't', job, finalReply: () => undefined }, run.signal, vi.fn(), vi.fn());
+    const submit = vi.spyOn(api, 'submitTurn').mockRejectedValue(new Error('timeout'));
+    const thread = () => useAppStore.getState().threads.t;
+    try {
+      for (let i = 0; i < 65; i++) await task('run_bot_task', { instruction: 'lookup' });
+      expect(Object.keys(thread().voiceJobByRequest!)).toEqual(submit.mock.calls.slice(1).map(([, body]) => body.requestId));
+      const requestId = submit.mock.calls[64][1].requestId!;
+      useAppStore.getState().applyPlane2Durable({ thread_id: 't', turn_id: 'job', seq: 1, kind: 'user.message',
+        payload: { text: 'lookup', client_request_id: requestId } });
+      expect(job).toHaveBeenCalledWith('job');
+      expect(thread().voiceJobByRequest?.[requestId]).toBe('job');
+      expect(voiceTimeline(thread()).rows).toEqual([]);
+    } finally { run.abort(); }
   });
 
   it('recovers missing history membership from durable seq without replaying deltas or moving live cursors', async () => {
