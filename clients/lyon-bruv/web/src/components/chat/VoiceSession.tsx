@@ -498,6 +498,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
     dispatch('connect');
     void (async () => {
       let operation: VoiceOperation = 'capture';
+      let nativeCall = true;
       try {
         await Promise.resolve();
         signal.throwIfAborted();
@@ -507,6 +508,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         meter(0);
         const route = await realtimeRoute(signal);
         signal.throwIfAborted();
+        nativeCall = !!route;
         cascade.current = !route;
         const ready = () => {
           if (signal.aborted) return;
@@ -616,8 +618,10 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
           setPanel('transcript');
           return;
         }
-        dispatch(error instanceof DOMException && error.name === 'SubmitTimeout' ? 'submitUnknown' : voiceError(error, operation));
-        setPanel('transcript');
+        const failure = error instanceof DOMException && error.name === 'SubmitTimeout' ? 'submitUnknown' : voiceError(error, operation);
+        dispatch(failure);
+        if (nativeCall) toast.error(getMessages(useAppStore.getState().locale).voiceSession[failure]);
+        else setPanel('transcript');
       } finally {
         if (current.current === run) {
           current.current = null;
@@ -642,6 +646,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       : labels[state.phase];
   return (
     <>
+      {cascade.current && <span role="status" className="sr-only">{statusText}</span>}
       <button
         ref={wave}
         className="voice-wave"
@@ -690,20 +695,11 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       {panel === 'transcript' && (
         <div ref={scroll} className="voice-panel voice-transcript flex max-h-[50vh] w-[340px] max-w-[calc(100vw-24px)] motion-safe:scroll-smooth flex-col gap-2 overflow-auto p-4 text-sm break-words"
           onScroll={({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32; }}>
-          <p role="status" className={state.error ? 'text-white/60' : 'sr-only'}>
-            {statusText}
-          </p>
-          {!transcript.length && !text && !state.error && <p className="py-4 text-center text-white/50">
+          {!transcript.length && !text && <p className="py-4 text-center text-white/50">
             {locale === 'zh-CN' ? '暂无语音转写' : 'No speech transcribed yet'}
           </p>}
           {transcript.map((row, i) => <p key={row.id ? `${row.role}-${row.id}` : i} className="voice-bubble" data-interrupted={row.interrupted} data-role={row.role}>{row.text}</p>)}
           {text && <p className="voice-bubble" data-role="user">{text}</p>}
-          {state.error && (
-            <div className="mt-3 flex flex-wrap gap-3 text-left text-xs underline">
-              <button onClick={() => dispatch('cancel')}>{labels.start}</button>
-              {state.error !== 'noSpeech' && state.error !== 'submitUnknown' && <SpeechRecovery />}
-            </div>
-          )}
         </div>
       )}
     </>

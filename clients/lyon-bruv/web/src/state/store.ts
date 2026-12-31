@@ -135,6 +135,7 @@ export interface ThreadProjection {
   lastFinishedTurn?: { id: string; reply: string | null };
   finishedTurns?: { id: string; reply: string | null }[];
   voiceCalls?: VoiceCall[];
+  voiceJobByRequest?: Record<string, string | null>; // null until the submit receipt arrives
   voiceRequestByTurn?: Record<string, string>;
   unresolvedVoice?: { requestId: string; afterSeq: number; accept: (turnId: string) => void }[];
   voiceSubmission?: { callId: string; requestId: string; afterSeq: number; text: string };

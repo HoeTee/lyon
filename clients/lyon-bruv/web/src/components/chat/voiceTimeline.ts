@@ -34,7 +34,7 @@ export function callDuration(call: VoiceCall) {
 }
 
 type TimelineSource = Pick<ThreadProjection, 'threadId' | 'messages' | 'voiceCalls' | 'activeTurnId' |
-  'streamingText' | 'streamingThinking' | 'nextBeforeSeq' | 'voiceSubmission' | 'voiceRequestByTurn'>;
+  'streamingText' | 'streamingThinking' | 'nextBeforeSeq' | 'voiceSubmission' | 'voiceRequestByTurn' | 'voiceJobByRequest'>;
 
 export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hiddenCallId?: string) {
   const calls = new Map<string, CallRow>();
@@ -46,6 +46,16 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
     });
   }
   const jobs = new Set([...calls.values()].flatMap(row => row.call.job_turn_ids ?? []));
+  const jobRequests = new Map(Object.entries(thread.voiceJobByRequest ?? {}));
+  const knownJobs = new Set<string>();
+  for (const turn of jobRequests.values()) if (turn) knownJobs.add(turn);
+  if (jobRequests.size) for (const message of thread.messages) {
+    if (message.role === 'user' && message.turnId && message.request_id && jobRequests.has(message.request_id)) {
+      knownJobs.add(message.turnId);
+    }
+  }
+  for (const turn of knownJobs) jobs.add(turn);
+  const seenJobs = new Set<string>();
   const byTurn = new Map<string, CallRow>();
   for (const row of calls.values()) {
     for (const id of row.call.turn_ids) if (!jobs.has(id)) byTurn.set(id, row);
@@ -60,8 +70,19 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
   if (echo?.turnId && pending) requests.set(echo.turnId, pending.requestId);
   let anchor = unreadAfter;
   function append(message: ChatMessage) {
+    // A page can start mid-job, after the initial instruction has scrolled out.
+    const turn = message.turnId;
+    if (turn && jobs.has(turn) && message.role !== 'user') seenJobs.add(turn);
     if (message.role === 'assistant' && !message.content.trim() &&
         !message.artifacts?.length && !message.thinking?.trim() && !message.failed && !message.peer) return;
+    if (message.role === 'user' && !message.optimistic && !message.peer) {
+      const first = turn && jobs.has(turn) && !seenJobs.has(turn);
+      if (first) seenJobs.add(turn);
+      // A legacy Composer steer may reuse the initial request ID.
+      if ((!turn || first) && message.request_id && jobRequests.delete(message.request_id)) return;
+      // Archives and older gateways may only identify the turn.
+      if (first && (!message.request_id || !knownJobs.has(turn))) return;
+    }
     const row = !message.peer && !message.failure && message.turnId && byTurn.get(message.turnId);
     if (!row) {
       if (pending && !jobs.has(message.turnId ?? '') && !message.peer && message.seq > pending.afterSeq &&
