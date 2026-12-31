@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api, APIError } from '../../../api/client';
 import { getMessages } from '../../../i18n';
-import { useAppStore } from '../../../state/store';
+import { createEmptyThreadProjection, useAppStore } from '../../../state/store';
 import {
   captureVoice,
   submitVoice,
@@ -345,4 +345,41 @@ it('stops waiting after three minutes without cancelling a pending voice turn du
     vi.useRealTimers();
     vi.restoreAllMocks();
   }
+});
+
+it('offers cascade recovery after 25 seconds without progress and clears it on reply', async () => {
+  vi.useFakeTimers();
+  const threads = useAppStore.getState().threads;
+  const phase = vi.fn();
+  try {
+    vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 1 });
+    const reply = submitVoice('t', 'question', new AbortController().signal, undefined, undefined, undefined, phase);
+    await vi.advanceTimersByTimeAsync(24000);
+    const t = { ...createEmptyThreadProjection('t'), activeTurnId: 'job', activeTurnStatus: 'RUNNING' as const, streamingText: 'partial' };
+    useAppStore.setState({ threads: { t } });
+    await vi.advanceTimersByTimeAsync(24999);
+    expect(phase).not.toHaveBeenCalled();
+    useAppStore.setState({ threads: { t: { ...t } } });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(phase).toHaveBeenCalledWith('stalled');
+    useAppStore.setState({ threads: { t: { ...t, activeTurnId: null, activeTurnStatus: 'IDLE', lastFinishedTurn: { id: 'job', reply: 'done' } } } });
+    await expect(reply).resolves.toBe('done');
+    expect(phase).toHaveBeenLastCalledWith('running');
+  } finally {
+    useAppStore.setState({ threads });
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+it('signals receipt before the cascade starts waiting for speech', async () => {
+  const run = new AbortController();
+  const accepted = vi.fn();
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 'test', turn_id: 'accepted', status: 'QUEUED', cursor: 1 });
+  vi.spyOn(api, 'controlTurn').mockResolvedValue({ thread_id: 'test', turn_id: 'accepted', status: 'CANCELLED', kind: 'CANCEL', revision: 1, serial: 1 });
+  const reply = submitVoice('test', '查天气', run.signal, undefined, undefined, accepted);
+  await vi.waitFor(() => expect(accepted).toHaveBeenCalledOnce());
+  run.abort();
+  await expect(reply).rejects.toThrow();
+  vi.restoreAllMocks();
 });

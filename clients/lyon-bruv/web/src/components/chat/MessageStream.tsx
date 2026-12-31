@@ -22,7 +22,7 @@ import { messageGrouping } from '../../utils/messageGrouping';
 import { preserveNativeMenu } from '../../utils/contextMenu';
 import { usePopover } from '../common/usePopover';
 import { botDisplayName } from '../common/Avatar';
-import { ChunkedMarkdown } from './ChunkedMarkdown';
+import { AssistantContent } from './WeatherCard';
 import { FloatingTaskBar } from './FloatingTaskBar';
 import { ArtifactCard, InboxItemCard, SwarmProgressCard } from './InteractiveCards';
 
@@ -247,7 +247,7 @@ export function MessageBubble({
         ) : (
           <>
             {message.thinking && <ThinkingAccordion thinking={message.thinking} />}
-            {message.content && <ChunkedMarkdown content={message.content} streaming={streaming} />}
+            {message.content && <AssistantContent zh={zh} content={message.content} streaming={streaming} />}
           </>
         )}
         {message.artifacts?.map(art => <ArtifactCard key={art.artifactId} artifact={art} />)}

@@ -22,6 +22,22 @@ const source = {
 };
 
 describe('voice feedback', () => {
+  it('reconstructs voice steers from durable IDs while preserving typed steers after reload', () => {
+    const typed = '01923456-7890-7000-8000-000000000001';
+    const state = useAppStore.getState();
+    useAppStore.setState({ threads: {} });
+    state.hydrateThreadHistory('t', [
+      { seq: 1, role: 'user', content: 'same', turn_id: 'job', client_request_id: `vsteer_${typed}` },
+      { seq: 2, role: 'user', content: 'same', turn_id: 'job', request_id: typed },
+      { seq: 3, role: 'user', content: 'same', turn_id: 'job', request_id: `vsteer_${typed}2` },
+    ], 0);
+    const thread = useAppStore.getState().threads.t;
+    expect(thread.voiceSteerByRequest).toBeUndefined();
+    expect(voiceTimeline(thread).rows).toEqual([expect.objectContaining({ request_id: typed })]);
+    const page = { ...thread, voiceCalls: [{ ...call, job_turn_ids: ['job'] }] };
+    expect(voiceTimeline(page, undefined, call.call_id).rows).toEqual([expect.objectContaining({ request_id: typed })]);
+  });
+
   const original = useAppStore.getState().threads;
   afterEach(() => {
     vi.restoreAllMocks();
@@ -249,4 +265,9 @@ describe('voice timeline', () => {
   it.each([[31, '00:31'], [35, '00:35'], [164, '02:44'], [3605, '60:05']])('formats %i elapsed seconds from call boundaries', (seconds, expected) => {
     expect(callDuration({ ...call, ended_at: at(10 + seconds) })).toBe(expected);
   });
+});
+
+it('suppresses voice control echoes by request even on a page containing only a steer', () => {
+  const rows = [{ ...message(50, 'job'), request_id: 'voice' }, { ...message(51, 'job'), request_id: 'typed' }];
+  expect(voiceTimeline({ ...source, voiceCalls: [], messages: rows, voiceSteerByRequest: { voice: 'job' } }).rows).toEqual([rows[1]]);
 });

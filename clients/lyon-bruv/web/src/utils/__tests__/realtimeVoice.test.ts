@@ -13,6 +13,7 @@ import { resolveSpeech } from '../speechRoute';
 import { callVoiceScope, realtimeRoute, realtimeVoice } from '../realtimeVoice';
 import { audioContext, streamVoice, unlockAudio } from '../audioOutput';
 
+const toolNames = ['run_bot_task', 'steer_bot_task', 'check_task_status', 'save_voice_rule'];
 class Socket {
   static OPEN = 1;
   readyState = 1;
@@ -25,6 +26,7 @@ class Socket {
   sent: Record<string, unknown>[] = [];
   send(data: string) { this.sent.push(JSON.parse(data)); }
   receive(type: string, data = {}) { this.onmessage({ data: JSON.stringify({ type, ...data }) }); }
+  // oxlint-disable-next-line typescript/no-this-alias -- test driver needs the latest provider socket
   constructor(public url: string, public protocols: string[]) { socket = this; }
 }
 let socket: Socket;
@@ -392,7 +394,7 @@ it('configures Qwen once, streams ASR into locked slots and runs nested tool cal
     expect(socket.sent).toHaveLength(1);
     expect(socket.sent[0]).toMatchObject({ type: 'session.update', session: {
       input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
-      tools: ['run_bot_task', 'check_task_status'].map(name => ({ type: 'function', function: {
+      tools: toolNames.map(name => ({ type: 'function', function: {
         name, description: expect.any(String), parameters: { type: 'object' },
       } })),
     } });
@@ -462,7 +464,7 @@ it('retries Qwen ASR rejection without dropping tools or restarting capture', as
     expect(socket.sent[1]).toEqual({ type: 'session.update', event_id: 'session-config-2', session: rest });
     socket.receive('error', { error: { message: 'tools[0].name required' } });
     expect(socket.sent[2]).toMatchObject({ event_id: 'session-config-3', session: {
-      tools: [{ name: 'run_bot_task' }, { name: 'check_task_status' }],
+      tools: toolNames.map(name => ({ name })),
     } });
     expect(socket.sent[2].session).not.toHaveProperty('input_audio_transcription');
     socket.receive('session.updated');
@@ -480,7 +482,7 @@ it('keeps ASR on a tool-only rejection and reconnects after one flat retry', asy
   const reject = () => socket.receive('error', { error: { param: 'session.tools[0].function' } });
   reject();
   expect(socket.sent[1].session).toMatchObject({ input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
-    tools: [{ name: 'run_bot_task' }, { name: 'check_task_status' }] });
+    tools: toolNames.map(name => ({ name })) });
   reject();
   expect(socket.close).toHaveBeenCalledOnce();
   expect(socket.sent).toHaveLength(2);
@@ -1025,9 +1027,10 @@ it.each(['第一句。第二句。', null])('keeps Qwen open for a steer and wai
     vi.advanceTimersByTime(1000);
     expect(creates()).toHaveLength(0);
     socket.receive('input_audio_buffer.speech_stopped');
-    vi.advanceTimersByTime(649);
+    vi.advanceTimersByTime(12000);
     expect(creates()).toHaveLength(0);
-    vi.advanceTimersByTime(1);
+    socket.receive('response.created', { response: { id: 'delayed' } });
+    socket.receive('response.done', { response_id: 'delayed' });
     expect(creates()).toHaveLength(1);
     expect(JSON.stringify(creates()[0].response)).toContain(reply ?? 'Task failed. Check chat');
     socket.receive('response.created'); socket.receive('response.done');
@@ -1058,7 +1061,7 @@ it.each(['Done', null])('announces %j once when the same-turn steer receipt arri
     useAppStore.setState(({ threads }) => ({ threads: { t: { ...threads.t, activeTurnStatus: reply ? 'IDLE' : 'FAILED',
       activeTurnId: null, lastFinishedTurn: { id: 'job', reply } } } }));
     resolveSteer();
-    await vi.advanceTimersByTimeAsync(650);
+    await vi.advanceTimersByTimeAsync(0);
     socket.receive('response.created'); socket.receive('response.done');
     await vi.advanceTimersByTimeAsync(1000);
     const creates = socket.sent.filter(e => e.type === 'response.create');
@@ -1170,7 +1173,7 @@ it('does not resend a failed background announcement after the quiet period', as
   } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
 });
 
-it.each([true, false])('retries busy creates and announces snapshot results once (tagged: %s)', async tagged => {
+it.each([true, false])('retries busy follow-ups but dispatches snapshot results once (tagged: %s)', async tagged => {
   vi.useFakeTimers();
   const state = useAppStore.getState;
   useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
@@ -1208,9 +1211,8 @@ it.each([true, false])('retries busy creates and announces snapshot results once
     busy(); vi.advanceTimersByTime(1000);
     expect(creates()).toHaveLength(3);
     socket.receive('response.done'); vi.advanceTimersByTime(1000);
-    expect(creates()[3]?.response).toEqual(creates()[2].response);
     socket.receive('response.created'); socket.receive('response.done'); vi.advanceTimersByTime(1000);
-    expect(creates()).toHaveLength(4);
+    expect(creates()).toHaveLength(3);
     socket.receive('response.function_call_arguments.done', { call_id: 'status', name: 'check_task_status', arguments: {} });
     await vi.advanceTimersByTimeAsync(0);
     const item = socket.sent.find(e => (e.item as { call_id?: string })?.call_id === 'status')?.item as { output: string };
@@ -1245,7 +1247,7 @@ it('co-executes once per call_id, keeps jobs in chat and waits for silence befor
     vi.advanceTimersByTime(5000);
     await act(async () => { socket.onopen(); socket.receive('session.updated'); });
     const start = new Date().toISOString();
-    expect(socket.sent[0].session).toMatchObject({ tools: [{ name: 'run_bot_task' }, { name: 'check_task_status' }] });
+    expect(socket.sent[0].session).toMatchObject({ tools: toolNames.map(name => ({ name })) });
     await act(async () => {
       socket.receive('response.created', { response: { id: 'r' } });
       invoke('a', JSON.stringify({ instruction: 'search', mode: 'wait' }));
@@ -1310,4 +1312,57 @@ it('co-executes once per call_id, keeps jobs in chat and waits for silence befor
     expect(visible).not.toContain('seq-1');
     expect(visible).toContain('seq-2');
   } finally { await act(async () => root.unmount()); vi.useRealTimers(); }
+});
+
+it('renders a visible speech stall and retries the socket without duplicating capture', async () => {
+  vi.useFakeTimers();
+  useAppStore.setState({ locale: 'en-US', threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ ...body, thread_id } as VoiceCall));
+    await act(async () => { socket.onopen(); socket.receive('session.updated'); });
+    await act(async () => vi.advanceTimersByTimeAsync(75000));
+    expect(host.querySelector('[role=status]')).toBeNull();
+    await act(async () => {
+      socket.receive(asr + 'completed', { item_id: 'u1', transcript: 'hello' });
+      await vi.advanceTimersByTimeAsync(12000);
+    });
+    expect(host.querySelector('.voice-wave')?.getAttribute('data-phase')).toBe('stalled');
+    const notice = host.querySelector('[role=status]:not(.sr-only)')!;
+    expect(notice.textContent).toContain('No response received');
+    const first = socket;
+    await act(async () => { notice.querySelector('button')!.click(); await vi.advanceTimersByTimeAsync(500); });
+    expect(socket).not.toBe(first);
+    expect(host.querySelector('[role=status]')).toBeNull();
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+  } finally { await act(async () => root.unmount()); vi.useRealTimers(); }
+});
+
+it('stops buffered audio on a late steer without dispatching the same turn again', async () => {
+  vi.useFakeTimers();
+  useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { threadId: 't', job: vi.fn(), finalReply,
+    meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen(); socket.receive('session.updated');
+    socket.receive('response.function_call_arguments.done', { call_id: 'c', name: 'run_bot_task', arguments: { instruction: 'search' } });
+    await vi.advanceTimersByTimeAsync(0);
+    useAppStore.setState(({ threads }) => ({ threads: { t: { ...threads.t, activeTurnStatus: 'IDLE', activeTurnId: null,
+      lastFinishedTurn: { id: 'job', reply: '1. First. Extra.\n2. Second.' } } } }));
+    socket.receive('response.created', { response_id: 'stale' });
+    socket.receive('response.audio.delta', { response_id: 'stale', ...audio });
+    socket.receive('response.function_call_arguments.done', { call_id: 's', name: 'steer_bot_task', arguments: { instruction: '', speech_constraint: '只说第一条，一句话' } });
+    expect(sources[0].stop).toHaveBeenCalledOnce();
+    socket.receive('response.done', { response_id: 'stale' });
+    socket.receive('response.audio.delta', { response_id: 'stale', ...audio });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sources).toHaveLength(1);
+    expect(socket.sent.filter(e => e.type === 'response.create' && e.response)).toHaveLength(1);
+  } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
 });

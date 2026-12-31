@@ -34,7 +34,7 @@ export function callDuration(call: VoiceCall) {
 }
 
 type TimelineSource = Pick<ThreadProjection, 'threadId' | 'messages' | 'voiceCalls' | 'activeTurnId' |
-  'streamingText' | 'streamingThinking' | 'nextBeforeSeq' | 'voiceSubmission' | 'voiceRequestByTurn' | 'voiceJobByRequest'>;
+  'streamingText' | 'streamingThinking' | 'nextBeforeSeq' | 'voiceSubmission' | 'voiceRequestByTurn' | 'voiceJobByRequest' | 'voiceSteerByRequest'>;
 
 export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hiddenCallId?: string) {
   const calls = new Map<string, CallRow>();
@@ -78,6 +78,9 @@ export function voiceTimeline(thread: TimelineSource, unreadAfter?: string, hidd
     if (message.role === 'user' && !message.optimistic && !message.peer) {
       const first = turn && jobs.has(turn) && !seenJobs.has(turn);
       if (first) seenJobs.add(turn);
+      const steer = message.request_id && thread.voiceSteerByRequest?.[message.request_id];
+      const clientId = 'client_request_id' in message && typeof message.client_request_id === 'string' ? message.client_request_id : '';
+      if (message.request_id?.startsWith('vsteer_') || clientId.startsWith('vsteer_') || (steer && (!turn || steer === turn))) return;
       // A legacy Composer steer may reuse the initial request ID.
       if ((!turn || first) && message.request_id && jobRequests.delete(message.request_id)) return;
       // Archives and older gateways may only identify the turn.

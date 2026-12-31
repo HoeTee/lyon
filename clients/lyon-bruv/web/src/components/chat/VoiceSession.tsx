@@ -8,7 +8,7 @@ import { getMessages } from '../../i18n';
 import { outputActive, streamVoice, subscribeOutput } from '../../utils/audioOutput';
 import type { Bot } from '../../api/types';
 import { AssistantAvatar, botDisplayName } from '../common/Avatar';
-import { realtimeRoute, realtimeVoice, type TranscriptLine } from '../../utils/realtimeVoice';
+import { realtimeRoute, realtimeVoice, type VoicePhase, type TranscriptLine } from '../../utils/realtimeVoice';
 import { deadline, resolveSpeech, speechLocale } from '../../utils/speechRoute';
 import { localDictation } from '../../utils/localDictation';
 import { VoiceSpeedPicker } from './VoiceSpeedPicker';
@@ -101,11 +101,27 @@ export function finalReply(thread: ThreadProjection | undefined, id: string) {
   return exact ?? untagged;
 }
 
-function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?: (text: string) => void) {
+type ReplyPhase = (phase: 'running' | 'stalled') => void;
+
+function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?: (text: string) => void, phase?: ReplyPhase) {
   return new Promise<string>((resolve, reject) => {
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let progress = '';
+    let stalled = false;
+    const advance = () => {
+      clearTimeout(watchdog);
+      if (stalled) phase?.('running');
+      stalled = false;
+      watchdog = setTimeout(() => {
+        stalled = true;
+        phase?.('stalled');
+      }, 25000);
+    };
     const finish = (text?: string | null, timedOut = false) => {
       unsubscribe();
       clearTimeout(timeout);
+      clearTimeout(watchdog);
+      if (stalled && !signal.aborted) phase?.('running');
       signal.removeEventListener('abort', cancel);
       if (text) resolve(text);
       else reject(timedOut ? new DOMException('Playback wait expired', 'TimeoutError') : new Error('No completed reply'));
@@ -115,10 +131,17 @@ function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?:
     const check = () => {
       const thread = useAppStore.getState().threads[threadId];
       const text = finalReply(thread, id);
-      if (text !== undefined) finish(text);
+      if (text !== undefined) return finish(text);
+      if (thread?.activeTurnId !== id || (thread.deltaTurnId && thread.deltaTurnId !== id)) return;
+      const next = JSON.stringify([thread.activeTurnStatus, thread.activeTurnRevision, thread.deltaCursor,
+        thread.streamingText.length, thread.streamingThinking.length, thread.activeTools.map(tool => [tool.stepId, tool.status])]);
+      if (progress !== next || (thread.streamingText && thread.streamingText !== last)) {
+        progress = next;
+        advance();
+      }
       // assistant.message clears the draft before turn.completed. Do not erase
       // the spoken cursor in between those two durable events.
-      else if (thread?.activeTurnId === id && (!thread.deltaTurnId || thread.deltaTurnId === id) && thread.streamingText && thread.streamingText !== last) {
+      if (thread.streamingText && thread.streamingText !== last) {
         last = thread.streamingText;
         draft?.(last);
       }
@@ -126,11 +149,12 @@ function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?:
     const timeout = setTimeout(() => finish(null, true), 180000);
     const unsubscribe = useAppStore.subscribe(check);
     signal.addEventListener('abort', cancel);
+    advance();
     check();
   });
 }
 
-export async function submitVoice(threadId: string, text: string, signal: AbortSignal, call?: ReturnType<typeof createVoiceCall>, draft?: (text: string) => void) {
+export async function submitVoice(threadId: string, text: string, signal: AbortSignal, call?: ReturnType<typeof createVoiceCall>, draft?: (text: string) => void, accepted?: () => void, phase?: ReplyPhase) {
   const { selectedModelOverride, reasoningEffort } = useAppStore.getState();
   const caps = api.getCachedCapabilities();
   const options: Record<string, unknown> = !caps || caps.features.voice_mode ? { voice_mode: true } : {};
@@ -149,6 +173,7 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
     throw error;
   }
   call?.submitted(requestId, turn_id);
+  if (!signal.aborted) accepted?.();
   const interrupt = () => {
     if (finalReply(useAppStore.getState().threads[threadId], turn_id) === undefined) {
       void api.controlTurn(threadId, turn_id, { kind: 'CANCEL' }).then(receipt => {
@@ -164,7 +189,7 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   }
   signal.addEventListener('abort', interrupt);
   try {
-    const reply = await waitForReply(threadId, turn_id, signal, draft);
+    const reply = await waitForReply(threadId, turn_id, signal, draft, phase);
     signal.throwIfAborted();
     return reply;
   } finally {
@@ -350,13 +375,14 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
   compact?: boolean; owner?: Bot; onReturn?: () => void;
   threadId: string; onCall?: (id: string) => void; onCollapse?: () => void; onClose: () => void }) {
   const [state, dispatch] = useReducer(transition, { phase: 'idle' });
+  const [phase, setPhase] = useState<VoicePhase>('listening');
   const [leg, setLeg] = useState<'recognition' | 'thinking' | 'playback'>('recognition');
   const [muted, setMuted] = useState(false);
   const [panel, setPanel] = useState<'voice' | 'transcript' | null>(null);
   const [text, setText] = useState('');
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
   const cascade = useRef(false);
-  const native = useRef<{ interrupt: () => void; mute: (value: boolean) => void } | null>(null);
+  const native = useRef<{ retry: () => void; interrupt: () => void; mute: (value: boolean) => void } | null>(null);
   const [readyAt, setReadyAt] = useState<number>();
   const [elapsed, setElapsed] = useState(0);
   useLayoutEffect(() => {
@@ -495,7 +521,15 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
     const run = new AbortController();
     current.current = run;
     const { signal } = run;
+    setPhase('listening');
     dispatch('connect');
+    let stall: ReturnType<typeof setTimeout> | undefined;
+    const watch = (phase: VoicePhase) => {
+      setPhase(phase);
+      clearTimeout(stall);
+      stall = setTimeout(() => setPhase('stalled'), 12000);
+    };
+    signal.addEventListener('abort', () => clearTimeout(stall), { once: true });
     void (async () => {
       let operation: VoiceOperation = 'capture';
       let nativeCall = true;
@@ -529,9 +563,10 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
             instructions: bot?.profile_json?.instructions,
             messages: threads[threadId]?.messages,
             meter,
-            connected(interrupt, mute) {
+            phase: setPhase,
+            connected(interrupt, mute, retry = () => run.abort()) {
               ready();
-              native.current = { interrupt, mute };
+              native.current = { interrupt, mute, retry };
               dispatch('nativeListening');
             },
             speaking(active) { dispatch(active ? 'nativeSpeaking' : 'nativeListening'); },
@@ -548,14 +583,22 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         if (status && status !== 'IDLE' && status !== 'FAILED') return dispatch('cancel');
         const input = await captureVoice(signal, {
           serverDefault: true, meter,
-          text: value => { if (!signal.aborted) setText(value); },
+          text: value => {
+            if (signal.aborted) return;
+            if (value.trim() && !stall) watch('speech_detected');
+            setText(value);
+          },
           mediaReady: ready,
           listening: (finish) => {
+            clearTimeout(stall);
+            stall = undefined;
+            setPhase('listening');
             stop.current = finish;
             dispatch(operation === 'audio' ? 'retry' : 'start');
             operation = 'capture';
           },
           recorded: () => {
+            watch('transcribing');
             operation = 'audio';
             dispatch('recorded');
           },
@@ -566,6 +609,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         setTranscript(rows => [...rows, { role: 'user', text: input }]);
         operation = 'submit';
         setLeg('thinking');
+        watch('dispatching');
         dispatch('transcribed');
         playback.current = new AbortController();
         const playing = AbortSignal.any([signal, playback.current.signal]);
@@ -574,6 +618,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
           if (started || playing.aborted) return;
           started = true;
           setLeg('playback');
+          setPhase('speaking');
           dispatch('ready');
         } });
         const answer = (text: string) => setTranscript(rows => [
@@ -592,7 +637,10 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         const response = await submitVoice(threadId, input, signal, call, draft => {
           answer(draft);
           queue.update(draft);
-        });
+        }, () => {
+          clearTimeout(stall);
+          setPhase('running');
+        }, setPhase);
         signal.throwIfAborted();
         answer(response);
         void queue.finish(response);
@@ -633,8 +681,11 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
     })();
   }, [closing, muted, settings, busy, state, threadId, capturing, output, call]);
 
+  const stalled = phase === 'stalled' && !state.error;
+  const recovery = stalled || state.error;
   if (compact) return <button type="button" className="voice-pill" onClick={onReturn}
     title={owner ? botDisplayName(owner) : labels.title}>
+    {recovery && <span>{t.common.retry}</span>}
     {owner && <AssistantAvatar bot={owner} size="sm" />}
     <span className="size-1.5 rounded-full bg-[var(--bot-accent)] motion-safe:animate-pulse" />
     {[Math.floor(elapsed / 60), elapsed % 60].map(n => String(n).padStart(2, '0')).join(':')}
@@ -646,9 +697,24 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
       : labels[state.phase];
   return (
     <>
-      {cascade.current && <span role="status" className="sr-only">{statusText}</span>}
+      {recovery && !closing ? <div role="status" className="absolute inset-x-0 top-full z-10 mt-2 flex rounded-2xl bg-[#202020] shadow-lg max-w-[calc(100vw-24px)] items-center gap-3 p-3 text-sm">
+        <span>{!stalled ? statusText : cascade.current && state.phase === 'thinking'
+          ? (locale === 'zh-CN' ? '任务暂无进展。继续等待，或取消并重试。' : 'No task progress. Keep waiting or cancel and retry.')
+          : (locale === 'zh-CN' ? '未收到语音响应，请重试或检查麦克风' : 'No response received — retry or check mic')}</span>
+        <button className="shrink-0 rounded-full bg-white px-3 py-1 text-black" onClick={() => {
+          setMuted(false);
+          setPanel(null);
+          if (native.current) return native.current.retry();
+          current.current?.abort();
+          current.current = null;
+          playback.current?.abort();
+          playback.current = null;
+          dispatch('cancel');
+        }}>{t.common.retry}</button>
+      </div> : cascade.current && <span role="status" className="sr-only">{statusText}</span>}
       <button
         ref={wave}
+        data-phase={state.error ? 'error' : phase}
         className="voice-wave"
         title={speaking ? (locale === 'zh-CN' ? '停止播放' : 'Stop speaking') : listening ? labels.send : statusText}
         disabled={closing || ((!listening || !!native.current) && !speaking && !state.error)}
