@@ -441,7 +441,6 @@ export function WorkbenchView() {
   useEffect(() => {
     if (voiceOwner && !owner) setVoiceOwner(undefined);
   }, [voiceOwner, owner]);
-  const composer = useRef<{ insert: (quote: string) => void }>(null);
   const island = useRef<HTMLDivElement>(null);
   const [resizing, setResizing] = useState(false);
   const voiceActive = !!voiceThread && voiceThread === activeThreadId;
@@ -458,11 +457,6 @@ export function WorkbenchView() {
     }
     unlockAudio();
     stopOutput();
-    if (island.current && !voiceActive && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      island.current.style.setProperty('--name-width', `${island.current.offsetWidth}px`);
-      // Establish a numeric starting width before switching the pill contents.
-      void island.current.offsetWidth;
-    }
     if (window.innerWidth < 1024) setDrawerOpen(false);
     if (activeBot) setVoiceOwner({ thread: activeThreadId, bot: activeBot.bot_id, epoch, sessionId, userId });
   };
@@ -622,7 +616,10 @@ export function WorkbenchView() {
   const maxDrawerWidth = width >= 1024 ? Math.min(560, width - RAIL_WIDTH - MIN_CHAT_WIDTH) : 560;
   const drawerWidth = Math.min(preferredDrawerWidth, maxDrawerWidth);
   const availableWidth = width - (width >= 1024 && drawerOpen && activeBot ? drawerWidth : 0);
-  const rail = availableWidth <= AUTO_RAIL_MAX_VIEWPORT;
+  const [expandedNarrow, setExpandedNarrow] = useState(false);
+  const narrow = availableWidth <= AUTO_RAIL_MAX_VIEWPORT;
+  const rail = narrow && !expandedNarrow;
+  useEffect(() => { if (!narrow) setExpandedNarrow(false); }, [narrow]);
   useEffect(() => {
     if (rail) setDragWidth(undefined);
   }, [rail]);
@@ -643,7 +640,16 @@ export function WorkbenchView() {
 
   const accent = useAppStore(s => s.accentMode);
   useEffect(() => {
-    if (userId) void useAppStore.getState().syncPreferences().catch(() => toast.error(getMessages(useAppStore.getState().locale).common.unknownError));
+    if (!userId) return;
+    const reload = () => useAppStore.getState().syncPreferences();
+    const refresh = () => { if (!document.hidden) void reload().catch(() => {}); };
+    void reload().catch(() => toast.error(getMessages(useAppStore.getState().locale).common.unknownError));
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
   }, [userId]);
   const [retainDrawer, setRetainDrawer] = useState(drawerOpen);
   const resizingLayout = resizing || viewportResizing || dragWidth !== undefined;
@@ -714,7 +720,7 @@ export function WorkbenchView() {
       {/* Desktop Left Sidebar sitting seamlessly on chrome */}
       <div inert={!!watch || marketOpen} className="relative hidden h-full min-w-0 border-r-[0.5px] border-[var(--border-hairline)] sm:block">
         <ErrorBoundary regionName="sidebar">
-          <LeftSidebar rail={rail} dragging={dragWidth !== undefined} onSelectAssistant={handleSelectAssistant} />
+          <LeftSidebar rail={rail} onExpand={() => setExpandedNarrow(narrow)} dragging={dragWidth !== undefined} onSelectAssistant={handleSelectAssistant} />
         </ErrorBoundary>
         {!rail && <SidebarDivider viewport={availableWidth} width={displayedWidth} onDrag={setDragWidth} />}
       </div>
@@ -735,7 +741,7 @@ export function WorkbenchView() {
 
       <main inert={!!watch || !!managed || marketOpen} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-pane)] pt-safe">
         {/* Grok Bot Floating Header Island (NO full-width border-b bar!) */}
-        <div className="pointer-events-none absolute inset-x-0 top-[calc(10px+env(safe-area-inset-top))] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
+        <div className="pointer-events-none select-none absolute inset-x-0 top-[calc(10px+env(safe-area-inset-top))] z-20 flex h-10 items-center justify-between px-3 sm:px-4">
           {/* Left mobile menu / back button */}
           <div className="pointer-events-auto flex items-center gap-1">
             <button
@@ -760,26 +766,19 @@ export function WorkbenchView() {
           </div>
 
           {activeBot && (
-            <div ref={island} className="voice-island" data-active={voiceActive && !collapsing} data-collapse={voiceActive && collapsing}
-              onTransitionEnd={(e) => {
-                if ((!voiceActive || collapsing) && e.target === e.currentTarget && e.propertyName === 'width') {
-                  e.currentTarget.style.removeProperty('--name-width');
-                }
-              }}>
+            <div className="voice-island" data-active="false">
               <AssistantAvatar bot={activeBot} size="sm" switchKey={activeBot.bot_id} />
-              <button type="button" aria-expanded={drawerOpen} aria-hidden={voiceActive} tabIndex={voiceActive ? -1 : 0}
+              <button type="button" aria-expanded={drawerOpen}
                 onPointerEnter={preloadDrawer} onFocus={preloadDrawer} onClick={() => setDrawerOpen(!drawerOpen)} title={t.chat.openDetails}
                 className="island-name truncate text-[0.9375rem] font-medium">
                 {(activeThread?.cloudWaking || activeThread?.activeTools.some(tool => tool.executionKind === 'CLOUD' && tool.status === 'running')) &&
                   <span title={activeThread.cloudWaking ? t.inspector.waking : t.inspector.awake} className="mr-2 inline-block size-2 animate-pulse rounded-full bg-cyan-400" />}
                 {botDisplayName(activeBot)}
               </button>
-              {voiceThread && <VoiceSession key={voiceThread} threadId={voiceThread} onCall={setVoiceCall}
-                compact={!voiceActive} owner={owner} onReturn={() => owner && handleSelectAssistant(owner)}
-                onCollapse={() => setCollapsing(true)} onClose={() => setVoiceOwner(undefined)} />}
+
             </div>
           )}
-          <div ref={share.ref} className={`pointer-events-auto relative ${voiceActive ? 'hidden md:block' : ''}`}>
+          <div ref={share.ref} className="pointer-events-auto relative">
             <button type="button" aria-label={t.chat.share} aria-expanded={share.open} onClick={() => share.setOpen(!share.open)}
               className="h-9 rounded-full bg-[#202020]/95 px-2.5 text-sm text-white backdrop-blur-md hover:bg-[#292929] md:px-4">
               <Share2 size={16} className="md:hidden" /><span className="hidden md:inline">{t.chat.share}</span>
@@ -806,7 +805,7 @@ export function WorkbenchView() {
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-linear-to-b from-[var(--bg-pane)] via-[var(--bg-pane)] to-transparent" />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4 bg-linear-to-t from-[var(--bg-pane)] to-transparent" />
                 <NavigatePeer.Provider value={handleSelectAssistant}>
-                <MessageStream onAddToChat={quote => composer.current?.insert(quote)} hiddenCall={voiceActive ? voiceCall : undefined}
+                <MessageStream hiddenCall={voiceActive ? voiceCall : undefined}
                   bot={activeBot}
                   thread={activeThread}
                   threadInboxItems={threadInboxItems}
@@ -817,7 +816,13 @@ export function WorkbenchView() {
                 />
                 </NavigatePeer.Provider>
               </div>
-              <Composer ref={composer}
+              {voiceThread && <div ref={island} className="voice-island voice-dock" data-active={voiceActive} data-collapse={collapsing}>
+                {voiceActive && owner && <AssistantAvatar bot={owner} size="sm" />}
+                <VoiceSession key={voiceThread} threadId={voiceThread} onCall={setVoiceCall}
+                compact={!voiceActive} owner={owner} onReturn={() => owner && handleSelectAssistant(owner)}
+                onCollapse={() => setCollapsing(true)} onClose={() => setVoiceOwner(undefined)} />
+              </div>}
+              <Composer
                 key={activeThreadId}
                 voiceSessionOpen={!!voiceThread && !collapsing}
                 onOpenVoiceSession={openVoice}

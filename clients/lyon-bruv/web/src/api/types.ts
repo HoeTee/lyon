@@ -1,4 +1,5 @@
 export interface APIErrorBody {
+  preferences?: Preferences;
   code: string;
   message: string;
   trace_id?: string;
@@ -117,7 +118,14 @@ export interface AccountSkill {
   enabled?: boolean;
 }
 
+export interface SidebarPreferences {
+  revision: number;
+  sections: { id: string; name: string; bot_ids: string[]; collapsed?: boolean }[];
+  pinned_bot_ids: string[];
+}
+
 export interface Preferences {
+  sidebar?: SidebarPreferences;
   timezone: string;
   accent: string;
   language: 'auto' | 'zh-CN' | 'en-US';
@@ -696,6 +704,8 @@ export interface SpeechCapabilities {
 }
 
 export interface VoiceUtterance {
+  request_id?: string;
+  message_id?: string;
   id: string;
   role: 'user' | 'assistant';
   text: string;
@@ -705,6 +715,7 @@ export interface VoiceUtterance {
 }
 
 export interface VoiceCall {
+  request_id?: string;
   utterances?: VoiceUtterance[];
   feedback_comment?: string;
   title_status?: 'pending' | 'ready' | 'failed';

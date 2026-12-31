@@ -103,11 +103,11 @@ it('centers wrapped pins with constant pitch, preserves append order and stacks 
   expect(host.querySelector<HTMLElement>('[data-pin]')!.style.flexBasis).toBe('100%');
 });
 
-it('offers four groups and eight commands, then six on pins, and marks a selected row unread', async () => {
+it('offers seven commands, then six on pins, and marks a selected row unread', async () => {
   render();
   key(row('Alpha'), 'F10');
-  expect(labels()).toEqual(['Pin', 'Move to new section', 'Mark as unread', 'New window', 'Rename Bot', 'Copy conversation ID', 'Hide from sidebar', 'Delete']);
-  expect(menu().querySelectorAll('hr')).toHaveLength(3);
+  expect(labels()).toEqual(['Pin', 'Move to', 'Mark as unread', 'New window', 'Copy conversation ID', 'Hide from sidebar', 'Delete']);
+  expect(menu().querySelectorAll('hr')).toHaveLength(2);
   await click('Mark as unread');
   expect(row('Alpha').querySelector('.sidebar-unread')).toBeTruthy();
   expect(row('Alpha').querySelector('.bot-idle')).toBeTruthy();
@@ -162,15 +162,14 @@ it.each(['row', 'pin', 'rail'])('shows one fixed dot and the open request ahead 
   expect(row('Bravo').querySelector('.bot-waiting')).toBeTruthy();
 });
 
-it('prioritizes an open request over thinking dots and opens its Needs you item', async () => {
+it('prioritizes an open request over thinking dots without adding extra bot menu items', async () => {
   useAppStore.setState({ bots: [{ ...bots[0], progress_json: { status: 'RUNNING', current_action: 'thinking' } }],
     inboxItems: [{ ...request, payload_json: { reason: 'Take control: Verify the order' } }] });
   render();
   expect(row('Alpha').querySelector('.grok-dot')).toBeNull();
   expect(row('Alpha').textContent).toContain('Waiting for you: Verify the order');
   open('Alpha');
-  await click('Needs you');
-  expect(useAppStore.getState()).toMatchObject({ needsYouOpen: true, inboxFocus: 'first' });
+  expect(labels()).not.toContain('Needs you');
 });
 
 it('keeps waiting through a reply and does not replay it when the request closes', () => {
@@ -214,24 +213,48 @@ it('restarts the smile on a new reply only, keeping unread after 1800ms and acro
   expect(row('Bravo').querySelector('.sidebar-unread')).toBeTruthy();
 });
 
-it.each([true, false])('selects an inline name, cancels or commits with the current revision (rail=%s)', async rail => {
-  const patch = vi.spyOn(api, 'patchBot').mockResolvedValue({ ...bots[0], profile_json: { display_name: 'Edited' } });
-  vi.spyOn(api, 'botRevision').mockResolvedValue({ bot: bots[0], etag: 'revision' });
-  render(rail);
-  open('Alpha');
-  await click('Rename Bot');
-  const input = host.querySelector('input')!;
-  expect(document.activeElement).toBe(input);
-  expect([input.selectionStart, input.selectionEnd]).toEqual([0, 5]);
-  key(input, 'Escape');
-  expect(patch).not.toHaveBeenCalled();
-  open('Alpha');
-  await click('Rename Bot');
+it('collapses, renames, reorders and deletes only the section shell', async () => {
+  useAppStore.setState({ sidebarSections: [{ id: '1', name: 'One', botIds: ['Alpha'] }] });
+  render();
+  const header = () => host.querySelector<HTMLButtonElement>('section > button')!;
+  await click('One');
+  expect(header().getAttribute('aria-expanded')).toBe('false');
+  expect(row('Alpha').closest('[inert]')).toBeTruthy();
+  await click('One');
+  expect(row('Alpha').closest('[inert]')).toBeNull();
+  rightClick(header());
+  expect(labels()).toEqual(['Rename', 'Move up', 'Move down', 'Delete', 'Create section']);
+  expect(menu().querySelectorAll('button:disabled')).toHaveLength(2);
+  await click('Rename');
   const edit = host.querySelector('input')!;
-  edit.value = ' Edited ';
-  await act(async () => { edit.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
-  expect(patch).toHaveBeenCalledWith('Alpha', { profile_json: { display_name: 'Edited' } }, 'revision');
-  expect(row('Edited')).toBeTruthy();
+  edit.value = 'Team';
+  key(edit, 'Enter');
+  rightClick(header());
+  await click('Create section');
+  const second = host.querySelector('input')!;
+  second.value = 'Cancelled';
+  key(second, 'Escape');
+  expect(host.textContent).not.toContain('Cancelled');
+  rightClick(header());
+  expect(menu().querySelector('button:disabled')?.textContent).toBe('Move up');
+  await click('Move down');
+  const team = host.querySelector('section[aria-label="Team"] > button')!;
+  expect(header()).not.toBe(team);
+  rightClick(team);
+  expect(menu().querySelector('button:disabled')?.textContent).toBe('Move down');
+  await click('Move up');
+  expect(header()).toBe(team);
+  rightClick(team);
+  await click('Delete');
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain('Ungrouped');
+  await click('Cancel');
+  expect(team.isConnected).toBe(true);
+  rightClick(team);
+  await click('Delete');
+  await click('Delete');
+  expect(team.isConnected).toBe(false);
+  expect(row('Alpha').closest('section')).toBeNull();
+  expect(useAppStore.getState().bots).toEqual(bots);
 });
 
 it('keeps the copy menu open and shows a check only after main conversation ID is written', async () => {
@@ -253,17 +276,23 @@ it('keeps the copy menu open and shows a check only after main conversation ID i
 it('creates an editable section and moves another bot into it', async () => {
   render();
   open('Alpha');
-  await click('Move to new section');
-  expect(host.textContent).toContain('Unassigned');
+  await click('Move to');
+  await click('Create section');
+  expect(host.textContent).toContain('Ungrouped');
   const edit = host.querySelector('input')!;
   edit.value = 'Team';
   key(edit, 'Enter');
   open('Bravo');
   await click('Move to');
-  await act(async () => menu().querySelector('button')!.click());
+  await act(async () => menu().querySelector<HTMLButtonElement>('[data-move] button')!.click());
   expect(host.querySelector('section[aria-label="Team"]')!.contains(row('Bravo'))).toBe(true);
   expect(useAppStore.getState().sidebarSections[0].botIds).toEqual(['Alpha', 'Bravo']);
   expect(JSON.parse(localStorage.getItem('lyon-bruv:sidebarSections:')!)[0]).toMatchObject({ name: 'Team', botIds: ['Alpha', 'Bravo'] });
+  open('Bravo');
+  await click('Move to');
+  expect(menu().querySelector('[data-move] .lucide-check')).toBeTruthy();
+  await act(async () => [...menu().querySelectorAll('button')].find(b => b.textContent === 'Ungrouped')!.click());
+  expect(row('Bravo').closest('section')).toBeNull();
 });
 
 it('requires confirmation in a named dialog before deleting and protects the primary bot', async () => {
@@ -300,4 +329,75 @@ it('sorts by activity, shares thinking dots across rows and pins and portals a r
   act(() => vi.advanceTimersByTime(400));
   expect(document.body.querySelector('[role="tooltip"]')?.textContent).toContain('Comparing results');
   expect(host.querySelector('[role="tooltip"]')).toBeNull();
+});
+
+const state = useAppStore.getState;
+const account = { user_id: 'sync-user', username: 'sync', role: 'user' };
+const prefs = (revision: number, pins: string[] = []) => ({
+  accent: 'bot_color', timezone: 'auto', spell_check: true, language: 'en-US' as const,
+  sidebar: { revision, pinned_bot_ids: pins, sections: [] },
+});
+
+it('migrates legacy sidebar once and serializes edits behind the returned revision', async () => {
+  vi.useFakeTimers();
+  localStorage.clear();
+  localStorage.setItem('lyon-bruv:sidebarSections:sync-user', JSON.stringify([{ id: 'team', name: 'Team', botIds: ['Bravo'] }]));
+  localStorage.setItem('lyon-bruv:pinnedBotIds', JSON.stringify(['Alpha']));
+  state().setAuthState(account);
+  state().setBots(bots);
+  const get = vi.spyOn(api, 'getPreferences').mockResolvedValue(prefs(0));
+  let finish!: (value: ReturnType<typeof prefs>) => void;
+  const put = vi.spyOn(api, 'updatePreferences').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValue(prefs(2));
+  await state().syncPreferences();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(put).toHaveBeenCalledWith({ expected_sidebar_revision: 0, sidebar: {
+    sections: [{ id: 'team', name: 'Team', bot_ids: ['Bravo'], collapsed: false }], pinned_bot_ids: ['Alpha'],
+  } });
+  state().togglePinBot('Charlie');
+  state().setSidebarSections([{ ...state().sidebarSections[0], collapsed: true }]);
+  expect(state().pinnedBotIds).toEqual(['Alpha', 'Charlie']);
+  expect(JSON.parse(localStorage.getItem('lyon-bruv:pinnedBotIds:sync-user')!)).toEqual(['Alpha', 'Charlie']);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(put).toHaveBeenCalledOnce();
+  finish(prefs(1));
+  await vi.advanceTimersByTimeAsync(500);
+  expect(put).toHaveBeenLastCalledWith({ expected_sidebar_revision: 1, sidebar: {
+    sections: [{ id: 'team', name: 'Team', bot_ids: ['Bravo'], collapsed: true }], pinned_bot_ids: ['Alpha', 'Charlie'],
+  } });
+  get.mockResolvedValue(prefs(3));
+  await state().syncPreferences();
+  expect(state().pinnedBotIds).toEqual([]);
+  expect(state().sidebarSections).toEqual([]);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(put).toHaveBeenCalledTimes(2);
+});
+
+it('accepts authoritative sections and reconciles a real 409 response without a retry loop', async () => {
+  vi.useFakeTimers();
+  localStorage.clear();
+  state().setAuthState(account);
+  state().setBots(bots);
+  const initial = prefs(4, ['Bravo']);
+  const latest = prefs(6, ['Charlie']);
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...initial, sidebar: { ...initial.sidebar,
+    sections: [{ id: 'remote', name: 'Shared', bot_ids: ['Delta'], collapsed: true }] } }))
+    .mockResolvedValueOnce(Response.json({ code: 'STALE_REVISION', message: 'Conflict', preferences: latest }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json(prefs(7)));
+  vi.stubGlobal('fetch', fetch);
+  await state().syncPreferences();
+  expect(state().sidebarSections).toEqual([{ id: 'remote', name: 'Shared', botIds: ['Delta'], collapsed: true }]);
+  state().togglePinBot('Alpha');
+  expect(state().pinnedBotIds).toEqual(['Bravo', 'Alpha']);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1][0]).toBe('/v1/me/preferences');
+  expect(fetch.mock.calls[1][1].method).toBe('PUT');
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({ expected_sidebar_revision: 4, request_id: expect.any(String) });
+  expect(state().pinnedBotIds).toEqual(['Charlie']);
+  expect(state().sidebarSections).toEqual([]);
+  expect(localStorage.getItem('lyon-bruv:sidebarSections:sync-user')).toBe('[]');
+  state().togglePinBot('Charlie');
+  await vi.advanceTimersByTimeAsync(300);
+  expect(JSON.parse(fetch.mock.calls[2][1].body).expected_sidebar_revision).toBe(6);
 });

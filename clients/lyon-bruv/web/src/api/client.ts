@@ -2,7 +2,7 @@ import { uuidv7 } from './uuidv7';
 import type { AudioVoice, SpeechCapabilities, VoiceCall } from './types';
 import type {
   APIErrorBody,
-  AccountUsage, Preferences, McpBinding, McpBindingUpdate,
+  AccountUsage, Preferences, SidebarPreferences, McpBinding, McpBindingUpdate,
   AccountSkill, McpServer, AudioRoute, BotBundles, BotBundleUpdate, CreateSpeechProvider, SpeechCatalog, SpeechModel, SpeechProvider,
   AuthLoginResp,
   AuthMethodsResp,
@@ -39,6 +39,7 @@ import type {
 } from './types';
 
 export class APIError extends Error {
+  readonly preferences?: Preferences;
   readonly status: number;
   readonly code: string;
   readonly traceId?: string;
@@ -47,6 +48,7 @@ export class APIError extends Error {
   constructor(status: number, body: Partial<APIErrorBody>, fallbackMessage?: string) {
     super(body.message || fallbackMessage || `HTTP ${status}`);
     this.name = 'APIError';
+    this.preferences = body.preferences;
     this.status = status;
     this.code = body.code || (status === 401 ? 'UNAUTHORIZED' : 'HTTP_ERROR');
     this.traceId = body.trace_id;
@@ -439,7 +441,9 @@ export class LyonClient {
     return this.request<Preferences>('GET', '/v1/me/preferences');
   }
 
-  updatePreferences(patch: Partial<Preferences>) {
+  updatePreferences(patch: Partial<Omit<Preferences, 'sidebar'>> & {
+    sidebar?: Omit<SidebarPreferences, 'revision'>; expected_sidebar_revision?: number;
+  }) {
     return this.request<Preferences>('PUT', '/v1/me/preferences', { body: { ...patch, request_id: uuidv7() } });
   }
 
@@ -841,7 +845,9 @@ export class LyonClient {
   }
 
   saveVoiceCall(threadId: string, body: Pick<VoiceCall, 'call_id' | 'started_at' | 'turn_ids'> &
-    Partial<Pick<VoiceCall, 'ended_at' | 'summary' | 'utterances' | 'job_turn_ids'>>) {
+    Partial<Pick<VoiceCall, 'ended_at' | 'summary' | 'job_turn_ids'>> & {
+      utterances?: Omit<NonNullable<VoiceCall['utterances']>[number], 'message_id' | 'request_id'>[];
+    }) {
     return this.request<VoiceCall>('POST', `/v1/threads/${encodeURIComponent(threadId)}/voice-calls`, {
       keepalive: !!body.ended_at && new TextEncoder().encode(JSON.stringify(body)).length < 65000, signal: AbortSignal.timeout(15000),
       body: { ...body, request_id: uuidv7() },

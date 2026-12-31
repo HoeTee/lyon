@@ -1,8 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { preserveNativeMenu } from '../../utils/contextMenu';
-import { CloudCog, LayoutGrid, Plus, Search, EyeOff, ChevronDown, X } from 'lucide-react';
-import { toast } from 'sonner';
-import { api } from '../../api/client';
+import { PanelLeftOpen, CloudCog, LayoutGrid, Plus, Search, EyeOff, ChevronDown, X } from 'lucide-react';
 import type { Bot } from '../../api/types';
 import { BotContextMenu, changeVisibility, type MenuPosition } from './BotContextMenu';
 import { partitionBots, useAppStore } from '../../state/store';
@@ -19,7 +17,7 @@ function InlineName({ name, label, finish }: { name: string; label: string; fini
     input.current?.select();
   }, []);
   return <div className="flex h-[54px] items-center px-2">
-    <input ref={input} data-sidebar-edit aria-label={label} defaultValue={name} className="min-w-0 flex-1 rounded-lg bg-[var(--bg-elevated)] px-2 py-1 text-sm outline outline-[var(--accent)]"
+    <input ref={input} data-sidebar-edit maxLength={80} aria-label={label} defaultValue={name} className="min-w-0 flex-1 rounded-lg bg-[var(--bg-elevated)] px-2 py-1 text-sm outline outline-[var(--accent)]"
       onBlur={() => finish()} onKeyDown={e => {
         e.stopPropagation();
         if (e.nativeEvent.isComposing) return;
@@ -29,31 +27,15 @@ function InlineName({ name, label, finish }: { name: string; label: string; fini
   </div>;
 }
 
-async function renameBot(bot: Bot, display_name: string) {
-  const state = useAppStore.getState();
-  const currentSession = () => state.sessionEpoch === useAppStore.getState().sessionEpoch;
-  try {
-    const { bot: current, etag } = await api.botRevision(bot.bot_id);
-    if (!currentSession()) return;
-    if (current.profile_json?.display_name !== bot.profile_json?.display_name) {
-      state.upsertBot(current);
-      toast.error(state.locale === 'zh-CN' ? '名称已被修改，请重试。' : 'Name changed elsewhere. Try again.');
-      return;
-    }
-    const updated = await api.patchBot(bot.bot_id, { profile_json: { display_name } }, etag);
-    if (currentSession()) state.upsertBot(updated);
-  } catch { if (currentSession()) toast.error(getMessages(state.locale).common.unknownError); }
-}
-
-export function LeftSidebar({ mobile = false, rail = false, dragging = false, onSelectAssistant }: {
+export function LeftSidebar({ mobile = false, rail = false, dragging = false, onExpand, onSelectAssistant }: {
   mobile?: boolean;
+  onExpand?: () => void;
   rail?: boolean;
   dragging?: boolean;
   onSelectAssistant: (bot: Bot) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [menu, setMenu] = useState<MenuPosition | null>(null);
-  const [renaming, setRenaming] = useState<Bot>();
   const [editing, setEditing] = useState<string>();
   const closeMenu = useCallback(() => setMenu(null), []);
   const sidebar = useRef<HTMLElement>(null);
@@ -86,21 +68,22 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
     section: sections.find(s => s.botIds.includes(bot.bot_id))?.id,
   })).sort((a, b) => b.view.activityAt - a.view.activityAt);
   const newSection = zh ? '新建分组' : 'New section';
-  function move(bot: Bot, destination?: string) {
-    const next = sections.map(s => ({ ...s, botIds: s.botIds.filter(id => id !== bot.bot_id) }));
+  function expandSidebar() {
+    useAppStore.getState().setSidebarCollapsed(false);
+    onExpand?.();
+  }
+  function move(bot?: Bot, destination?: string) {
+    const next = sections.map(s => ({ ...s, botIds: s.botIds.filter(id => id !== bot?.bot_id) }));
     if (destination === undefined) {
+      if (collapsed) expandSidebar();
       const id = crypto.randomUUID();
-      next.push({ id, name: newSection, botIds: [bot.bot_id] });
+      next.push({ id, name: newSection, collapsed: false, botIds: bot ? [bot.bot_id] : [] });
       setEditing(id);
-    } else next.find(s => s.id === destination)?.botIds.push(bot.bot_id);
+    } else if (bot) next.find(s => s.id === destination)?.botIds.push(bot.bot_id);
     setSidebarSections(next);
   }
   function rows(section?: string) {
-    return conversations.filter(item => item.section === section).map(({ bot, view }) => renaming?.bot_id === bot.bot_id
-      ? <InlineName key={bot.bot_id} name={botDisplayName(renaming)} label={zh ? '重命名助手' : 'Rename Bot'} finish={name => {
-        setRenaming(undefined);
-        if (name && name !== botDisplayName(renaming)) void renameBot(renaming, name);
-      }} /> : <BotEntry {...entry} key={bot.bot_id} bot={bot} view={view} />);
+    return conversations.filter(item => item.section === section).map(({ bot, view }) => <BotEntry {...entry} key={bot.bot_id} bot={bot} view={view} />);
   }
   function open(action: () => void) {
     setMobileSidebarOpen(false);
@@ -118,8 +101,10 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
   </>;
   const hiddenLabel = zh ? '已隐藏的助手' : 'Hidden Bots';
   return (
-    <aside ref={sidebar} className={`flex h-full flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'grok-dialog w-[min(88vw,360px)]' : 'w-full'}`}>
+    <aside ref={sidebar} className={`flex h-full select-none flex-col bg-[var(--bg-sidebar)] pt-safe ${mobile ? 'grok-dialog w-[min(88vw,360px)]' : 'w-full'}`}>
       <div className={`flex shrink-0 items-center gap-2.5 ${collapsed ? 'flex-col py-3' : 'h-[60px] px-4'}`}>
+        {collapsed && <button type="button" className="sidebar-icon hover:bg-[var(--bg-hover)]" title={t.sidebar.expand}
+          onClick={expandSidebar}><PanelLeftOpen size={19} /></button>}
         {mobile && <button type="button" className="sidebar-icon" title={t.common.close} onClick={() => setMobileSidebarOpen(false)}><X size={18} /></button>}
         <button className={`sidebar-icon bg-[var(--bg-elevated)] ${collapsed ? '' : 'ml-auto'}`} title={t.common.search}
           onClick={() => useAppStore.setState({ searchOpen: true })}><Search size={17} /></button>
@@ -132,10 +117,17 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
           {editing === section.id ? <InlineName name={section.name} label={zh ? '分组名称' : 'Section name'} finish={name => {
             setEditing(undefined);
             if (name) setSidebarSections(sections.map(s => s.id === section.id ? { ...s, name } : s));
-          }} /> : !collapsed && <button className="w-full truncate px-5 py-2 text-left text-xs text-[var(--text-secondary)]" onClick={() => setEditing(section.id)}>{section.name}</button>}
-          {rows(section.id)}
+          }} /> : !collapsed && <button className="flex w-full items-center gap-1 px-5 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            aria-expanded={!section.collapsed} onClick={() => setSidebarSections(sections.map(s => s === section ? { ...s, collapsed: !s.collapsed } : s))}
+            onContextMenu={e => { e.preventDefault(); setMenu({ sectionId: section.id, x: e.clientX, y: e.clientY }); }}>
+            <ChevronDown size={14} className={`shrink-0 transition-transform ${section.collapsed ? '-rotate-90' : ''}`} />
+            <span className="truncate">{section.name}</span></button>}
+          <div inert={!collapsed && section.collapsed} aria-hidden={!collapsed && !!section.collapsed}
+            className={`grid motion-safe:transition-[grid-template-rows] ${!collapsed && section.collapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]'}`}>
+            <div className="min-h-0 overflow-hidden">{rows(section.id)}</div>
+          </div>
         </section>)}
-        {!!sections.length && !collapsed && <h3 className="px-5 py-2 text-xs text-[var(--text-secondary)]">{zh ? '未分组' : 'Unassigned'}</h3>}
+        {!!sections.length && !collapsed && <h3 className="px-5 py-2 text-xs text-[var(--text-secondary)]">{zh ? '未分组' : 'Ungrouped'}</h3>}
         {rows()}
         {hidden.length > 0 && <>
           <button title={`${hiddenLabel} (${hidden.length})`}
@@ -152,7 +144,7 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
       <footer className={`relative flex shrink-0 items-center gap-2 shadow-[0_-14px_16px_var(--bg-sidebar)] ${collapsed ? 'flex-col py-4' : 'h-[68px] px-4'}`}>
         {collapsed && utilities}
         <div className={`relative min-w-0 ${collapsed ? '' : 'flex-1'}`}>
-          <button type="button" title={t.sidebar.settings} aria-expanded={!!menu && !menu.botId} onClick={e => {
+          <button type="button" title={t.sidebar.settings} aria-expanded={!!menu && !menu.botId && !menu.sectionId} onClick={e => {
             const rect = e.currentTarget.getBoundingClientRect();
             setMenu({ x: rect.left, y: rect.top - 8 });
           }} className="flex w-full items-center gap-2.5 rounded-full text-sm text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
@@ -166,7 +158,7 @@ export function LeftSidebar({ mobile = false, rail = false, dragging = false, on
         </div>
         {!collapsed && utilities}
       </footer>
-      {menu && <BotContextMenu key={menu.botId} position={menu} close={closeMenu} rename={setRenaming} move={move} />}
+      {menu && <BotContextMenu key={menu.botId ?? menu.sectionId} position={menu} close={closeMenu} rename={setEditing} move={move} />}
     </aside>
   );
 }

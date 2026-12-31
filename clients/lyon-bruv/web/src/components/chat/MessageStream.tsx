@@ -4,7 +4,7 @@ import { InlineMentions, RelayRow } from './mentions';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import {
-  ArrowDown,
+  ArrowDown, Volume2, Square,
   Copy,
   Reply, Smile, SmilePlus, Ellipsis,
   ChevronDown,
@@ -19,6 +19,7 @@ import { type ReplyTarget, toggleReaction, visibleReactions, botActivity, useApp
 import { callDuration, saveCallFeedback, supportsCallComments, voiceTimeline, type CallRow } from './voiceTimeline';
 import { formatMsg, getMessages } from '../../i18n';
 import { messageGrouping } from '../../utils/messageGrouping';
+import { speakVoice, unlockAudio } from '../../utils/audioOutput';
 import { preserveNativeMenu } from '../../utils/contextMenu';
 import { usePopover } from '../common/usePopover';
 import { botDisplayName } from '../common/Avatar';
@@ -61,7 +62,7 @@ export interface SheetActions {
   react?: (emoji: string) => void;
 }
 
-function CopyActions({ text, requestId, onClose }: Pick<SheetActions, 'text' | 'requestId'> & { onClose: () => void }) {
+function CopyActions({ text, requestId, onClose, hideMissing }: Pick<SheetActions, 'text' | 'requestId'> & { hideMissing?: boolean; onClose: () => void }) {
   const locale = useAppStore(s => s.locale);
   const t = getMessages(locale);
   function copy(value: string) {
@@ -70,10 +71,32 @@ function CopyActions({ text, requestId, onClose }: Pick<SheetActions, 'text' | '
   }
   return <>
     <button type="button" onClick={() => copy(text)}><Copy size={14} />{t.common.copy}</button>
-    <button type="button" disabled={!requestId?.trim()} className="disabled:opacity-40" onClick={() => requestId && copy(requestId)}>
+    {(!hideMissing || requestId?.trim()) && <button type="button" disabled={!requestId?.trim()} className="disabled:opacity-40" onClick={() => requestId && copy(requestId)}>
       <Copy size={14} />{locale === 'zh-CN' ? '复制请求 ID' : 'Copy request ID'}
-    </button>
+    </button>}
   </>;
+}
+
+function useReadAloud(text: string, zh: boolean) {
+  const [playback, setPlayback] = useState<AbortController>();
+  useEffect(() => () => playback?.abort(), [playback]);
+  function toggle() {
+    if (playback) {
+      playback.abort();
+      setPlayback(undefined);
+      return;
+    }
+    unlockAudio();
+    const controller = new AbortController();
+    setPlayback(controller);
+    void speakVoice(text, controller.signal).catch(error => {
+      if (!controller.signal.aborted && error?.name !== 'AbortError') toast.error(getMessages(useAppStore.getState().locale).common.unknownError);
+    }).finally(() => { if (!controller.signal.aborted) setPlayback(undefined); });
+  }
+  return (close: () => void) => <button type="button" disabled={!text.trim()} onClick={() => { close(); toggle(); }}>
+    {playback ? <Square size={14} /> : <Volume2 size={14} />}
+    {playback ? (zh ? '停止朗读' : 'Stop reading') : (zh ? '朗读' : 'Read aloud')}
+  </button>;
 }
 
 export function MessageActions({ text, reply, react, onClose, requestId, compact, user }: SheetActions & { onClose: () => void }) {
@@ -118,6 +141,7 @@ export function MessageBubble({
   threadId,
   message,
   group,
+  voice,
   streaming,
   entering,
   onQuote,
@@ -125,6 +149,7 @@ export function MessageBubble({
 }: {
   threadId: string;
   message: ChatMessage;
+  voice?: { interrupted?: boolean };
   group: ReturnType<typeof messageGrouping>[number];
   streaming: boolean;
   entering: boolean;
@@ -139,8 +164,11 @@ export function MessageBubble({
   const zh = locale === 'zh-CN';
   const me = useAppStore(s => s.user?.user_id);
   const caps = useAppStore(s => s.capabilities?.features);
-  const canReact = !!message.message_id && (!caps || !!caps.message_reactions);
-  const canReply = !!message.message_id && (!caps || !!caps.reply_to);
+  const readAloud = useReadAloud(message.content, zh);
+  const [localEmoji, setLocalEmoji] = useState<string[]>([]);
+  const standalone = !!voice && !message.message_id;
+  const canReact = standalone || !!message.message_id && (!caps || !!caps.message_reactions);
+  const canReply = standalone || !!message.message_id && (!caps || !!caps.reply_to);
   const id = message.message_id;
   const [menu, setMenu] = useState<'emoji' | 'picker' | 'more' | 'context' | null>(null);
   const { refs, floatingStyles } = useFloating({ placement: user ? 'bottom-end' : 'bottom-start', strategy: 'fixed', whileElementsMounted: autoUpdate,
@@ -173,16 +201,17 @@ export function MessageBubble({
   }, [menu, refs]);
   function reply() {
     setMenu(null);
-    if (!id || !canReply) return;
+    if (!canReply) return;
     const excerpt = Array.from(message.content.trim().replace(/\s+/g, ' ')).slice(0, 500).join('');
     if (excerpt) onQuote({ threadId, messageId: id, excerpt });
   }
   function react(emoji: string) {
     setMenu(null);
+    if (standalone) return setLocalEmoji(items => items.includes(emoji) ? items.filter(item => item !== emoji) : [...items, emoji]);
     if (threadId && id) void toggleReaction(threadId, id, emoji).catch(() => toast.error(t.common.unknownError));
   }
   const reactions = visibleReactions(message);
-  const attached = [...new Set(reactions.map(r => r.emoji))];
+  const attached = standalone ? localEmoji : [...new Set(reactions.map(r => r.emoji))];
   const prior = useRef(attached);
   useLayoutEffect(() => { prior.current = attached; });
   const openActions = (compact = false) => onLongPress({ text: message.content, user, compact, requestId: message.request_id,
@@ -197,6 +226,7 @@ export function MessageBubble({
     <div className={`flex flex-col ${user ? 'items-end' : 'items-start'} ${group.gapClass}`}>
       {message.reply_to && <div className="mb-1 max-w-[80%] truncate rounded-full border border-current/15 px-2 py-1 text-xs text-[var(--text-muted)]">{message.reply_to.excerpt}</div>}
       <div
+        data-role={voice && message.role} data-interrupted={voice?.interrupted}
         style={group.corners}
         onTouchStart={(event) => {
           cancelPress();
@@ -227,7 +257,7 @@ export function MessageBubble({
           refs.setReference({ contextElement: currentTarget, getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0) });
           setMenu('context');
         }}
-        className={`message-bubble ${attached.length ? 'mt-5' : ''} ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[1.0rem] leading-[1.6] md:text-[0.96875rem] 2xl:text-[1.03125rem] [overflow-wrap:anywhere] ${
+        className={`message-bubble ${voice ? 'voice-bubble' : ''} ${attached.length ? 'mt-5' : ''} ${animate ? 'grok-msg-enter' : ''} group relative min-w-0 max-w-[min(80%,560px)] rounded-[18px] px-3.5 py-2.5 text-[1.0rem] leading-[1.6] md:text-[0.96875rem] 2xl:text-[1.03125rem] [overflow-wrap:anywhere] ${
           user
             ? 'bg-[var(--bot-bubble-bg)] text-white'
             : 'bg-[var(--bg-surface)] dark:bg-[#1B1B1B] text-[var(--text-primary)]'
@@ -240,9 +270,9 @@ export function MessageBubble({
                 el.animate?.([{ transform: 'scale(.15)' }, { transform: 'scale(1.12)' }, { transform: 'scale(1)' }], 170);
               }
             }}
-            disabled={!canReact || !reactions.some(r => r.user_id === me && r.emoji === emoji)} onClick={() => react(emoji)}>{emoji}</button>)}
+            disabled={!standalone && (!canReact || !reactions.some(r => r.user_id === me && r.emoji === emoji))} onClick={() => react(emoji)}>{emoji}</button>)}
         </div>}
-        {user ? (
+        {voice ? <span>{message.content}</span> : user ? (
           <div className="whitespace-pre-wrap"><InlineMentions text={message.content} /></div>
         ) : (
           <>
@@ -265,19 +295,22 @@ export function MessageBubble({
             {replyButton}
             {!user && more}
             {menu && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
-              className={`z-[100] max-h-[90dvh] max-w-[95vw] overflow-auto border border-white/10 bg-[#202020] text-sm text-white shadow-xl ${menu === 'more' || menu === 'context' ? 'grid w-[200px] rounded-xl p-1 [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10' : menu === 'emoji' ? 'flex rounded-full p-1 [&>button]:grid [&>button]:size-[30px] [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10' : 'rounded-2xl'}`}>
+              className={`z-[100] max-h-[90dvh] max-w-[95vw] overflow-auto border border-white/10 bg-[#202020] text-sm text-white shadow-xl ${menu === 'more' || menu === 'context' ? 'grid w-[224px] rounded-xl p-1 [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10' : menu === 'emoji' ? 'flex rounded-full p-1 [&>button]:grid [&>button]:size-[30px] [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10' : 'rounded-2xl'}`}>
               {menu === 'picker' ? <Suspense fallback={<div className="h-[277px] w-[264px]" />}><EmojiPicker choose={react} /></Suspense> : menu === 'emoji' ? <>
                 {['👍', '😀', '👎', '❤️', '😂'].map(emoji => <button className="text-lg" key={emoji} onClick={() => react(emoji)}>{emoji}</button>)}
                 <button aria-label={zh ? '更多表情' : 'More emoji'} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
               </> : <>
-                <CopyActions text={message.content} requestId={message.request_id} onClose={() => setMenu(null)} />
                 {menu === 'context' && <>
+                  <div className="flex justify-between border-b border-white/10 pb-1 text-lg [&>button]:grid [&>button]:size-8 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10">
+                    {['👍', '❤️', '😂', '😮', '🙏'].map(emoji => <button key={emoji} disabled={!canReact} onClick={() => react(emoji)}>{emoji}</button>)}
+                    <button aria-label={zh ? '更多表情' : 'More emoji'} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
+                  </div>
                   <button disabled={!canReply || !message.content.trim()} onClick={reply} className="disabled:opacity-40">
                     <Reply size={14} />{zh ? '回复' : 'Reply'}
                   </button>
-                  {!user && canReact && <div className="grid grid-cols-4 text-lg">{emojis.map(emoji =>
-                    <button key={emoji} className="rounded-lg p-1 hover:bg-white/10" onClick={() => react(emoji)}>{emoji}</button>)}</div>}
                 </>}
+                <CopyActions text={message.content} requestId={message.request_id} hideMissing={menu === 'context'} onClose={() => setMenu(null)} />
+                {menu === 'context' && !user && readAloud(() => setMenu(null))}
               </>}
             </div>, document.body)}
           </div>
@@ -296,7 +329,7 @@ function voiceTitle(call: VoiceCall, fallback: string) {
   return chars.length > 48 ? chars.slice(0, 48).join('') + '…' : excerpt || fallback;
 }
 
-function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
+function VoiceCallRow({ entering, threadId, row, expanded, toggle, saving, rate, onQuote, onLongPress }: {
   threadId: string;
   entering: boolean;
   row: CallRow;
@@ -304,7 +337,7 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   toggle: () => void;
   saving: boolean;
   rate: (value: 'up' | 'down', comment?: string) => Promise<boolean>;
-} & Pick<StreamProps, 'onQuote' | 'onLongPress' | 'onAddToChat'>) {
+} & Pick<StreamProps, 'onQuote' | 'onLongPress'>) {
   const locale = useAppStore(s => s.locale);
   const zh = locale === 'zh-CN';
   const [animate] = useState(entering);
@@ -330,7 +363,8 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
   }, [expanded]);
   const fullText = expanded ? call.utterances?.map(u => `${u.role}: ${u.text}`).join('\n') ||
     transcript.map(m => `${m.role}: ${m.content}`).join('\n') || call.summary.trim() : '';
-  const quote = call.summary.trim() || fullText;
+  const readAloud = useReadAloud(fullText, zh);
+  const requestId = call.request_id || call.utterances?.find(u => u.request_id)?.request_id || transcript.find(m => m.request_id)?.request_id;
   function toggleCard() {
     previousHeight.current = card.current?.offsetHeight ?? 0;
     menu.setOpen(false);
@@ -341,26 +375,26 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
     setRating(undefined);
     setComment('');
   };
-  const groups = expanded ? messageGrouping(transcript) : [];
+  const lines = expanded && call.utterances?.length ? call.utterances.map((u, seq): ChatMessage => {
+    const linked = u.message_id ? transcript.find(m => m.message_id === u.message_id) :
+      transcript[seq]?.role === u.role && transcript[seq].content === u.text ? transcript[seq] : undefined;
+    return { ...linked, id: `${u.role}-${u.id}`, role: u.role, seq, content: u.text,
+      message_id: linked?.message_id, request_id: u.request_id || linked?.request_id || call.request_id };
+  }) : transcript;
+  const groups = expanded ? messageGrouping(lines) : [];
   return (
-    <div ref={card} className={`mt-2 w-full overflow-hidden ${expanded ? 'voice-archive rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]' : ''} ${animate ? 'grok-msg-enter' : ''}`}>
+    <div ref={card} onContextMenu={e => { if (!preserveNativeMenu(e.target as Element)) e.preventDefault(); }} className={`mt-2 w-full overflow-hidden ${expanded ? 'voice-archive rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]' : ''} ${animate ? 'grok-msg-enter' : ''}`}>
       <div className={rating ? 'mx-auto my-2 max-w-md rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2 shadow-sm' : undefined}>
-      <div className="relative flex h-10 items-center justify-center gap-0.5 px-10 text-xs text-[var(--text-muted)] [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)]">
-        {expanded && <div ref={menu.ref} className="absolute left-2 z-10">
+      <div className="relative flex select-none h-10 items-center justify-center gap-0.5 px-10 text-xs text-[var(--text-muted)] [&>button]:rounded-full [&>button:hover]:bg-[var(--bg-hover)] [&>button:hover]:text-[var(--text-primary)]">
+        {expanded && <div ref={menu.ref} className="absolute right-2 z-10">
           <button ref={refs.setReference} type="button" aria-expanded={menu.open} aria-label={zh ? '更多操作' : 'More actions'} title={zh ? '更多操作' : 'More actions'}
             onClick={() => menu.setOpen(!menu.open)} className="grid size-[23px] place-items-center rounded-full hover:bg-[var(--bg-hover)]">
             <Ellipsis size={16} />
           </button>
           {menu.open && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
-            className="z-[100] grid max-h-[90dvh] w-40 max-w-[95vw] overflow-auto rounded-xl bg-[var(--bg-elevated)] p-1 text-xs text-[var(--text-primary)] shadow-xl ring-1 ring-[var(--border-hairline)] [&>button]:rounded-lg [&>button]:p-2 [&>button]:text-left [&>button:hover]:bg-[var(--bg-hover)]">
-            <button disabled={!quote || !onAddToChat} onClick={() => {
-              menu.setOpen(false);
-              onAddToChat?.(`> ${title}\n> ${quote.replace(/\n/g, '\n> ')}`);
-            }}>{zh ? '添加到聊天' : 'Add to chat'}</button>
-            <button disabled={!fullText} onClick={() => {
-              menu.setOpen(false);
-              void copyMessage(fullText, getMessages(locale));
-            }}>{zh ? '复制转写' : 'Copy transcript'}</button>
+            className="z-[100] grid max-h-[90dvh] w-40 max-w-[95vw] overflow-auto rounded-xl bg-[var(--bg-elevated)] p-1 text-xs text-[var(--text-primary)] shadow-xl ring-1 ring-[var(--border-hairline)] [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button]:text-left [&>button:hover]:bg-[var(--bg-hover)]">
+            <CopyActions text={fullText} requestId={requestId} hideMissing onClose={() => menu.setOpen(false)} />
+            {readAloud(() => menu.setOpen(false))}
           </div>, document.body)}
         </div>}
         <button key="title" type="button" aria-expanded={expanded} onClick={toggleCard}
@@ -382,7 +416,7 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
           </button>;
         })}
         {expanded && <button type="button" aria-label={zh ? '收起' : 'Collapse'} onClick={toggleCard}
-          className="absolute right-2 grid size-[27px] place-items-center"><X size={16} /></button>}
+          className="absolute left-2 grid size-[27px] place-items-center"><X size={16} /></button>}
       </div>
       {rating && <div className="flex flex-wrap items-center justify-end gap-2 p-1 text-xs">
         <label className="grid w-full gap-2 text-[var(--text-secondary)]">{zh ? '添加评论' : 'Add a comment'}
@@ -394,21 +428,18 @@ function VoiceCallRow({ onAddToChat, entering, threadId, row, expanded, toggle, 
       </div>}
       </div>
       {expanded && <div className={`voice-archive-body flex max-h-[300px] flex-col gap-2 overflow-y-auto overscroll-contain px-4 py-3 text-sm [overflow-wrap:anywhere] ${menu.open ? 'min-h-24' : ''}`}>
-        {call.utterances?.length ? call.utterances.map(u => <p key={`${u.role}-${u.id}`} className="voice-bubble whitespace-pre-wrap"
-          data-role={u.role} data-interrupted={u.role === 'assistant' && u.interrupted}>{u.text}</p>) : <>
-        {call.summary.trim() && <p className="mt-2 text-sm whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{call.summary}</p>}
-        {!transcript.length && !call.summary && <p className="mt-2 text-center text-xs text-[var(--text-muted)]">{zh ? '暂无文字记录' : 'No transcript available'}</p>}
-        {transcript.map((message, index) => <MessageBubble threadId={threadId} key={message.id} message={message}
+        {!call.utterances?.length && call.summary.trim() && <p className="mt-2 text-sm whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{call.summary}</p>}
+        {!lines.length && !call.summary && <p className="mt-2 text-center text-xs text-[var(--text-muted)]">{zh ? '暂无文字记录' : 'No transcript available'}</p>}
+        {lines.map((message, index) => <MessageBubble threadId={threadId} key={message.id} message={message}
+          voice={{ interrupted: call.utterances?.[index]?.interrupted }}
           group={groups[index]} streaming={message.id === 'stream'} entering={false}
           onQuote={onQuote} onLongPress={onLongPress} />)}
-        </>}
       </div>}
     </div>
   );
 }
 
 interface StreamProps {
-  onAddToChat?: (quote: string) => void;
   hiddenCall?: string;
   bot: Bot;
   thread: ThreadProjection;
@@ -427,7 +458,6 @@ export function MessageStream(props: StreamProps) {
 }
 
 function ThreadStream({
-  onAddToChat,
   hiddenCall,
   bot,
   thread,
@@ -652,7 +682,7 @@ function ThreadStream({
                         <span className="h-px flex-1 bg-current opacity-25" />
                       </div>
                     )}
-                    {'call' in message ? <VoiceCallRow onAddToChat={onAddToChat} entering={enteringCall === message.call.call_id} threadId={thread.threadId} row={message} expanded={expanded.has(message.id)}
+                    {'call' in message ? <VoiceCallRow entering={enteringCall === message.call.call_id} threadId={thread.threadId} row={message} expanded={expanded.has(message.id)}
                       toggle={() => setExpanded(ids => {
                         const next = new Set(ids);
                         if (!next.delete(message.id)) next.add(message.id);
