@@ -3,13 +3,13 @@ set -euo pipefail
 
 # Lyon Automated Guardrails (Grok-style rules-in-code + Shipwright verification)
 # Usage:
-#   bash scripts/verify-guardrails.sh [--zone all|docs|contracts|platform|plugins|harness|ops] [--base <git-ref>]
+#   bash scripts/verify-guardrails.sh [--zone all|docs|contracts|platform|plugins|harness|ops|web|qa] [--base <git-ref>]
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.local/bin:/usr/local/go/bin:$PATH"
 
 ZONE="all"
-BASE_REF=""
+BASE_REF="${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -22,32 +22,43 @@ done
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1" >&2; exit 1; }
 
+cd "$ROOT"
+changed=()
+if [[ -n "$BASE_REF" ]]; then
+  # Include tracked local edits before commit and both sides of cross-zone moves.
+  base=$(git merge-base "$BASE_REF" HEAD) || fail "cannot resolve base $BASE_REF"
+  paths=$(mktemp)
+  trap 'rm -f "$paths"' EXIT
+  refs=("$base")
+  # Dependency installation can modify tracked lockfiles on the runner.
+  if [[ ${GITHUB_ACTIONS:-} == true ]]; then refs+=(HEAD); fi
+  git diff --no-renames --name-only -z "${refs[@]}" -- > "$paths"
+  mapfile -d '' -t changed < "$paths"
+fi
+
 check_zone_boundaries() {
   if [[ "$ZONE" == "all" || -z "$BASE_REF" ]]; then
     return 0
   fi
-  local changed
-  changed=$(git -C "$ROOT" diff --name-only "$BASE_REF"...HEAD 2>/dev/null || git -C "$ROOT" diff --name-only "$BASE_REF" 2>/dev/null || true)
-  [[ -z "$changed" ]] && { pass "zone boundary ($ZONE): no diff vs $BASE_REF"; return 0; }
-
-  local pattern=""
+  local pattern f
   case "$ZONE" in
-    docs)      pattern='^(DESIGN\.md|AGENTS\.md|README\.md|\.gitignore|adr/|docs/|scripts/verify-guardrails\.sh|\.github/workflows/)' ;;
+    docs)      pattern='^((DESIGN\.md|AGENTS\.md|README\.md|\.gitignore|scripts/verify-guardrails\.sh)$|adr/|docs/|\.github/workflows/)' ;;
     contracts) pattern='^(contracts/v1/|sdk/)' ;;
-    platform)  pattern='^(platform/|\.gitignore)' ;;
+    platform)  pattern='^(platform/|\.gitignore$)' ;;
     plugins)   pattern='^(plugins/)' ;;
     harness)   pattern='^(harness/)' ;;
     ops)       pattern='^(runtime/|scripts/|deploy/)' ;;
+    web)       pattern='^clients/lyon-bruv/web/' ;;
+    qa)        pattern='^(e2e/|formal/|\.agents/skills/verify-lyon/)' ;;
     *) fail "unsupported zone: $ZONE" ;;
   esac
 
   local violations=""
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
+  for f in "${changed[@]}"; do
     if ! [[ "$f" =~ $pattern ]]; then
       violations+="$f"$'\n'
     fi
-  done <<< "$changed"
+  done
 
   if [[ -n "$violations" ]]; then
     echo "Zone '$ZONE' modified files outside allowed directory scope:" >&2
@@ -109,12 +120,14 @@ check_contracts_and_sdk() {
     fail "missing contracts/v1/openapi.yaml"
   fi
   (cd "$ROOT/sdk" && GOWORK=off go vet ./... && GOWORK=off go test -race ./...)
+  executed[sdk]=1
   pass "sdk/pluginv1 vet + -race tests"
 }
 
 check_platform_core() {
   if [[ -d "$ROOT/platform" ]]; then
     (cd "$ROOT/platform" && pnpm typecheck && pnpm test)
+    executed[platform]=1
     pass "platform TS Cordis core typecheck + e2e Go plugin tests"
   fi
 }
@@ -126,17 +139,121 @@ check_go_plugins() {
     pdir="$(dirname "$gomod")"
     local pname
     pname="$(basename "$pdir")"
-    if find "$pdir" -maxdepth 3 \( -name "go-build" -o -name "GOMODCACHE" -o -name "pkg" \) | grep -q .; then
+    if [[ -n $(find "$pdir" -maxdepth 3 \( -name go-build -o -name GOMODCACHE -o -name pkg \) -print -quit) ]]; then
       fail "plugin $pname contains forbidden Go cache directory"
     fi
     (cd "$pdir" && GOWORK=off go vet ./... && GOWORK=off go test ./...)
+    executed[plugins]=1
     pass "Go plugin plugins/$pname vet + tests + zero-cache check"
   done
 }
 
 check_harness_tests() {
   (cd "$ROOT/harness" && GOWORK=off go vet ./... && GOWORK=off go test ./...)
+  executed[harness]=1
   pass "harness vet + unit/parity tests"
+}
+
+declare -A executed=() required=()
+for f in "${changed[@]}"; do
+  case "$f" in
+    sdk/*|runtime/*|platform/*|plugins/*|harness/*) required[${f%%/*}]=1 ;;
+    clients/lyon-bruv/web/*) required[web]=1 ;;
+    scripts/*.sh) required[scripts]=1 ;;
+    e2e/*|formal/*|.agents/skills/verify-lyon/*) required[qa]=1 ;;
+  esac
+done
+
+check_ci_coverage_parity() {
+  local area
+  [[ -n "$BASE_REF" ]] || return 0
+  for area in "${!required[@]}"; do
+    case "$area" in scripts|qa) continue ;; esac
+    [[ ${executed[$area]:-} ]] || fail "CI coverage parity: $area changed but was not checked"
+  done
+  pass "CI coverage parity vs $BASE_REF"
+}
+
+check_runtime() {
+  local f dir
+  local -A packages=()
+  for f in "${changed[@]}"; do
+    [[ $f == runtime/* ]] || continue
+    dir=${f%/*}
+    if compgen -G "$dir/*.go" >/dev/null; then
+      packages[".${dir#runtime}"]=1
+    fi
+  done
+  if (( ! ${#packages[@]} )); then
+    packages[./internal/netguard]=1
+    packages[./internal/model]=1
+  fi
+  (cd runtime && GOWORK=off go vet ./... && GOWORK=off go test "${!packages[@]}")
+  executed[runtime]=1
+  pass "runtime vet + tests: ${!packages[*]}"
+}
+
+check_scripts() {
+  local f severity=info
+  local -a files=("${changed[@]}")
+  if [[ -z "$BASE_REF" ]]; then
+    # Full sweeps include legacy scripts; enforce all diagnostics on changed files.
+    severity=error
+    shopt -s globstar
+    files=(scripts/**/*.sh)
+  fi
+  for f in "${files[@]}"; do
+    [[ $f == scripts/*.sh && -f $f ]] || continue
+    bash -n "$f"
+    if command -v shellcheck >/dev/null; then shellcheck -S "$severity" "$f"; fi
+    pass "shell syntax: $f"
+  done
+}
+
+check_web() {
+  local pm
+  if command -v npm >/dev/null; then pm=npm
+  elif command -v pnpm >/dev/null; then pm=pnpm
+  else fail 'web requires npm or pnpm'; fi
+  (
+    cd clients/lyon-bruv/web
+    [[ -f package.json ]] || fail 'web package.json missing'
+    [[ -d node_modules ]] || fail "web node_modules missing; run $pm install in clients/lyon-bruv/web"
+    if node -e 'process.exit(require("./package.json").scripts.oxlint ? 0 : 1)'; then
+      "$pm" run oxlint
+    fi
+    "$pm" run typecheck
+    "$pm" test
+    "$pm" run build
+  )
+  executed[web]=1
+  pass "web typecheck + tests + build"
+}
+
+check_qa() {
+  local dir file found=0
+  for file in "${changed[@]}"; do
+    case "$file" in
+      e2e/*|formal/*) dir=${file%%/*} ;;
+      .agents/skills/verify-lyon/*) dir=.agents/skills/verify-lyon ;;
+      *) fail "QA holdout changes require a dedicated PR: $file" ;;
+    esac
+    [[ -d $dir ]] || fail "missing QA directory: $dir"
+  done
+  for dir in e2e formal .agents/skills/verify-lyon; do
+    [[ -e $dir ]] || continue
+    [[ -d $dir && -n $(find "$dir" -type f -print -quit) ]] || fail "invalid QA directory: $dir"
+    if [[ $dir == .agents/* ]]; then
+      [[ -s $dir/SKILL.md ]] || fail "missing $dir/SKILL.md"
+    fi
+    while IFS= read -r -d '' file; do
+      bash -n "$file"
+    done < <(find "$dir" -type f -name '*.sh' -print0)
+    if [[ -f $dir/check-structure.sh ]]; then (cd "$dir" && bash check-structure.sh); fi
+    found=1
+    pass "QA structure: $dir"
+  done
+  (( found )) || fail 'no QA holdout directories found'
 }
 
 check_zone_boundaries
@@ -159,19 +276,27 @@ case "$ZONE" in
     check_harness_tests
     ;;
   ops)
-    check_docs_links
+    check_runtime
+    check_scripts
     ;;
+  web) check_web ;;
+  qa) check_qa ;;
   all)
+    if [[ ${required[qa]:-} || ( -z $BASE_REF && ( -d e2e || -d formal || -d .agents/skills/verify-lyon ) ) ]]; then check_qa; fi
     check_docs_links
     check_harness_decoupling
     check_contracts_and_sdk
     check_go_plugins
     check_platform_core
     check_harness_tests
+    if [[ -z $BASE_REF || ${required[runtime]:-} ]]; then check_runtime; fi
+    if [[ -z $BASE_REF || ${required[scripts]:-} ]]; then check_scripts; fi
+    if [[ ${required[web]:-} || ( -z $BASE_REF && -d clients/lyon-bruv/web ) ]]; then check_web; fi
     ;;
   *)
     fail "unknown zone: $ZONE"
     ;;
 esac
+check_ci_coverage_parity
 
 echo "=== GUARDRAILS_ALL_PASS (zone=$ZONE) ==="

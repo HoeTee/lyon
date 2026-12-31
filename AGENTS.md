@@ -10,12 +10,14 @@
 ## 2. 文件夹责任区（单 PR 严禁越界）
 | Zone | 允许修改目录 |
 | :--- | :--- |
-| `docs` | `DESIGN.md`、`adr/`、`docs/`、`README.md`、`AGENTS.md`、`scripts/verify-guardrails.sh`、`.github/workflows/` |
+| `docs` | `DESIGN.md`、`adr/`、`docs/`、`README.md`、`AGENTS.md`、`.gitignore`、`scripts/verify-guardrails.sh`、`.github/workflows/` |
 | `contracts` | `contracts/v1/`、`sdk/` |
-| `platform` | `platform/` |
+| `platform` | `platform/`、`.gitignore` |
 | `plugins` | `plugins/<name>/`（每个插件独立子目录与 `go.mod`，包内严禁夹带 `GOCACHE`） |
 | `harness` | `harness/` |
-| `ops` | `runtime/internal/hands/`、`runtime/deploy/`、`scripts/` |
+| `web` | `clients/lyon-bruv/web/` |
+| `ops` | `runtime/`、`scripts/`、`deploy/` |
+| `qa` | `e2e/`、`formal/`、`.agents/skills/verify-lyon/`（Holdout，普通功能与修复 PR 只读） |
 
 ## 3. 核心架构铁律
 1. **平台核心 TS + `@deepseek-ai/cordis`，所有业务插件用 Go 独立进程（`sdk/pluginv1`）**；端侧 `lyonbruv` 与 `ws-daemon` 保留 Go（ADR-0001）。
