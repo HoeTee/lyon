@@ -3,6 +3,7 @@ package seams
 import (
 	"cmp"
 	"errors"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -84,8 +85,48 @@ func (s *SidebarPreferences) apply(update SidebarUpdate) error {
 		}
 		s.PinnedBotIDs = ids
 	}
-	s.Revision++
 	return nil
+}
+
+func (p AccountPreferences) normalized() (AccountPreferences, error) {
+	if p.Sidebar.Revision < 0 || p.Sidebar.Revision > math.MaxInt32 {
+		return AccountPreferences{}, ErrInvalidPreferences
+	}
+	if p.UpdatedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, p.UpdatedAt); err != nil {
+			return AccountPreferences{}, ErrInvalidPreferences
+		}
+	}
+	next := DefaultAccountPreferences()
+	if err := next.Apply(PreferenceUpdate{
+		Timezone: &p.Timezone, Accent: &p.Accent, Language: &p.Language, SpellCheck: &p.SpellCheck,
+		Sidebar: &SidebarUpdate{Sections: p.Sidebar.Sections, PinnedBotIDs: p.Sidebar.PinnedBotIDs},
+	}); err != nil {
+		return AccountPreferences{}, err
+	}
+	next.Sidebar.Revision = p.Sidebar.Revision
+	next.UpdatedAt = p.UpdatedAt
+	return next, nil
+}
+
+// Normalized validates the entire import and returns independent snapshots.
+func (a PreferenceArchive) Normalized() (PreferenceArchive, error) {
+	p, err := a.AccountPreferences.normalized()
+	if err != nil {
+		return PreferenceArchive{}, err
+	}
+	receipts := make(map[string]PreferenceReceipt, len(a.Receipts))
+	for id, r := range a.Receipts {
+		if strings.ContainsRune(id, 0) || strings.ContainsRune(r.Digest, 0) || !utf8.ValidString(id) || !utf8.ValidString(r.Digest) {
+			return PreferenceArchive{}, ErrInvalidPreferences
+		}
+		r.Value, err = r.Value.normalized()
+		if err != nil {
+			return PreferenceArchive{}, err
+		}
+		receipts[id] = r
+	}
+	return PreferenceArchive{AccountPreferences: p, Receipts: receipts}, nil
 }
 
 // Apply merges a partial write into the locked row, after receipt lookup.
@@ -111,10 +152,11 @@ func (p *AccountPreferences) Apply(req PreferenceUpdate) error {
 	if req.SpellCheck != nil {
 		next.SpellCheck = *req.SpellCheck
 	}
-	if req.Sidebar != nil {
-		if err := next.Sidebar.apply(*req.Sidebar); err != nil {
+	if patch := req.Sidebar; patch != nil && (patch.Sections != nil || patch.PinnedBotIDs != nil) {
+		if err := next.Sidebar.apply(*patch); err != nil {
 			return err
 		}
+		next.Sidebar.Revision++
 	}
 	if rev := req.ExpectedSidebarRevision; rev != nil {
 		if *rev < 0 {

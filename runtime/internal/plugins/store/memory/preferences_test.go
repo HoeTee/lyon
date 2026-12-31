@@ -7,6 +7,25 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestInvalidPreferenceImport(t *testing.T) {
+	ctx := t.Context()
+	s := New()
+	valid := seams.DefaultAccountPreferences()
+	bad := valid
+	bad.Accent = "blue\x00invalid"
+	for _, archive := range []seams.PreferenceArchive{
+		{AccountPreferences: bad},
+		{AccountPreferences: valid, Receipts: map[string]seams.PreferenceReceipt{"first": {Value: valid}, "bad": {Value: bad}}},
+	} {
+		if _, err := s.SaveAccountPreferences(ctx, "u", seams.PreferenceUpdate{Initial: &archive}); err != seams.ErrInvalidPreferences {
+			t.Fatal("invalid import", err)
+		}
+		if _, err := s.GetAccountPreferences(ctx, "u"); err != seams.ErrNotFound {
+			t.Fatal("partial import", err)
+		}
+	}
+}
+
 func TestAccountPreferencesCAS(t *testing.T) {
 	ctx := t.Context()
 	s := New()

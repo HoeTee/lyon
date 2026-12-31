@@ -22,21 +22,21 @@ func (s *Store) SaveAccountPreferences(ctx context.Context, u string, req seams.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state, ok := s.preferences[u]
-	if !ok {
-		state.AccountPreferences = seams.DefaultAccountPreferences()
-		state.Receipts = make(map[string]seams.PreferenceReceipt)
-		if req.Initial != nil {
-			state.AccountPreferences = req.Initial.Clone()
-			for id, r := range req.Initial.Receipts {
-				r.Value = r.Value.Clone()
-				state.Receipts[id] = r
+	if req.Initial != nil {
+		if !ok {
+			var err error
+			state, err = req.Initial.Normalized()
+			if err != nil {
+				return nil, err
 			}
 			s.preferences[u] = state
 		}
-	}
-	if req.Initial != nil {
 		p := state.Clone()
 		return &p, nil
+	}
+	if !ok {
+		state.AccountPreferences = seams.DefaultAccountPreferences()
+		state.Receipts = make(map[string]seams.PreferenceReceipt)
 	}
 	if r, ok := state.Receipts[req.RequestID]; ok && req.RequestID != "" {
 		if r.Digest != req.Digest {

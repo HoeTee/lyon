@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,11 +38,26 @@ func (s *PublicServer) loadPreferences(ctx context.Context, u string) (*seams.Ac
 	if err := json.Unmarshal(data, &legacy); err != nil {
 		return nil, err
 	}
-	for id, receipt := range legacy.Receipts {
-		receipt.Value.Sidebar = defaults.Sidebar
-		legacy.Receipts[id] = receipt
-	}
 	return s.repo.SaveAccountPreferences(ctx, u, seams.PreferenceUpdate{Initial: &legacy})
+}
+
+type preferenceRequest seams.PreferenceUpdate
+
+func (p *preferenceRequest) UnmarshalJSON(data []byte) error {
+	// No field is nullable. Check before decoding null into an omitted CAS guard.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil || token == nil {
+			return seams.ErrInvalidPreferences
+		}
+	}
+	dec = json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	return dec.Decode((*seams.PreferenceUpdate)(p))
 }
 
 func (s *PublicServer) handlePreferences(w http.ResponseWriter, r *http.Request) {
@@ -51,10 +68,12 @@ func (s *PublicServer) handlePreferences(w http.ResponseWriter, r *http.Request)
 			mapError(w, r, err)
 			return
 		}
-		if decodeStrictJSON(r, &req, false) != nil || req == nil {
+		var body preferenceRequest
+		if decodeStrictJSON(r, &body, false) != nil {
 			writeError(w, r, 400, "INVALID", "invalid preferences")
 			return
 		}
+		req = (*seams.PreferenceUpdate)(&body)
 		if req.RequestID != "" {
 			id, err := uuid.Parse(req.RequestID)
 			if err != nil || id.Version() != 7 {

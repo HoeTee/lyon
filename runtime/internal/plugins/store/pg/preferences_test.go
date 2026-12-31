@@ -125,11 +125,21 @@ func TestAccountPreferencesPostgres(t *testing.T) {
 		t.Fatal("imported receipt", got, err)
 	}
 	bad := uuid.NewString()
-	archive.Receipts["bad"] = seams.PreferenceReceipt{Value: seams.AccountPreferences{Language: "bad\x00value"}}
-	if _, err := s.SaveAccountPreferences(ctx, bad, initial); err != seams.ErrInvalidPreferences {
-		t.Fatal("invalid receipt JSONB", err)
-	}
-	if _, err := s.GetAccountPreferences(ctx, bad); err != seams.ErrNotFound {
-		t.Fatal("partial import", err)
+	invalid := *first
+	invalid.Accent = "blue\x00invalid"
+	for _, malformed := range []seams.PreferenceArchive{
+		{AccountPreferences: invalid},
+		{AccountPreferences: *first, Receipts: map[string]seams.PreferenceReceipt{"first": {Value: *first}, "bad": {Value: invalid}}},
+	} {
+		if _, err := s.SaveAccountPreferences(ctx, bad, seams.PreferenceUpdate{Initial: &malformed}); err != seams.ErrInvalidPreferences {
+			t.Fatal("invalid import", err)
+		}
+		if _, err := s.GetAccountPreferences(ctx, bad); err != seams.ErrNotFound {
+			t.Fatal("partial import", err)
+		}
+		var count int
+		if err := admin.QueryRow(ctx, `SELECT count(*) FROM account_preference_receipts WHERE user_id=$1`, bad).Scan(&count); err != nil || count != 0 {
+			t.Fatal("partial receipts", count, err)
+		}
 	}
 }

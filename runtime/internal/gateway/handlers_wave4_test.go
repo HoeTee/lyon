@@ -191,7 +191,11 @@ func TestSidebarPreferences(t *testing.T) {
 	if !reflect.DeepEqual(first.Sidebar, want) {
 		t.Fatal(first)
 	}
-	if p := put(`{"accent":"red"}`); !reflect.DeepEqual(p.Sidebar, want) {
+	badCAS := `{"expected_sidebar_revision":null,"sidebar":{"pinned_bot_ids":["x"]}}`
+	if e := waveDecode[APIError](t, f.request("PUT", path, badCAS, 400)); e.Code != "INVALID" || !reflect.DeepEqual(get(), first) {
+		t.Fatal("null CAS must fail without changing preferences", e)
+	}
+	if p := put(`{"accent":"red","sidebar":{}}`); p.Accent != "red" || !reflect.DeepEqual(p.Sidebar, want) {
 		t.Fatal(p)
 	}
 	latest := put(`{"sidebar":{"pinned_bot_ids":[]},"expected_sidebar_revision":1}`)
@@ -232,6 +236,8 @@ func TestSidebarInvalid(t *testing.T) {
 	tooMany, _ := json.Marshal(sections)
 	ids := func(n int) string { return `[` + strings.Repeat(`"x",`, n-1) + `"x"]` }
 	for _, payload := range []string{
+		`{"request_id":null}`, `{"timezone":null}`, `{"accent":null}`, `{"language":null}`, `{"spell_check":null}`,
+		`{"sidebar":null}`, `{"sidebar":{"sections":null}}`, `{"sidebar":{"pinned_bot_ids":null}}`,
 		`{"expected_sidebar_revision":-1}`, `{"request_id":"bad"}`, `{"sidebar":{"revision":1}}`,
 		`{"sidebar":{"sections":` + string(tooMany) + `}}`,
 		`{"sidebar":{"sections":[{"id":"s","name":"n","bot_ids":[]},{"id":" s ","name":"n","bot_ids":[]}]}}`,

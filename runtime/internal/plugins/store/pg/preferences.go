@@ -71,7 +71,12 @@ func (s *Store) SaveAccountPreferences(ctx context.Context, u string, req seams.
 			if tag.RowsAffected() == 0 {
 				return nil
 			}
-			*p = req.Initial.AccountPreferences
+			archive, err := req.Initial.Normalized()
+			if err != nil {
+				return err
+			}
+			req.Initial = &archive
+			*p = archive.AccountPreferences
 			if p.UpdatedAt != "" {
 				at, err := time.Parse(time.RFC3339Nano, p.UpdatedAt)
 				if err != nil {
