@@ -6,6 +6,7 @@ import { api } from '../../../api/client';
 import { toast } from 'sonner';
 import * as streams from '../../../sse/stream';
 import * as audio from '../../../utils/audioOutput';
+import * as store from '../../../state/store';
 import * as realtime from '../../../utils/realtimeVoice';
 import type { Bot, BotBundleView, InboxItem, VoiceCall } from '../../../api/types';
 import { createEmptyThreadProjection, refreshInbox, setReplyTarget, useAppStore } from '../../../state/store';
@@ -487,7 +488,8 @@ it('anchors one desktop copy portal at the cursor, switches bubbles and dismisse
   const actions = () => popup()!.querySelectorAll('button');
   expect(await contextMenu(user)).toBe(true);
   expect(popup()!.style.position).toBe('fixed');
-  expect([...actions()].map(b => b.textContent)).toEqual(['👍', '❤️', '😂', '😮', '🙏', '', 'Reply', 'Copy']);
+  expect([...actions()].map(b => b.textContent)).toEqual(['👍', '❤️', '😂', '😮', '🙏', '', 'Reply', 'Copy', 'Copy request ID']);
+  expect(actions()[8].disabled).toBe(true);
   expect(actions()[5].ariaLabel).toBe('More emoji');
   await act(async () => actions()[7].click());
   expect(writeText).toHaveBeenLastCalledWith('hello');
@@ -520,6 +522,25 @@ it('anchors one desktop copy portal at the cursor, switches bubbles and dismisse
   }
   await act(async () => user.querySelector<HTMLButtonElement>('[title=More]')!.click());
   expect(actions()[1].disabled).toBe(true);
+});
+
+const reactionsOff = { api_major: 1, contract_version: '1', features: { message_reactions: false } };
+
+it('blocks an already open picker and disables More emoji when reactions are revoked', async () => {
+  const [, assistant] = await renderContextChat();
+  const toggle = vi.spyOn(store, 'toggleReaction').mockResolvedValue(undefined);
+  const more = () => document.querySelector<HTMLButtonElement>('[data-popover] [aria-label="More emoji"]')!;
+  const { capabilities } = state();
+  try {
+    await contextMenu(assistant);
+    await act(async () => { more().click(); await vi.dynamicImportSettled(); });
+    act(() => useAppStore.setState({ capabilities: reactionsOff }));
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-popover] section button')!.click());
+    expect.soft(toggle).not.toHaveBeenCalled();
+    await contextMenu(assistant);
+    expect(more().disabled).toBe(true);
+    expect(document.querySelectorAll('[data-popover] div > button:disabled')).toHaveLength(6);
+  } finally { act(() => useAppStore.setState({ capabilities })); }
 });
 
 it('starts and stops reading the bot response from the context menu', async () => {
@@ -910,6 +931,29 @@ it.each(['hangup', 'remove', 'session'])('keeps the owner connection across navi
     await act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button:last-child')!.click());
     expect(save).toHaveBeenCalledWith('chat', expect.objectContaining({ turn_ids: [], ended_at: expect.any(String) }));
   } finally { vi.useRealTimers(); act(() => history.replaceState(null, '', '/')); }
+});
+
+it('shows a disabled missing voice request ID and keeps standalone reactions local', async () => {
+  vi.spyOn(api, 'listVoiceCalls').mockResolvedValue({ calls: [{ call_id: 'voice', thread_id: 'chat', bot_id: 'a',
+    started_at: '2026-01-01T00:00:00Z', ended_at: '2026-01-01T00:00:23Z', duration_sec: 23, status: 'completed',
+    title: 'Talk', summary: '', turn_ids: [], feedback: '', utterances: [{ role: 'assistant', id: 'a', text: 'Hi' }] }] });
+  const toggle = vi.spyOn(store, 'toggleReaction').mockResolvedValue(undefined);
+  const { capabilities } = state();
+  try {
+    useAppStore.setState({ capabilities: reactionsOff });
+    await mountVoiceWorkbench();
+    await act(async () => host.querySelector('.lucide-audio-lines')!.closest('button')!.click());
+    await click('More actions');
+    const actions = document.querySelectorAll<HTMLButtonElement>('[data-popover] button');
+    expect(actions[1].textContent).toBe('Copy request ID');
+    expect(actions[1].disabled).toBe(true);
+    await click('More actions');
+    await contextMenu(host.querySelector('.voice-archive [data-role=assistant]')!);
+    expect(document.querySelector<HTMLButtonElement>('[aria-label="More emoji"]')!.disabled).toBe(false);
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-popover] button')!.click());
+    expect(host.querySelector('.reaction-pill')?.textContent).toBe('👍');
+    expect(toggle).not.toHaveBeenCalled();
+  } finally { act(() => useAppStore.setState({ capabilities })); }
 });
 
 it('refreshes a pending title, dims interrupted speech, collects optional feedback and exposes scoped transcript actions', async () => {

@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { api } from '../../../api/client';
+import { api, APIError } from '../../../api/client';
 import type { Bot, InboxItem } from '../../../api/types';
 import css from '../../../index.css?raw';
 import { useAppStore } from '../../../state/store';
@@ -45,8 +45,8 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -333,9 +333,114 @@ it('sorts by activity, shares thinking dots across rows and pins and portals a r
 
 const state = useAppStore.getState;
 const account = { user_id: 'sync-user', username: 'sync', role: 'user' };
+const accountBots = bots.map(bot => ({ ...bot, user_id: account.user_id }));
 const prefs = (revision: number, pins: string[] = []) => ({
   accent: 'bot_color', timezone: 'auto', spell_check: true, language: 'en-US' as const,
   sidebar: { revision, pinned_bot_ids: pins, sections: [] },
+});
+
+function startAccount() {
+  vi.useFakeTimers();
+  localStorage.clear();
+  state().setAuthState(account);
+  state().setBots(bots);
+  const get = vi.spyOn(api, 'getPreferences').mockResolvedValue(prefs(4));
+  const put = vi.spyOn(api, 'updatePreferences').mockResolvedValue(prefs(6));
+  return { get, put };
+}
+
+function deferredPreferences() {
+  let resolve!: (value: ReturnType<typeof prefs>) => void;
+  let reject!: (error: APIError) => void;
+  const promise = new Promise<ReturnType<typeof prefs>>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+const stale = (revision: number) => new APIError(409, { code: 'STALE_REVISION', preferences: prefs(revision, ['Charlie']) });
+
+it('keeps edits made before initial hydration and saves against the fetched revision', async () => {
+  const { get, put } = startAccount();
+  const pending = deferredPreferences();
+  get.mockReturnValueOnce(pending.promise);
+  const sync = state().syncPreferences();
+  state().togglePinBot('Alpha');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(put).not.toHaveBeenCalled();
+  pending.resolve(prefs(4, ['Bravo']));
+  await sync;
+  expect(state().pinnedBotIds).toEqual(['Alpha']);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(put).toHaveBeenCalledWith({ expected_sidebar_revision: 4, sidebar: { sections: [], pinned_bot_ids: ['Alpha'] } });
+});
+
+it.each([false, true])('rebases newer edits after a conflict and stops if the retry also conflicts: %s', async repeat => {
+  const { put } = startAccount();
+  const pending = deferredPreferences();
+  put.mockReturnValueOnce(pending.promise);
+  if (repeat) put.mockRejectedValue(stale(6));
+  await state().syncPreferences();
+  state().togglePinBot('Alpha');
+  await vi.advanceTimersByTimeAsync(250);
+  state().setSidebarSections([{ id: 'team', name: 'Team', botIds: ['Bravo'] }]);
+  pending.reject(stale(5));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(put).toHaveBeenCalledTimes(2);
+  expect(put).toHaveBeenLastCalledWith({ expected_sidebar_revision: 5, sidebar: {
+    pinned_bot_ids: ['Alpha'], sections: [{ id: 'team', name: 'Team', bot_ids: ['Bravo'], collapsed: false }],
+  } });
+  expect(state().pinnedBotIds).toEqual(repeat ? ['Charlie'] : ['Alpha']);
+  expect(state().sidebarSections).toHaveLength(repeat ? 0 : 1);
+});
+
+it.each(['timer', 'GET', 'PUT', '409'])('retires pending %s work across logout or account switch', async phase => {
+  const { get, put } = startAccount();
+  const schedule = vi.spyOn(globalThis, 'setTimeout');
+  const cancel = vi.spyOn(globalThis, 'clearTimeout');
+  const pending = deferredPreferences();
+  if (phase === 'GET') get.mockReturnValueOnce(pending.promise);
+  else put.mockReturnValueOnce(pending.promise);
+  const sync = state().syncPreferences();
+  if (phase !== 'GET') {
+    await sync;
+    state().togglePinBot('Alpha');
+    if (phase !== 'timer') {
+      await vi.advanceTimersByTimeAsync(250);
+      state().togglePinBot('Bravo');
+    }
+  }
+  if (phase === 'timer' || phase === 'PUT') state().setAuthState(null);
+  state().setAuthState({ ...account, user_id: 'next' });
+  if (phase === 'timer') {
+    const debounce = schedule.mock.calls.findIndex(([, delay]) => delay === 200);
+    expect(cancel).toHaveBeenCalledWith(schedule.mock.results[debounce].value);
+  }
+  state().setBots(bots);
+  get.mockResolvedValue(prefs(8, ['Bravo']));
+  await state().syncPreferences();
+  if (phase === '409') pending.reject(stale(10));
+  else pending.resolve(prefs(10, ['Charlie']));
+  await sync;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(schedule.mock.calls.filter(([, delay]) => delay === 200)).toHaveLength(phase === 'GET' ? 0 : 1);
+  expect(state().pinnedBotIds).toEqual(['Bravo']);
+  expect(put).toHaveBeenCalledTimes(phase === 'PUT' || phase === '409' ? 1 : 0);
+});
+
+it.each(['', 'other'])('never uploads foreign legacy pins across repeated logins (owner: %s)', async owner => {
+  vi.useFakeTimers();
+  localStorage.clear();
+  if (owner) localStorage.setItem('lyon-bruv:speechAccount', owner);
+  localStorage.setItem('lyon-bruv:pinnedBotIds', JSON.stringify(['foreign', 'Alpha']));
+  vi.spyOn(api, 'getPreferences').mockResolvedValue(prefs(0));
+  const put = vi.spyOn(api, 'updatePreferences').mockResolvedValue(prefs(1));
+  for (let login = 0; login < 2; login++) {
+    state().setAuthState(account);
+    await state().syncPreferences();
+    state().setBots([...accountBots, { ...bots[0], bot_id: 'foreign' }]);
+    state().setSidebarSections([]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(put.mock.calls[login][0].sidebar?.pinned_bot_ids).toEqual(owner ? [] : ['Alpha']);
+    state().setAuthState(null);
+  }
 });
 
 it('migrates legacy sidebar once and serializes edits behind the returned revision', async () => {
@@ -344,7 +449,7 @@ it('migrates legacy sidebar once and serializes edits behind the returned revisi
   localStorage.setItem('lyon-bruv:sidebarSections:sync-user', JSON.stringify([{ id: 'team', name: 'Team', botIds: ['Bravo'] }]));
   localStorage.setItem('lyon-bruv:pinnedBotIds', JSON.stringify(['Alpha']));
   state().setAuthState(account);
-  state().setBots(bots);
+  state().setBots(accountBots);
   const get = vi.spyOn(api, 'getPreferences').mockResolvedValue(prefs(0));
   let finish!: (value: ReturnType<typeof prefs>) => void;
   const put = vi.spyOn(api, 'updatePreferences').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))

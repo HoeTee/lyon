@@ -639,15 +639,7 @@ export function clampSidebarWidth(width: number, viewportWidth = Infinity) {
 }
 
 function loadPins(userId: string) {
-  const key = `lyon-bruv:pinnedBotIds:${userId}`;
-  let saved = readStorage<unknown>(key, null);
-  if (!saved && userId && readStorage('lyon-bruv:speechAccount', userId) === userId) {
-    saved = readStorage<unknown>('lyon-bruv:pinnedBotIds', null);
-    if (Array.isArray(saved)) {
-      writeStorage(key, saved);
-      writeStorage('lyon-bruv:pinnedBotIds', null);
-    }
-  }
+  const saved = userId ? readStorage<unknown>(`lyon-bruv:pinnedBotIds:${userId}`, null) : null;
   return { pinsCustomized: Array.isArray(saved), pinnedBotIds: [],
     pinPreferences: Array.isArray(saved) ? [...new Set(saved.filter(id => typeof id === 'string'))] : [] };
 }
@@ -719,30 +711,51 @@ const initialLocale: Locale = readStorage<string>('lyon-bruv:locale', 'zh-CN') =
 let localeRequest = 0;
 
 // Each login owns a separate queue. Late responses cannot publish into a new session.
-function sidebarQueue() {
+function sidebarQueue(legacyPins: string[] = []) {
   let revision: number | undefined;
+  let localGen = 0;
+  let retries = 0;
   let dirty = false;
   let saving = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  function schedule() {
+    dirty = true;
+    clearTimeout(timer);
+    if (!saving && revision !== undefined) timer = setTimeout(flush, 200);
+  }
   const queue = {
-    schedule() {
-      dirty = true;
-      clearTimeout(timer);
-      if (!saving && revision !== undefined) timer = setTimeout(flush, 200);
+    cancel() { clearTimeout(timer); },
+    edited() {
+      localGen++;
+      retries = 0;
+      schedule();
+    },
+    migratePins(state: AppState, bots: Bot[]) {
+      const userId = state.user?.user_id;
+      if (!userId || state.pinsCustomized || !legacyPins.length) return;
+      const owned = new Set(bots.filter(bot => bot.user_id === userId).map(bot => bot.bot_id));
+      const pinPreferences = legacyPins.filter(id => owned.has(id));
+      legacyPins = [];
+      if (!pinPreferences.length) return;
+      writeStorage(`lyon-bruv:pinnedBotIds:${userId}`, pinPreferences);
+      if (revision === 0) schedule();
+      return { pinsCustomized: true, pinPreferences };
     },
     hydrate(sidebar: SidebarPreferences, conflict = false) {
       if (queue !== sidebarSync || (saving && !conflict)) return;
       const next = sidebar.revision ?? 0;
-      if (revision !== undefined && (next < revision || (dirty && !conflict))) {
-        if (dirty) queue.schedule();
+      if (!conflict && dirty) {
+        revision ??= next;
+        schedule();
         return;
       }
+      if (revision !== undefined && next < revision) return;
       const state = useAppStore.getState();
       const sections = sidebar.sections ?? [];
       const pins = sidebar.pinned_bot_ids ?? [];
       revision = next;
       if (!conflict && !next && !sections.length && !pins.length) {
-        if (dirty || state.sidebarSections.length || state.pinsCustomized) queue.schedule();
+        if (state.sidebarSections.length || state.pinsCustomized) schedule();
         return;
       }
       dirty = false;
@@ -760,22 +773,32 @@ function sidebarQueue() {
     if (!state.user) return;
     dirty = false;
     saving = true;
+    const sentGen = localGen;
     try {
       const result = await api.updatePreferences({ expected_sidebar_revision: revision, sidebar: {
         sections: state.sidebarSections.map(({ id, name, botIds, collapsed }) => ({ id, name, bot_ids: botIds, collapsed: !!collapsed })),
         pinned_bot_ids: state.pinsCustomized ? state.pinPreferences : state.pinnedBotIds,
       } });
+      if (queue !== sidebarSync) return;
       revision = result.sidebar?.revision;
     } catch (error) {
+      if (queue !== sidebarSync) return;
       if (error instanceof APIError && error.status === 409 && error.code === 'STALE_REVISION' && error.preferences?.sidebar) {
-        queue.hydrate(error.preferences.sidebar, true);
+        const sidebar = error.preferences.sidebar;
+        if (localGen > sentGen && retries < 2) {
+          revision = sidebar.revision ?? 0;
+          retries++;
+          dirty = true;
+        } else {
+          queue.hydrate(sidebar, true);
+        }
       } else {
         // Keep the optimistic cache; retry on the next edit or focus, never in a loop.
         dirty = true;
         return;
       }
     } finally { saving = false; }
-    if (dirty) queue.schedule();
+    if (dirty) schedule();
   }
   return queue;
 }
@@ -836,7 +859,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSidebarSections: (sidebarSections) => {
     writeStorage(`lyon-bruv:sidebarSections:${get().user?.user_id ?? ''}`, sidebarSections);
     set({ sidebarSections });
-    sidebarSync.schedule();
+    sidebarSync.edited();
   },
   sidebarWidth: clampSidebarWidth(readStorage('lyon-bruv:sidebarWidth', MIN_SIDEBAR_WIDTH)),
   sidebarCollapsed: readStorage('lyon-bruv:sidebarCollapsed', false),
@@ -854,8 +877,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   togglePinBot: (id) => set((state) => {
     const pins = state.pinsCustomized ? state.pinPreferences : pinsFor(state, state.bots);
     const pinnedBotIds = pins.includes(id) ? pins.filter((p) => p !== id) : [...pins, id].slice(-100);
-    writeStorage(`lyon-bruv:pinnedBotIds:${state.user?.user_id ?? ''}`, pinnedBotIds);
-    sidebarSync.schedule();
+    if (state.user) writeStorage(`lyon-bruv:pinnedBotIds:${state.user.user_id}`, pinnedBotIds);
+    sidebarSync.edited();
     return { pinPreferences: pinnedBotIds, pinnedBotIds: pinnedBotIds.filter(id => state.bots.some(b => b.bot_id === id && !b.hidden)), pinsCustomized: true };
   }),
   markBotUnread: (id) => set((state) => ({ unreadByBot: updateUnread(state, id, true, true) })),
@@ -899,18 +922,25 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setAuthState: (user, checked = true) => {
     if (user && user.user_id === get().user?.user_id) return set({ user, authChecked: checked });
-    const pins = loadPins(user?.user_id ?? '');
+    if (get().user) get().resetSessionState();
+    sidebarSync.cancel();
+    let legacyPins: string[] = [];
     if (user) {
       const previous = readStorage('lyon-bruv:speechAccount', '');
+      const legacy = readStorage<unknown>('lyon-bruv:pinnedBotIds', null);
+      if (Array.isArray(legacy)) {
+        // Consume before changing speechAccount: a later login must not inherit ownership.
+        if (!previous || previous === user.user_id) legacyPins = [...new Set(legacy.filter(id => typeof id === 'string'))];
+        writeStorage('lyon-bruv:pinnedBotIds', null);
+      }
       if (previous && previous !== user.user_id) {
         get().setVoiceConfig({ voiceEngine: 'auto', localStt: false, localTts: false, browserStt: false,
           browserTts: false, realtimeProviderId: '', speechProviderId: '', voiceProviderId: '', voiceTtsVoice: '', voiceSttModel: '', voiceTtsModel: '' });
       }
       writeStorage('lyon-bruv:speechAccount', user.user_id);
     }
-    if (get().user && get().user?.user_id !== user?.user_id) get().resetSessionState();
-    sidebarSync = sidebarQueue();
-    set({ user, ...pins, authChecked: checked, sidebarSections: loadSections(user?.user_id) });
+    sidebarSync = sidebarQueue(legacyPins);
+    set({ user, ...loadPins(user?.user_id ?? ''), authChecked: checked, sidebarSections: loadSections(user?.user_id) });
   },
   setCapabilities: (capabilities) => set({ capabilities }),
   setSession: (session) => set({ session }),
@@ -921,7 +951,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (a.is_primary !== b.is_primary) return a.is_primary ? -1 : 1;
         return a.created_at.localeCompare(b.created_at);
       });
-      return botListState(state, sorted);
+      const migrated = sidebarSync.migratePins(state, sorted);
+      if (!migrated) return botListState(state, sorted);
+      return { ...botListState({ ...state, ...migrated }, sorted), ...migrated };
     }),
 
   upsertBot: (bot) =>
@@ -1651,7 +1683,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (kind === 'bot.removed' && typeof p.bot_id === 'string') {
         botVersion++;
         const pinPreferences = state.pinPreferences.filter(id => id !== p.bot_id);
-        if (state.pinsCustomized) writeStorage(`lyon-bruv:pinnedBotIds:${state.user?.user_id ?? ''}`, pinPreferences);
+        if (state.pinsCustomized && state.user) writeStorage(`lyon-bruv:pinnedBotIds:${state.user.user_id}`, pinPreferences);
         const bots = state.bots.filter((b) => b.bot_id !== p.bot_id);
         const progressByBot = { ...state.progressByBot };
         delete progressByBot[p.bot_id];
@@ -1789,6 +1821,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   resetSessionState: () => {
+    sidebarSync.cancel();
     sidebarSync = sidebarQueue();
     set({
       ...loadPins(''),

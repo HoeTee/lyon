@@ -62,7 +62,7 @@ export interface SheetActions {
   react?: (emoji: string) => void;
 }
 
-function CopyActions({ text, requestId, onClose, hideMissing }: Pick<SheetActions, 'text' | 'requestId'> & { hideMissing?: boolean; onClose: () => void }) {
+function CopyActions({ text, requestId, onClose }: Pick<SheetActions, 'text' | 'requestId'> & { onClose: () => void }) {
   const locale = useAppStore(s => s.locale);
   const t = getMessages(locale);
   function copy(value: string) {
@@ -71,9 +71,9 @@ function CopyActions({ text, requestId, onClose, hideMissing }: Pick<SheetAction
   }
   return <>
     <button type="button" onClick={() => copy(text)}><Copy size={14} />{t.common.copy}</button>
-    {(!hideMissing || requestId?.trim()) && <button type="button" disabled={!requestId?.trim()} className="disabled:opacity-40" onClick={() => requestId && copy(requestId)}>
+    <button type="button" disabled={!requestId?.trim()} className="disabled:opacity-40" onClick={() => requestId && copy(requestId)}>
       <Copy size={14} />{locale === 'zh-CN' ? '复制请求 ID' : 'Copy request ID'}
-    </button>}
+    </button>
   </>;
 }
 
@@ -207,6 +207,7 @@ export function MessageBubble({
   }
   function react(emoji: string) {
     setMenu(null);
+    if (!canReact) return;
     if (standalone) return setLocalEmoji(items => items.includes(emoji) ? items.filter(item => item !== emoji) : [...items, emoji]);
     if (threadId && id) void toggleReaction(threadId, id, emoji).catch(() => toast.error(t.common.unknownError));
   }
@@ -297,19 +298,19 @@ export function MessageBubble({
             {menu && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
               className={`z-[100] max-h-[90dvh] max-w-[95vw] overflow-auto border border-white/10 bg-[#202020] text-sm text-white shadow-xl ${menu === 'more' || menu === 'context' ? 'grid w-[224px] rounded-xl p-1 [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10' : menu === 'emoji' ? 'flex rounded-full p-1 [&>button]:grid [&>button]:size-[30px] [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10' : 'rounded-2xl'}`}>
               {menu === 'picker' ? <Suspense fallback={<div className="h-[277px] w-[264px]" />}><EmojiPicker choose={react} /></Suspense> : menu === 'emoji' ? <>
-                {['👍', '😀', '👎', '❤️', '😂'].map(emoji => <button className="text-lg" key={emoji} onClick={() => react(emoji)}>{emoji}</button>)}
-                <button aria-label={zh ? '更多表情' : 'More emoji'} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
+                {['👍', '😀', '👎', '❤️', '😂'].map(emoji => <button className="text-lg" key={emoji} disabled={!canReact} onClick={() => react(emoji)}>{emoji}</button>)}
+                <button aria-label={zh ? '更多表情' : 'More emoji'} disabled={!canReact} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
               </> : <>
                 {menu === 'context' && <>
                   <div className="flex justify-between border-b border-white/10 pb-1 text-lg [&>button]:grid [&>button]:size-8 [&>button]:place-items-center [&>button]:rounded-full [&>button:hover]:bg-white/10">
                     {['👍', '❤️', '😂', '😮', '🙏'].map(emoji => <button key={emoji} disabled={!canReact} onClick={() => react(emoji)}>{emoji}</button>)}
-                    <button aria-label={zh ? '更多表情' : 'More emoji'} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
+                    <button aria-label={zh ? '更多表情' : 'More emoji'} disabled={!canReact} onClick={() => setMenu('picker')}><SmilePlus size={18} /></button>
                   </div>
                   <button disabled={!canReply || !message.content.trim()} onClick={reply} className="disabled:opacity-40">
                     <Reply size={14} />{zh ? '回复' : 'Reply'}
                   </button>
                 </>}
-                <CopyActions text={message.content} requestId={message.request_id} hideMissing={menu === 'context'} onClose={() => setMenu(null)} />
+                <CopyActions text={message.content} requestId={message.request_id} onClose={() => setMenu(null)} />
                 {menu === 'context' && !user && readAloud(() => setMenu(null))}
               </>}
             </div>, document.body)}
@@ -393,7 +394,7 @@ function VoiceCallRow({ entering, threadId, row, expanded, toggle, saving, rate,
           </button>
           {menu.open && createPortal(<div data-popover ref={refs.setFloating} style={floatingStyles}
             className="z-[100] grid max-h-[90dvh] w-40 max-w-[95vw] overflow-auto rounded-xl bg-[var(--bg-elevated)] p-1 text-xs text-[var(--text-primary)] shadow-xl ring-1 ring-[var(--border-hairline)] [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button]:text-left [&>button:hover]:bg-[var(--bg-hover)]">
-            <CopyActions text={fullText} requestId={requestId} hideMissing onClose={() => menu.setOpen(false)} />
+            <CopyActions text={fullText} requestId={requestId} onClose={() => menu.setOpen(false)} />
             {readAloud(() => menu.setOpen(false))}
           </div>, document.body)}
         </div>}
