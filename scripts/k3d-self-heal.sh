@@ -11,6 +11,8 @@ export PATH="${caller:+$caller:}${HOME:+$HOME/.local/bin:}$defaults"
 K3D_CLUSTER=${K3D_CLUSTER:-radar-k3d}
 HEALTH_URL=${HEALTH_URL:-http://100.99.32.117:30808/healthz}
 EXPECTED_BRIDGE_IP=${EXPECTED_BRIDGE_IP-172.18.0.2}
+PROXY_SERVICE=${PROXY_SERVICE-lyon-proxy.service}
+PROXY_BIND_ADDR=${PROXY_BIND_ADDR-172.18.0.1:10809}
 LOCK_FILE=${LOCK_FILE:-/tmp/lyon-k3d-self-heal.lock}
 DEPLOY_LOCK_FILE=${DEPLOY_LOCK_FILE:-/tmp/lyon-deploy.lock}
 CHECK_RETRY_DELAY=${CHECK_RETRY_DELAY-15}
@@ -107,8 +109,34 @@ http_ok() {
   code=$(probe curl -sf -m 5 -o /dev/null -w '%{http_code}' "$HEALTH_URL") && [[ $code == 200 ]]
 }
 
+proxy_listening() {
+  if command -v ss >/dev/null; then
+    ss -H -ltn | awk -v addr="$PROXY_BIND_ADDR" '$4 == addr { found=1 } END { exit !found }'
+  else
+    timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${PROXY_BIND_ADDR%:*}" "${PROXY_BIND_ADDR##*:}" 2>/dev/null
+  fi
+}
+
+ensure_proxy_bridge_bind() {
+  [[ -n $PROXY_SERVICE && -n $PROXY_BIND_ADDR ]] || return 0
+  ip -4 addr show 2>/dev/null | awk -v host="${PROXY_BIND_ADDR%:*}" '
+    $1 == "inet" { split($2, addr, "/"); if (addr[1] == host) found=1 }
+    END { exit !found }' || return 0
+  timeout 5s systemctl --user is-active --quiet "$PROXY_SERVICE" >/dev/null 2>&1 ||
+    timeout 5s systemctl --user is-enabled --quiet "$PROXY_SERVICE" >/dev/null 2>&1 || return 0
+  proxy_listening && return 0
+
+  log "Warning: $PROXY_BIND_ADDR not listening; restarting $PROXY_SERVICE"
+  if ! timeout 15s systemctl --user restart "$PROXY_SERVICE"; then
+    log "Warning: $PROXY_SERVICE restart failed; will retry on next watchdog run"
+  elif ! proxy_listening && ! (sleep 1 && proxy_listening); then
+    log "Warning: $PROXY_BIND_ADDR still not listening after $PROXY_SERVICE restart"
+  fi
+}
+
 check_health() {
   if cluster_ok; then
+    ensure_proxy_bridge_bind
     if ! http_ok; then
       log 'API and bridge healthy; HTTP unavailable (possible rollout), skipping restart'
     fi
@@ -141,10 +169,12 @@ while (( SECONDS < deadline )); do
     log 'Waiting for HTTP 200'
   else
     log 'Recovered: API, bridge, servers and HTTP healthy'
+    ensure_proxy_bridge_bind
     exit 0
   fi
   remaining=$((deadline - SECONDS))
   if (( remaining > 0 )); then sleep "$((remaining < 3 ? remaining : 3))"; fi
 done
 log 'Recovery verification timed out'
+ensure_proxy_bridge_bind
 exit 1
