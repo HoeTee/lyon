@@ -83,7 +83,7 @@ it('submits a mixed idle correction once and constrains the new result', async (
   expect(w.announcements()[0]).not.toContain('Paris');
 });
 
-it.each(['steer_bot_task', 'save_voice_rule'])('waits past speech_stopped for %s before announcing', async name => {
+it.each(['steer_bot_task', 'save_voice_rule'])('holds the result through a stall until delayed %s settles', async name => {
   vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
   vi.spyOn(api, 'createMemory').mockResolvedValue({ scope: 'BOT', bot_id: 'b', kind: 'RULE' } as UserMemory);
   w.tool('run_bot_task', { instruction: 'lookup' }); await settle();
@@ -92,7 +92,8 @@ it.each(['steer_bot_task', 'save_voice_rule'])('waits past speech_stopped for %s
   w.finish('1. Lyon\n2. Paris\n3. London');
   w.frame('input_audio_buffer.speech_stopped', { item_id });
   w.frame('conversation.item.input_audio_transcription.completed', { item_id, transcript: '只说第一条' });
-  await vi.advanceTimersByTimeAsync(500);
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(w.phases.at(-1)).toBe('stalled');
   expect(w.announcements()).toHaveLength(0);
   w.frame('response.created', { response_id: 'decision' });
   w.tool(name, name === 'save_voice_rule' ? { rule: '以后只说第一条' } : { instruction: '', speech_constraint: '只说第一条' });
@@ -107,6 +108,17 @@ it.each(['steer_bot_task', 'save_voice_rule'])('waits past speech_stopped for %s
   expect(w.announcements()).toHaveLength(1);
 });
 
+it.each(['以后语音只用粤语', 'Always announce results in French'])('applies %s to the session and queued result', async rule => {
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  vi.spyOn(api, 'createMemory').mockResolvedValue({ scope: 'BOT', bot_id: 'b', kind: 'RULE' } as UserMemory);
+  w.tool('run_bot_task', { instruction: 'lookup' }); await settle();
+  w.speak(rule); w.finish('Lyon');
+  w.tool('save_voice_rule', { rule }); w.frame('response.done'); await settle();
+  expect(w.sent.filter(e => e.session).at(-1)?.session?.instructions).toContain(rule);
+  w.frame('response.done');
+  expect(w.announcements()).toEqual([expect.stringContaining(rule)]);
+});
+
 it('retires the previous speech watchdog on transport reconnect', async () => {
   w.frame('input_audio_buffer.speech_started');
   w.frame('error', { error: { code: 'server_error' } });
@@ -116,7 +128,16 @@ it('retires the previous speech watchdog on transport reconnect', async () => {
   expect(w.phases).not.toContain('stalled');
 });
 
+it.each(['我来查', '我去查', '我这就查', '我再查', '再查一遍', '马上查', '正在查',
+  'let me check', 'I will check', "I'll check", 'checking now'])('flags an unfulfilled commitment: %s', text => {
+  w.speak('帮我查天气');
+  w.frame('response.text.done', { text });
+  w.frame('response.done');
+  expect(w.phases.at(-1)).toBe('stalled');
+});
+
 it.each([
+  ...['我查清楚了', '我查明了', '我查的时候', '我查过了', '我查了一下'].map(text => ['帮我查天气', text]),
   ['你不用查了', '好的，我查过了，今天星期四'], ['别查了', '我来查一下'], ['cancel search', 'Let me check'],
   ['帮我查天气', '我查过了，已经查完了'], ['查一下今天星期几', '今天星期四'], ['帮我查天气', '我不再查天气了'],
 ])('does not infer an unfulfilled lookup from %s / %s', async (caller, text) => {

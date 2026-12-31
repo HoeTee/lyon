@@ -1027,9 +1027,10 @@ it.each(['第一句。第二句。', null])('keeps Qwen open for a steer and wai
     vi.advanceTimersByTime(1000);
     expect(creates()).toHaveLength(0);
     socket.receive('input_audio_buffer.speech_stopped');
-    vi.advanceTimersByTime(11999);
+    vi.advanceTimersByTime(12000);
     expect(creates()).toHaveLength(0);
-    vi.advanceTimersByTime(1);
+    socket.receive('response.created', { response: { id: 'delayed' } });
+    socket.receive('response.done', { response_id: 'delayed' });
     expect(creates()).toHaveLength(1);
     expect(JSON.stringify(creates()[0].response)).toContain(reply ?? 'Task failed. Check chat');
     socket.receive('response.created'); socket.receive('response.done');
