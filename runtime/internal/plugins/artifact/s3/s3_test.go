@@ -16,6 +16,35 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestGetObjectLimited(t *testing.T) {
+	ctx := t.Context()
+	const key = "users/u1/uploads/test/file"
+	mem := NewMemoryArtifactStore("http://mem")
+	if err := mem.PutObject(ctx, "u1", key, []byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "abc")
+	}))
+	defer srv.Close()
+	store, err := New(Config{Endpoint: srv.URL, Bucket: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, read := range map[string]func(context.Context, string, string, int64) ([]byte, error){
+		"memory": mem.GetObjectLimited, "s3": store.GetObjectLimited,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if data, err := read(ctx, "u1", key, 2); err == nil || data != nil {
+				t.Fatalf("oversize: %q, %v", data, err)
+			}
+			if data, err := read(ctx, "u1", key, 3); err != nil || string(data) != "abc" {
+				t.Fatalf("exact limit: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestSigV4PresignAndCrossUserRejection(t *testing.T) {
 	fixedTime := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	st, err := New(Config{
