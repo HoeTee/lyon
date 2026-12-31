@@ -23,7 +23,7 @@ export type TaskOwner = {
   threadId: string;
   botId?: string;
   ruleSaved?: (rule: string) => void;
-  supersede?: (id: string) => void;
+  supersede?: (id: string, policy: SpeechPolicy) => void;
   job: (id: string) => void;
   finalReply: (thread: ThreadProjection | undefined, id: string) => string | null | undefined;
 };
@@ -52,6 +52,7 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
       const reply = owner.finalReply(current, id);
       if (reply === undefined) continue;
       background.delete(id);
+      if (delivered.has(id)) continue;
       delivered.add(id);
       latestResult = { id, reply };
       const result = reply ? brief(reply) : 'Task failed. Check chat for details.';
@@ -125,7 +126,7 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
     if (target !== undefined && (typeof target !== 'string' || !target.trim())) return { status: 'error', error: 'Invalid target' };
     if (name === 'check_task_status') return status(target);
     const { sessionEpoch } = useAppStore.getState();
-    const requestId = uuidv7();
+    const requestId = name === 'steer_bot_task' ? `vsteer_${uuidv7()}` : uuidv7();
     if (name === 'save_voice_rule') {
       if (!owner.botId || typeof args.rule !== 'string' || !args.rule.trim()) return { status: 'error', error: 'Missing bot or rule' };
       const content = args.rule.trim();
@@ -147,12 +148,13 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
       const active = before.activeTurnStatus === 'IDLE' || before.activeTurnStatus === 'FAILED' ? null : before.activeTurnId;
       const id = target || active || latestResult?.id || before.lastFinishedTurn?.id;
       const reply = id ? owner.finalReply(before, id) : undefined;
-      if (target && target !== active && (reply === undefined || (active && !constraint))) return { status: 'error', error: 'Unknown target' };
+      const speechOnly = constraint && !instruction?.trim();
+      if (target && target !== active && (reply === undefined || (active && !speechOnly))) return { status: 'error', error: 'Unknown target' };
       speechPolicy = { generation: speechPolicy.generation + 1, constraint: constraint || speechPolicy.constraint };
       const { generation } = speechPolicy;
-      if (id && (id === active || constraint)) {
+      if (id && (id === active || speechOnly)) {
         policies.set(id, speechPolicy);
-        owner.supersede?.(id);
+        owner.supersede?.(id, speechPolicy);
       }
       if (active && active === id) {
         const voiceSteerByRequest = { ...before.voiceSteerByRequest, [requestId]: active };
@@ -167,8 +169,7 @@ export function realtimeTasks(owner: TaskOwner, signal: AbortSignal, notify: (id
         useAppStore.getState().reconcileControl(owner.threadId, active, receipt);
         return { status: 'steered', turn_id: active, generation };
       }
-      if (constraint) {
-        if (id && reply !== undefined) notify(id, reply ? brief(reply) : 'Task failed. Check chat for details.', speechPolicy);
+      if (speechOnly) {
         return { status: 'policy_updated', turn_id: id, generation };
       }
       if (before.activeTurnStatus === 'QUEUED') return { status: 'error', error: 'Awaiting task receipt' };

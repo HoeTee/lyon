@@ -1027,7 +1027,9 @@ it.each(['第一句。第二句。', null])('keeps Qwen open for a steer and wai
     vi.advanceTimersByTime(1000);
     expect(creates()).toHaveLength(0);
     socket.receive('input_audio_buffer.speech_stopped');
-
+    vi.advanceTimersByTime(11999);
+    expect(creates()).toHaveLength(0);
+    vi.advanceTimersByTime(1);
     expect(creates()).toHaveLength(1);
     expect(JSON.stringify(creates()[0].response)).toContain(reply ?? 'Task failed. Check chat');
     socket.receive('response.created'); socket.receive('response.done');
@@ -1170,7 +1172,7 @@ it('does not resend a failed background announcement after the quiet period', as
   } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
 });
 
-it.each([true, false])('retries busy creates and announces snapshot results once (tagged: %s)', async tagged => {
+it.each([true, false])('retries busy follow-ups but dispatches snapshot results once (tagged: %s)', async tagged => {
   vi.useFakeTimers();
   const state = useAppStore.getState;
   useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
@@ -1208,9 +1210,8 @@ it.each([true, false])('retries busy creates and announces snapshot results once
     busy(); vi.advanceTimersByTime(1000);
     expect(creates()).toHaveLength(3);
     socket.receive('response.done'); vi.advanceTimersByTime(1000);
-    expect(creates()[3]?.response).toEqual(creates()[2].response);
     socket.receive('response.created'); socket.receive('response.done'); vi.advanceTimersByTime(1000);
-    expect(creates()).toHaveLength(4);
+    expect(creates()).toHaveLength(3);
     socket.receive('response.function_call_arguments.done', { call_id: 'status', name: 'check_task_status', arguments: {} });
     await vi.advanceTimersByTimeAsync(0);
     const item = socket.sent.find(e => (e.item as { call_id?: string })?.call_id === 'status')?.item as { output: string };
@@ -1340,7 +1341,7 @@ it('renders a visible speech stall and retries the socket without duplicating ca
   } finally { await act(async () => root.unmount()); vi.useRealTimers(); }
 });
 
-it('stops buffered audio from a superseded generation and rejects its remaining deltas', async () => {
+it('stops buffered audio on a late steer without dispatching the same turn again', async () => {
   vi.useFakeTimers();
   useAppStore.setState({ threads: { t: createEmptyThreadProjection('t') } });
   vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
@@ -1361,9 +1362,6 @@ it('stops buffered audio from a superseded generation and rejects its remaining 
     socket.receive('response.audio.delta', { response_id: 'stale', ...audio });
     await vi.advanceTimersByTimeAsync(0);
     expect(sources).toHaveLength(1);
-    const creates = socket.sent.filter(e => e.type === 'response.create');
-    expect(creates).toHaveLength(2);
-    expect(JSON.stringify(creates[1])).toContain('First.');
-    expect(JSON.stringify(creates[1])).not.toMatch(/Second|Extra/);
+    expect(socket.sent.filter(e => e.type === 'response.create' && e.response)).toHaveLength(1);
   } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
 });

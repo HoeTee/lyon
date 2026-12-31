@@ -22,6 +22,22 @@ const source = {
 };
 
 describe('voice feedback', () => {
+  it('reconstructs voice steers from durable IDs while preserving typed steers after reload', () => {
+    const typed = '01923456-7890-7000-8000-000000000001';
+    const state = useAppStore.getState();
+    useAppStore.setState({ threads: {} });
+    state.hydrateThreadHistory('t', [
+      { seq: 1, role: 'user', content: 'same', turn_id: 'job', client_request_id: `vsteer_${typed}` },
+      { seq: 2, role: 'user', content: 'same', turn_id: 'job', request_id: typed },
+      { seq: 3, role: 'user', content: 'same', turn_id: 'job', request_id: `vsteer_${typed}2` },
+    ], 0);
+    const thread = useAppStore.getState().threads.t;
+    expect(thread.voiceSteerByRequest).toBeUndefined();
+    expect(voiceTimeline(thread).rows).toEqual([expect.objectContaining({ request_id: typed })]);
+    const page = { ...thread, voiceCalls: [{ ...call, job_turn_ids: ['job'] }] };
+    expect(voiceTimeline(page, undefined, call.call_id).rows).toEqual([expect.objectContaining({ request_id: typed })]);
+  });
+
   const original = useAppStore.getState().threads;
   afterEach(() => {
     vi.restoreAllMocks();

@@ -5,7 +5,7 @@ import { api } from '../../api/client';
 import { voiceTimeline } from '../../components/chat/voiceTimeline';
 import { wire } from './voiceWire';
 
-it('speaks only the newest eligible generation once, preserving late policy and hiding voice echoes', async () => {
+it('dispatches once per turn ID with the latest unsent policy and hides voice echoes', async () => {
   const events = fc.array(fc.constantFrom('finish', 'steer', 'duplicate', 'busy', 'idle', 'echo'), { minLength: 2, maxLength: 24 });
   await fc.assert(fc.asyncProperty(events, async sequence => {
     const w = await wire();
@@ -16,13 +16,12 @@ it('speaks only the newest eligible generation once, preserving late policy and 
       w.tool('run_bot_task', { instruction: 'lookup' }, 'start');
       await settle();
       let generation = 0;
-      const spoken = new Set<number>();
       let count = 0;
       for (const event of [...sequence, 'busy', 'finish', 'steer', 'idle', 'idle']) {
         if (event === 'busy') w.frame('response.created');
         if (event === 'idle') w.frame('response.done');
         if (event === 'finish') w.finish('one\ntwo\nthree');
-        if (event === 'steer') w.tool('steer_bot_task', { instruction: 'shorter', speech_constraint: `top 1, policy #${++generation}.` });
+        if (event === 'steer') w.tool('steer_bot_task', { instruction: ' ', speech_constraint: `top 1, policy #${++generation}.` });
         if (event === 'duplicate') w.tool('run_bot_task', { instruction: 'lookup' }, 'start');
         if (event === 'echo' || event === 'idle') {
           const ids = [submit.mock.calls[0][1].requestId, ...controls.mock.calls.map(([, , body]) => body.requestId), 'typed'];
@@ -31,13 +30,12 @@ it('speaks only the newest eligible generation once, preserving late policy and 
         }
         await settle();
         for (const announcement of w.announcements().slice(count)) {
-          expect(spoken.has(generation)).toBe(false);
+          expect(count).toBe(0);
           if (generation) expect(announcement).toContain(`top 1, policy #${generation}.`);
-          spoken.add(generation);
           count++;
         }
       }
-      expect(spoken.has(generation)).toBe(true);
+      expect(w.announcements()).toHaveLength(1);
       expect(submit).toHaveBeenCalledOnce();
     } finally {
       await w.close();

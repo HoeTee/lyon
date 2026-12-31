@@ -60,7 +60,7 @@ it('keeps search alive through casual chat, steers by revision and applies a lat
   w.speak('你好吗'); w.frame('response.text.done', { text: '很好' }); w.frame('response.done');
   expect(control).not.toHaveBeenCalled();
   w.speak('改查 Lyon'); w.tool('steer_bot_task', { instruction: '改查 Lyon', target_turn_id: 'job' }); w.frame('response.done'); await settle();
-  expect(control).toHaveBeenCalledWith('t', 'job', expect.objectContaining({ kind: 'STEER', expectedRevision: 3, text: '改查 Lyon' }));
+  expect(control).toHaveBeenCalledWith('t', 'job', expect.objectContaining({ kind: 'STEER', requestId: expect.stringMatching(/^vsteer_/), expectedRevision: 3, text: '改查 Lyon' }));
   w.speak('只说第一条'); w.finish('1. Paris\n2. Tokyo\n3. London');
   w.tool('steer_bot_task', { instruction: '', speech_constraint: 'only top 1 in one sentence' }); w.frame('response.done'); await settle();
   expect(w.announcements()).toHaveLength(1);
@@ -69,6 +69,74 @@ it('keeps search alive through casual chat, steers by revision and applies a lat
   expect(w.announcements()[0]).not.toMatch(/Tokyo|London/);
   expect(submit).toHaveBeenCalledOnce();
   expect(control).toHaveBeenCalledOnce();
+});
+
+it('submits a mixed idle correction once and constrains the new result', async () => {
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'new', status: 'QUEUED', cursor: 0 });
+  w.finish(null, 'old');
+  w.tool('steer_bot_task', { instruction: '改查 Lyon', speech_constraint: '只说第一条' });
+  await settle();
+  expect(submit).toHaveBeenCalledOnce();
+  expect(submit.mock.calls[0][1].text).toBe('改查 Lyon');
+  w.finish('1. Lyon\n2. Paris', 'new');
+  expect(w.announcements()).toEqual([expect.stringMatching(/只说第一条.*Lyon/)]);
+  expect(w.announcements()[0]).not.toContain('Paris');
+});
+
+it.each(['steer_bot_task', 'save_voice_rule'])('waits past speech_stopped for %s before announcing', async name => {
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  vi.spyOn(api, 'createMemory').mockResolvedValue({ scope: 'BOT', bot_id: 'b', kind: 'RULE' } as UserMemory);
+  w.tool('run_bot_task', { instruction: 'lookup' }); await settle();
+  const item_id = 'caller';
+  w.frame('input_audio_buffer.speech_started', { item_id });
+  w.finish('1. Lyon\n2. Paris\n3. London');
+  w.frame('input_audio_buffer.speech_stopped', { item_id });
+  w.frame('conversation.item.input_audio_transcription.completed', { item_id, transcript: '只说第一条' });
+  await vi.advanceTimersByTimeAsync(500);
+  expect(w.announcements()).toHaveLength(0);
+  w.frame('response.created', { response_id: 'decision' });
+  w.tool(name, name === 'save_voice_rule' ? { rule: '以后只说第一条' } : { instruction: '', speech_constraint: '只说第一条' });
+  w.frame('response.done', { response_id: 'decision' });
+  expect(w.announcements()).toHaveLength(0);
+  await settle();
+  if (name === 'save_voice_rule') w.frame('response.done');
+  expect(w.announcements()).toEqual([expect.stringMatching(/只说第一条.*Lyon/)]);
+  expect(w.announcements()[0]).not.toMatch(/Paris|London/);
+  w.frame('response.done');
+  w.tool('steer_bot_task', { instruction: '', speech_constraint: '一句话' }); await settle();
+  expect(w.announcements()).toHaveLength(1);
+});
+
+it('retires the previous speech watchdog on transport reconnect', async () => {
+  w.frame('input_audio_buffer.speech_started');
+  w.frame('error', { error: { code: 'server_error' } });
+  await vi.advanceTimersByTimeAsync(500);
+  w.frame('session.updated');
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(w.phases).not.toContain('stalled');
+});
+
+it.each([
+  ['你不用查了', '好的，我查过了，今天星期四'], ['别查了', '我来查一下'], ['cancel search', 'Let me check'],
+  ['帮我查天气', '我查过了，已经查完了'], ['查一下今天星期几', '今天星期四'], ['帮我查天气', '我不再查天气了'],
+])('does not infer an unfulfilled lookup from %s / %s', async (caller, text) => {
+  w.speak(caller);
+  w.frame('response.text.done', { text });
+  w.frame('response.done');
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(w.phases).not.toContain('stalled');
+});
+
+it('applies restored speech rules to results in a new call', async () => {
+  await w.close();
+  vi.spyOn(api, 'getCachedCapabilities').mockReturnValue({ api_major: 1, contract_version: '1', features: { memories: true } });
+  vi.spyOn(api, 'listMemories').mockResolvedValue([{ scope: 'BOT', bot_id: 'b', kind: 'RULE', content: '只说第一条' } as UserMemory]);
+  vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 't', turn_id: 'job', status: 'QUEUED', cursor: 0 });
+  w = await wire();
+  w.tool('run_bot_task', { instruction: 'lookup' }); await settle();
+  w.finish('1. Lyon\n2. Paris');
+  expect(w.announcements()).toEqual([expect.stringMatching(/只说第一条.*Lyon/)]);
+  expect(w.announcements()[0]).not.toContain('Paris');
 });
 
 it('updates instructions before confirming a durable bot rule and keeps them for the next turn', async () => {

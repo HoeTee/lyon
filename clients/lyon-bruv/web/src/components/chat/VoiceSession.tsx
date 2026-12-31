@@ -101,11 +101,27 @@ export function finalReply(thread: ThreadProjection | undefined, id: string) {
   return exact ?? untagged;
 }
 
-function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?: (text: string) => void) {
+type ReplyPhase = (phase: 'running' | 'stalled') => void;
+
+function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?: (text: string) => void, phase?: ReplyPhase) {
   return new Promise<string>((resolve, reject) => {
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let progress = '';
+    let stalled = false;
+    const advance = () => {
+      clearTimeout(watchdog);
+      if (stalled) phase?.('running');
+      stalled = false;
+      watchdog = setTimeout(() => {
+        stalled = true;
+        phase?.('stalled');
+      }, 25000);
+    };
     const finish = (text?: string | null, timedOut = false) => {
       unsubscribe();
       clearTimeout(timeout);
+      clearTimeout(watchdog);
+      if (stalled && !signal.aborted) phase?.('running');
       signal.removeEventListener('abort', cancel);
       if (text) resolve(text);
       else reject(timedOut ? new DOMException('Playback wait expired', 'TimeoutError') : new Error('No completed reply'));
@@ -115,10 +131,17 @@ function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?:
     const check = () => {
       const thread = useAppStore.getState().threads[threadId];
       const text = finalReply(thread, id);
-      if (text !== undefined) finish(text);
+      if (text !== undefined) return finish(text);
+      if (thread?.activeTurnId !== id || (thread.deltaTurnId && thread.deltaTurnId !== id)) return;
+      const next = JSON.stringify([thread.activeTurnStatus, thread.activeTurnRevision, thread.deltaCursor,
+        thread.streamingText.length, thread.streamingThinking.length, thread.activeTools.map(tool => [tool.stepId, tool.status])]);
+      if (progress !== next || (thread.streamingText && thread.streamingText !== last)) {
+        progress = next;
+        advance();
+      }
       // assistant.message clears the draft before turn.completed. Do not erase
       // the spoken cursor in between those two durable events.
-      else if (thread?.activeTurnId === id && (!thread.deltaTurnId || thread.deltaTurnId === id) && thread.streamingText && thread.streamingText !== last) {
+      if (thread.streamingText && thread.streamingText !== last) {
         last = thread.streamingText;
         draft?.(last);
       }
@@ -126,11 +149,12 @@ function waitForReply(threadId: string, id: string, signal: AbortSignal, draft?:
     const timeout = setTimeout(() => finish(null, true), 180000);
     const unsubscribe = useAppStore.subscribe(check);
     signal.addEventListener('abort', cancel);
+    advance();
     check();
   });
 }
 
-export async function submitVoice(threadId: string, text: string, signal: AbortSignal, call?: ReturnType<typeof createVoiceCall>, draft?: (text: string) => void, accepted?: () => void) {
+export async function submitVoice(threadId: string, text: string, signal: AbortSignal, call?: ReturnType<typeof createVoiceCall>, draft?: (text: string) => void, accepted?: () => void, phase?: ReplyPhase) {
   const { selectedModelOverride, reasoningEffort } = useAppStore.getState();
   const caps = api.getCachedCapabilities();
   const options: Record<string, unknown> = !caps || caps.features.voice_mode ? { voice_mode: true } : {};
@@ -165,7 +189,7 @@ export async function submitVoice(threadId: string, text: string, signal: AbortS
   }
   signal.addEventListener('abort', interrupt);
   try {
-    const reply = await waitForReply(threadId, turn_id, signal, draft);
+    const reply = await waitForReply(threadId, turn_id, signal, draft, phase);
     signal.throwIfAborted();
     return reply;
   } finally {
@@ -616,7 +640,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         }, () => {
           clearTimeout(stall);
           setPhase('running');
-        });
+        }, setPhase);
         signal.throwIfAborted();
         answer(response);
         void queue.finish(response);
@@ -674,7 +698,9 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
   return (
     <>
       {recovery && !closing ? <div role="status" className="absolute inset-x-0 top-full z-10 mt-2 flex rounded-2xl bg-[#202020] shadow-lg max-w-[calc(100vw-24px)] items-center gap-3 p-3 text-sm">
-        <span>{stalled ? (locale === 'zh-CN' ? '未收到语音响应，请重试或检查麦克风' : 'No response received — retry or check mic') : statusText}</span>
+        <span>{!stalled ? statusText : cascade.current && state.phase === 'thinking'
+          ? (locale === 'zh-CN' ? '任务暂无进展。继续等待，或取消并重试。' : 'No task progress. Keep waiting or cancel and retry.')
+          : (locale === 'zh-CN' ? '未收到语音响应，请重试或检查麦克风' : 'No response received — retry or check mic')}</span>
         <button className="shrink-0 rounded-full bg-white px-3 py-1 text-black" onClick={() => {
           setMuted(false);
           setPanel(null);
