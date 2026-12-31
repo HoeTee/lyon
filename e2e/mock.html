@@ -1,0 +1,46 @@
+<!doctype html>
+<title>Lyon QA</title>
+<link rel="icon" href="data:,">
+<style>
+  body { display:flex; user-select:none }
+  nav { width:240px }
+  main { flex:1; height:90vh }
+  textarea, [data-index] p { user-select:text }
+</style>
+<aside><nav aria-label="Assistants">
+  <div data-bot-entry="sample"><button aria-haspopup="menu">Lyon Assistant</button></div>
+</nav></aside>
+<div data-sidebar-menu role="menu" hidden><button role="menuitem">Move to new section</button></div>
+<main>
+  <div data-index="0"><p>Lyon selection sample</p></div>
+  <button aria-expanded="false" aria-label="Composer actions">+</button>
+  <div data-popover hidden><button>Attach files</button></div>
+  <textarea></textarea><button>Start voice chat</button>
+</main>
+<script>
+  const bot = document.querySelector('[data-bot-entry]');
+  const menu = document.querySelector('[data-sidebar-menu]');
+  document.oncontextmenu = event => {
+    event.preventDefault();
+    menu.hidden = !bot.contains(event.target);
+  };
+  menu.onclick = () => {
+    menu.hidden = true;
+    const section = document.createElement('section');
+    section.innerHTML = '<input data-sidebar-edit aria-label="Section name">';
+    bot.before(section);
+    section.append(bot);
+    const input = section.querySelector('input');
+    input.onkeydown = event => {
+      if (event.key !== 'Enter') return;
+      section.ariaLabel = input.value;
+      input.replaceWith(input.value);
+    };
+  };
+  const plus = document.querySelector('main button');
+  plus.onclick = () => {
+    const panel = document.querySelector('[data-popover]');
+    panel.hidden = !panel.hidden;
+    plus.ariaExpanded = String(!panel.hidden);
+  };
+</script>

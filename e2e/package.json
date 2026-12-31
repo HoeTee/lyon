@@ -1,0 +1,9 @@
+{
+  "name": "lyon-holdout",
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "test:smoke": "playwright test lyon-smoke.spec.ts"
+  },
+  "devDependencies": { "@playwright/test": "1.66.1" }
+}
