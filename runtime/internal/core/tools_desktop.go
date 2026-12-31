@@ -98,7 +98,7 @@ func (b *Brain) execDesktop(ctx context.Context, req *middleware.ToolReq) (*midd
 	}
 	if req.ToolName == "desktop_screenshot" {
 		var data []byte
-		if json.Unmarshal(res.PayloadJSON, &data) != nil {
+		if json.Unmarshal(res.PayloadJSON, &data) != nil || len(data) > maxImageBytes {
 			return nil, errors.New("invalid screenshot")
 		}
 		mime := http.DetectContentType(data)

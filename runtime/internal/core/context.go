@@ -102,11 +102,12 @@ type BotProfile struct {
 
 // CheckpointState is stored in checkpoints.state_json.
 type CheckpointState struct {
-	Summary          string             `json:"summary"`
-	LastCompactedSeq int64              `json:"last_compacted_seq"`
-	CompactedCount   int                `json:"compacted_count"`
-	ActiveTurnID     string             `json:"active_turn_id,omitempty"`
-	ActiveQuestion   *seams.ChatMessage `json:"active_question,omitempty"`
+	Summary             string             `json:"summary"`
+	LastCompactedSeq    int64              `json:"last_compacted_seq"`
+	CompactedCount      int                `json:"compacted_count"`
+	ActiveTurnID        string             `json:"active_turn_id,omitempty"`
+	ActiveQuestion      *seams.ChatMessage `json:"active_question,omitempty"`
+	ActiveAttachmentIDs []string           `json:"active_attachment_ids,omitempty"`
 }
 
 // ThreadEventPayload is the canonical JSON payload written into events.payload
@@ -229,16 +230,25 @@ func denseTokenRune(r rune) bool {
 }
 
 type indexedMessage struct {
-	recovery string
-	seq      int64
-	turnID   string
-	msg      seams.ChatMessage
+	attachmentIDs []string
+	recovery      string
+	seq           int64
+	turnID        string
+	msg           seams.ChatMessage
 }
 
 func indexEvent(ev seams.ThreadEvent, activeTurnID string) (indexedMessage, bool) {
 	im := indexedMessage{seq: ev.Seq, turnID: ev.TurnID}
 	if ev.Kind != "tool_result" || activeTurnID != "" && ev.TurnID == activeTurnID {
-		msg, ok := eventToChatMessageForTurn(ev, activeTurnID)
+		var p ThreadEventPayload
+		err := json.Unmarshal(ev.Payload, &p)
+		msg, ok := payloadToChatMessage(ev.Kind, p)
+		if err == nil && ev.Kind == "user_message" && msg.Role == "user" {
+			im.attachmentIDs = p.AttachmentArtifactIDs
+		}
+		if msg.Role == "assistant" && (activeTurnID == "" || ev.TurnID != activeTurnID) {
+			msg.ReasoningContent, msg.ReasoningSource = "", ""
+		}
 		im.msg = msg
 		return im, ok
 	}
@@ -260,12 +270,14 @@ func indexEvent(ev seams.ThreadEvent, activeTurnID string) (indexedMessage, bool
 
 func eventToChatMessage(ev seams.ThreadEvent) (seams.ChatMessage, bool) {
 	var p ThreadEventPayload
-	if len(ev.Payload) > 0 {
-		_ = json.Unmarshal(ev.Payload, &p)
-	}
-	switch ev.Kind {
+	_ = json.Unmarshal(ev.Payload, &p)
+	return payloadToChatMessage(ev.Kind, p)
+}
+
+func payloadToChatMessage(kind string, p ThreadEventPayload) (seams.ChatMessage, bool) {
+	switch kind {
 	case "user_message", "bot_message", "swarm_report", "system_event":
-		if ev.Kind == "bot_message" && p.ModelContent != "" {
+		if kind == "bot_message" && p.ModelContent != "" {
 			p.Content = p.ModelContent
 		}
 		role := p.Role
@@ -295,22 +307,6 @@ func eventToChatMessage(ev seams.ThreadEvent) (seams.ChatMessage, bool) {
 	default:
 		return seams.ChatMessage{}, false
 	}
-}
-
-func eventToChatMessageForTurn(ev seams.ThreadEvent, activeTurnID string) (seams.ChatMessage, bool) {
-	msg, ok := eventToChatMessage(ev)
-	if !ok {
-		return msg, false
-	}
-	if msg.Role == "assistant" {
-		// Preserve ReasoningContent/ReasoningSource ONLY for assistant messages belonging
-		// to the current active turn; strip from older finished turns to save tokens.
-		if activeTurnID == "" || ev.TurnID != activeTurnID {
-			msg.ReasoningContent = ""
-			msg.ReasoningSource = ""
-		}
-	}
-	return msg, true
 }
 
 // BuildChatMessages converts committed ThreadEvents into ChatMessages, preserving
@@ -698,7 +694,7 @@ func (b *Brain) buildContextAndCompactForTurn(
 		if json.Unmarshal(cp.StateJSON, &st) == nil {
 			cpSummary = strings.TrimSpace(st.Summary)
 			if activeTurnID != "" && st.ActiveTurnID == activeTurnID && st.ActiveQuestion != nil {
-				history = append(history, indexedMessage{turnID: activeTurnID, msg: *st.ActiveQuestion})
+				history = append(history, indexedMessage{turnID: activeTurnID, msg: *st.ActiveQuestion, attachmentIDs: st.ActiveAttachmentIDs})
 				activeStart = 0
 			}
 		}
@@ -726,6 +722,7 @@ func (b *Brain) buildContextAndCompactForTurn(
 		if activeStart == 0 {
 			state.ActiveTurnID = activeTurnID
 			state.ActiveQuestion = &history[0].msg
+			state.ActiveAttachmentIDs = history[0].attachmentIDs
 			keep = 1
 		}
 		data, err := json.Marshal(state)
@@ -751,6 +748,9 @@ func (b *Brain) buildContextAndCompactForTurn(
 	// round must never be split just to make room in the window.
 	err := b.walkEventsAfter(ctx, lt.ThreadID, cpSeq, func(ev seams.ThreadEvent) error {
 		if im, ok := indexEvent(ev, activeTurnID); ok {
+			if ev.ThreadID != lt.ThreadID || (ev.UserID != "" && ev.UserID != lt.UserID) {
+				im.attachmentIDs = nil
+			}
 			if activeStart < 0 && activeTurnID != "" && ev.TurnID == activeTurnID {
 				activeStart = len(history)
 			}
@@ -877,6 +877,9 @@ func (b *Brain) buildContextAndCompactForTurn(
 		msgs = assemble(cpSummary, history)
 	}
 
+	if thread != nil && thread.UserID == lt.UserID && thread.ThreadID == lt.ThreadID {
+		b.hydrateAttachments(ctx, thread, history, msgs[len(msgs)-len(history):])
+	}
 	botID := ""
 	if bot != nil {
 		botID = bot.BotID
