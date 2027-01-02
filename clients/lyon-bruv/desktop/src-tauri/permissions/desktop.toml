@@ -1,0 +1,11 @@
+[[permission]]
+identifier = "lyon-bridge"
+commands.allow = ["desktop_get_info", "desktop_get_settings", "desktop_update_settings", "desktop_sync_bots", "desktop_set_widget_expression", "desktop_set_widget_capture_mode", "desktop_set_server_url", "desktop_open_devtools", "desktop_check_update"]
+
+[[permission]]
+identifier = "local-widget"
+commands.allow = ["widget_action", "widget_frame"]
+
+[[permission]]
+identifier = "local-server"
+commands.allow = ["desktop_get_settings", "desktop_set_server_url"]

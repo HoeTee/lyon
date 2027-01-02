@@ -1,0 +1,4 @@
+[
+  {"identifier":"avatar", "windows":["widget", "widget-menu"], "permissions":["local-widget"]},
+  {"identifier":"server", "windows":["server"], "permissions":["local-server"]}
+]

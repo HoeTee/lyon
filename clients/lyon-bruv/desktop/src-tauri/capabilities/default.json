@@ -1,9 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default window capabilities for LyonBot desktop shell",
+  "description": "Lyon SPA bridge only",
+  "local": false,
+  "remote": { "urls": ["https://king-ly-u-1.tailcb461f.ts.net:8443"] },
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "lyon-bridge", "core:event:allow-listen", "core:event:allow-unlisten"
   ]
 }
