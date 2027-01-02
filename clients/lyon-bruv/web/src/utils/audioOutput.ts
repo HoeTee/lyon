@@ -34,10 +34,13 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
   const samples = new Float32Array(analyser.fftSize);
   let frame = 0;
   let next = 0;
+  let tailStart = 0;
   let scheduled = 0;
   let resume: (() => void) | undefined;
+  // Silence before the contiguous tail is neither queued PCM nor played audio.
+  const remaining = () => Math.max(0, next - Math.max(ctx.currentTime, tailStart));
   const fits = (seconds: number) => sources.size < 512 && seconds > 0 &&
-    Math.max(0, next - ctx.currentTime) + seconds <= maxScheduledSeconds;
+    remaining() + seconds <= maxScheduledSeconds;
   function tick() {
     analyser.getFloatTimeDomainData(samples);
     meter(Math.min(1, 9 * Math.sqrt(samples.reduce((sum, n) => sum + n * n, 0) / samples.length)));
@@ -70,7 +73,10 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
           idle();
         }
       };
-      const start = Math.max(ctx.currentTime, next);
+      const now = ctx.currentTime;
+      const first = !sources.size || next === 0;
+      const start = first ? now + .08 : next < now ? now + .05 : next;
+      if (first || next < now) tailStart = start;
       source.start(start);
       next = start + buffer.duration / rate;
       scheduled += buffer.duration / rate;
@@ -88,9 +94,7 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
     },
     resetDuration() { scheduled = 0; },
     get playedMs() {
-      // Only the unplayed tail is contiguous; earlier chunks may have gaps.
-      const remaining = Math.max(0, next - ctx.currentTime);
-      return Math.round(1000 * Math.max(0, scheduled - remaining));
+      return Math.round(1000 * Math.max(0, scheduled - remaining()));
     },
     get playing() { return sources.size > 0; },
   };

@@ -436,12 +436,31 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
   };
   const capturing = listening || state.phase === 'connecting' || state.phase === 'transcribing';
   const levels = useRef<number[]>(Array(15).fill(0));
+  const showBars = !compact && !closing && readyAt !== undefined && (listening || speaking || muted);
+  const bars = useRef<NodeListOf<HTMLElement>>(undefined);
+  const meterFrame = useRef<number>(undefined);
+  const latestLevel = useRef(0);
+  useLayoutEffect(() => {
+    if (!showBars) return;
+    bars.current = wave.current?.querySelectorAll('i');
+    return () => {
+      if (meterFrame.current !== undefined) cancelAnimationFrame(meterFrame.current);
+      meterFrame.current = undefined;
+      bars.current = undefined;
+    };
+  }, [showBars]);
   const meter = (level: number) => {
-    levels.current.shift();
-    levels.current.push(level);
-    wave.current?.querySelectorAll('i').forEach((bar, i) => {
-      bar.style.opacity = String(.32 + .68 * Math.min(1, levels.current[i] * 6));
-      bar.style.transform = `scaleY(${.1 + .9 * levels.current[i]})`;
+    if (!bars.current) return;
+    latestLevel.current = level;
+    if (meterFrame.current !== undefined) return;
+    meterFrame.current = requestAnimationFrame(() => {
+      meterFrame.current = undefined;
+      levels.current.shift();
+      levels.current.push(latestLevel.current);
+      bars.current?.forEach((bar, i) => {
+        bar.style.opacity = String(.32 + .68 * Math.min(1, levels.current[i] * 6));
+        bar.style.transform = `scaleY(${.1 + .9 * levels.current[i]})`;
+      });
     });
   };
 
@@ -730,7 +749,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         }}
       >
         {!closing && readyAt !== undefined && <b key={readyAt} className="voice-ready" />}
-        {!closing && readyAt !== undefined && (listening || speaking || muted) ? (
+        {showBars ? (
           Array.from({ length: levels.current.length }, (_, i) => <i key={i} />)
         ) : (
           <span className={!closing && (muted || state.error) ? '' : 'sliding'} />

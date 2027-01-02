@@ -100,8 +100,8 @@ it('schedules prefetched cascaded sentences at the selected speed and aborts whi
   queue.update('First!Second!');
   await vi.waitFor(() => expect(sources).toHaveLength(2));
   expect(synth.mock.calls.map(([body]) => body.text)).toEqual(['First!', 'Second!']);
-  expect(sources[0].start).toHaveBeenCalledWith(3);
-  expect(sources[1].start).toHaveBeenCalledWith(3.05);
+  expect(sources[0].start).toHaveBeenCalledWith(3.08);
+  expect(sources[1].start).toHaveBeenCalledWith(3.13);
   await queue.finish('First!Second!');
   run.abort();
   await expect(queue.done).rejects.toMatchObject({ name: 'AbortError' });
@@ -120,7 +120,7 @@ it('keeps early audio speaking across connection and brief PCM gaps, then settle
     await Promise.resolve();
     expect(call.connected.mock.invocationCallOrder[0]).toBeLessThan(call.speaking.mock.invocationCallOrder[0]);
     sources[0].onended();
-    vi.advanceTimersByTime(80);
+    vi.advanceTimersByTime(249);
     socket.receive('response.audio.delta', audio);
     vi.advanceTimersByTime(200);
     expect(call.speaking.mock.calls).toEqual([[true]]);
@@ -129,6 +129,8 @@ it('keeps early audio speaking across connection and brief PCM gaps, then settle
     socket.receive('response.audio_transcript.done', { transcript: 'Answer' });
     expect(call.transcript).toHaveBeenCalledOnce();
     sources[1].onended();
+    vi.advanceTimersByTime(250);
+    expect(call.speaking.mock.calls).toEqual([[true], [false]]);
     socket.receive('response.done');
     socket.receive('input_audio_buffer.speech_started');
     expect(call.speaking.mock.calls).toEqual([[true], [false]]);
@@ -160,21 +162,25 @@ it('streams PCM16, meters both legs, schedules adjacent audio and cancels immedi
   expect(socket.sent[0].session).not.toHaveProperty('modalities');
   socket.receive('session.updated');
   await Promise.resolve();
-  processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(-.5) } });
-  expect(socket.sent[1]).toEqual({ type: 'input_audio_buffer.append', audio: btoa('\0\xc0'.repeat(480)) });
+  const send20ms = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(-.5) } });
+  send20ms();
+  send20ms();
+  expect(socket.sent).toHaveLength(1);
+  send20ms();
+  expect(socket.sent[1]).toEqual({ type: 'input_audio_buffer.append', audio: btoa('\0\xc0'.repeat(1440)) });
   expect(call.meter).toHaveBeenCalledWith(1);
   socket.receive('input_audio_buffer.speech_started');
   for (let i = 0; i < 2; i++) socket.receive('response.audio.delta', { ...audio, response_id: 'a' });
   expect(sources[0].buffer.getChannelData(0)[0]).toBe(.5);
-  expect(sources[0].start).toHaveBeenCalledWith(3);
-  expect(sources[1].start).toHaveBeenCalledWith(3.01);
+  expect(sources[0].start).toHaveBeenCalledWith(3.08);
+  expect(sources[1].start).toHaveBeenCalledWith(3.09);
   expect(call.meter.mock.lastCall![0]).toBeCloseTo(.45);
   socket.receive('input_audio_buffer.speech_started');
   for (const source of sources) expect(source.stop).toHaveBeenCalledOnce();
   socket.receive('response.audio.delta', { ...audio, response_id: 'a' });
   expect(sources).toHaveLength(2);
   socket.receive('response.audio.delta', { ...audio, response_id: 'b' });
-  expect(sources[2].start).toHaveBeenCalledWith(3);
+  expect(sources[2].start).toHaveBeenCalledWith(3.08);
   call.connected.mock.calls[0][0]();
   expect(socket.sent.at(-1)).toEqual({ type: 'response.cancel' });
   expect(sources[2].stop).toHaveBeenCalledOnce();
@@ -202,12 +208,14 @@ it('uses the advertised Plan 023 bearer handshake without putting credentials in
 it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz, closing on fatal errors', async () => {
   const run = new AbortController();
   useAppStore.setState({ realtimeProviderId: 'selected', speechProviderId: 'dictation', voiceEngine: 'browser' });
-  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: 'selected', protocol: 'realtime_ws',
+  const providers = vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: 'selected', protocol: 'realtime_ws',
     realtime_model: 'gpt-realtime', voice: 'alloy' } as SpeechProvider] });
   const probe = vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ready: true,
     provider_id: 'selected', model: 'qwen-omni-turbo-realtime', voice: 'Cherry' } } as SpeechCapabilities);
-  const selected = await realtimeRoute(run.signal);
+  const pending = realtimeRoute(run.signal);
+  expect(providers).toHaveBeenCalledOnce();
   expect(probe).toHaveBeenCalledWith(expect.anything(), 'selected');
+  const selected = await pending;
   expect(selected).toMatchObject({ provider_id: 'selected', voice: 'Cherry' });
   const addModule = vi.fn().mockResolvedValue(undefined);
   const port = { onmessage: vi.fn(), close: vi.fn() };
@@ -221,8 +229,9 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
     expect(socket.sent[0].session).toMatchObject({ modalities: ['text', 'audio'], voice: 'Cherry', input_audio_transcription: { model: 'gummy-realtime-v1' } });
     await vi.waitFor(() => expect(call.connected).toHaveBeenCalledOnce());
     expect(addModule).toHaveBeenCalledWith('/voice-pcm.js');
-    for (let i = 0; i < 8; i++) port.onmessage({ data: new Float32Array(128).fill(.5) });
-    expect(socket.sent[1]).toEqual({ type: 'input_audio_buffer.append', audio: btoa('\0\x40'.repeat(320)) });
+    for (let i = 0; i < 45; i++) port.onmessage({ data: new Float32Array(2048).fill(.5) });
+    expect(socket.sent.slice(1)).toHaveLength(32);
+    expect(socket.sent[1]).toEqual({ type: 'input_audio_buffer.append', audio: btoa('\0\x40'.repeat(960)) });
     socket.receive('error', { error: { code: 'permission_denied' } });
     await expect(done).rejects.toThrow('disconnected');
     expect(port.close).toHaveBeenCalledOnce();
@@ -239,9 +248,9 @@ it('keeps GLM on flat PCM16 at 24 kHz and reconnects only after ten continuous s
   await Promise.resolve();
   expect(socket.sent[0].session).toMatchObject({ modalities: ['text', 'audio'], input_audio_format: 'pcm16' });
   expect(socket.sent[0].session).not.toHaveProperty('input_audio_transcription');
-  const frame = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+  const frame = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(2880) } });
   frame();
-  expect(socket.sent[1].audio).toBe(btoa('\0'.repeat(960)));
+  expect(socket.sent[1].audio).toBe(btoa('\0'.repeat(2880)));
   vi.useFakeTimers();
   try {
     const first = socket;
@@ -338,7 +347,7 @@ it('routes a default native call, keeps playback and conversation alive on mute 
     });
     expect(host.querySelectorAll('.voice-bubble')).toHaveLength(2);
     await click(2);
-    const frame = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+    const frame = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(2880) } });
     expect(track.enabled).toBe(false);
     frame();
     expect(socket.sent).toHaveLength(1);
@@ -454,6 +463,32 @@ function openQwen() {
   return { run, call, done };
 }
 
+it.each(['session.turn_detection', 'silence_duration_ms', 'prefix_padding_ms', 'threshold'])('retries rejected Qwen %s once with bare VAD, preserving ASR and tools', async param => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { run, done } = openQwen();
+  try {
+    const session = socket.sent[0].session as Record<string, unknown>;
+    expect(session.turn_detection).toEqual({ type: 'server_vad', threshold: .5, prefix_padding_ms: 300, silence_duration_ms: 500 });
+    const reject = () => socket.receive('error', { error: { param } });
+    reject();
+    expect(socket.sent[1]).toEqual({ type: 'session.update', event_id: 'session-config-2',
+      session: { ...session, turn_detection: { type: 'server_vad' } } });
+    reject();
+    expect(socket.sent).toHaveLength(2);
+    expect(socket.close).toHaveBeenCalledOnce();
+  } finally { run.abort(); await expect(done).rejects.toThrow(); }
+});
+
+it('falls back to bare nested VAD on a correlated GA rejection', async () => {
+  const run = new AbortController();
+  const done = realtimeVoice(route, stream, run.signal, { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() });
+  try {
+    socket.onopen();
+    socket.receive('error', { error: { event_id: 'session-config-1', param: 'session.audio.input.turn_detection.threshold' } });
+    expect(socket.sent[1].session).toHaveProperty('audio.input.turn_detection', { type: 'server_vad' });
+  } finally { run.abort(); await expect(done).rejects.toThrow(); }
+});
+
 it('retries Qwen ASR rejection without dropping tools or restarting capture', async () => {
   const { run, call, done } = openQwen();
   try {
@@ -469,7 +504,7 @@ it('retries Qwen ASR rejection without dropping tools or restarting capture', as
     expect(socket.sent[2].session).not.toHaveProperty('input_audio_transcription');
     socket.receive('session.updated');
     await Promise.resolve();
-    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(2880) } });
     expect(socket.sent.at(-1)?.type).toBe('input_audio_buffer.append');
     expect(call.connected).toHaveBeenCalledOnce();
     expect(socket.close).not.toHaveBeenCalled();
@@ -624,8 +659,8 @@ it('supports 24 kHz Qwen MaaS PCM with input transcription', async () => {
   socket.receive('session.updated', { session: { input_audio_sample_rate: 24000 } });
   await Promise.resolve();
   expect(socket.sent[0].session).toMatchObject({ input_audio_transcription: { model: 'qwen3-asr-flash-realtime' } });
-  processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
-  expect(socket.sent[1].audio).toBe(btoa('\0'.repeat(960)));
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(2880) } });
+  expect(socket.sent[1].audio).toBe(btoa('\0'.repeat(2880)));
   socket.receive('response.audio.delta', audio);
   socket.receive('response.done');
   expect(sources[0].buffer.duration).toBeCloseTo(.01);
@@ -676,12 +711,12 @@ it('counts completed PCM and the current fraction, excluding gaps and queued chu
   try {
     socket.receive('response.audio_transcript.delta', { delta: 'Answer' });
     socket.receive('response.audio.delta', audio);
-    ctx.currentTime = 3.01;
+    ctx.currentTime = 3.09;
     sources[0].onended();
     ctx.currentTime = 4;
     socket.receive('response.audio.delta', audio);
     socket.receive('response.audio.delta', audio);
-    ctx.currentTime = 4.004;
+    ctx.currentTime = 4.084;
     socket.receive('input_audio_buffer.speech_started');
     expect(transcript.mock.lastCall?.[0]).toMatchObject({ interrupted: true, played_ms: 14 });
   } finally { ctx.currentTime = 3; run.abort(); await expect(done).rejects.toThrow(); }
@@ -1012,7 +1047,7 @@ it.each(['第一句。第二句。', null])('keeps Qwen open for a steer and wai
     await vi.advanceTimersByTimeAsync(0);
     await invoke('first', '查一下最近的推文');
     useAppStore.getState().applyPlane2Durable({ thread_id: 't', turn_id: 'job', seq: 1, kind: 'turn.started', payload: {} });
-    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(.5) } });
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(2880).fill(.5) } });
     expect(socket.sent.at(-1)?.type).toBe('input_audio_buffer.append');
     socket.receive('input_audio_buffer.speech_started');
     socket.receive('input_audio_buffer.speech_stopped');
@@ -1258,7 +1293,7 @@ it('co-executes once per call_id, keeps jobs in chat and waits for silence befor
     expect(socket.close).not.toHaveBeenCalled();
     expect(submit).toHaveBeenCalledTimes(2);
     expect(outputs()).toMatchObject([{ status: 'started', turn_id: 'search' }, { status: 'started', turn_id: 'build' }]);
-    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960) } });
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(2880) } });
     expect(socket.sent.at(-1)?.type).toBe('input_audio_buffer.append');
     expect(stop).not.toHaveBeenCalled();
     expect(socket.sent.some(e => e.type === 'response.create')).toBe(false);

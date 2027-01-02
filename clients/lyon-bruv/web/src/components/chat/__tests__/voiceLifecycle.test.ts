@@ -12,6 +12,7 @@ const initial = useAppStore.getState();
 beforeEach(() => {
   // No server speech legs: the default call uses the browser fallback.
   vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({} as Awaited<ReturnType<typeof api.getSpeechCapabilities>>);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [] });
 });
 afterEach(() => {
   vi.restoreAllMocks();
