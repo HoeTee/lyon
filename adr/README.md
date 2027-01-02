@@ -17,3 +17,4 @@
 | [0011](./0011-public-progress-message-identity-and-speech-updates.md) | Bot 公开进度、消息身份与语音服务商原位编辑 | Accepted | 2026-12-28 |
 | [0012](./0012-cloud-multi-display-desktop-and-microvm-isolation.md) | 云端多屏桌面、独占接管与外网多租户隔离 | Accepted | 2026-12-28 |
 | [0013](./0013-wave14-voice-bridge-pg-preferences-vision-and-shipwright-qa.md) | 实时语音桥接、账户偏好同步、视觉附件与 Shipwright QA 隔离 | Accepted | 2027-01-02 |
+| [0014](./0014-desktop-tauri-point-and-chat-and-ci-qa-loop.md) | LyonBot 原生桌面端、浮动头像、Point and Chat 与 CI 验证闭环 | Accepted | 2027-01-02 |

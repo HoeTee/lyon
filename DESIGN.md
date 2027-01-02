@@ -1,7 +1,7 @@
 # Lyon 系统架构设计与项目修改计划（DESIGN.md）
 
 > **状态**：定稿权威真源（取代原 `docs/` 下全部 v1–v6 历史规划文档）  
-> **架构决策记录**：见 [adr/README.md](./adr/README.md)（ADR-0001 ~ ADR-0010）  
+> **架构决策记录**：见 [adr/README.md](./adr/README.md)（ADR-0001 ~ ADR-0014）
 > **对外唯一协议契约**：[contracts/v1/openapi.yaml](./contracts/v1/openapi.yaml)  
 > **基准代码**：`feat/grok-bot-runtime` · CLI/基础工具基线 `king-ly01/lyon-business@53ce674`（v0.23.0）
 
@@ -238,3 +238,12 @@ Helm 的 `workspace.runtimeClassName` 经 `WORKSPACE_RUNTIME_CLASS` 写入新工
 2. **跨设备同步**。PostgreSQL 迁移 `0013_account_preferences.sql` 对账户偏好强制启用 `user_iso` 行级安全策略（RLS）。侧栏写入在同一事务内先查幂等回执，命中即重放，否则按 `expected_sidebar_revision` 比较并交换（CAS）。收到 `409 STALE_REVISION` 时，客户端拉取最新侧栏，合并本地改动后再提交。
 3. **Point 与 Chat 视觉附件**。仅回填同时属于当前用户和当前会话的图片。流式读取最多 `maxBytes + 1` 字节，超限即拒绝，按文件魔数核验 MIME。比图预算仅覆盖当前轮与上一轮。
 4. **Shipwright Factory QA**。端到端与形式化验证分别收纳在 `.shipwright/e2e/`、`.shipwright/formal/`。CI 与门禁按目录是否存在启用检查，迁移期兼容根目录旧路径。删除 `.shipwright/` 不影响 Lyon 构建、测试或 CI。
+
+## 11. Wave 15：LyonBot 原生 Tauri v2 桌面端与 CI 验证闭环
+
+按 [ADR-0014](./adr/0014-desktop-tauri-point-and-chat-and-ci-qa-loop.md) 约定：
+
+1. **桌面壳与浮动头像**。`desktop` 独立责任区以 Rust + WebView2 加载同一远程 Web SPA，按来源限制 IPC。透明桌面挂件独立绑定 Bot，切换挂件不改变主窗会话。
+2. **Point and Chat**。实时透明覆盖层按 UIA/MSAA 控件、本地像素视觉块或自由拖框确定选区。仅提交用户确认的局部图像与有界、脱敏的结构化 `PointContext`。
+3. **主动语音视觉轮次（Proactive Voice Visual Turn）**。通话中确认选区即向当前通话发起一次视觉轮次，无需再说一句话。取消或挂断时丢弃未提交的选区，禁止后台连续采屏。
+4. **CI 闭环**。按变更范围实际运行形式化检查与故障注入、Web 构建与 Chromium Playwright、Windows Cargo 检查与测试。可选 QA 套件缺席时跳过，存在时执行失败阻断合并。

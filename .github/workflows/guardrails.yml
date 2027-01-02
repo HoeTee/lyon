@@ -10,19 +10,41 @@ on:
 jobs:
   guardrails:
     runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.changes.outputs.desktop }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Detect web changes
-        id: web
-        if: hashFiles('clients/lyon-bruv/web/package.json') != ''
+      - name: Detect web, QA, formal and desktop changes
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [[ -n "$GITHUB_BASE_REF" ]]; then
-            changes=$(git diff --no-renames --name-only "origin/$GITHUB_BASE_REF...HEAD" -- clients/lyon-bruv/web/)
-            if [[ -z "$changes" ]]; then exit 0; fi
+          base=$BEFORE
+          if [[ -n $PR_BASE ]]; then
+            base=$(git merge-base "$PR_BASE" HEAD)
+          elif [[ $base == 0000000000000000000000000000000000000000 ]]; then
+            base=$(git hash-object -t tree -w /dev/null)
+          elif ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$base"
           fi
-          echo 'install=true' >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          paths=$(git diff --no-renames --name-only "$base" HEAD --)
+          web=false qa=false formal=false desktop=false
+          if grep -q '^clients/lyon-bruv/web/' <<< "$paths"; then web=true; fi
+          if grep -Eq '^(\.shipwright/(e2e|formal)|e2e|formal|\.agents/skills/verify-lyon)/' <<< "$paths"; then qa=true; fi
+          if grep -Eq '^(\.shipwright/formal|formal|runtime)/' <<< "$paths"; then formal=true; fi
+          if grep -q '^clients/lyon-bruv/desktop/' <<< "$paths"; then desktop=true; fi
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+          if [[ $web == true || $qa == true || $formal == true ]] && compgen -G '.shipwright/formal/check_*.mjs' >/dev/null; then
+            echo 'formal=true' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ $web == true || $qa == true ]] && [[ -d .shipwright/e2e && -f .shipwright/e2e/package.json ]]; then
+            echo 'e2e=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
@@ -37,28 +59,68 @@ jobs:
         working-directory: platform
         run: pnpm install --frozen-lockfile || pnpm install
       - uses: actions/cache@v4
-        if: steps.web.outputs.install == 'true'
+        if: steps.changes.outputs.web == 'true' || steps.changes.outputs.e2e == 'true'
         with:
           path: ~/.npm
           key: npm-web-${{ runner.os }}-${{ hashFiles('clients/lyon-bruv/web/package*.json') }}
       - name: Install web dependencies
-        if: steps.web.outputs.install == 'true'
+        if: steps.changes.outputs.web == 'true' || steps.changes.outputs.e2e == 'true'
         working-directory: clients/lyon-bruv/web
         run: |
           if [[ -f package-lock.json ]]; then npm ci; else npm install; fi
-      # --zone all detects QA moves from the diff and skips absent suites.
-      - name: Run Lyon guardrails (including optional Shipwright QA)
+      - name: Run Lyon guardrails including formal models and fault injection
+        id: checks
         shell: bash
         env:
-          BEFORE: ${{ github.event.before }}
+          BASE: ${{ steps.changes.outputs.base }}
+          DESKTOP_JOB: ${{ steps.changes.outputs.desktop }}
         run: |
-          args=(--zone all)
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            if [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]] &&
-               git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-              args+=(--base "$BEFORE")
-            fi
-          elif [[ -n "$GITHUB_BASE_REF" ]]; then
-            args+=(--base "origin/$GITHUB_BASE_REF")
-          fi
-          bash scripts/verify-guardrails.sh "${args[@]}"
+          bash scripts/verify-guardrails.sh --zone all --base "$BASE"
+      # check_web already builds the SPA for web changes.
+      - name: Build web SPA for QA-only changes
+        if: steps.changes.outputs.e2e == 'true' && steps.changes.outputs.web != 'true'
+        working-directory: clients/lyon-bruv/web
+        run: npm run build
+      - uses: actions/cache@v4
+        if: steps.changes.outputs.e2e == 'true'
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('.shipwright/e2e/package*.json') }}
+      - name: Install browser suite and Chromium
+        if: steps.changes.outputs.e2e == 'true'
+        working-directory: .shipwright/e2e
+        run: |
+          if [[ -f package-lock.json ]]; then npm ci; else npm install; fi
+          npx playwright install --with-deps chromium
+      - name: Run Chromium E2E
+        id: browser
+        if: steps.changes.outputs.e2e == 'true'
+        working-directory: .shipwright/e2e
+        run: npx playwright test --reporter=list
+      - name: Require execution of selected QA suites
+        run: |
+          if [[ '${{ steps.changes.outputs.formal }}' == true ]]; then [[ '${{ steps.checks.outputs.formal }}' == true ]]; fi
+          if [[ '${{ steps.changes.outputs.e2e }}' == true ]]; then [[ '${{ steps.browser.outcome }}' == success ]]; fi
+
+  desktop-check:
+    needs: guardrails
+    if: needs.guardrails.outputs.desktop == 'true'
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: clients/lyon-bruv/desktop/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # generate_context! embeds frontendDist even in debug builds without devUrl.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Prepare Tauri frontendDist
+        working-directory: clients/lyon-bruv/web
+        shell: bash
+        run: |
+          if [[ -f package-lock.json ]]; then npm ci; else npm install; fi
+          npm run build
+      - run: cargo check
+      - run: cargo test
