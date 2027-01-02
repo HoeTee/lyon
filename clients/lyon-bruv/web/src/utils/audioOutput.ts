@@ -40,7 +40,7 @@ export function audioSchedule(ctx: AudioContext, meter: (level: number) => void,
   // Silence before the contiguous tail is neither queued PCM nor played audio.
   const remaining = () => Math.max(0, next - Math.max(ctx.currentTime, tailStart));
   const fits = (seconds: number) => sources.size < 512 && seconds > 0 &&
-    remaining() + seconds <= maxScheduledSeconds;
+    remaining() + seconds <= maxScheduledSeconds + 1e-6; // Allow clock rounding below one PCM sample.
   function tick() {
     analyser.getFloatTimeDomainData(samples);
     meter(Math.min(1, 9 * Math.sqrt(samples.reduce((sum, n) => sum + n * n, 0) / samples.length)));

@@ -1,6 +1,16 @@
 class VoicePCM extends AudioWorkletProcessor {
   batch = new Float32Array(2048);
   used = 0;
+  generation = 0;
+
+  constructor() {
+    super();
+    this.port.onmessage = ({ data }) => {
+      if (data.type !== 'reset') return;
+      this.used = 0;
+      this.generation = data.generation;
+    };
+  }
 
   process(inputs) {
     const mono = inputs[0]?.[0];
@@ -11,7 +21,7 @@ class VoicePCM extends AudioWorkletProcessor {
       offset += count;
       this.used += count;
       if (this.used === this.batch.length) {
-        this.port.postMessage(this.batch);
+        this.port.postMessage({ generation: this.generation, pcm: this.batch });
         this.used = 0;
       }
     }

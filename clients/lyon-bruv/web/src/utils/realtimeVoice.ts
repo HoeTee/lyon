@@ -18,13 +18,13 @@ export function callVoiceScope(state: AppState, route: Route, botId = state.sele
 export async function realtimeRoute(signal: AbortSignal): Promise<Route | undefined> {
   const id = useAppStore.getState().realtimeProviderId;
   const probe = deadline(signal, 15000);
-  const [caps, list] = await Promise.all([
-    api.getSpeechCapabilities(probe, id || undefined).catch(() => undefined),
-    api.listSpeechProviders(probe).catch(() => undefined),
-  ]);
+  const capsP = api.getSpeechCapabilities(probe, id || undefined).catch(() => undefined);
+  const listP = api.listSpeechProviders(probe).catch(() => undefined);
+  const caps = await capsP;
   const rt = caps?.realtime;
   if (!id && (!rt?.ready || [caps?.stt, caps?.tts].some(leg => leg?.ready && leg.effective_engine === 'local'))) return;
   // Older gateways also advertise a ready non-default provider as a fallback.
+  const list = await listP;
   const provider = list?.providers.find(p => p.id === (id || rt?.provider_id));
   if (!id && !provider?.is_default) return;
   if (provider?.protocol !== 'realtime_ws') {
@@ -141,12 +141,15 @@ function decode(ctx: AudioContext, audio: string) {
 
 async function capture(ctx: AudioContext, stream: MediaStream, signal: AbortSignal, frame: (data: Float32Array) => void) {
   let node: AudioWorkletNode | ScriptProcessorNode | undefined;
+  let generation = 0;
   if (ctx.audioWorklet) {
     try {
       await ctx.audioWorklet.addModule('/voice-pcm.js');
       signal.throwIfAborted();
       node = new AudioWorkletNode(ctx, 'voice-pcm', { channelCount: 1, channelCountMode: 'explicit' });
-      node.port.onmessage = e => frame(e.data);
+      node.port.onmessage = ({ data }) => {
+        if (data.generation === generation) frame(data.pcm);
+      };
     } catch { signal.throwIfAborted(); }
   }
   if (!node) {
@@ -162,6 +165,9 @@ async function capture(ctx: AudioContext, stream: MediaStream, signal: AbortSign
   }, { once: true });
   source.connect(node);
   node.connect(ctx.destination); // Both processors leave their output silent.
+  return () => {
+    if ('port' in node) node.port.postMessage({ type: 'reset', generation: ++generation });
+  };
 }
 
 export type VoicePhase = 'listening' | 'speech_detected' | 'transcribing' | 'dispatching' | 'running' | 'speaking' | 'stalled' | 'error';
@@ -486,7 +492,8 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       const fail = () => reject(new Error('Realtime voice disconnected'));
       let retries = 0;
-      let captureReady: Promise<void> | undefined;
+      let captureReady: ReturnType<typeof capture> | undefined;
+      let resetCapture: () => void;
       let announced = false;
       let parked = false;
       document.addEventListener('visibilitychange', () => {
@@ -555,6 +562,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         muted = value;
         if (!value) flush();
         stream.getTracks().forEach(track => { track.enabled = !value; });
+        resetCapture();
         encode = encoder(); // Discard any partial frame across a mute boundary.
       };
       function connect() {
@@ -581,8 +589,9 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             if (!playback.playing) call.meter(Math.min(1, 9 * Math.sqrt(data.reduce((sum, n) => sum + n * n, 0) / data.length)));
             encode(data);
           });
-          void captureReady.then(() => {
+          void captureReady.then(reset => {
             if (signal.aborted || ws !== socket) return;
+            resetCapture = reset;
             connected = true;
             shareScreen();
             healthyTimer = setTimeout(() => { retries = 0; }, 15000);

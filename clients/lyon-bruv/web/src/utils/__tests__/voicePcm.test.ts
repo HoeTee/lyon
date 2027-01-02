@@ -4,19 +4,38 @@ import { expect, it } from 'vitest';
 
 function worklet() {
   const messages: Float32Array[] = [];
-  type Processor = { process(inputs: Float32Array[][]): boolean };
+  const generations: number[] = [];
+  type Processor = {
+    process(inputs: Float32Array[][]): boolean;
+    port: { onmessage(event: { data: { type: 'reset'; generation: number } }): void };
+  };
   let processor!: Processor;
   runInNewContext(readFileSync('public/voice-pcm.js', 'utf8'), {
     AudioWorkletProcessor: class {
-      port = { postMessage: (pcm: Float32Array) => messages.push(structuredClone(pcm)) };
+      port = { postMessage({ pcm, generation }: { pcm: Float32Array; generation: number }) {
+        messages.push(structuredClone(pcm));
+        generations.push(generation);
+      } };
     },
     registerProcessor(name: string, ctor: new () => Processor) {
       expect(name).toBe('voice-pcm');
       processor = new ctor();
     },
   });
-  return { processor, messages };
+  return { processor, messages, generations };
 }
+
+it('discards partial batches at mute and unmute boundaries', () => {
+  const { processor, messages, generations } = worklet();
+  processor.process([[new Float32Array(1024).fill(1)]]);
+  processor.port.onmessage({ data: { type: 'reset', generation: 1 } });
+  processor.process([[new Float32Array(1024)]]);
+  expect(messages).toHaveLength(0);
+  processor.port.onmessage({ data: { type: 'reset', generation: 2 } });
+  processor.process([[new Float32Array(2048).fill(.25)]]);
+  expect(generations).toEqual([2]);
+  expect(messages[0].every(sample => sample === .25)).toBe(true);
+});
 
 it('posts 100 complete batches for 1600 render quanta', () => {
   const { processor, messages } = worklet();

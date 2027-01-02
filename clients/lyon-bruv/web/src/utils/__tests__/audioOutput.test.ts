@@ -151,6 +151,18 @@ it('resyncs a late chunk with 50 ms of silence without losing previously played 
   schedule.clear();
 });
 
+it('accepts exactly twelve seconds at a fractional clock but rejects one extra sample', () => {
+  const { ctx, nodes } = mockGraph();
+  ctx.currentTime = 9.928;
+  const schedule = audioSchedule(ctx as unknown as AudioContext, vi.fn(), vi.fn());
+  const chunk = { duration: 6 } as AudioBuffer;
+  schedule.play(chunk);
+  schedule.play(chunk);
+  expect(() => schedule.play({ duration: 1 / 48000 } as AudioBuffer)).toThrow('Audio schedule overflow');
+  expect(nodes).toHaveLength(2);
+  schedule.clear();
+});
+
 it('rejects realtime overflow before allocating a source and frees elapsed seconds', () => {
   const { ctx, nodes } = mockGraph();
   const schedule = audioSchedule(ctx as unknown as AudioContext, vi.fn(), vi.fn());

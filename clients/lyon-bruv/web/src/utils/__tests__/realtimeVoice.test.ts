@@ -218,7 +218,7 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
   const selected = await pending;
   expect(selected).toMatchObject({ provider_id: 'selected', voice: 'Cherry' });
   const addModule = vi.fn().mockResolvedValue(undefined);
-  const port = { onmessage: vi.fn(), close: vi.fn() };
+  const port = { onmessage: vi.fn(), postMessage: vi.fn(), close: vi.fn() };
   Object.assign(Context.prototype, { audioWorklet: { addModule } });
   vi.stubGlobal('AudioWorkletNode', class { port = port; connect = vi.fn(); disconnect = vi.fn(); });
   const call = { meter: vi.fn(), connected: vi.fn(), speaking: vi.fn(), transcript: vi.fn() };
@@ -229,9 +229,21 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
     expect(socket.sent[0].session).toMatchObject({ modalities: ['text', 'audio'], voice: 'Cherry', input_audio_transcription: { model: 'gummy-realtime-v1' } });
     await vi.waitFor(() => expect(call.connected).toHaveBeenCalledOnce());
     expect(addModule).toHaveBeenCalledWith('/voice-pcm.js');
-    for (let i = 0; i < 45; i++) port.onmessage({ data: new Float32Array(2048).fill(.5) });
+    const batch = (generation: number) => port.onmessage({ data: { generation, pcm: new Float32Array(2048).fill(.5) } });
+    for (let i = 0; i < 45; i++) batch(0);
     expect(socket.sent.slice(1)).toHaveLength(32);
     expect(socket.sent[1]).toEqual({ type: 'input_audio_buffer.append', audio: btoa('\0\x40'.repeat(960)) });
+    const mute = call.connected.mock.calls[0][1];
+    mute(true);
+    mute(false);
+    expect(port.postMessage.mock.calls).toEqual([[{ type: 'reset', generation: 1 }], [{ type: 'reset', generation: 2 }]]);
+    const sent = socket.sent.length;
+    batch(0);
+    batch(1);
+    expect(socket.sent).toHaveLength(sent);
+    batch(2);
+    batch(2);
+    expect(socket.sent).toHaveLength(sent + 1);
     socket.receive('error', { error: { code: 'permission_denied' } });
     await expect(done).rejects.toThrow('disconnected');
     expect(port.close).toHaveBeenCalledOnce();
@@ -276,6 +288,15 @@ it('keeps GLM on flat PCM16 at 24 kHz and reconnects only after ten continuous s
     expect(socket).not.toBe(first);
     expect(stop).not.toHaveBeenCalled();
   } finally { run.abort(); vi.useRealTimers(); await expect(done).rejects.toThrow(); }
+});
+
+it('returns immediately when realtime is unavailable and provider discovery stays pending', async () => {
+  useAppStore.setState({ realtimeProviderId: '' });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ready: false } } as SpeechCapabilities);
+  const list = vi.spyOn(api, 'listSpeechProviders').mockReturnValue(new Promise(() => {}));
+  const result = realtimeRoute(new AbortController().signal);
+  expect(list).toHaveBeenCalledOnce();
+  await expect(result).resolves.toBeUndefined();
 });
 
 it('keeps Auto on the thread bot for non-default providers or active local speech', async () => {
