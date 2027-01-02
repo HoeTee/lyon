@@ -228,7 +228,7 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
     socket.receive('session.created');
     expect(socket.sent[0].session).toMatchObject({ modalities: ['text', 'audio'], voice: 'Cherry', input_audio_transcription: { model: 'gummy-realtime-v1' } });
     await vi.waitFor(() => expect(call.connected).toHaveBeenCalledOnce());
-    expect(addModule).toHaveBeenCalledWith('/voice-pcm.js');
+    expect(addModule).toHaveBeenCalledWith('/voice-pcm.js?v=2');
     const batch = (generation: number) => port.onmessage({ data: { generation, pcm: new Float32Array(2048).fill(.5) } });
     for (let i = 0; i < 45; i++) batch(0);
     expect(socket.sent.slice(1)).toHaveLength(32);
@@ -240,6 +240,7 @@ it('uses the explicitly selected provider and resamples worklet blocks to 16 kHz
     const sent = socket.sent.length;
     batch(0);
     batch(1);
+    expect(call.meter).toHaveBeenCalledTimes(45);
     expect(socket.sent).toHaveLength(sent);
     batch(2);
     batch(2);
@@ -335,6 +336,58 @@ it.each(['qwen3.8-omni-flash-realtime', 'gpt-realtime'])('sends Lyon identity, p
     expect(session.instructions).not.toMatch(/obsolete|internal|[\uD800-\uDFFF]/u);
     expect(session.instructions.length).toBeLessThan(2200);
   } finally { await act(async () => root.unmount()); }
+});
+
+it('sends legacy Float32Array audio as PCM16 before and after mute', async () => {
+  const addModule = vi.fn().mockResolvedValue(undefined);
+  const port = { onmessage: vi.fn(), postMessage: vi.fn(), close: vi.fn() };
+  Object.assign(Context.prototype, { audioWorklet: { addModule } });
+  vi.stubGlobal('AudioWorkletNode', class { port = port; connect = vi.fn(); disconnect = vi.fn(); });
+  const { run, call, done } = openQwen();
+  try {
+    await vi.waitFor(() => expect(call.connected).toHaveBeenCalledOnce());
+    const mute = call.connected.mock.calls[0][1];
+    const frame = () => port.onmessage({ data: new Float32Array(2880).fill(.5) });
+    const append = { type: 'input_audio_buffer.append', audio: btoa('\0\x40'.repeat(960)) };
+    frame();
+    expect(socket.sent[1]).toEqual(append);
+    mute(true);
+    frame();
+    expect(socket.sent).toHaveLength(2);
+    mute(false);
+    frame();
+    expect(socket.sent[2]).toEqual(append);
+  } finally {
+    Reflect.deleteProperty(Context.prototype, 'audioWorklet');
+    run.abort();
+    await expect(done).rejects.toThrow();
+  }
+});
+
+it('allows muting while the worklet is still loading without throwing', async () => {
+  let resolve!: () => void;
+  const addModule = vi.fn(() => new Promise<void>(ready => { resolve = ready; }));
+  Object.assign(Context.prototype, { audioWorklet: { addModule } });
+  useAppStore.setState({ voiceEngine: 'auto', locale: 'en-US', threads: { t: createEmptyThreadProjection('t') } });
+  vi.spyOn(api, 'getSpeechCapabilities').mockResolvedValue({ realtime: { ...route, ready: true } } as SpeechCapabilities);
+  vi.spyOn(api, 'listSpeechProviders').mockResolvedValue({ providers: [{ id: route.provider_id, protocol: 'realtime_ws', is_default: true } as SpeechProvider] });
+  vi.spyOn(api, 'saveVoiceCall').mockImplementation(async (thread_id, body) => ({ thread_id, ...body } as VoiceCall));
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const toggle = () => act(async () => host.querySelector<HTMLButtonElement>('.voice-actions button[aria-pressed]')!.click());
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: vi.fn() })));
+    await act(async () => { socket.onopen(); socket.receive('session.updated'); });
+    expect(addModule).toHaveBeenCalledOnce();
+    await toggle();
+    await act(async () => resolve());
+    expect(host.querySelector('.voice-actions button[aria-pressed]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(stop).toHaveBeenCalled();
+    expect(socket.sent.map(message => message.type)).toEqual(['session.update']);
+  } finally {
+    Reflect.deleteProperty(Context.prototype, 'audioWorklet');
+    await act(async () => root.unmount());
+  }
 });
 
 it('routes a default native call, keeps playback and conversation alive on mute and saves a summary-only row', async () => {
