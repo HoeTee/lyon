@@ -144,11 +144,12 @@ async function capture(ctx: AudioContext, stream: MediaStream, signal: AbortSign
   let generation = 0;
   if (ctx.audioWorklet) {
     try {
-      await ctx.audioWorklet.addModule('/voice-pcm.js');
+      await ctx.audioWorklet.addModule('/voice-pcm.js?v=2');
       signal.throwIfAborted();
       node = new AudioWorkletNode(ctx, 'voice-pcm', { channelCount: 1, channelCountMode: 'explicit' });
       node.port.onmessage = ({ data }) => {
-        if (data.generation === generation) frame(data.pcm);
+        if (data instanceof Float32Array) frame(data);
+        else if (data.generation === generation) frame(data.pcm);
       };
     } catch { signal.throwIfAborted(); }
   }
@@ -493,7 +494,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       const fail = () => reject(new Error('Realtime voice disconnected'));
       let retries = 0;
       let captureReady: ReturnType<typeof capture> | undefined;
-      let resetCapture: () => void;
+      let resetCapture: () => void = () => {};
       let announced = false;
       let parked = false;
       document.addEventListener('visibilitychange', () => {
