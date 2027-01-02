@@ -62,6 +62,23 @@ func TestSanitizePointContext(t *testing.T) {
 	}
 }
 
+func TestCompoundCredentials(t *testing.T) {
+	for _, text := range []string{
+		"access_token=short", "refresh_token=abc", "api_key=1234", "client_secret=xyz",
+		"id_token=a", "SERVICE-Access-Token=b", "app_private_key=c", "db-password=d",
+	} {
+		got, err := SanitizePointContext(PointContext{SelectionMode: "snap", AppName: "Editor", AccessibleText: text})
+		if err != nil || got.AccessibleText != redact.Placeholder {
+			t.Errorf("%s: expected full redaction, err=%v", strings.SplitN(text, "=", 2)[0], err)
+		}
+	}
+	const ordinary = "monkey=banana token_count=3 tokenizer=word topsecret=label sort_key=name"
+	got, err := SanitizePointContext(PointContext{SelectionMode: "snap", AppName: "Editor", AccessibleText: ordinary})
+	if err != nil || got.AccessibleText != ordinary {
+		t.Errorf("ordinary text changed: %q, %v", got.AccessibleText, err)
+	}
+}
+
 func TestBounds(t *testing.T) {
 	fill := func(n int) string { return strings.Repeat("雪", n/3) + strings.Repeat("a", n%3) }
 	want := PointContext{"snap", fill(128), fill(256), fill(64), fill(128), fill(4096)}

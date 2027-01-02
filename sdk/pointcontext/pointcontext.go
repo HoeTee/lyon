@@ -24,7 +24,7 @@ type PointContext struct {
 
 // Screen text can contain standalone bearer tokens and short or quoted
 // passwords that don't meet the general log redactor's length thresholds.
-var credential = regexp.MustCompile(`(?i)\b(?:bearer\s+|(?:api[ _-]?key|password|passwd|pwd|token|secret)["']?\s*[:=]\s*(?:bearer\s+)?)(?:"[^"]*"?|'[^']*'?|[^\s,;]+)`)
+var credential = regexp.MustCompile(`(?i)\b(?:bearer\s+|(?:[a-z0-9_-]*[_-])?(?:api[ _-]?key|private[_-]key|secret[_-]key|password|passwd|pwd|token|secret)["']?\s*[:=]\s*(?:bearer\s+)?)(?:"[^"]*"?|'[^']*'?|[^\s,;]+)`)
 var location = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*://|[a-z]:[\\/]|\\\\|(?:^|[\s"'=(])(?:~|\.\.?)?/)[^\s]*`)
 
 // SanitizePointContext rejects invalid modes, malformed UTF-8 and inputs too
