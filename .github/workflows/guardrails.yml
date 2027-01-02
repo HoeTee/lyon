@@ -1,5 +1,6 @@
 name: Lyon Guardrails
 
+# Keep all paths enabled, including .shipwright/e2e/** and .shipwright/formal/**.
 on:
   pull_request:
     branches: [main, feat/grok-bot-runtime]
@@ -45,7 +46,9 @@ jobs:
         working-directory: clients/lyon-bruv/web
         run: |
           if [[ -f package-lock.json ]]; then npm ci; else npm install; fi
-      - name: Run Lyon guardrails
+      # --zone all detects QA moves from the diff and skips absent suites.
+      - name: Run Lyon guardrails (including optional Shipwright QA)
+        shell: bash
         env:
           BEFORE: ${{ github.event.before }}
         run: |

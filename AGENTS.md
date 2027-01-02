@@ -17,7 +17,7 @@
 | `harness` | `harness/` |
 | `web` | `clients/lyon-bruv/web/` |
 | `ops` | `runtime/`、`scripts/`、`deploy/` |
-| `qa` | `e2e/`、`formal/`、`.agents/skills/verify-lyon/`（Holdout，普通功能与修复 PR 只读） |
+| `qa` | `.shipwright/e2e/`、`.shipwright/formal/`、`.agents/skills/verify-lyon/`（Holdout，普通功能与修复 PR 只读；删除 `.shipwright/` 零影响） |
 
 ## 3. 核心架构铁律
 1. **平台核心 TS + `@deepseek-ai/cordis`，所有业务插件用 Go 独立进程（`sdk/pluginv1`）**；端侧 `lyonbruv` 与 `ws-daemon` 保留 Go（ADR-0001）。
@@ -25,6 +25,8 @@
 3. **保留 `Lease + LeaseEpoch` 围栏令牌**，云电脑冷启动 + 只读不唤醒 + DSec 越权防护（ADR-0005）。
 4. **坏样例清零 + 真环境闭环验证**：发现反模式必须清掉旧示例并补测试；Go 插件测试必须真实编译并拉起子进程（ADR-0006）。
 5. **敏感信息绝不入库/入日志**：任何 Token、API Key、代理节点凭据仅引用路径，严禁写入代码、文档、PR 描述或证据文件。
+6. 架构/协议/Schema 变更必须同步更新 `DESIGN.md` 并新增或更新对应 `adr/NNNN-*.md`。
+7. 无哈希 `public/*.js`（如 AudioWorklet）修改消息协议时必须升版本号破缓存，并保持向后兼容。
 
 ## 4. 合并前必跑门禁
 ```bash

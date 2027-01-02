@@ -41,6 +41,8 @@ if [[ -n "$BASE_REF" ]]; then
   mapfile -d '' -t changed < "$paths"
 fi
 
+qa_pattern='^(\.shipwright/(e2e|formal)/|e2e/|formal/|\.agents/skills/verify-lyon/)'
+
 check_zone_boundaries() {
   if [[ "$ZONE" == "all" || -z "$BASE_REF" ]]; then
     return 0
@@ -54,7 +56,7 @@ check_zone_boundaries() {
     harness)   pattern='^(harness/)' ;;
     ops)       pattern='^(runtime/|scripts/|deploy/)' ;;
     web)       pattern='^clients/lyon-bruv/web/' ;;
-    qa)        pattern='^(e2e/|formal/|\.agents/skills/verify-lyon/)' ;;
+    qa)        pattern=$qa_pattern ;;
     *) fail "unsupported zone: $ZONE" ;;
   esac
 
@@ -179,7 +181,7 @@ for f in "${changed[@]}"; do
       ;;
     clients/lyon-bruv/web/*) required[web]=1 ;;
     scripts/*.sh) required[scripts]=1 ;;
-    e2e/*|formal/*|.agents/skills/verify-lyon/*) required[qa]=1 ;;
+    *) if [[ $f =~ $qa_pattern ]]; then required[qa]=1; fi ;;
   esac
 done
 
@@ -238,8 +240,20 @@ check_scripts() {
   done
 }
 
+check_voice_worklet() {
+  python3 - <<'PY'
+import pathlib, re, sys
+source = pathlib.Path('clients/lyon-bruv/web/src/utils/realtimeVoice.ts').read_text(encoding='utf-8')
+urls = re.findall(r'''\baddModule\s*\(\s*['"`](/voice-pcm\.js[^'"`]*)['"`]''', source)
+if not urls or any(not re.fullmatch(r'/voice-pcm\.js\?v=[\w.-]+', url) for url in urls):
+    sys.exit('realtimeVoice.ts must load /voice-pcm.js?v=<version> to bypass stale caches')
+PY
+  pass "versioned voice worklet URL"
+}
+
 check_web() {
   local pm
+  check_voice_worklet
   if command -v npm >/dev/null; then pm=npm
   elif command -v pnpm >/dev/null; then pm=pnpm
   else fail 'web requires npm or pnpm'; fi
@@ -259,16 +273,12 @@ check_web() {
 }
 
 check_qa() {
-  local dir file found=0
+  local dir file
   for file in "${changed[@]}"; do
-    case "$file" in
-      e2e/*|formal/*) dir=${file%%/*} ;;
-      .agents/skills/verify-lyon/*) dir=.agents/skills/verify-lyon ;;
-      *) fail "QA holdout changes require a dedicated PR: $file" ;;
-    esac
-    [[ -d $dir ]] || fail "missing QA directory: $dir"
+    [[ $file =~ $qa_pattern ]] || fail "QA holdout changes require a dedicated PR: $file"
   done
-  for dir in e2e formal .agents/skills/verify-lyon; do
+  # A move reports both paths; validate only the trees still present.
+  for dir in .shipwright/e2e .shipwright/formal e2e formal .agents/skills/verify-lyon; do
     [[ -e $dir ]] || continue
     [[ -d $dir && -n $(find "$dir" -type f -print -quit) ]] || fail "invalid QA directory: $dir"
     if [[ $dir == .agents/* ]]; then
@@ -276,12 +286,10 @@ check_qa() {
     fi
     while IFS= read -r -d '' file; do
       bash -n "$file"
-    done < <(find "$dir" -type f -name '*.sh' -print0)
+    done < <(find "$dir" -type d \( -name node_modules -o -name test-results -o -name playwright-report \) -prune -o -type f -name '*.sh' -print0)
     if [[ -f $dir/check-structure.sh ]]; then (cd "$dir" && bash check-structure.sh); fi
-    found=1
     pass "QA structure: $dir"
   done
-  (( found )) || fail 'no QA holdout directories found'
 }
 
 check_zone_boundaries
@@ -310,7 +318,7 @@ case "$ZONE" in
   web) check_web ;;
   qa) check_qa ;;
   all)
-    if [[ ${required[qa]:-} || ( -z $BASE_REF && ( -d e2e || -d formal || -d .agents/skills/verify-lyon ) ) ]]; then check_qa; fi
+    if [[ ${required[qa]:-} || -z $BASE_REF ]]; then check_qa; fi
     check_docs_links
     check_harness_decoupling
     check_contracts_and_sdk

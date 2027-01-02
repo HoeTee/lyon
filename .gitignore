@@ -19,7 +19,13 @@ deploy/helm/values-k3d-local.yaml
 runtime/deploy/helm/values-k3d-local.yaml
 *.local.yaml
 /docs.tar.gz
-.shipwright/
+.shipwright/*
+!.shipwright/e2e/
+!.shipwright/formal/
+!.shipwright/README.md
+.shipwright/e2e/node_modules/
+.shipwright/e2e/test-results/
+.shipwright/e2e/playwright-report/
 runtime/dist/*
 !runtime/dist/.keep
 runtime/web/*
