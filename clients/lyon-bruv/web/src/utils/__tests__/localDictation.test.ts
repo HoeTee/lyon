@@ -13,7 +13,7 @@ async function open(transcribe = vi.fn<(audio: Blob) => Promise<string>>().mockR
   const close = vi.fn(async () => {});
   const script = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null as null | ((event: AudioProcessingEvent) => void) };
   const addModule = vi.fn(async () => { if (mode === 'blocked') throw new Error('CSP'); });
-  const port = { postMessage: vi.fn(), close: vi.fn(), onmessage: (_: { data: Float32Array | null }) => {} };
+  const port = { postMessage: vi.fn(), close: vi.fn(), onmessage: vi.fn<(event: { data: Float32Array | null }) => void>() };
   vi.stubGlobal('AudioContext', class {
     constructor(opts: AudioContextOptions) { expect(opts.sampleRate).toBe(16000); }
     audioWorklet = mode === 'missing' ? undefined : { addModule };

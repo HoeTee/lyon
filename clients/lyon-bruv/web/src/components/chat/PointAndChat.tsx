@@ -5,14 +5,37 @@ import { api } from '../../api/client';
 import { useArtifactPreview } from '../common/ArtifactAccess';
 import { useAppStore, type ChatArtifactRef } from '../../state/store';
 
-export function CaptureBadge({ file }: { file: ChatArtifactRef }) {
+export function CaptureBadge({ file, threadId }: { file: ChatArtifactRef; threadId?: string }) {
   const url = api.artifactInlineUrl(file.artifactId);
   const preview = useArtifactPreview(url);
   return <button type="button" title={file.filename} className="shrink-0 overflow-hidden rounded-lg ring-1 ring-cyan-300/60"
     style={{ width: 28, height: 28, minWidth: 28, minHeight: 28 }} onContextMenu={e => e.preventDefault()}
-    onClick={() => useAppStore.getState().setFullscreenFile({ path: file.filename, content: '', previewUrl: url, downloadUrl: api.artifactDownloadUrl(file.artifactId) })}>
+    onClick={() => useAppStore.getState().setFullscreenFile({ path: file.filename, content: '', previewUrl: url,
+      attachment: threadId ? { threadId, file } : undefined, downloadUrl: api.artifactDownloadUrl(file.artifactId) })}>
     <img width={28} height={28} className="size-full object-cover" src={preview} alt={file.filename} />
   </button>;
+}
+
+// Leave room for base64 and the JSON envelope under the realtime relay's 2 MiB frame limit.
+export async function voicePreview(file: File): Promise<string | undefined> {
+  if (file.size > 1400 * 1024) {
+    const image = await createImageBitmap(file);
+    try {
+      const canvas = document.createElement('canvas');
+      const scale = Math.min(1, 1200 / Math.max(image.width, image.height));
+      canvas.width = Math.max(1, Math.round(image.width * scale));
+      canvas.height = Math.max(1, Math.round(image.height * scale));
+      canvas.getContext('2d')!.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const url = canvas.toDataURL('image/jpeg', 0.8);
+      return url.length < 2000000 ? url : undefined;
+    } finally { image.close(); }
+  }
+  return new Promise(resolve => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => resolve(undefined);
+    reader.readAsDataURL(file);
+  });
 }
 
 export async function freezeScreen(signal: AbortSignal) {
@@ -53,7 +76,7 @@ export async function freezeScreen(signal: AbortSignal) {
 }
 
 type Point = { x: number; y: number };
-type Region = Point & { width: number; height: number };
+type Region = Point & { width: number; height: number; snap?: boolean };
 const clamp = (n: number, max: number) => Math.max(0, Math.min(n, max));
 
 export async function captureFile(frame: HTMLCanvasElement, { x, y, width, height }: Region) {
@@ -106,7 +129,7 @@ export function CropOverlay({ frame, zh, cancel, confirm }: {
           confirm({ x: rect.left, y: rect.top, width: rect.width, height: rect.height });
         } else {
           const width = Math.min(640, frame.width), height = Math.min(420, frame.height);
-          confirm({ x: clamp(b.x - width / 2, frame.width - width), y: clamp(b.y - height / 2, frame.height - height), width, height });
+          confirm({ x: clamp(b.x - width / 2, frame.width - width), y: clamp(b.y - height / 2, frame.height - height), width, height, snap: true });
         }
       }} />
     {start && <div className="pointer-events-none fixed border-2 border-cyan-300 shadow-[0_0_16px_#22d3ee,0_0_0_9999px_#0005]" style={region(start, cursor)} />}

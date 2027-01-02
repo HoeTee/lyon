@@ -4,6 +4,17 @@ import { LyonClient } from '../client';
 const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe('LyonClient protocol guarantees', () => {
+  it('presigns a selection with session-scoped point_context and PUTs the PNG alone', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ upload_url: '/put', artifact_id: 'screen' })).mockResolvedValueOnce(new Response());
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const file = new File(['png'], 'point-and-chat-1.png', { type: 'image/png' });
+      const context = { selection_mode: 'snap' as const, app_name: 'Editor', window_title: 'Untitled', control_type: 'Button', control_name: 'Save', accessible_text: 'Save file' };
+      await expect(new LyonClient().uploadArtifact(file, 'session', context)).resolves.toBe('screen');
+      expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ session_id: 'session', point_context: context });
+      expect(fetch.mock.calls[1]).toEqual(['/put', expect.objectContaining({ method: 'PUT', body: file })]);
+    } finally { vi.unstubAllGlobals(); }
+  });
   it.each(['POST', 'PATCH'])('retries %s only for an unknown memory kind field', async method => {
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({ message: 'json: unknown field "kind"' }, { status: 400 }))
       .mockResolvedValueOnce(Response.json({ memory_id: 'saved' }))
@@ -17,7 +28,7 @@ describe('LyonClient protocol guarantees', () => {
       await expect(write()).resolves.toEqual({ memory_id: 'saved' });
       const [first, retry] = fetch.mock.calls.map(([, init]) => JSON.parse(init.body));
       expect(first).toMatchObject(fields);
-      const { kind, request_id, ...rest } = first;
+      const { kind: _kind, request_id, ...rest } = first;
       expect(retry).toEqual({ ...rest, request_id: expect.stringMatching(UUIDV7_RE) });
       expect(retry.request_id).not.toBe(request_id);
       await expect(write()).rejects.toMatchObject({ status: 400 });

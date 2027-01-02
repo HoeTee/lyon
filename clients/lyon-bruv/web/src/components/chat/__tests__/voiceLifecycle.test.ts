@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as output from '../../../utils/audioOutput';
 import { api } from '../../../api/client';
 import type { VoiceCall } from '../../../api/types';
-import { useAppStore } from '../../../state/store';
+import { updateCaptures, useAppStore } from '../../../state/store';
 import { VoiceSession } from '../VoiceSession';
 
 const initial = useAppStore.getState();
@@ -18,6 +18,22 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   useAppStore.setState(initial);
+});
+
+it('dispatches a browser voice capture without waiting for microphone speech', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const abort = vi.fn();
+  vi.stubGlobal('SpeechRecognition', class { start() {} abort = abort; });
+  const submit = vi.spyOn(api, 'submitTurn').mockImplementation(() => new Promise(() => {}));
+  const root = createRoot(document.createElement('div'));
+  try {
+    await act(async () => root.render(createElement(VoiceSession, { threadId: 'test', onClose: vi.fn() })));
+    const callId = useAppStore.getState().threads.test.activeVoiceCallId;
+    await act(async () => updateCaptures('test', () => [{ callId, filename: 'point-and-chat-1.png', artifactId: 'screen',
+      selectionId: 'selection', pending: true, createdAt: '', appName: 'Browser' }]));
+    expect(abort).toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledWith('test', expect.objectContaining({ attachmentArtifactIds: ['screen'], text: expect.stringContaining('Browser') }), expect.any(AbortSignal));
+  } finally { await act(async () => root.unmount()); }
 });
 
 it.each(['pagehide', 'code', 'hangup', 'deadline'])('handles voice session %s without a silent restart', async scenario => {
@@ -206,11 +222,11 @@ it('interrupts only playback, resumes listening unless muted and persists both t
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   useAppStore.setState({ voiceEngine: 'browser', locale: 'en-US' });
   const abort = vi.fn();
-  let mic: SpeechRecognitionMock;
+  const started: SpeechRecognitionMock[] = [];
   class SpeechRecognitionMock {
     onresult = vi.fn();
     onend = vi.fn();
-    start() { mic = this; }
+    start() { started.push(this); }
     abort = abort;
     stop() {
       this.onresult({ results: [Object.assign([{ transcript: 'question' }], { isFinal: true })] });
@@ -243,7 +259,7 @@ it('interrupts only playback, resumes listening unless muted and persists both t
   const action = (n: number) => `.voice-actions button:nth-child(${n})`;
   try {
     await act(async () => root.render(createElement(VoiceSession, { threadId: 't', onClose: () => root.unmount() })));
-    const first = mic!;
+    const first = started.at(-1)!;
     await click(action(1));
     expect(host.querySelector('input[type=range]')).toBeTruthy();
     expect(abort).not.toHaveBeenCalled();
@@ -255,20 +271,20 @@ it('interrupts only playback, resumes listening unless muted and persists both t
     expect(host.querySelector(wave)?.getAttribute('title')).toBe('Stop speaking');
     await click(wave);
     expect(cancel).toHaveBeenCalledOnce();
-    expect(mic!).not.toBe(first);
+    expect(started.at(-1)).not.toBe(first);
     expect(host.textContent).toContain('answer 0');
     await click(wave);
     await click(action(3));
     expect(cancel).toHaveBeenCalledOnce();
-    const second = mic!;
+    const second = started.at(-1)!;
     await click(wave);
     expect(cancel).toHaveBeenCalledTimes(2);
-    expect(mic!).toBe(second);
+    expect(started.at(-1)).toBe(second);
     await click(action(1));
     await click(action(2));
     expect(host.querySelectorAll('.voice-bubble')).toHaveLength(4);
     await click(action(3));
-    expect(mic!).not.toBe(second);
+    expect(started.at(-1)).not.toBe(second);
     await click(action(4));
     expect(submit).toHaveBeenCalledTimes(2);
     expect(control).not.toHaveBeenCalled();

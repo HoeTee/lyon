@@ -228,7 +228,6 @@ export function MessageBubble({
   return (
     <div className={`flex flex-col ${user ? 'items-end' : 'items-start'} ${group.gapClass}`}>
       {message.reply_to && <div className="mb-1 max-w-[80%] truncate rounded-full border border-current/15 px-2 py-1 text-xs text-[var(--text-muted)]">{message.reply_to.excerpt}</div>}
-      <div className={captures?.length ? 'flex w-full items-center justify-end gap-2' : 'contents'}>
       <div
         data-role={voice && message.role} data-interrupted={voice?.interrupted}
         style={group.corners}
@@ -276,6 +275,9 @@ export function MessageBubble({
             }}
             disabled={!standalone && (!canReact || !reactions.some(r => r.user_id === me && r.emoji === emoji))} onClick={() => react(emoji)}>{emoji}</button>)}
         </div>}
+        {!!captures?.length && <div className="mb-1 flex flex-wrap -space-x-2 [&>button:hover]:z-10 [&>button:focus]:z-10">
+          {captures.map(file => <CaptureBadge key={file.artifactId} file={file} threadId={threadId} />)}
+        </div>}
         {voice ? <span>{message.content}</span> : user ? (
           <div className="whitespace-pre-wrap"><InlineMentions text={message.content} /></div>
         ) : (
@@ -319,8 +321,6 @@ export function MessageBubble({
             </div>, document.body)}
           </div>
         )}
-      </div>
-      {!!captures?.length && <div className="flex max-w-[12%] flex-wrap gap-1">{captures.map(file => <CaptureBadge key={file.artifactId} file={file} />)}</div>}
       </div>
     </div>
   );

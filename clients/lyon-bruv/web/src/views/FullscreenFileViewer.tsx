@@ -1,7 +1,8 @@
 import { ArtifactDownload, useArtifactPreview } from '../components/common/ArtifactAccess';
 import { useEffect, useMemo, useState } from 'react';
-import { X, Copy, Check, Download } from 'lucide-react';
-import { useAppStore } from '../state/store';
+import { ArrowUp, X, Copy, Check, Download } from 'lucide-react';
+import { toast } from 'sonner';
+import { submitChatTurn, useAppStore, type ChatArtifactRef } from '../state/store';
 import { getMessages } from '../i18n';
 import { highlightCode } from '../utils/highlight';
 import { ChunkedMarkdown } from '../components/chat/ChunkedMarkdown';
@@ -9,6 +10,28 @@ import { ChunkedMarkdown } from '../components/chat/ChunkedMarkdown';
 function extFromPath(path: string): string {
   const parts = (path || '').toLowerCase().split('.');
   return parts.length > 1 ? parts[parts.length - 1] || '' : '';
+}
+
+function PreviewComposer({ threadId, file }: { threadId: string; file: ChatArtifactRef }) {
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const locale = useAppStore(s => s.locale);
+  const label = locale === 'zh-CN' ? `询问关于“${file.filename}”的问题` : `Message about "${file.filename}"`;
+  return <form className="mx-auto mb-4 flex w-[92%] max-w-2xl items-center gap-2 rounded-full border border-current/10 px-4 py-2" onSubmit={async e => {
+    e.preventDefault();
+    if (!text.trim() || sending) return;
+    const { fullscreenPreviewVersion } = useAppStore.getState();
+    setSending(true);
+    try {
+      await submitChatTurn(threadId, { text: text.trim(), attachmentArtifactIds: [file.artifactId] }, [file]);
+      const state = useAppStore.getState();
+      if (state.fullscreenPreviewVersion === fullscreenPreviewVersion) state.setFullscreenFile(null);
+    } catch { toast.error(getMessages(locale).common.unknownError); }
+    finally { setSending(false); }
+  }}>
+    <input className="min-w-0 flex-1 bg-transparent outline-none" aria-label={label} placeholder={label} disabled={sending} value={text} onChange={e => setText(e.target.value)} />
+    <button aria-label={getMessages(locale).chat.send} disabled={!text.trim() || sending} className="rounded-full bg-[var(--bot-accent)] p-2 text-white disabled:opacity-40"><ArrowUp size={18} /></button>
+  </form>;
 }
 
 export function FullscreenFileViewer() {
@@ -121,6 +144,7 @@ export function FullscreenFileViewer() {
             )}
           </div>
         </div>
+        {file.attachment && <PreviewComposer key={file.attachment.file.artifactId} {...file.attachment} />}
       </div>
     </div>
   );

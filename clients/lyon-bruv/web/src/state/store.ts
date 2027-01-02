@@ -63,6 +63,7 @@ export async function loadVoiceCalls(id: string, signal: AbortSignal) {
 }
 
 export interface ChatArtifactRef {
+  windowTitle?: string;
   source?: string;
   artifactId: string;
   filename: string;
@@ -123,7 +124,10 @@ export function isPointAndChat(file: ChatArtifactRef) {
     (!file.mimeType || file.mimeType.toLowerCase() === 'image/png'));
 }
 
-export type ScreenCapture = ChatArtifactRef & { createdAt: string; pending: boolean; callId?: string; reservationId?: string };
+export type ScreenCapture = ChatArtifactRef & {
+  createdAt: string; pending: boolean; callId?: string; reservationId?: string;
+  selectionId?: string; appName?: string; controlType?: string; voiceImage?: string; announced?: boolean;
+};
 
 export function updateCaptures(threadId: string, update: (files: ScreenCapture[]) => ScreenCapture[]) {
   useAppStore.setState(({ threads }) => {
@@ -145,7 +149,8 @@ export function retireVoiceCaptures(threadId: string, callId: string) {
     const thread = threads[threadId];
     if (thread?.activeVoiceCallId !== callId) return {};
     return { threads: { ...threads, [threadId]: { ...thread, activeVoiceCallId: undefined,
-      captures: thread.captures?.filter(f => !f.pending || f.callId !== callId) } } };
+      captures: thread.captures?.filter(f => !f.pending || f.announced || f.callId !== callId)
+        .map(f => f.callId === callId ? { ...f, pending: false, voiceImage: undefined } : f) } } };
   });
 }
 
@@ -293,7 +298,7 @@ function extractArtifact(payload: Record<string, unknown> | undefined): ChatArti
     '';
   if (!id) return undefined;
   return {
-    ...(typeof payload.source === 'string' && { source: payload.source }),
+    ...(payload.point_context ? { source: 'point_and_chat' } : typeof payload.source === 'string' && { source: payload.source }),
     artifactId: id,
     filename:
       (typeof payload.filename === 'string' && payload.filename) ||
@@ -502,7 +507,8 @@ export interface AppState {
   renameBot?: boolean;
   manageBotId: string | null;
   fullscreenPreviewVersion: number;
-  fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string } | null;
+  fullscreenFile: { path: string; content: string; downloadUrl?: string; previewUrl?: string;
+    attachment?: { threadId: string; file: ChatArtifactRef } } | null;
   mobileSidebarOpen: boolean;
   selectedModelOverride: string;
   reasoningEffort: 'low' | 'medium' | 'high';
