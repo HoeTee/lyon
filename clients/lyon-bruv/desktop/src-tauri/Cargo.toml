@@ -5,7 +5,7 @@ description = "LyonBot — Lightweight Multi-Bot AI Workspace Desktop App"
 authors = ["Lyon"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.92"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

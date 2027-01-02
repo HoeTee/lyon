@@ -93,7 +93,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                 let _ = bridge_commands::change(app, |s| s.show_on_desktop = !s.show_on_desktop);
             }
             "server" => server_dialog(app),
-            "devtools" => bridge_commands::desktop_open_devtools(app.clone()),
+            "devtools" => bridge_commands::open_devtools(app),
             "quit" => app.exit(0),
             _ => (),
         })

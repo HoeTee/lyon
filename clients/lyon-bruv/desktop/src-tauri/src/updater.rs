@@ -1,4 +1,5 @@
-use tauri::AppHandle;
+use crate::bridge_commands::authorize;
+use tauri::{AppHandle, WebviewWindow};
 use tauri_plugin_updater::UpdaterExt;
 
 pub fn configured(app: &AppHandle) -> bool {
@@ -16,7 +17,11 @@ pub fn configured(app: &AppHandle) -> bool {
 }
 
 #[tauri::command]
-pub async fn desktop_check_update(app: AppHandle) -> Result<Option<String>, String> {
+pub async fn desktop_check_update(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    authorize(&window)?;
     if !configured(&app) {
         return Ok(None);
     }

@@ -13,6 +13,43 @@ pub struct Desktop {
     pub origin: Arc<RwLock<url::Origin>>,
 }
 
+fn authorized_origin(label: &str, url: &url::Url, configured_server_url: &str) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if matches!(
+        (url.scheme(), url.host_str()),
+        ("tauri", Some("localhost")) | ("http", Some("tauri.localhost"))
+    ) {
+        return url.port().is_none() && matches!(label, "widget" | "widget-menu" | "server");
+    }
+    label == "main"
+        && matches!(url.scheme(), "http" | "https")
+        && config::server(configured_server_url).is_ok_and(|server| server.origin() == url.origin())
+}
+
+fn require_authorized_origin(
+    window: &WebviewWindow,
+    configured_server_url: &str,
+) -> Result<(), String> {
+    let url = window.url().map_err(|_| "Cannot determine window origin")?;
+    if !authorized_origin(window.label(), &url, configured_server_url) {
+        return Err("Unauthorized window origin".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize(window: &WebviewWindow) -> Result<(), String> {
+    let state = window.state::<Desktop>();
+    let server_url = state.settings.lock().unwrap().server_url.clone();
+    require_authorized_origin(window, &server_url)?;
+    // Reading the webview URL can dispatch to the UI thread during a server switch.
+    if state.settings.lock().unwrap().server_url != server_url {
+        return Err("Server changed during authorization".into());
+    }
+    Ok(())
+}
+
 pub fn allow_server(app: &AppHandle, url: &url::Url) -> Result<(), String> {
     let mut cap: Value =
         serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
@@ -62,29 +99,47 @@ pub fn trigger(app: &AppHandle, event: &str) {
 }
 
 #[tauri::command]
-pub fn desktop_get_info() -> Value {
-    json!({"name":"LyonBot","version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS})
+pub fn desktop_get_info(window: WebviewWindow) -> Result<Value, String> {
+    authorize(&window)?;
+    Ok(
+        json!({"name":"LyonBot","version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS}),
+    )
 }
 
 #[tauri::command]
-pub fn desktop_get_settings(state: State<Desktop>) -> Settings {
-    state.settings.lock().unwrap().clone()
+pub fn desktop_get_settings(
+    window: WebviewWindow,
+    state: State<Desktop>,
+) -> Result<Settings, String> {
+    authorize(&window)?;
+    Ok(state.settings.lock().unwrap().clone())
 }
 
 #[tauri::command]
-pub fn desktop_update_settings(app: AppHandle, settings: Value) -> Result<(), String> {
-    let mut old = serde_json::to_value(desktop_get_settings(app.state())).unwrap();
+pub fn desktop_update_settings(
+    window: WebviewWindow,
+    app: AppHandle,
+    settings: Value,
+) -> Result<(), String> {
+    authorize(&window)?;
+    let state = app.state::<Desktop>();
+    let mut old = serde_json::to_value(state.settings.lock().unwrap().clone()).unwrap();
     let patch = settings.as_object().ok_or("Expected settings object")?;
     old.as_object_mut().unwrap().extend(patch.clone());
     let updated: Settings = serde_json::from_value(old).map_err(|e| e.to_string())?;
-    if updated.server_url != desktop_get_settings(app.state()).server_url {
+    if updated.server_url != state.settings.lock().unwrap().server_url {
         return Err("Use desktop_set_server_url".into());
     }
     change(&app, |s| *s = updated)
 }
 
 #[tauri::command]
-pub fn desktop_sync_bots(state: State<Desktop>, mut bots: Vec<Bot>) -> Result<(), String> {
+pub fn desktop_sync_bots(
+    window: WebviewWindow,
+    state: State<Desktop>,
+    mut bots: Vec<Bot>,
+) -> Result<(), String> {
+    authorize(&window)?;
     let mut ids = std::collections::HashSet::new();
     if bots
         .iter()
@@ -100,14 +155,26 @@ pub fn desktop_sync_bots(state: State<Desktop>, mut bots: Vec<Bot>) -> Result<()
 }
 
 #[tauri::command]
-pub fn desktop_set_widget_expression(state: State<Desktop>, expression: Expression) {
+pub fn desktop_set_widget_expression(
+    window: WebviewWindow,
+    state: State<Desktop>,
+    expression: Expression,
+) -> Result<(), String> {
+    authorize(&window)?;
     state.widget.lock().unwrap().expression = expression;
+    Ok(())
 }
 
 #[tauri::command]
-pub fn desktop_set_widget_capture_mode(app: AppHandle, mode: CaptureMode) {
+pub fn desktop_set_widget_capture_mode(
+    window: WebviewWindow,
+    app: AppHandle,
+    mode: CaptureMode,
+) -> Result<(), String> {
+    authorize(&window)?;
     app.state::<Desktop>().widget.lock().unwrap().capture_mode = mode;
     avatar::visibility(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -116,6 +183,7 @@ pub fn desktop_set_server_url(
     window: WebviewWindow,
     url: String,
 ) -> Result<(), String> {
+    authorize(&window)?;
     let target = config::server(&url)?;
     let state = app.state::<Desktop>();
     if window.label() != "server" && target.origin() != *state.origin.read().unwrap() {
@@ -136,22 +204,30 @@ pub fn desktop_set_server_url(
 }
 
 #[tauri::command]
-pub fn desktop_open_devtools(app: AppHandle) {
+pub fn desktop_open_devtools(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    authorize(&window)?;
+    open_devtools(&app);
+    Ok(())
+}
+
+pub(crate) fn open_devtools(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        tray::focus(&app);
+        tray::focus(app);
         w.open_devtools();
     }
 }
 
 #[tauri::command]
 pub async fn widget_action(
+    window: WebviewWindow,
     app: AppHandle,
     action: String,
     id: Option<String>,
 ) -> Result<Value, String> {
+    authorize(&window)?;
     let state = app.state::<Desktop>();
     if action == "list" {
-        let settings = desktop_get_settings(app.state());
+        let settings = state.settings.lock().unwrap().clone();
         let s = state.widget.lock().unwrap();
         return Ok(
             json!({"bots":s.bots,"selected":s.bot().id,"keys":settings.shortcut_keys,"enabled":settings.keyboard_shortcut_enabled}),
@@ -185,4 +261,74 @@ pub async fn widget_action(
         _ => return Err("Unknown widget action".into()),
     }
     Ok(Value::Null)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use url::Url;
+
+    #[test]
+    fn static_remote_access_is_only_for_the_default_server() {
+        let cap: Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let default = config::server(config::DEFAULT_SERVER).unwrap();
+        assert_eq!(
+            cap["remote"]["urls"],
+            json!([default.origin().ascii_serialization()])
+        );
+    }
+
+    #[test]
+    fn remote_access_requires_the_exact_http_origin() {
+        let configured = "https://app.example.org:8443/start";
+        let allowed = |raw: &str| authorized_origin("main", &Url::parse(raw).unwrap(), configured);
+        assert!(allowed("https://APP.example.org:8443/chat?view=1#bot"));
+        for raw in [
+            "https://other.example.org:8443/",
+            "https://app.example.org:8444/",
+            "http://app.example.org:8443/",
+            "https://other.example.org/https://app.example.org:8443/start",
+            "https://app.example.org:8443@other.example.org/",
+            "blob:https://app.example.org:8443/id",
+        ] {
+            assert!(!allowed(raw), "unexpected access for {raw}");
+        }
+    }
+
+    #[test]
+    fn switching_server_revokes_the_previous_origin() {
+        let mut settings = Settings::default();
+        let old = Url::parse(&settings.server_url).unwrap();
+        let new = Url::parse("http://127.0.0.1:8080/").unwrap();
+        assert!(authorized_origin("main", &old, &settings.server_url));
+        assert!(!authorized_origin("main", &new, &settings.server_url));
+        settings.server_url = new.to_string();
+        assert!(!authorized_origin("main", &old, &settings.server_url));
+        assert!(authorized_origin("main", &new, &settings.server_url));
+    }
+
+    #[test]
+    fn internal_origins_are_limited_to_local_windows() {
+        for raw in [
+            "tauri://localhost/widget.html",
+            "http://tauri.localhost/server.html",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            for label in ["widget", "widget-menu", "server"] {
+                assert!(authorized_origin(label, &url, config::DEFAULT_SERVER));
+            }
+            assert!(!authorized_origin("main", &url, config::DEFAULT_SERVER));
+        }
+        for raw in [
+            "tauri://other/",
+            "http://tauri.localhost:8080/",
+            config::DEFAULT_SERVER,
+        ] {
+            assert!(!authorized_origin(
+                "server",
+                &Url::parse(raw).unwrap(),
+                config::DEFAULT_SERVER
+            ));
+        }
+    }
 }
