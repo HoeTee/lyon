@@ -16,12 +16,21 @@ pub(super) struct Candidate {
     pub context: PointContext,
 }
 impl Candidate {
-    fn new(rect: PhysicalRect, mut context: PointContext, mode: &'static str) -> Self {
+    fn new(rect: PhysicalRect, mut context: PointContext, mode: SelectionMode) -> Self {
         context.selection_mode = mode;
         Self {
             rect,
             context: context.bounded(),
         }
+    }
+    pub fn into_context(self, lookup: impl FnOnce(Pixel) -> Option<PointContext>) -> PointContext {
+        if self.context.selection_mode == SelectionMode::Snap {
+            return self.context;
+        }
+        let r = self.rect;
+        let mut context = lookup((r.x + r.w / 2, r.y + r.h / 2)).unwrap_or_default();
+        context.selection_mode = SelectionMode::Rectangle;
+        context.bounded()
     }
 }
 pub(super) struct Probe {
@@ -30,6 +39,21 @@ pub(super) struct Probe {
     pub window: PhysicalRect,
     pub context: PointContext,
 }
+impl Probe {
+    fn valid(&self, r: PhysicalRect) -> bool {
+        r.w >= 5 && r.h >= 5 && r.contains(self.point) && r.clip(self.window) == Some(r)
+    }
+    pub fn fine(&self, c: Candidate) -> Option<Candidate> {
+        (self.valid(c.rect)
+            && c.rect.area() < self.window.area() / 2
+            && c.rect.area() < self.screen.area() / 3
+            && !matches!(
+                c.context.control_type.as_str(),
+                "Pane" | "Image" | "Document" | "Window" | ""
+            ))
+        .then(|| Candidate::new(c.rect, c.context, SelectionMode::Snap))
+    }
+}
 pub(super) fn resolve(
     drag: Option<PhysicalRect>,
     probe: Option<&Probe>,
@@ -37,33 +61,22 @@ pub(super) fn resolve(
     visual: Option<(PhysicalRect, u8)>,
 ) -> Option<Candidate> {
     if let Some(r) = drag {
-        return (r.w > 0 && r.h > 0).then(|| Candidate::new(r, PointContext::default(), "region"));
+        return (r.w > 0 && r.h > 0)
+            .then(|| Candidate::new(r, PointContext::default(), SelectionMode::Rectangle));
     }
     let p = probe?;
-    let valid = |r: PhysicalRect| {
-        r.w >= 5 && r.h >= 5 && r.contains(p.point) && r.clip(p.window) == Some(r)
-    };
-    if let Some(c) = control {
-        if valid(c.rect)
-            && c.rect.area() < p.window.area() / 2
-            && c.rect.area() < p.screen.area() / 3
-            && !matches!(
-                c.context.control_type.as_str(),
-                "Pane" | "Image" | "Document" | "Window" | ""
-            )
-        {
-            return Some(Candidate::new(c.rect, c.context, "control"));
-        }
+    if let Some(c) = control.and_then(|c| p.fine(c)) {
+        return Some(c);
     }
     if let Some((r, score)) = visual {
-        if score >= 65 && valid(r) && r.area() < p.screen.area() / 2 {
-            return Some(Candidate::new(r, p.context.clone(), "visual"));
+        if score >= 65 && p.valid(r) && r.area() < p.screen.area() / 2 {
+            return Some(Candidate::new(r, p.context.clone(), SelectionMode::Snap));
         }
     }
-    (valid(p.window)
+    (p.valid(p.window)
         && p.window.area() < p.screen.area() * 8 / 10
         && !p.context.window_title.is_empty())
-    .then(|| Candidate::new(p.window, p.context.clone(), "window"))
+    .then(|| Candidate::new(p.window, p.context.clone(), SelectionMode::Snap))
 }
 #[cfg(test)]
 mod tests {
@@ -93,8 +106,46 @@ mod tests {
                 control_type: role.into(),
                 ..Default::default()
             },
-            "control",
+            SelectionMode::Snap,
         )
+    }
+    #[test]
+    fn emitted_modes_and_rectangle_identity() {
+        let p = probe();
+        for candidate in [
+            resolve(None, Some(&p), Some(control("Button", 60)), None),
+            resolve(None, Some(&p), Some(control("MSAA", 60)), None),
+            resolve(None, Some(&p), None, Some((rect(80), 90))),
+            resolve(None, Some(&p), None, None),
+        ] {
+            let context = candidate
+                .unwrap()
+                .into_context(|_| panic!("unexpected lookup"));
+            assert_eq!(
+                serde_json::to_value(context).unwrap()["selection_mode"],
+                "snap"
+            );
+        }
+        let drag = resolve(
+            Some(PhysicalRect::between((-80, 20), (20, 60))),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(drag.clone().into_context(|_| None).app_name, "Desktop");
+        let context = drag.into_context(|center| {
+            assert_eq!(center, (-30, 40));
+            Some(PointContext {
+                app_name: "Editor".into(),
+                window_title: "Draft".into(),
+                ..Default::default()
+            })
+        });
+        let wire = serde_json::to_value(context).unwrap();
+        assert_eq!(wire["selection_mode"], "rectangle");
+        assert_eq!(wire["app_name"], "Editor");
+        assert_eq!(wire["window_title"], "Draft");
     }
     #[test]
     fn drag_wins_even_if_empty() {

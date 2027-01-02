@@ -4,7 +4,11 @@ pub(super) fn probe(_: Pixel, _: PhysicalRect) -> Option<Candidate> {
     None
 }
 #[cfg(windows)]
-pub(super) use native::probe;
+pub(super) use native::{probe, window_identity};
+#[cfg(not(windows))]
+pub(super) fn window_identity(_: Pixel) -> Option<PointContext> {
+    None
+}
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -191,13 +195,24 @@ mod native {
             .unwrap_or_default();
         Ok(Some(Candidate { rect, context }))
     }
-    unsafe fn inspect(point: Pixel, screen: PhysicalRect) -> Option<Candidate> {
+    unsafe fn window_at(point: Pixel) -> Option<(HWND, u32, PhysicalRect)> {
         let mut hit = Hit {
             point,
             window: None,
         };
         let _ = EnumWindows(Some(visit), LPARAM((&mut hit as *mut Hit) as isize));
-        let (hwnd, pid, window) = hit.window?;
+        hit.window
+    }
+    pub(in crate::capture) fn window_identity(point: Pixel) -> Option<PointContext> {
+        unsafe {
+            let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let result = window_at(point).map(|(hwnd, pid, _)| identity(hwnd, pid));
+            let _ = SetThreadDpiAwarenessContext(old);
+            result
+        }
+    }
+    unsafe fn inspect(point: Pixel, screen: PhysicalRect) -> Option<Candidate> {
+        let (hwnd, pid, window) = window_at(point)?;
         let p = Probe {
             point,
             screen,
@@ -212,10 +227,8 @@ mod native {
         } else {
             msaa(hwnd, &p).ok()?
         };
-        if let Some(c) = resolver::resolve(None, Some(&p), fine, None) {
-            if c.context.selection_mode == "control" {
-                return Some(c);
-            }
+        if let Some(c) = fine.and_then(|c| p.fine(c)) {
+            return Some(c);
         }
         let patch = PhysicalRect {
             x: point.0 - 512,

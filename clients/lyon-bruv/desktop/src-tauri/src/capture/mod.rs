@@ -33,9 +33,16 @@ struct PointSelection {
     png_base64: String,
     context: PointContext,
 }
+#[derive(Clone, Copy, Default, Serialize, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum SelectionMode {
+    #[default]
+    Snap,
+    Rectangle,
+}
 #[derive(Clone, Default, Serialize, Debug)]
 struct PointContext {
-    selection_mode: &'static str,
+    selection_mode: SelectionMode,
     app_name: String,
     window_title: String,
     control_type: String,
@@ -43,28 +50,35 @@ struct PointContext {
     accessible_text: String,
 }
 fn clean(s: &str, max: usize) -> String {
-    // Drop the entire field rather than leaving pieces of paths containing spaces.
-    if s.contains(['/', '\\', ':', '@']) || s.to_ascii_lowercase().contains("www.") {
-        return String::new();
-    }
-    let text: String = s.chars().filter(|c| !c.is_control()).take(max).collect();
-    if text.split_whitespace().any(|v| {
-        matches!(
-            v.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_ascii_lowercase()
-                .as_str(),
-            "hwnd" | "pid"
+    static PRIVATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+            [/\\:@] | www\.
+            | \b(?:pid|hwnd)(?:\b|[0-9])
+            | \b[xy]\s*=
+            | [+-]?\d+\s*,\s*[+-]?\d+
+        ",
         )
-    }) {
+        .unwrap()
+    });
+    // Scan the complete normalized field before clipping, including joined PID1234.
+    let text: String = s.chars().filter(|c| !c.is_control()).collect();
+    // A control can also separate a label from a key ("Title\nPID=...").
+    if PRIVATE.is_match(&text)
+        || (text.len() != s.len() && PRIVATE.is_match(&s.replace(char::is_control, " ")))
+    {
         return String::new();
     }
-    text
+    text.trim().chars().take(max).collect()
 }
 impl PointContext {
     fn bounded(mut self) -> Self {
-        self.app_name = clean(&self.app_name, 80);
+        self.app_name = clean(&self.app_name, 128);
+        if self.app_name.is_empty() {
+            self.app_name = "Desktop".into();
+        }
         self.window_title = clean(&self.window_title, 256);
-        self.control_name = clean(&self.control_name, 256);
+        self.control_name = clean(&self.control_name, 128);
         self.control_type = clean(&self.control_type, 64);
         self.accessible_text = clean(&self.accessible_text, 4096);
         self
@@ -259,13 +273,28 @@ mod tests {
     fn private_fields() {
         for value in [
             "PID 1234",
+            "PID=1234",
+            "PID:1234",
+            "HWND=0xABB",
+            "HWND:0xABB",
+            "x=-1920 y=540",
+            "(-1920, 540)",
+            "ww\nw.example.org",
+            "PID\t1234",
+            "Title\nPID=1234",
+            "H\0WN\rD=0xABB",
+            "https://example.org",
+            r"C:\Users\test",
+            "/Users/test",
             "HWND= 0xabb",
             "/home/a",
             "file:///C:/tmp",
             "\\\\network\\folder",
         ] {
-            assert!(clean(value, 256).is_empty())
+            assert!(clean(value, 256).is_empty(), "{value:?}")
         }
+        assert!(clean("prefix PID=1234", 9).is_empty());
+        assert_eq!(clean("Rapid Edit", 128), "Rapid Edit");
         let c = PointContext {
             window_title: "C:\\User Data\\file".into(),
             control_name: "https://example.org".into(),
@@ -281,6 +310,21 @@ mod tests {
         )
     }
     #[test]
+    fn context_limits_count_unicode_characters() {
+        let c = PointContext {
+            app_name: "文".repeat(129),
+            window_title: "文".repeat(257),
+            control_type: "文".repeat(65),
+            control_name: "文".repeat(129),
+            ..Default::default()
+        }
+        .bounded();
+        assert_eq!(c.app_name.chars().count(), 128);
+        assert_eq!(c.window_title.chars().count(), 256);
+        assert_eq!(c.control_type.chars().count(), 64);
+        assert_eq!(c.control_name.chars().count(), 128);
+    }
+    #[test]
     fn dragging_back_inside_threshold_never_reactivates_snap() {
         let mut session = Session::default();
         session.arm();
@@ -294,6 +338,8 @@ mod tests {
         session.motion((100, 100));
         let picked = session.lock((-8, 42), desktop, &[]).unwrap();
         assert_eq!(picked.rect.area(), 4);
-        assert_eq!(picked.context.selection_mode, "region");
+        let wire = serde_json::to_value(picked.context).unwrap();
+        assert_eq!(wire["selection_mode"], "rectangle");
+        assert_eq!(wire["app_name"], "Desktop");
     }
 }

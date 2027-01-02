@@ -472,7 +472,11 @@ fn input(
                 win_capture::encode(c.rect, &data)
             })();
             match result {
-                Ok(bytes) => finish(&app, gen, Some((bytes, c.context))),
+                Ok(bytes) => finish(
+                    &app,
+                    gen,
+                    Some((bytes, c.into_context(win_probe::window_identity))),
+                ),
                 Err(e) => {
                     finish(&app, gen, None);
                     return Err(e);
