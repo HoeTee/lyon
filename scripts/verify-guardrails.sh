@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Lyon Automated Guardrails (Grok-style rules-in-code + Shipwright verification)
 # Usage:
-#   bash scripts/verify-guardrails.sh [--zone all|docs|contracts|platform|plugins|harness|ops|web|qa] [--base <git-ref>]
+#   bash scripts/verify-guardrails.sh [--zone all|docs|contracts|platform|plugins|harness|ops|web|desktop|qa] [--base <git-ref>]
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.local/bin:/usr/local/go/bin:$PATH"
@@ -56,6 +56,7 @@ check_zone_boundaries() {
     harness)   pattern='^(harness/)' ;;
     ops)       pattern='^(runtime/|scripts/|deploy/)' ;;
     web)       pattern='^clients/lyon-bruv/web/' ;;
+    desktop)   pattern='^clients/lyon-bruv/desktop/' ;;
     qa)        pattern=$qa_pattern ;;
     *) fail "unsupported zone: $ZONE" ;;
   esac
@@ -180,16 +181,27 @@ for f in "${changed[@]}"; do
       required["$plugin"]=1
       ;;
     clients/lyon-bruv/web/*) required[web]=1 ;;
+    clients/lyon-bruv/desktop/*) required[desktop]=1 ;;
     scripts/*.sh) required[scripts]=1 ;;
     *) if [[ $f =~ $qa_pattern ]]; then required[qa]=1; fi ;;
   esac
 done
 
 check_ci_coverage_parity() {
-  local area
+  local area workflow=.github/workflows/guardrails.yml
+  if [[ -d .shipwright/formal ]]; then
+    grep -Eq '^[[:space:]]*bash scripts/verify-guardrails\.sh --zone all( |$)' "$workflow" || fail 'CI missing formal guardrails'
+    grep -Fq 'steps.checks.outputs.formal' "$workflow" || fail 'CI missing formal execution assertion'
+  fi
+  if [[ -f .shipwright/e2e/package.json ]]; then
+    grep -Eq '^[[:space:]]*run: npx playwright test --reporter=list$' "$workflow" || fail 'CI missing Playwright execution'
+    grep -Fq 'steps.browser.outcome' "$workflow" || fail 'CI missing Playwright execution assertion'
+  fi
   [[ -n "$BASE_REF" ]] || return 0
   for area in "${!required[@]}"; do
     case "$area" in scripts|qa) continue ;; esac
+    # The workflow requires a separate native Windows job for this diff.
+    if [[ $area == desktop && ( ${DESKTOP_JOB:-} == true || ${desktop_skipped:-} == true ) ]]; then continue; fi
     [[ ${executed[$area]:-} ]] || fail "CI coverage parity: $area changed but was not checked"
   done
   pass "CI coverage parity vs $BASE_REF"
@@ -272,6 +284,41 @@ check_web() {
   pass "web typecheck + tests + build"
 }
 
+check_desktop() {
+  if ! command -v cargo >/dev/null; then
+    echo '[WARN] Cargo unavailable; Windows CI checks the desktop with Windows SDK/WebView2.' >&2
+    desktop_skipped=true
+  elif [[ $(uname -s) == Linux ]] && ! pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null; then
+    echo '[WARN] Missing native Tauri development headers; Windows SDK/WebView2 checks run in Windows CI.' >&2
+    desktop_skipped=true
+  else
+    (cd clients/lyon-bruv/desktop/src-tauri && cargo check && cargo test)
+    executed[desktop]=1
+    pass 'desktop cargo check + test'
+  fi
+}
+
+check_formal() {
+  local file flag output expected status
+  for file in .shipwright/formal/check_*.mjs; do
+    [[ -f $file ]] || continue
+    node "$file"
+    while read -r flag; do
+      expected='FAIL '
+      case "${file##*/}:$flag" in
+        check_voice_brain.mjs:--inject-fault) expected='FAIL Inv3 NoStaleGenerationSpeech' ;;
+        check_voice_brain.mjs:--inject-fault=policy) expected='FAIL Inv4 SpeechPolicyRespected' ;;
+      esac
+      status=0
+      output=$(node "$file" "$flag" 2>&1) || status=$?
+      [[ $status == 1 && $output == "$expected"* ]] || fail "$file $flag: expected counterexample $expected, got $output"
+      pass "$file $flag: ${output%%$'\n'*}"
+    done < <(grep -oE -- '--inject-fault(=[[:alnum:]_-]+)?' "$file" | sort -u)
+    executed[formal]=1
+  done
+  if [[ ${executed[formal]:-} && -n ${GITHUB_OUTPUT:-} ]]; then echo 'formal=true' >> "$GITHUB_OUTPUT"; fi
+}
+
 check_qa() {
   local dir file
   for file in "${changed[@]}"; do
@@ -290,9 +337,15 @@ check_qa() {
     if [[ -f $dir/check-structure.sh ]]; then (cd "$dir" && bash check-structure.sh); fi
     pass "QA structure: $dir"
   done
+  check_formal
 }
 
 check_zone_boundaries
+
+if [[ $ZONE == qa || ( $ZONE == all && ( -z $BASE_REF || ${required[qa]:-} || ${required[web]:-} || ${required[runtime]:-} ) ) ]] &&
+   compgen -G '.shipwright/formal/check_*.mjs' >/dev/null; then
+  required[formal]=1
+fi
 
 case "$ZONE" in
   docs)
@@ -316,9 +369,12 @@ case "$ZONE" in
     check_scripts
     ;;
   web) check_web ;;
+  desktop) check_desktop ;;
   qa) check_qa ;;
   all)
-    if [[ ${required[qa]:-} || -z $BASE_REF ]]; then check_qa; fi
+    if [[ ${required[qa]:-} || -z $BASE_REF ]]; then check_qa
+    elif [[ ${required[formal]:-} ]]; then check_formal; fi
+    if [[ ${DESKTOP_JOB:-} != true && ( ${required[desktop]:-} || -z $BASE_REF ) ]]; then check_desktop; fi
     check_docs_links
     check_harness_decoupling
     check_contracts_and_sdk

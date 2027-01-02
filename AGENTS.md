@@ -16,6 +16,7 @@
 | `plugins` | `plugins/<name>/`（每个插件独立子目录与 `go.mod`，包内严禁夹带 `GOCACHE`） |
 | `harness` | `harness/` |
 | `web` | `clients/lyon-bruv/web/` |
+| `desktop` | `clients/lyon-bruv/desktop/`（Tauri v2，Windows CI 执行 Cargo 检查与测试） |
 | `ops` | `runtime/`、`scripts/`、`deploy/` |
 | `qa` | `.shipwright/e2e/`、`.shipwright/formal/`、`.agents/skills/verify-lyon/`（Holdout，普通功能与修复 PR 只读；删除 `.shipwright/` 零影响） |
 
