@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/king-ly01/lyon-sdk/pointcontext"
 )
 
 // InboxCursor is the keyset pagination cursor for user_inbox_items ordered by
@@ -284,6 +286,7 @@ type PeerWrite struct {
 }
 
 type ControlInboxItem struct {
+	VoiceCapture     *VoiceCapture   `json:"-" db:"-"`
 	ExpectedRevision *int64          `json:"-" db:"-"`
 	ID               int64           `json:"id"`
 	UserID           string          `json:"user_id"`
@@ -509,18 +512,23 @@ func (it UserInboxItem) DisplayFields() map[string]any {
 }
 
 type Artifact struct {
-	ArtifactID  string     `json:"artifact_id"`
-	UserID      string     `json:"user_id"`
-	WorkspaceID string     `json:"workspace_id,omitempty"`
-	SessionID   string     `json:"session_id,omitempty"`
-	Kind        string     `json:"kind"` // UPLOAD | SPILL_LOG | GENERATED_FILE | SWARM_DIFF | SYNC_BUNDLE
-	Filename    string     `json:"filename"`
-	MimeType    string     `json:"mime_type,omitempty"`
-	SizeBytes   int64      `json:"size_bytes"`
-	ContentSHA  string     `json:"content_sha"`
-	OSSKey      string     `json:"oss_key"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
+	PointContext *pointcontext.PointContext `json:"point_context,omitempty"`
+	ArtifactID   string                     `json:"artifact_id"`
+	UserID       string                     `json:"user_id"`
+	WorkspaceID  string                     `json:"workspace_id,omitempty"`
+	SessionID    string                     `json:"session_id,omitempty"`
+	Kind         string                     `json:"kind"` // UPLOAD | SPILL_LOG | GENERATED_FILE | SWARM_DIFF | SYNC_BUNDLE
+	Filename     string                     `json:"filename"`
+	MimeType     string                     `json:"mime_type,omitempty"`
+	SizeBytes    int64                      `json:"size_bytes"`
+	ContentSHA   string                     `json:"content_sha"`
+	OSSKey       string                     `json:"oss_key"`
+	ExpiresAt    *time.Time                 `json:"expires_at,omitempty"`
+	CreatedAt    time.Time                  `json:"created_at"`
+}
+
+func (a Artifact) IsPointCapture() bool {
+	return a.PointContext != nil || a.Kind == "POINT_AND_CHAT" || a.Kind == "POINT_CHAT"
 }
 
 type Skill struct {
@@ -733,6 +741,8 @@ type Repository interface {
 	// LoadVoiceArchive includes the bounded replay window. ListVoiceCalls omits receipts.
 	LoadVoiceArchive(ctx context.Context, userID, threadID string) (*VoiceArchive, error)
 	ListVoiceCalls(ctx context.Context, userID, threadID string) ([]VoiceCall, error)
+	// ActiveVoiceTarget returns only a unique live call bound to an active session thread.
+	ActiveVoiceTarget(ctx context.Context, userID, sessionID string) (VoiceTarget, error)
 	// SaveVoiceCall checks receipts before CAS. An empty requestID denotes an internal title update.
 	SaveVoiceCall(ctx context.Context, userID string, call VoiceCall, expectedRevision int, requestID, digest string) (*VoiceCall, error)
 	ImportVoiceArchive(ctx context.Context, userID, threadID string, archive VoiceArchive) error

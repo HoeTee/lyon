@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/king-ly01/lyon-core/internal/seams"
+	"github.com/king-ly01/lyon-sdk/pointcontext"
 )
 
 // Use only a disposable PostgreSQL database: the test installs the runtime schema.
@@ -55,6 +56,20 @@ func TestVoiceAndMemoryPostgres(t *testing.T) {
 	bid := "b" + u
 	if err = s.CreateSessionWithPrimaryBot(ctx, u, seams.Session{SessionID: "s" + u}, seams.Bot{BotID: bid, Slug: "helper", UserID: u, SessionID: "s" + u, ThreadID: tid}, seams.Thread{ThreadID: tid, UserID: u, SessionID: "s" + u}, nil); err != nil {
 		t.Fatal(err)
+	}
+	pc := pointcontext.PointContext{SelectionMode: "snap", AppName: "Editor", ControlName: "Save"}
+	for _, observation := range []*pointcontext.PointContext{nil, &pc} {
+		id := uuid.NewString()
+		if err := s.CreateArtifact(ctx, seams.Artifact{UserID: u, SessionID: "s" + u, ArtifactID: id, Filename: "crop.png", PointContext: observation}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetArtifact(ctx, u, id)
+		if err != nil || (got.PointContext == nil) != (observation == nil) || observation != nil && *got.PointContext != pc {
+			t.Fatal("artifact JSONB round trip", err)
+		}
+		if _, err := s.GetArtifact(ctx, uuid.NewString(), id); err != seams.ErrNotFound {
+			t.Fatal("foreign artifact", err)
+		}
 	}
 	for _, scope := range []string{"USER", "BOT"} {
 		m := seams.UserMemory{UserID: u, Scope: scope, Key: "Style", Content: "one"}

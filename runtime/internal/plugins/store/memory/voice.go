@@ -17,6 +17,44 @@ func (s *Store) LoadVoiceArchive(ctx context.Context, u, t string) (*seams.Voice
 	return &a, nil
 }
 
+func (s *Store) ActiveVoiceTarget(ctx context.Context, u, sid string) (seams.VoiceTarget, error) {
+	if err := ctx.Err(); err != nil {
+		return seams.VoiceTarget{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeVoiceTargetLocked(u, sid)
+}
+
+func (s *Store) activeVoiceTargetLocked(u, sid string) (seams.VoiceTarget, error) {
+	if sess := s.sessions[sid]; sess == nil || sess.UserID != u || sess.Status == "DELETED" {
+		return seams.VoiceTarget{}, seams.ErrNotFound
+	}
+	var target seams.VoiceTarget
+	for _, th := range s.threads {
+		if th.UserID != u || th.SessionID != sid || th.LifecycleStatus != "ACTIVE" {
+			continue
+		}
+		for _, call := range s.voice[[2]string{u, th.ThreadID}].Calls {
+			if call.EndedAt != nil || call.Status != "active" {
+				continue
+			}
+			bot := s.botByThreadLocked(th.ThreadID)
+			if bot == nil || bot.UserID != u || bot.BotID != call.BotID || bot.LifecycleStatus != "ACTIVE" {
+				return seams.VoiceTarget{}, seams.ErrConflict
+			}
+			if target.CallID != "" {
+				return seams.VoiceTarget{}, seams.ErrConflict
+			}
+			target = seams.VoiceTarget{ThreadID: th.ThreadID, BotID: call.BotID, CallID: call.CallID}
+		}
+	}
+	if target.CallID == "" {
+		return target, seams.ErrNotFound
+	}
+	return target, nil
+}
+
 func (s *Store) ListVoiceCalls(ctx context.Context, u, t string) ([]seams.VoiceCall, error) {
 	a, err := s.LoadVoiceArchive(ctx, u, t)
 	if err != nil {

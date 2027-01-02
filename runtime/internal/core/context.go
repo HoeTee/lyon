@@ -108,6 +108,7 @@ type CheckpointState struct {
 	ActiveTurnID        string             `json:"active_turn_id,omitempty"`
 	ActiveQuestion      *seams.ChatMessage `json:"active_question,omitempty"`
 	ActiveAttachmentIDs []string           `json:"active_attachment_ids,omitempty"`
+	LastPointID         string             `json:"last_point_id,omitempty"`
 }
 
 // ThreadEventPayload is the canonical JSON payload written into events.payload
@@ -686,6 +687,7 @@ func (b *Brain) buildContextAndCompactForTurn(
 	// Load latest checkpoint baseline.
 	var cpSeq int64
 	var cpSummary string
+	var lastPointID string
 	var history []indexedMessage
 	activeStart := -1
 	if cp, err := b.Repo.GetLatestCheckpoint(ctx, lt.ThreadID); err == nil && cp != nil {
@@ -693,6 +695,7 @@ func (b *Brain) buildContextAndCompactForTurn(
 		var st CheckpointState
 		if json.Unmarshal(cp.StateJSON, &st) == nil {
 			cpSummary = strings.TrimSpace(st.Summary)
+			lastPointID = st.LastPointID
 			if activeTurnID != "" && st.ActiveTurnID == activeTurnID && st.ActiveQuestion != nil {
 				history = append(history, indexedMessage{turnID: activeTurnID, msg: *st.ActiveQuestion, attachmentIDs: st.ActiveAttachmentIDs})
 				activeStart = 0
@@ -711,7 +714,22 @@ func (b *Brain) buildContextAndCompactForTurn(
 		for _, im := range history[:split] {
 			older = append(older, im.msg)
 		}
+		// Keep only an opaque reference across compaction, never the observation or image.
+		for _, im := range slices.Backward(history[:split]) {
+			if len(im.attachmentIDs) == 0 {
+				continue
+			}
+			for _, id := range im.attachmentIDs[:min(len(im.attachmentIDs), maxAttachmentIDs)] {
+				a, err := b.Repo.GetArtifact(ctx, lt.UserID, id)
+				if err == nil && a != nil && thread != nil && a.UserID == lt.UserID && a.SessionID != "" && a.SessionID == thread.SessionID && a.IsPointCapture() {
+					lastPointID = id
+					break
+				}
+			}
+			break
+		}
 		state := CheckpointState{
+			LastPointID:      lastPointID,
 			Summary:          b.summarizeOlderHistory(ctx, lt, bot, modelName, older),
 			LastCompactedSeq: history[split-1].seq,
 			CompactedCount:   len(older),
@@ -878,6 +896,14 @@ func (b *Brain) buildContextAndCompactForTurn(
 	}
 
 	if thread != nil && thread.UserID == lt.UserID && thread.ThreadID == lt.ThreadID {
+		if lastPointID != "" && !slices.ContainsFunc(history, func(im indexedMessage) bool { return len(im.attachmentIDs) != 0 }) {
+			for i, im := range slices.Backward(history) {
+				if im.msg.Role == "user" && im.turnID == activeTurnID {
+					history[i].attachmentIDs = []string{lastPointID}
+					break
+				}
+			}
+		}
 		b.hydrateAttachments(ctx, thread, history, msgs[len(msgs)-len(history):], messageBudget-EstimateChatTokens(msgs))
 	}
 	botID := ""

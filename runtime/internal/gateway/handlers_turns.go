@@ -56,6 +56,17 @@ func (s *PublicServer) handleCreateTurn(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, http.StatusBadRequest, "INVALID", "input is required")
 		return
 	}
+	if len(req.AttachmentArtifactIDs) > 16 {
+		writeError(w, r, 400, "INVALID", "too many attachments")
+		return
+	}
+	for _, id := range req.AttachmentArtifactIDs {
+		a, err := s.repo.GetArtifact(r.Context(), p.UserID, id)
+		if err != nil || a == nil || a.ArtifactID != id || a.UserID != th.UserID || a.UserID != p.UserID || (a.SessionID != "" || a.IsPointCapture()) && a.SessionID != th.SessionID {
+			mapError(w, r, seams.ErrNotFound)
+			return
+		}
+	}
 	hint := strings.ToUpper(strings.TrimSpace(req.ExecutionHint))
 	if hint == "" {
 		hint = "AUTO"

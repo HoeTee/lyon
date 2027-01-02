@@ -18,6 +18,16 @@ type VoiceCallUtterance struct {
 	OffsetMS    int    `json:"offset_ms"`
 }
 
+type VoiceTarget struct {
+	ThreadID, BotID, CallID string
+}
+
+// VoiceCapture fences a deferred submission against hangup or a different call.
+type VoiceCapture struct {
+	VoiceTarget
+	SessionID, ArtifactID string
+}
+
 type VoiceCall struct {
 	CallID          string               `json:"call_id"`
 	ThreadID        string               `json:"thread_id"`

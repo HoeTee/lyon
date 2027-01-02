@@ -31,6 +31,43 @@ func readCalls(ctx context.Context, tx pgx.Tx, u, t string) ([]seams.VoiceCall, 
 	})
 }
 
+func (s *Store) ActiveVoiceTarget(ctx context.Context, u, sid string) (seams.VoiceTarget, error) {
+	var target seams.VoiceTarget
+	err := s.withUserPGX(ctx, u, func(tx pgx.Tx) error {
+		return activeVoiceTarget(ctx, tx, u, sid, &target)
+	})
+	return target, err
+}
+
+func activeVoiceTarget(ctx context.Context, tx pgx.Tx, u, sid string, target *seams.VoiceTarget) error {
+	rows, err := tx.Query(ctx, `SELECT c.thread_id,c.bot_id,c.call_id FROM voice_calls c
+ JOIN threads t ON t.thread_id=c.thread_id AND t.user_id=c.user_id
+ JOIN sessions s ON s.session_id=t.session_id AND s.user_id=t.user_id AND s.status <> 'DELETED'
+ JOIN bots b ON b.bot_id=c.bot_id AND b.user_id=c.user_id AND b.lifecycle_status='ACTIVE'
+ AND (b.thread_id=t.thread_id OR b.main_thread_id=t.thread_id OR b.bot_id=t.owner_bot_id)
+ WHERE c.user_id=$1 AND t.session_id=$2 AND t.lifecycle_status='ACTIVE'
+ AND c.status='active' AND c.ended_at IS NULL LIMIT 2`, u, sid)
+	if err != nil {
+		return mapPGErr(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if target.CallID != "" {
+			return seams.ErrConflict
+		}
+		if err := rows.Scan(&target.ThreadID, &target.BotID, &target.CallID); err != nil {
+			return err
+		}
+	}
+	if rows.Err() != nil {
+		return rows.Err()
+	}
+	if target.CallID == "" {
+		return seams.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) ListVoiceCalls(ctx context.Context, u, t string) ([]seams.VoiceCall, error) {
 	var calls []seams.VoiceCall
 	err := s.withUserPGX(ctx, u, func(tx pgx.Tx) error {

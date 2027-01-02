@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1220,6 +1221,22 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 	if !ok {
 		return nil, false, seams.ErrNotFound
 	}
+	if capture := item.VoiceCapture; capture != nil {
+		target, err := s.activeVoiceTargetLocked(item.UserID, capture.SessionID)
+		if err != nil || target != capture.VoiceTarget || target.ThreadID != item.ThreadID {
+			return nil, false, seams.ErrConflict
+		}
+		for _, prior := range s.inbox {
+			if prior.ThreadID == item.ThreadID && prior.Kind == "SUBMIT" {
+				var p struct {
+					IDs []string `json:"attachment_artifact_ids"`
+				}
+				if json.Unmarshal(prior.Payload, &p) == nil && slices.Contains(p.IDs, capture.ArtifactID) {
+					return nil, false, seams.ErrConflict
+				}
+			}
+		}
+	}
 	if item.PayloadSHA == "" {
 		item.PayloadSHA = sha256Hex(item.Payload)
 	}
@@ -1255,6 +1272,17 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 		}
 	}
 	s.nextInboxID++
+	if capture := item.VoiceCapture; capture != nil {
+		calls := s.voice[[2]string{item.UserID, item.ThreadID}].Calls
+		for i := range calls {
+			if calls[i].CallID == capture.CallID {
+				calls[i].TurnIDs = append(calls[i].TurnIDs, item.TurnID)
+				calls[i].Revision++
+				break
+			}
+		}
+		item.VoiceCapture = nil
+	}
 	cp := cloneInboxItem(item)
 	cp.ID = s.nextInboxID
 	if cp.Status == "" {
@@ -2657,6 +2685,10 @@ func (s *Store) CreateArtifact(ctx context.Context, art seams.Artifact) error {
 		return seams.ErrConflict
 	}
 	cp := art
+	if art.PointContext != nil {
+		pc := *art.PointContext
+		cp.PointContext = &pc
+	}
 	cp.ExpiresAt = cloneTimePtr(art.ExpiresAt)
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = s.currentTime()
@@ -2676,6 +2708,10 @@ func (s *Store) GetArtifact(ctx context.Context, userID, artifactID string) (*se
 		return nil, seams.ErrNotFound
 	}
 	cp := *a
+	if a.PointContext != nil {
+		pc := *a.PointContext
+		cp.PointContext = &pc
+	}
 	cp.ExpiresAt = cloneTimePtr(a.ExpiresAt)
 	return &cp, nil
 }

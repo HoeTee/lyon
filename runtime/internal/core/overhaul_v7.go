@@ -54,6 +54,9 @@ func (b *Brain) execArtifactRead(ctx context.Context, req *middleware.ToolReq) (
 		a.LimitLines = 1000
 	}
 	art, err := b.Repo.GetArtifact(ctx, req.UserID, strings.TrimSpace(a.ArtifactID))
+	if err == nil && art.IsPointCapture() && (art.UserID != req.UserID || art.SessionID == "" || art.SessionID != req.SessionID) {
+		err = seams.ErrNotFound
+	}
 	if err != nil {
 		return &middleware.ToolResp{IsError: true, ErrorCode: "ARTIFACT_NOT_FOUND", Output: err.Error()}, nil
 	}
