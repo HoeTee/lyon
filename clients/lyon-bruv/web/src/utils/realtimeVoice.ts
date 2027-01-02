@@ -18,11 +18,13 @@ export function callVoiceScope(state: AppState, route: Route, botId = state.sele
 export async function realtimeRoute(signal: AbortSignal): Promise<Route | undefined> {
   const id = useAppStore.getState().realtimeProviderId;
   const probe = deadline(signal, 15000);
-  const caps = await api.getSpeechCapabilities(probe, id || undefined).catch(() => undefined);
+  const capsP = api.getSpeechCapabilities(probe, id || undefined).catch(() => undefined);
+  const listP = api.listSpeechProviders(probe).catch(() => undefined);
+  const caps = await capsP;
   const rt = caps?.realtime;
   if (!id && (!rt?.ready || [caps?.stt, caps?.tts].some(leg => leg?.ready && leg.effective_engine === 'local'))) return;
   // Older gateways also advertise a ready non-default provider as a fallback.
-  const list = await api.listSpeechProviders(probe).catch(() => undefined);
+  const list = await listP;
   const provider = list?.providers.find(p => p.id === (id || rt?.provider_id));
   if (!id && !provider?.is_default) return;
   if (provider?.protocol !== 'realtime_ws') {
@@ -74,9 +76,11 @@ function voiceInstructions({ botName, description, instructions, messages = [] }
   return lines.join('\n');
 }
 
+type ServerVad = { type: 'server_vad'; threshold?: number; prefix_padding_ms?: number; silence_duration_ms?: number };
+
 function sessionConfig(route: Route, ga: boolean, qwen: boolean, context: VoiceContext) {
   const instructions = voiceInstructions(context);
-  const turn_detection = { type: 'server_vad' };
+  const turn_detection: ServerVad = { type: 'server_vad', threshold: .5, prefix_padding_ms: 300, silence_duration_ms: 500 };
   const state = useAppStore.getState();
   const { voiceSpeed } = state;
   const selected = state.voiceSelections[callVoiceScope(state, route, context.botId)];
@@ -99,7 +103,7 @@ function sessionConfig(route: Route, ga: boolean, qwen: boolean, context: VoiceC
 
 // Carry fractional sample positions across callbacks (including 44.1 kHz).
 function pcmEncoder(inputRate: number, rate: number, send: (audio: string) => void) {
-  const bytes = new Uint8Array(rate / 25); // 20 ms, signed little endian
+  const bytes = new Uint8Array(rate / 25 * 3); // 60 ms, signed little endian
   let offset = 0;
   let phase = 0;
   let sum = 0;
@@ -137,12 +141,15 @@ function decode(ctx: AudioContext, audio: string) {
 
 async function capture(ctx: AudioContext, stream: MediaStream, signal: AbortSignal, frame: (data: Float32Array) => void) {
   let node: AudioWorkletNode | ScriptProcessorNode | undefined;
+  let generation = 0;
   if (ctx.audioWorklet) {
     try {
       await ctx.audioWorklet.addModule('/voice-pcm.js');
       signal.throwIfAborted();
       node = new AudioWorkletNode(ctx, 'voice-pcm', { channelCount: 1, channelCountMode: 'explicit' });
-      node.port.onmessage = e => frame(e.data);
+      node.port.onmessage = ({ data }) => {
+        if (data.generation === generation) frame(data.pcm);
+      };
     } catch { signal.throwIfAborted(); }
   }
   if (!node) {
@@ -158,6 +165,9 @@ async function capture(ctx: AudioContext, stream: MediaStream, signal: AbortSign
   }, { once: true });
   source.connect(node);
   node.connect(ctx.destination); // Both processors leave their output silent.
+  return () => {
+    if ('port' in node) node.port.postMessage({ type: 'reset', generation: ++generation });
+  };
 }
 
 export type VoicePhase = 'listening' | 'speech_detected' | 'transcribing' | 'dispatching' | 'running' | 'speaking' | 'stalled' | 'error';
@@ -227,7 +237,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
     }
     const playback = audioSchedule(ctx, call.meter, () => {
       // A short gap between PCM chunks is not the end of the reply.
-      if (responding) idleTimer = setTimeout(() => setSpeaking(false), 150);
+      if (responding) idleTimer = setTimeout(() => setSpeaking(false), 250);
       else setSpeaking(false);
     });
     signal.addEventListener('abort', playback.clear, { once: true });
@@ -482,7 +492,8 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       const fail = () => reject(new Error('Realtime voice disconnected'));
       let retries = 0;
-      let captureReady: Promise<void> | undefined;
+      let captureReady: ReturnType<typeof capture> | undefined;
+      let resetCapture: () => void;
       let announced = false;
       let parked = false;
       document.addEventListener('visibilitychange', () => {
@@ -551,6 +562,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
         muted = value;
         if (!value) flush();
         stream.getTracks().forEach(track => { track.enabled = !value; });
+        resetCapture();
         encode = encoder(); // Discard any partial frame across a mute boundary.
       };
       function connect() {
@@ -577,8 +589,9 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
             if (!playback.playing) call.meter(Math.min(1, 9 * Math.sqrt(data.reduce((sum, n) => sum + n * n, 0) / data.length)));
             encode(data);
           });
-          void captureReady.then(() => {
+          void captureReady.then(reset => {
             if (signal.aborted || ws !== socket) return;
+            resetCapture = reset;
             connected = true;
             shareScreen();
             healthyTimer = setTimeout(() => { retries = 0; }, 15000);
@@ -613,11 +626,17 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
           if (!ga) start();
         }
         function retryConfig(eventId: string | undefined, detail: string) {
-          if (!qwen || !configAttempt || /auth|api[_ -]?key|permission|forbidden|quota|rate.limit|server.error|fatal|\b40[13]\b/i.test(detail)) return false;
+          if (!configAttempt || /auth|api[_ -]?key|permission|forbidden|quota|rate.limit|server.error|fatal|\b40[13]\b/i.test(detail)) return false;
+          const vad = /turn_detection|silence_duration_ms|prefix_padding_ms|\bthreshold\b/i.test(detail);
+          if (!qwen && !vad) return false;
           const tools = /tools/i.test(detail);
           if (eventId !== `session-config-${configAttempt}` &&
-              (acknowledged || eventId?.startsWith('session-config-') || !(tools || /transcription|qwen3-asr/i.test(detail)))) return false;
-          if (tools && session.tools !== voiceTools) session.tools = voiceTools;
+              (acknowledged || eventId?.startsWith('session-config-') || !(vad || tools || /transcription|qwen3-asr/i.test(detail)))) return false;
+          if (vad) {
+            const input = 'turn_detection' in session ? session : session.audio.input;
+            if (input.turn_detection.threshold === undefined) return false;
+            input.turn_detection = { type: 'server_vad' };
+          } else if (tools && session.tools !== voiceTools) session.tools = voiceTools;
           else if (!tools && 'input_audio_transcription' in session) delete session.input_audio_transcription;
           else return false;
           updateSession();

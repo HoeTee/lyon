@@ -114,6 +114,55 @@ function mockGraph() {
   return { ctx, nodes };
 }
 
+it('pre-rolls once for 80 ms and counts only played audio across contiguous chunks', () => {
+  const { ctx, nodes } = mockGraph();
+  const schedule = audioSchedule(ctx as unknown as AudioContext, vi.fn(), vi.fn());
+  const buffer = { duration: .1 } as AudioBuffer;
+  schedule.play(buffer);
+  expect(nodes[0].start).toHaveBeenCalledWith(.08);
+  ctx.currentTime = .06;
+  schedule.play(buffer);
+  expect(nodes[1].start).toHaveBeenCalledWith(.18);
+  expect(schedule.playedMs).toBe(0);
+  ctx.currentTime = .08;
+  expect(schedule.playedMs).toBe(0);
+  ctx.currentTime = .105;
+  expect(schedule.playedMs).toBe(25);
+  ctx.currentTime = .2;
+  expect(schedule.playedMs).toBe(120);
+  schedule.clear();
+});
+
+it('resyncs a late chunk with 50 ms of silence without losing previously played time', () => {
+  const { ctx, nodes } = mockGraph();
+  const schedule = audioSchedule(ctx as unknown as AudioContext, vi.fn(), vi.fn());
+  const buffer = { duration: .1 } as AudioBuffer;
+  schedule.play(buffer);
+  ctx.currentTime = 1; // Audio clock passed the end before onended was dispatched.
+  expect(schedule.playedMs).toBe(100);
+  schedule.play(buffer);
+  schedule.play(buffer);
+  expect(nodes[1].start).toHaveBeenCalledWith(1.05);
+  expect(nodes[2].start.mock.calls[0][0]).toBeCloseTo(1.15);
+  ctx.currentTime = 1.04;
+  expect(schedule.playedMs).toBe(100);
+  ctx.currentTime = 1.07;
+  expect(schedule.playedMs).toBe(120);
+  schedule.clear();
+});
+
+it('accepts exactly twelve seconds at a fractional clock but rejects one extra sample', () => {
+  const { ctx, nodes } = mockGraph();
+  ctx.currentTime = 9.928;
+  const schedule = audioSchedule(ctx as unknown as AudioContext, vi.fn(), vi.fn());
+  const chunk = { duration: 6 } as AudioBuffer;
+  schedule.play(chunk);
+  schedule.play(chunk);
+  expect(() => schedule.play({ duration: 1 / 48000 } as AudioBuffer)).toThrow('Audio schedule overflow');
+  expect(nodes).toHaveLength(2);
+  schedule.clear();
+});
+
 it('rejects realtime overflow before allocating a source and frees elapsed seconds', () => {
   const { ctx, nodes } = mockGraph();
   const schedule = audioSchedule(ctx as unknown as AudioContext, vi.fn(), vi.fn());
@@ -122,9 +171,9 @@ it('rejects realtime overflow before allocating a source and frees elapsed secon
   schedule.play(buffer, 2);
   expect(() => schedule.play(buffer, 2)).toThrow(/overflow/);
   expect(nodes).toHaveLength(2);
-  ctx.currentTime = 6;
+  ctx.currentTime = 6.08;
   schedule.play(buffer, 2);
-  expect(nodes[2].start).toHaveBeenCalledWith(12);
+  expect(nodes[2].start).toHaveBeenCalledWith(12.08);
   schedule.clear();
 });
 
@@ -139,11 +188,11 @@ it('backpressures TTS at twelve seconds, resumes on end and interrupts a full sc
   queue.update('Sentence!'.repeat(100));
   await vi.waitFor(() => expect(synth).toHaveBeenCalledTimes(5));
   expect(nodes).toHaveLength(2);
-  ctx.currentTime = 6;
+  ctx.currentTime = 6.08;
   nodes[0].onended!();
   await vi.waitFor(() => expect(synth).toHaveBeenCalledTimes(6));
   expect(nodes).toHaveLength(3);
-  expect(nodes[2].start).toHaveBeenCalledWith(12);
+  expect(nodes[2].start).toHaveBeenCalledWith(12.08);
   run.abort();
   await expect(queue.done).rejects.toMatchObject({ name: 'AbortError' });
   ctx.state = 'closed';
