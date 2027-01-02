@@ -4,7 +4,7 @@ import { finalReply } from '../../components/chat/VoiceSession';
 import { createEmptyThreadProjection, useAppStore } from '../../state/store';
 import { realtimeVoice, type VoicePhase } from '../realtimeVoice';
 
-class Audio {
+export class Audio {
   state = 'running';
   sampleRate = 48000;
   createAnalyser() { return {}; }

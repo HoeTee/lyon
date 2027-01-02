@@ -12,20 +12,19 @@ export interface DesktopSettings {
 type WidgetBot = { id: string; name: string; color: string; shape: string; eyes: string };
 type Expression = 'Normal' | 'Idle' | 'ThinkingDots' | 'VoiceHappy';
 type CaptureMode = 'None' | 'MainWindowSelection' | 'DesktopPointAndChat' | 'DesktopVoice';
-type PickRequest = {
-  requestId: string; entry: 'composer' | 'spotlight' | 'voice'; conversationId: string;
-  draftId?: string; voiceSessionId?: string; accentColor: string;
-};
+type Entry = 'composer' | 'spotlight' | 'voice';
+type PickRequest = { requestId: string; entry: Entry; botId: string; accentColor: string };
+type PickEnd = { requestId: string | null; entry?: Entry | Capitalize<Entry> | null };
 export type DesktopTrigger = { botId: string; autoVoiceOnPac?: boolean };
 export type PointSelection = {
-  requestId: string | null; botId?: string; entry?: string; selectionId?: string;
+  requestId: string | null; botId?: string | null; entry?: Entry | Capitalize<Entry>; selectionId?: string;
   context?: Record<string, unknown>; imageBytes?: number[]; imageBase64?: string;
   pngBytes?: number[]; pngBase64?: string; pointContext?: Record<string, unknown>;
 };
 type Events = {
   'desktop-pac': DesktopTrigger; 'desktop-voice': DesktopTrigger; 'desktop-settings': DesktopTrigger;
   'desktop-hangup': DesktopTrigger; 'desktop-message': { botId: string; text: string };
-  'point://completed': PointSelection; 'point://cancelled': { requestId: string }; 'point://failed': { requestId: string };
+  'point://completed': PointSelection; 'point://cancelled': PickEnd; 'point://failed': PickEnd;
 };
 type Shell = {
   core?: { invoke<T>(command: string, args?: object): Promise<T> };
@@ -48,8 +47,12 @@ export const desktop = {
   openDevtools: () => invoke('desktop_open_devtools'),
   checkUpdate: () => invoke<string | null>('desktop_check_update'),
   beginPointPick: (request: PickRequest) => invoke('begin_point_pick', { request }),
-  cancelPointPick: (requestId: string) => invoke('cancel_point_pick', { requestId }),
+  cancelPointPick: (requestId?: string) => invoke('cancel_point_pick', requestId ? { requestId } : undefined),
 };
+
+export function releaseVoicePicker() {
+  if (isDesktop()) void desktop.setWidgetCaptureMode('None').catch(() => {});
+}
 
 export async function listen<K extends keyof Events>(name: K, signal: AbortSignal, receive: (payload: Events[K]) => void) {
   const events = shell()?.event;
@@ -67,10 +70,19 @@ function clean(value: unknown, limit: number) {
   return [...text].slice(0, limit).join('') || undefined;
 }
 
+export const selectionKey = (selection: PointSelection) => selection.selectionId ?? selection.requestId ?? undefined;
+
+function selectionMode(mode: unknown): PointContext['selection_mode'] {
+  switch (mode) {
+    case 'snap': case 'control': case 'visual': case 'window': return 'snap';
+    default: return 'rectangle';
+  }
+}
+
 export function pointFile(selection: PointSelection) {
   const raw: Record<string, unknown> = selection.context ?? selection.pointContext ?? selection;
   const context: PointContext = {
-    selection_mode: (raw.selection_mode ?? raw.selectionMode) === 'snap' ? 'snap' : 'rectangle',
+    selection_mode: selectionMode(raw.selection_mode ?? raw.selectionMode),
     app_name: clean(raw.app_name ?? raw.appName, 128) || 'Desktop',
     window_title: clean(raw.window_title ?? raw.windowTitle, 256),
     control_type: clean(raw.control_type ?? raw.controlType, 64),
@@ -81,7 +93,7 @@ export function pointFile(selection: PointSelection) {
   if (!image?.length) throw new Error('Invalid selection');
   const bytes = typeof image === 'string' ? Uint8Array.from(atob(image.replace(/^data:image\/png;base64,/, '')), c => c.charCodeAt(0)) : new Uint8Array(image);
   const file = new File([bytes], `point-and-chat-${Date.now()}.png`, { type: 'image/png' });
-  return { file, context, selectionId: selection.selectionId || selection.requestId || undefined };
+  return { file, context, selectionId: selectionKey(selection) };
 }
 
 export async function pickPoint(request: PickRequest, signal: AbortSignal) {

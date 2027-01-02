@@ -404,7 +404,7 @@ export function Composer({
         const { accentMode, threads } = useAppStore.getState();
         const callId = threads[threadId]?.activeVoiceCallId ?? voiceCallId;
         const result = await pickPoint({ requestId: uuidv7(), entry: callId ? 'voice' : 'composer',
-          conversationId: threadId, voiceSessionId: callId,
+          botId: bot.bot_id,
           accentColor: accentMode === 'bot_color' ? botAppearance(bot).accent : accentMode }, run.signal);
         if (run.signal.aborted) return;
         closeCapture();
@@ -443,7 +443,7 @@ export function Composer({
         if (context) {
           if (voice && useAppStore.getState().threads[threadId]?.activeVoiceCallId !== voice) return;
           updateCaptures(threadId, prev => [...prev, { ...ref, source: 'point_and_chat', pending: true,
-            selectionId: selectionId ?? uuidv7(), windowTitle: context.window_title, appName: context.app_name,
+            selectionId, windowTitle: context.window_title, appName: context.app_name,
             controlType: context.control_type, voiceImage, createdAt: new Date().toISOString(), callId: voice }]);
         } else setUploads(prev => [...prev, { ...ref, file }]);
       }
@@ -650,7 +650,7 @@ export function Composer({
       {frame === null && <span hidden data-popover />}
       {frame && <CropOverlay frame={frame.image} zh={zh} cancel={closeCapture} confirm={region => {
         closeCapture();
-        void stageFiles(captureFile(frame.image, region), { app_name: 'Browser', selection_mode: region.snap ? 'snap' : 'rectangle' }, frame.callId);
+        void stageFiles(captureFile(frame.image, region), { app_name: 'Browser', selection_mode: region.snap ? 'snap' : 'rectangle' }, frame.callId, uuidv7());
       }} />}
       {diagnostic && <div className="mb-2 rounded-xl bg-[var(--bg-subtle)] p-3 text-sm" role="alert">
         <button className="float-right" title={t.common.close} onClick={() => setDiagnostic('')}><X size={15} /></button>

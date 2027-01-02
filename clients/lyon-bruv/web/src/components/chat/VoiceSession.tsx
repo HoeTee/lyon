@@ -13,7 +13,7 @@ import { deadline, resolveSpeech, speechLocale } from '../../utils/speechRoute';
 import { localDictation } from '../../utils/localDictation';
 import { VoiceSpeedPicker } from './VoiceSpeedPicker';
 import { createVoiceCall } from '../../utils/voiceCall';
-import { isDesktop, listen } from '../../bridge/desktop';
+import { isDesktop, listen, releaseVoicePicker } from '../../bridge/desktop';
 import { hasSpeech } from '../../utils/markdownToSpeech';
 import { activateVoiceCaptures, retireVoiceCaptures, takeVoiceCaptures, useAppStore, type ThreadProjection } from '../../state/store';
 import { startBrowserDictation } from '../../utils/browserSpeech';
@@ -420,6 +420,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
   }, [owner?.bot_id]);
   function hangup() {
     if (exit.current !== undefined) return;
+    releaseVoicePicker();
     current.current?.abort();
     playback.current?.abort();
     chimes.hangup();
@@ -501,6 +502,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
     () => {
       activateVoiceCaptures(threadId, call.id);
       const leave = () => {
+        releaseVoicePicker();
         current.current?.abort();
         current.current = null;
         void call.finish();
@@ -597,6 +599,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
             messages: threads[threadId]?.messages,
             meter,
             phase: setPhase,
+            disconnected: releaseVoicePicker,
             connected(interrupt, mute, retry = () => run.abort()) {
               ready();
               native.current = { interrupt, mute, retry };
@@ -717,7 +720,10 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         }
         const failure = error instanceof DOMException && error.name === 'SubmitTimeout' ? 'submitUnknown' : voiceError(error, operation);
         dispatch(failure);
-        if (nativeCall) toast.error(getMessages(useAppStore.getState().locale).voiceSession[failure]);
+        if (nativeCall) {
+          releaseVoicePicker();
+          toast.error(getMessages(useAppStore.getState().locale).voiceSession[failure]);
+        }
         else setPanel('transcript');
       } finally {
         if (current.current === run) {

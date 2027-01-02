@@ -179,6 +179,7 @@ type Call = VoiceContext & (TaskOwner | { threadId?: undefined }) & {
   speaking: (active: boolean) => void;
   transcript: (line: TranscriptLine) => void;
   connected: (interrupt: () => void, mute: (muted: boolean) => void, retry?: () => void) => void;
+  disconnected?: () => void;
 };
 
 // Limit the source as well as the instructions: a three-item card stays intact in chat.
@@ -528,6 +529,7 @@ export async function realtimeVoice(route: Route, stream: MediaStream, parent: A
       function disconnect(detail = '') {
         if (signal.aborted || !socket) return;
         if (fatalAccess.test(detail)) return fail();
+        if (connected) call.disconnected?.();
         connected = false;
         // The watchdog belongs to this socket; the caller's pending correction survives reconnect.
         clearTimeout(stallTimer);

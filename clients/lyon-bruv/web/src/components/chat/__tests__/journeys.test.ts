@@ -17,7 +17,8 @@ import { CreateAssistantModal } from '../../../views/CreateAssistantModal';
 import { FullscreenFileViewer } from '../../../views/FullscreenFileViewer';
 import { SettingsModal } from '../../../views/SettingsModal';
 import { PointSettings } from '../../../views/settings/PointSettings';
-import { isDesktop } from '../../../bridge/desktop';
+import { desktop, isDesktop, pointFile } from '../../../bridge/desktop';
+import { Audio as WireAudio } from '../../../utils/__tests__/voiceWire';
 import { PermissionsSettings } from '../../../views/settings/PermissionsSettings';
 import { vaultItems } from '../../../views/settings/settingsHelpers';
 import { FloatingTaskBar } from '../FloatingTaskBar';
@@ -1072,6 +1073,28 @@ it('uses desktop IPC for all five General preferences and saves only the changed
   ]);
 });
 
+it.each([['snap', 'snap'], ['rectangle', 'rectangle'], ['control', 'snap'], ['visual', 'snap'],
+  ['window', 'snap'], ['region', 'rectangle'], ['unknown', 'rectangle']])('normalizes native %s to %s', (mode, expected) => {
+  const payload = { requestId: 'request', imageBytes: [1], context: { selection_mode: mode } };
+  expect(pointFile(payload)).toMatchObject({ selectionId: 'request', context: { selection_mode: expected } });
+  expect(pointFile({ ...payload, selectionId: 'capture' }).selectionId).toBe('capture');
+});
+
+it('clears failed native picks, accepts nullable cancellation and permits unscoped cancel', async () => {
+  const { invoke, emit } = shell();
+  const error = vi.spyOn(toast, 'error');
+  await render(composer());
+  await selectScreen();
+  const requestId = invoke.mock.calls.at(-1)![1]!.request!.requestId;
+  await emit('point://failed', { requestId, entry: 'Composer' });
+  expect(error).toHaveBeenCalledWith('Could not capture the screen');
+  await selectScreen();
+  await emit('point://cancelled', { requestId: invoke.mock.calls.at(-1)![1]!.request!.requestId, entry: null });
+  await desktop.cancelPointPick();
+  expect(invoke).toHaveBeenLastCalledWith('cancel_point_pick', undefined);
+  expect(error).toHaveBeenCalledOnce();
+});
+
 it('stages two same-title native selections, sends without typing and stacks both previews', async () => {
   const d = display();
   const { invoke, emit } = shell();
@@ -1080,7 +1103,7 @@ it('stages two same-title native selections, sends without typing and stacks bot
   for (const image of [{ pngBase64: 'AQID' }, { imageBytes: [1, 2, 3] }]) {
     await selectScreen();
     const request = invoke.mock.calls.at(-1)![1]!.request!;
-    expect(request).toMatchObject({ conversationId: 'chat', entry: 'composer', accentColor: expect.any(String) });
+    expect(request).toEqual({ requestId: expect.any(String), botId: 'a', entry: 'composer', accentColor: expect.any(String) });
     await emit('point://completed', { ...image, requestId: request.requestId, context: {
       selection_mode: 'snap', app_name: ' Editor ', window_title: 'Untitled', pid: 12, accessible_text: 'password=hidden',
     } });
@@ -1217,7 +1240,7 @@ it('opens Library images on left click with Download and Escape, and still previ
   expect(host.textContent).toContain('text preview');
 });
 
-async function startScreenCall() {
+async function startScreenCall(realSocket = false) {
   vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementation(function (this: FileReader) {
     Object.defineProperty(this, 'result', { value: 'data:image/png;base64,AQID' });
     this.dispatchEvent(new ProgressEvent('load'));
@@ -1226,7 +1249,8 @@ async function startScreenCall() {
   const d = display();
   Object.assign(navigator.mediaDevices, { getUserMedia: async () => ({ getTracks: () => [] }) });
   vi.spyOn(realtime, 'realtimeRoute').mockResolvedValue({ provider_id: 'p', model: 'gpt-realtime' });
-  const native = vi.spyOn(realtime, 'realtimeVoice').mockImplementation(async (_route, _stream, signal, call) => {
+  const native = vi.spyOn(realtime, 'realtimeVoice');
+  if (!realSocket) native.mockImplementation(async (_route, _stream, signal, call) => {
     call.connected(vi.fn(), vi.fn());
     await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()));
   });
@@ -1237,6 +1261,39 @@ async function startScreenCall() {
   expect(state().threads.chat.activeVoiceCallId).toBeTruthy();
   return { d, native, submit };
 }
+
+it('releases the desktop picker immediately on Web hangup', async () => {
+  const { invoke } = shell();
+  await startScreenCall();
+  invoke.mockClear();
+  await click('Hang up');
+  expect(invoke).toHaveBeenCalledWith('desktop_set_widget_capture_mode', { mode: 'None' });
+});
+
+it('uploads and proactively answers each native Voice selection once and releases the picker on disconnect', async () => {
+  const { invoke, emit } = shell();
+  vi.spyOn(audio, 'audioContext').mockReturnValue(new WireAudio() as unknown as AudioContext);
+  const sent: string[] = [];
+  const socket = { readyState: 1, close() {}, onopen() {}, onmessage(_event: { data: string }) {},
+    onclose(_event: { code: number }) {}, send(data: string) { sent.push(JSON.parse(data).type); } };
+  vi.spyOn(api, 'realtimeSocket').mockReturnValue(socket as unknown as WebSocket);
+  const { d } = await startScreenCall(true);
+  const frame = (type: string) => socket.onmessage({ data: JSON.stringify({ type }) });
+  await act(async () => { socket.onopen(); frame('session.updated'); });
+  const payload = { botId: 'a', entry: 'Voice', requestId: null, selectionId: 'sel-1-1', pngBase64: 'AQID' };
+  await emit('point://completed', payload);
+  await act(async () => { frame('response.created'); frame('response.done'); store.updateCaptures('chat', () => []); });
+  await emit('point://completed', { ...payload });
+  expect(d.upload).toHaveBeenCalledOnce();
+  expect(sent.filter(type => type === 'response.create')).toHaveLength(1);
+  await emit('point://completed', { ...payload, selectionId: 'sel-1-2' });
+  expect(d.upload).toHaveBeenCalledTimes(2);
+  expect(sent.filter(type => type === 'response.create')).toHaveLength(2);
+  expect(state().threads.chat.captures?.[0].selectionId).toBe('sel-1-2');
+  invoke.mockClear();
+  await act(async () => socket.onclose({ code: 1006 }));
+  expect(invoke).toHaveBeenCalledWith('desktop_set_widget_capture_mode', { mode: 'None' });
+});
 
 it('keeps the active call open on crop Escape and isolates voice captures from typed chat', async () => {
   const { d, native, submit } = await startScreenCall();
