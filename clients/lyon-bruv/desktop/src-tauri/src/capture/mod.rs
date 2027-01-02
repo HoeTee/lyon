@@ -53,20 +53,17 @@ fn clean(s: &str, max: usize) -> String {
     static PRIVATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)
-            [/\\:@] | www\.
-            | \b(?:pid|hwnd)(?:\b|[0-9])
+            [/\\:@] | w\s*w\s*w\s*\.
+            | \b(?:p\s*i\s*d|h\s*w\s*n\s*d)(?:\b|[0-9])
             | \b[xy]\s*=
             | [+-]?\d+\s*,\s*[+-]?\d+
         ",
         )
         .unwrap()
     });
-    // Scan the complete normalized field before clipping, including joined PID1234.
-    let text: String = s.chars().filter(|c| !c.is_control()).collect();
-    // A control can also separate a label from a key ("Title\nPID=...").
-    if PRIVATE.is_match(&text)
-        || (text.len() != s.len() && PRIVATE.is_match(&s.replace(char::is_control, " ")))
-    {
+    // Preserve word boundaries while scanning across controls inside sensitive keys.
+    let text = s.replace(char::is_control, " ");
+    if PRIVATE.is_match(&text) {
         return String::new();
     }
     text.trim().chars().take(max).collect()
@@ -282,6 +279,8 @@ mod tests {
             "ww\nw.example.org",
             "PID\t1234",
             "Title\nPID=1234",
+            "Title\nP\tID=1234",
+            "Title\rH\0WN\tD=0xABB",
             "H\0WN\rD=0xABB",
             "https://example.org",
             r"C:\Users\test",
