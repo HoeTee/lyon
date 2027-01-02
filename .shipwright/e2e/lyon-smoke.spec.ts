@@ -1,19 +1,36 @@
 import { test as base, expect, type Page } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
 function monitor(page: Page) {
-  const errors = { pageerrors: 0, consoleErrors: 0 };
+  const errors = { pageerrors: 0, consoleErrors: 0, serverErrors: 0 };
+  page.on('response', response => { if (response.status() >= 500) errors.serverErrors++; });
   page.on('pageerror', () => errors.pageerrors++);
   page.on('console', message => { if (message.type() === 'error') errors.consoleErrors++; });
   return errors;
 }
 
-const test = base.extend({
-  page: async ({ page }, use) => {
+let passed = 0;
+const test = base.extend<{ cleanRun: void }>({
+  cleanRun: [async ({ page }, use, info) => {
     const errors = monitor(page);
-    await use(page);
-    expect(errors).toEqual({ pageerrors: 0, consoleErrors: 0 });
+    await use();
+    expect(errors).toEqual({ pageerrors: 0, consoleErrors: 0, serverErrors: 0 });
     console.log('0 pageerrors, 0 console errors');
-  },
+    if (info.status === 'passed') passed++;
+  }, { auto: true }],
+});
+
+// Keep the gate independent of CI's --reporter=list override and filtered probes.
+const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+const gate = path.resolve(__dirname, `../evidence/gate-${sha.slice(0, 7)}.json`);
+test.beforeAll(() => rmSync(gate, { force: true }));
+test.afterAll(() => {
+  if (passed !== 6) return;
+  mkdirSync(path.dirname(gate), { recursive: true });
+  writeFileSync(gate, JSON.stringify({ sha, tier: 'MED-UI', driver: 'real-bundle-chromium',
+    passed: true, consoleErrors: 0, pageErrors: 0 }) + '\n');
 });
 
 test('health', async ({ request }) => {
@@ -77,9 +94,9 @@ test('sidebar context menu moves an unpinned bot into a named section', async ({
   await bot.locator('button[aria-haspopup="menu"]').click({ button: 'right' });
   const menu = page.locator('[data-sidebar-menu][role="menu"]');
   await expect(menu).toBeVisible();
-  const hasSections = await page.locator('nav section').count();
-  if (hasSections) await menu.getByRole('menuitem', { name: /^(Move to|移动到)$/ }).click();
-  await menu.getByRole('menuitem', { name: hasSections ? /^(New section|新建分组)$/ : /^(Move to new section|移动到新分组)$/ }).click();
+  await expect(menu.getByRole('menuitem', { name: /^(Pin|置顶)$/ })).toBeVisible();
+  await menu.getByRole('menuitem', { name: /^(Move to|移动到)$/ }).click();
+  await menu.getByRole('menuitem', { name: /^(Create section|新建分组)$/ }).click();
   const edit = page.locator('nav input[data-sidebar-edit]');
   await edit.fill('Lyon QA');
   await edit.press('Enter');
@@ -87,15 +104,45 @@ test('sidebar context menu moves an unpinned bot into a named section', async ({
   await expect(menu).toBeHidden();
 });
 
-test('composer + actions and voice session entry', async ({ page }) => {
+test('composer + actions', async ({ page }) => {
   await page.goto('/');
   const plus = page.getByRole('button', { name: /^(Composer actions|输入框操作)$/ });
   await plus.click();
   await expect(plus).toHaveAttribute('aria-expanded', 'true');
   await expect(page.locator('[data-popover]').getByText(/Attach files|添加文件/)).toBeVisible();
+  await expect(page.locator('[data-popover]').getByText(/Point and Chat|指向并对话/)).toBeVisible();
+  await expect(page.locator('[data-popover]').getByText(/Teach a task|教助手执行任务/)).toBeVisible();
   await plus.click();
   await expect(plus).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('voice starts with the versioned PCM worklet and streams microphone audio', async ({ page }) => {
+  // Chromium can omit worklet requests from page response events. Only record successful loads.
+  await page.addInitScript(() => {
+    const load = AudioWorklet.prototype.addModule;
+    AudioWorklet.prototype.addModule = async function (url, options) {
+      await load.call(this, url, options);
+      performance.mark(`worklet:${url}`);
+    };
+  });
+  await page.goto('/');
   const voice = page.getByRole('button', { name: /^(Start voice chat|开始语音聊天)$/ });
-  await expect(voice).toBeVisible();
-  await expect(voice).toBeEnabled();
+  let sentAudio = false;
+  page.on('websocket', socket => {
+    if (new URL(socket.url()).pathname !== '/v1/audio/realtime') return;
+    socket.on('framesent', ({ payload }) => {
+      if (sentAudio || typeof payload !== 'string') return;
+      const frame = JSON.parse(payload);
+      sentAudio = frame.type === 'input_audio_buffer.append' && !!frame.audio;
+    });
+  });
+  await voice.click();
+  await expect(page.locator('.voice-wave .voice-ready')).toBeAttached();
+  expect(await page.evaluate(() => performance.getEntriesByName('worklet:/voice-pcm.js?v=2').length)).toBeGreaterThan(0);
+  const response = await page.request.get('/voice-pcm.js?v=2');
+  expect(response.status()).toBe(200);
+  expect(response.headers()['content-type']).toContain('javascript');
+  if (!process.env.LYON_E2E_URL) expect(response.headers()['cache-control']).toBe('public, max-age=3600');
+  expect(await response.text()).toContain("registerProcessor('voice-pcm'");
+  await expect.poll(() => sentAudio).toBe(true);
 });

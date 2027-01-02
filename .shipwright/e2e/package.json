@@ -5,5 +5,8 @@
     "test": "playwright test",
     "test:smoke": "playwright test lyon-smoke.spec.ts"
   },
-  "devDependencies": { "@playwright/test": "1.66.1" }
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "ws": "8.23.4"
+  }
 }

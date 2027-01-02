@@ -2,7 +2,9 @@
 
 The QA suite is self-contained in `.shipwright/`; Lyon builds and runs without it. Run all Playwright commands below from `.shipwright/e2e/`. For the bounded voice model, run `node check_voice_brain.mjs` from `.shipwright/formal/`.
 
-## Voice Realtime & Steering — entry smoke + bounded model; live audio manual
+Follow the [launch instructions](../SKILL.md) to build the Vite SPA. Run `npx playwright test --reporter=list` for real-bundle Chromium coverage with backend fixtures. For Post-merge Live QA, set `LYON_E2E_URL` and `LYON_E2E_STORAGE_STATE` to the staging origin and protected disposable profile path before running the same suite.
+
+## Voice Realtime & Steering — Chromium capture + bounded model; live replies manual
 
 ### Sub-features
 Dictation, realtime voice, background dispatch, steering, reconnect and terminal speech.
@@ -11,10 +13,10 @@ Dictation, realtime voice, background dispatch, steering, reconnect and terminal
 Open a conversation, clear the composer, start voice chat and request a search. Interrupt with “only the top result, in one sentence.” Reconnect while the task runs.
 
 ### Driving it with Playwright
-Run `npx playwright test -g composer`. For live audio grant microphone access on the QA origin. Correlate detected speech, accepted turn ID, steering receipt and terminal generation with playback. Require one current answer honoring the last policy and no duplicate after reconnect.
+Run `npx playwright test -g voice`. Starting voice must load `/voice-pcm.js?v=2` as JavaScript, reach ready state and send microphone frames over the realtime socket. The local worklet has a one-hour cache lifetime. For manual live audio grant microphone access on the QA origin. Correlate detected speech, accepted turn ID, steering receipt and terminal generation with playback. Require one current answer honoring the last policy and no duplicate after reconnect.
 
 ### Gotchas
-Ctrl+D starts dictation, not voice chat. For the Wave 13/14 28s silent stall, time speech end, dispatch, receipt, first audio and visible recovery separately. Flag silence without dispatch, direct answer or surfaced error. A visible voice button proves only entry availability.
+Ctrl+D starts dictation, not voice chat. For the Wave 13/14 28s silent stall, time speech end, dispatch, receipt, first audio and visible recovery separately. Flag silence without dispatch, direct answer or surfaced error. Synthetic capture does not verify recognition or replies.
 
 ## Text Retrieval & Weather Card — manual staging
 
@@ -30,13 +32,13 @@ Fill `main textarea`, press Enter and inspect visible `main [data-index]` rows. 
 ### Gotchas
 Virtualized rows recycle. Re-find by content after scrolling. Report unavailable retrieval or weather providers separately from rendering errors.
 
-## Full-Page Context Menus & Sidebar Sections — mock smoke; live pending
+## Full-Page Context Menus & Sidebar Sections — real-bundle Chromium; live persistence manual
 
 ### Sub-features
 Blank-area suppression, scoped selection, bot menu, section naming and responsive rail.
 
 ### How to get to it (user POV)
-Right-click a blank chat area, select message text, then right-click an unpinned assistant. Choose Move to new section or Move to → New section and name it.
+Right-click a blank chat area, select message text, then right-click an unpinned assistant. Choose Move to → Create section and name it.
 
 ### Driving it with Playwright
 Run `npx playwright test -g 'blank|sidebar'`. Check `[data-sidebar-menu]` and `[data-sidebar-edit]`. On staging reload and confirm section membership. At 732px manually collapse the rail, resize and return to 732px; verify the manual choice persists.
@@ -53,7 +55,7 @@ Target selection, contextual question, attachment actions and library preview.
 Open a QA computer session, point at a visible element, ask about it, then open a sample file from the library.
 
 ### Driving it with Playwright
-Check the composer + menu exposes Attach files. Click the intended target and confirm the submitted context matches it. Open the sample, verify preview contents, then close and confirm the conversation is retained.
+Run `npx playwright test -g composer` to verify Attach files, Point and Chat and Teach a task in the + menu. Click the intended target and confirm the submitted context matches it. Open the sample, verify preview contents, then close and confirm the conversation is retained.
 
 ### Gotchas
 A stopped computer or empty library blocks the journey. A passing + menu check covers neither target capture nor file rendering.
