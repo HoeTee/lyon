@@ -6,6 +6,6 @@
   "remote": { "urls": ["https://king-ly-u-1.tailcb461f.ts.net:8443"] },
   "windows": ["main"],
   "permissions": [
-    "lyon-bridge", "core:event:allow-listen", "core:event:allow-unlisten"
+    "lyon-bridge", "point-pick", "core:event:allow-listen", "core:event:allow-unlisten"
   ]
 }

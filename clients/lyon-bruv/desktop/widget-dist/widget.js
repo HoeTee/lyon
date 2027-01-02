@@ -80,3 +80,6 @@ avatar.onpointerup = avatar.onpointercancel = avatar.onlostpointercapture = fini
 document.oncontextmenu = e => { e.preventDefault(); if (avatar.contains(e.target)) action('menu'); };
 sample();
 requestAnimationFrame(animate);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) avatar.animate([{opacity:0},{opacity:1}],{duration:200,easing:'ease-out'});
+});

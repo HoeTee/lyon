@@ -9,3 +9,11 @@ commands.allow = ["widget_action", "widget_frame"]
 [[permission]]
 identifier = "local-server"
 commands.allow = ["desktop_get_settings", "desktop_set_server_url"]
+
+[[permission]]
+identifier = "point-pick"
+commands.allow = ["begin_point_pick", "cancel_point_pick"]
+
+[[permission]]
+identifier = "local-picker"
+commands.allow = ["point_input"]

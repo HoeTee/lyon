@@ -88,7 +88,9 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => focus(app),
-            "pac" => bridge_commands::trigger(app, "desktop-pac"),
+            "pac" => {
+                let _ = crate::capture::overlay::launch(app, false);
+            }
             "toggle" => {
                 let _ = bridge_commands::change(app, |s| s.show_on_desktop = !s.show_on_desktop);
             }

@@ -1,4 +1,5 @@
 [
+  {"identifier":"picker", "windows":["spotlight"], "permissions":["local-picker", "core:event:allow-listen", "core:event:allow-unlisten"]},
   {"identifier":"avatar", "windows":["widget", "widget-menu"], "permissions":["local-widget"]},
   {"identifier":"server", "windows":["server"], "permissions":["local-server"]}
 ]
