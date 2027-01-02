@@ -31,12 +31,19 @@ jobs:
             git fetch --no-tags origin "$base"
           fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
-          paths=$(git diff --no-renames --name-only "$base" HEAD --)
+          paths=$(mktemp)
+          trap 'rm -f "$paths"' EXIT
+          git -c core.quotePath=false diff -z --no-renames --name-only "$base" HEAD -- > "$paths"
           web=false qa=false formal=false desktop=false
-          if grep -q '^clients/lyon-bruv/web/' <<< "$paths"; then web=true; fi
-          if grep -Eq '^(\.shipwright/(e2e|formal)|e2e|formal|\.agents/skills/verify-lyon)/' <<< "$paths"; then qa=true; fi
-          if grep -Eq '^(\.shipwright/formal|formal|runtime)/' <<< "$paths"; then formal=true; fi
-          if grep -q '^clients/lyon-bruv/desktop/' <<< "$paths"; then desktop=true; fi
+          while IFS= read -r -d "" path; do
+            case "$path" in
+              clients/lyon-bruv/web/*) web=true ;;
+              clients/lyon-bruv/desktop/*) desktop=true ;;
+              .shipwright/e2e/*|e2e/*|.agents/skills/verify-lyon/*) qa=true ;;
+              .shipwright/formal/*|formal/*) qa=true formal=true ;;
+              runtime/*) formal=true ;;
+            esac
+          done < "$paths"
           echo "web=$web" >> "$GITHUB_OUTPUT"
           echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
           if [[ $web == true || $qa == true || $formal == true ]] && compgen -G '.shipwright/formal/check_*.mjs' >/dev/null; then
@@ -95,6 +102,8 @@ jobs:
       - name: Run Chromium E2E
         id: browser
         if: steps.changes.outputs.e2e == 'true'
+        env:
+          LYON_E2E_DIST: "/clients/lyon-bruv/web/dist"
         working-directory: .shipwright/e2e
         run: npx playwright test --reporter=list
       - name: Require execution of selected QA suites
