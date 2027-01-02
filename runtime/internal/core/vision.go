@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/king-ly01/lyon-core/internal/seams"
@@ -21,6 +22,21 @@ const (
 
 type boundedArtifactReader interface {
 	GetObjectLimited(ctx context.Context, userID, key string, maxBytes int64) ([]byte, error)
+}
+
+func (b *Brain) latestPointID(ctx context.Context, thread *seams.Thread, history []indexedMessage) string {
+	for _, im := range slices.Backward(history) {
+		if im.msg.Role != "user" {
+			continue
+		}
+		for _, id := range slices.Backward(im.attachmentIDs[:min(len(im.attachmentIDs), maxAttachmentIDs)]) {
+			a, err := b.Repo.GetArtifact(ctx, thread.UserID, id)
+			if err == nil && a != nil && a.ArtifactID == id && a.UserID == thread.UserID && a.SessionID != "" && a.SessionID == thread.SessionID && a.IsPointCapture() {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // Only hydrate the retained tail. Checkpoints and summaries never carry image bytes.

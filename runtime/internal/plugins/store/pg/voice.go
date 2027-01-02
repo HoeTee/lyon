@@ -42,7 +42,7 @@ func (s *Store) ActiveVoiceTarget(ctx context.Context, u, sid string) (seams.Voi
 func activeVoiceTarget(ctx context.Context, tx pgx.Tx, u, sid string, target *seams.VoiceTarget) error {
 	rows, err := tx.Query(ctx, `SELECT c.thread_id,c.bot_id,c.call_id FROM voice_calls c
  JOIN threads t ON t.thread_id=c.thread_id AND t.user_id=c.user_id
- JOIN sessions s ON s.session_id=t.session_id AND s.user_id=t.user_id AND s.status <> 'DELETED'
+ JOIN sessions s ON s.session_id=t.session_id AND s.user_id=t.user_id AND s.status='OPEN'
  JOIN bots b ON b.bot_id=c.bot_id AND b.user_id=c.user_id AND b.lifecycle_status='ACTIVE'
  AND (b.thread_id=t.thread_id OR b.main_thread_id=t.thread_id OR b.bot_id=t.owner_bot_id)
  WHERE c.user_id=$1 AND t.session_id=$2 AND t.lifecycle_status='ACTIVE'

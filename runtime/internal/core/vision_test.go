@@ -104,13 +104,17 @@ func TestPointVoiceFollowup(t *testing.T) {
 	}
 	check("voice", false)
 	e.historyEvent(t, e.threadID, "voice", "assistant_message", ThreadEventPayload{Content: "done"})
+	e.visionUpload(t, "notes", e.userID, e.sessionID, "text/plain", []byte("notes"))
+	e.historyEvent(t, e.threadID, "file", "user_message", ThreadEventPayload{Content: "read this", AttachmentArtifactIDs: []string{"notes"}})
+	e.historyEvent(t, e.threadID, "file", "assistant_message", ThreadEventPayload{Content: "done"})
 	e.historyEvent(t, e.threadID, "follow", "user_message", ThreadEventPayload{Content: "what did I just point at?"})
 	check("follow", false)
 	check("follow", true)
 	cp, err := e.repo.GetLatestCheckpoint(ctx, e.threadID)
-	if err != nil || bytes.Contains(cp.StateJSON, []byte("Editor")) || bytes.Contains(cp.StateJSON, []byte("base64,")) {
-		t.Fatal("checkpoint leaked observation", err)
+	if err != nil || !bytes.Contains(cp.StateJSON, []byte(`"last_point_id":"crop"`)) || bytes.Contains(cp.StateJSON, []byte("Editor")) || bytes.Contains(cp.StateJSON, []byte("base64,")) {
+		t.Fatal("checkpoint must retain only the crop reference", err)
 	}
+	e.historyEvent(t, e.threadID, "notes-again", "user_message", ThreadEventPayload{Content: "compare", AttachmentArtifactIDs: []string{"notes"}})
 	e.historyEvent(t, e.threadID, "text", "user_message", ThreadEventPayload{Content: "tell me more"})
 	check("text", false)
 }

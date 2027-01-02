@@ -715,18 +715,10 @@ func (b *Brain) buildContextAndCompactForTurn(
 			older = append(older, im.msg)
 		}
 		// Keep only an opaque reference across compaction, never the observation or image.
-		for _, im := range slices.Backward(history[:split]) {
-			if len(im.attachmentIDs) == 0 {
-				continue
+		if thread != nil && thread.UserID == lt.UserID && thread.ThreadID == lt.ThreadID {
+			if id := b.latestPointID(ctx, thread, history[:split]); id != "" {
+				lastPointID = id
 			}
-			for _, id := range im.attachmentIDs[:min(len(im.attachmentIDs), maxAttachmentIDs)] {
-				a, err := b.Repo.GetArtifact(ctx, lt.UserID, id)
-				if err == nil && a != nil && thread != nil && a.UserID == lt.UserID && a.SessionID != "" && a.SessionID == thread.SessionID && a.IsPointCapture() {
-					lastPointID = id
-					break
-				}
-			}
-			break
 		}
 		state := CheckpointState{
 			LastPointID:      lastPointID,
@@ -896,9 +888,9 @@ func (b *Brain) buildContextAndCompactForTurn(
 	}
 
 	if thread != nil && thread.UserID == lt.UserID && thread.ThreadID == lt.ThreadID {
-		if lastPointID != "" && !slices.ContainsFunc(history, func(im indexedMessage) bool { return len(im.attachmentIDs) != 0 }) {
+		if lastPointID != "" && b.latestPointID(ctx, thread, history) == "" {
 			for i, im := range slices.Backward(history) {
-				if im.msg.Role == "user" && im.turnID == activeTurnID {
+				if im.msg.Role == "user" && im.turnID == activeTurnID && len(im.attachmentIDs) == 0 {
 					history[i].attachmentIDs = []string{lastPointID}
 					break
 				}

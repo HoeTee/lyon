@@ -27,7 +27,7 @@ func (s *Store) ActiveVoiceTarget(ctx context.Context, u, sid string) (seams.Voi
 }
 
 func (s *Store) activeVoiceTargetLocked(u, sid string) (seams.VoiceTarget, error) {
-	if sess := s.sessions[sid]; sess == nil || sess.UserID != u || sess.Status == "DELETED" {
+	if sess := s.sessions[sid]; sess == nil || sess.UserID != u || sess.Status != "OPEN" {
 		return seams.VoiceTarget{}, seams.ErrNotFound
 	}
 	var target seams.VoiceTarget

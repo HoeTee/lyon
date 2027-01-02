@@ -164,11 +164,33 @@ func TestVoiceAndMemoryPostgres(t *testing.T) {
 	}
 	c.TurnIDs = nil
 	c.Utterances = nil
+	c.Status = "active"
 	if _, err = s.SaveVoiceCall(ctx, u, c, 0, "new", "digest"); err != nil {
 		t.Fatal(err)
+	}
+	target, err := s.ActiveVoiceTarget(ctx, u, "s"+u)
+	if err != nil || target.ThreadID != tid || target.BotID != bid || target.CallID != c.CallID {
+		t.Fatal("active voice target", err)
+	}
+	item := seams.ControlInboxItem{
+		UserID: u, ThreadID: tid, RequestID: uuid.NewString(), TurnID: uuid.NewString(), Kind: "SUBMIT", SenderID: u,
+		Payload:      []byte(`{"attachment_artifact_ids":["crop"],"options":{"voice_mode":true}}`),
+		VoiceCapture: &seams.VoiceCapture{VoiceTarget: target, SessionID: "s" + u, ArtifactID: "crop"},
+	}
+	if _, inserted, err := s.EnqueueControl(ctx, item); err != nil || !inserted {
+		t.Fatal("voice capture enqueue", err)
+	}
+	item.RequestID = uuid.NewString()
+	if _, _, err := s.EnqueueControl(ctx, item); err != seams.ErrConflict {
+		t.Fatal("duplicate capture", err)
 	}
 	calls, err := s.ListVoiceCalls(ctx, u, tid)
 	if err != nil || len(calls) != 2 {
 		t.Fatal(err, calls)
+	}
+	for _, call := range calls {
+		if call.CallID == c.CallID && (call.Revision != 2 || len(call.TurnIDs) != 1 || call.TurnIDs[0] != item.TurnID) {
+			t.Fatal("capture membership not persisted")
+		}
 	}
 }
