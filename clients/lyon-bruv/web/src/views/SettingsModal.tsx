@@ -31,6 +31,7 @@ import { BotSettings } from './settings/BotSettings';
 import { PermissionsSettings } from './settings/PermissionsSettings';
 import { VaultSettings } from './settings/VaultSettings';
 import { MicrophonePicker, PreferenceSwitch, usePreferences } from './settings/Preferences';
+import { PointSettings } from './settings/PointSettings';
 
 function SettingsRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -344,6 +345,7 @@ export function SettingsModal() {
                     <MicrophonePicker zh={zh} />
                   </div>
                 </section>
+                <PointSettings zh={zh} />
               </div>
             )}
 

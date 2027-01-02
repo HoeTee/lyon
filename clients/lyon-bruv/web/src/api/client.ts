@@ -1,5 +1,5 @@
 import { uuidv7 } from './uuidv7';
-import type { AudioVoice, SpeechCapabilities, VoiceCall } from './types';
+import type { AudioVoice, PointContext, SpeechCapabilities, VoiceCall } from './types';
 import type {
   APIErrorBody,
   AccountUsage, Preferences, SidebarPreferences, McpBinding, McpBindingUpdate,
@@ -600,7 +600,7 @@ export class LyonClient {
 
   // ---- Uploads & Artifacts ----
 
-  async presignUpload(file: File, sessionId?: string): Promise<PresignUploadResp> {
+  async presignUpload(file: File, sessionId?: string, pointContext?: PointContext): Promise<PresignUploadResp> {
     return this.request<PresignUploadResp>('POST', '/v1/uploads/presign', {
       body: {
         request_id: uuidv7(),
@@ -608,13 +608,18 @@ export class LyonClient {
         mime_type: file.type || 'application/octet-stream',
         size_bytes: file.size,
         session_id: sessionId || undefined,
+        point_context: pointContext,
         kind: 'UPLOAD',
       },
     });
   }
 
   async uploadFile(file: File, sessionId?: string): Promise<string> {
-    const presign = await this.presignUpload(file, sessionId);
+    return this.uploadArtifact(file, sessionId);
+  }
+
+  async uploadArtifact(file: File, sessionId?: string, context?: PointContext): Promise<string> {
+    const presign = await this.presignUpload(file, sessionId, context);
     const putRes = await fetch(presign.upload_url, {
       method: presign.method || 'PUT',
       body: file,

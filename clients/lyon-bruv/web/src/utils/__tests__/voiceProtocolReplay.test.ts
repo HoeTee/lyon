@@ -282,6 +282,18 @@ it('restores the pending screen after a rejected task for a subsequent retry', a
 });
 
 const screen = { artifactId: 'A', filename: 'point-and-chat-1.png', createdAt: '', pending: true, callId: 'live' };
+it('immediately requests one spoken response per selection without a speech frame', () => {
+  const file = { ...screen, selectionId: 'sel', appName: 'Editor', windowTitle: 'Document', controlType: 'Button', voiceImage: 'data:image/png;base64,AQID' };
+  updateCaptures('t', () => [file]);
+  expect(w.sent.slice(-2)).toEqual([
+    expect.objectContaining({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [
+      { type: 'input_text', text: expect.stringMatching(/Editor.*Document.*Button/) }, { type: 'input_image', image_url: file.voiceImage },
+    ] } }), { type: 'response.create' },
+  ]);
+  w.frame('response.created'); w.frame('response.done');
+  updateCaptures('t', () => [{ ...file, artifactId: 'duplicate' }]);
+  expect(w.sent.filter(e => e.type === 'response.create')).toHaveLength(1);
+});
 function share() {
   useAppStore.setState({ threads: { t: { ...w.thread(), activeVoiceCallId: 'live', captures: [screen] } } });
 }

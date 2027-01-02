@@ -1,4 +1,5 @@
 import { NavigatePeer } from '../components/chat/mentions';
+import { useDesktop } from '../bridge/useDesktop';
 import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useLocation, useRoute } from 'wouter';
 import {
@@ -475,6 +476,7 @@ export function WorkbenchView() {
   useEffect(() => () => stopOutput(), [activeThreadId]);
 
   const handleSelectAssistant = (bot: Bot) => navigateAssistant(bot, setLocation);
+  const desktopPick = useDesktop(bots, activeBot, collapsing ? undefined : voiceThread, handleSelectAssistant, openVoice);
 
   const handleLoadOlder = async () => {
     if (!activeThreadId || !activeThread || activeThread.nextBeforeSeq <= 0) return;
@@ -824,6 +826,7 @@ export function WorkbenchView() {
               </div>}
               <Composer
                 key={activeThreadId}
+                desktopPick={desktopPick}
                 voiceCallId={voiceActive && !collapsing ? voiceCall : undefined}
                 voiceSessionOpen={!!voiceThread && !collapsing}
                 onOpenVoiceSession={openVoice}

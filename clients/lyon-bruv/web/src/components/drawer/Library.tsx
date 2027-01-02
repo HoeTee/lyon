@@ -1,4 +1,4 @@
-import { ArtifactDownload } from '../common/ArtifactAccess';
+import { ArtifactDownload, useArtifactPreview } from '../common/ArtifactAccess';
 import { useEffect, useState } from 'react';
 import { FileText, Film, Image, ListFilter, Music, Search } from 'lucide-react';
 import { toast } from 'sonner';
@@ -42,16 +42,18 @@ export function groupArtifacts(items: Item[], oldest: boolean, now = new Date())
 
 let previewVersion = 0;
 
-function ArtifactRow({ item }: { item: Item }) {
+function ArtifactRow({ item, tid }: { item: Item; tid: string }) {
   const t = getMessages(useAppStore(s => s.locale));
   const type = artifactType(item);
   const Icon = type === 'video' ? Film : type === 'audio' ? Music : type === 'image' ? Image : FileText;
   const downloadUrl = api.artifactDownloadUrl(item.artifactId);
+  const thumbnail = useArtifactPreview(isPointAndChat(item) ? api.artifactInlineUrl(item.artifactId) : undefined);
   const content = <><Icon size={18} className="shrink-0 text-[var(--text-secondary)]" /><span className="truncate">{item.filename}</span></>;
   const className = 'flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-[var(--bg-hover)]';
   if (type === 'image') return <button className={className} title={item.filename} onContextMenu={e => e.preventDefault()} onClick={() => {
-    useAppStore.getState().setFullscreenFile({ path: item.filename, content: '', previewUrl: api.artifactInlineUrl(item.artifactId), downloadUrl });
-  }}>{content}</button>;
+    useAppStore.getState().setFullscreenFile({ path: item.filename, content: '', previewUrl: api.artifactInlineUrl(item.artifactId), downloadUrl,
+      attachment: { threadId: tid, file: item } });
+  }}>{thumbnail ? <><img loading="lazy" className="size-9 rounded-md object-cover" src={thumbnail} alt="" /><span className="truncate">{item.filename}</span></> : content}</button>;
   if (type !== 'text' || (item.sizeBytes ?? 0) > 2 * 1024 * 1024) {
     return <ArtifactDownload className={className} href={downloadUrl} filename={item.filename} title={`${t.cards.artifactDownload} · ${item.filename}`}>{content}</ArtifactDownload>;
   }
@@ -107,7 +109,7 @@ function ThreadLibrary({ tid }: { tid: string }) {
         do {
           const page = await api.listThreadArtifacts(tid, { kind, q, limit: 100, beforeSeq: next });
           if (!active) return;
-          const rows = page.items.filter(a => a.origin !== 'user' || isPointAndChat({ source: a.source, artifactId: a.artifact_id, filename: a.filename || '', mimeType: a.mime_type }));
+          const rows = page.items.filter(a => a.origin !== 'user' || a.point_context || isPointAndChat({ source: a.source, artifactId: a.artifact_id, filename: a.filename || '', mimeType: a.mime_type }));
           if (rows.length) { found = true; setHasOutputs(true); }
           setItems(prev => prev.concat(rows));
           const cursor = page.has_more ? page.next_before_seq : undefined;
@@ -139,6 +141,7 @@ function ThreadLibrary({ tid }: { tid: string }) {
     const live = files.get(a.artifact_id);
     files.set(a.artifact_id, {
       artifactId: a.artifact_id, filename: a.filename || live?.filename || a.artifact_id,
+      source: a.point_context ? 'point_and_chat' : a.source ?? live?.source,
       mimeType: a.mime_type || live?.mimeType, sizeBytes: a.size_bytes || live?.sizeBytes,
       seq: a.seq, createdAt: a.created_at || live?.createdAt,
     });
@@ -171,7 +174,7 @@ function ThreadLibrary({ tid }: { tid: string }) {
     {[...groups].map(([key, rows]) => <section key={key}>
       <h3 className="mb-2 px-3 text-[13px] text-[var(--text-secondary)]">{labels[key]}</h3>
       <div className="overflow-hidden rounded-[14px] border border-current/5 bg-[var(--bg-subtle)] py-1 dark:bg-[#1F1F1F]">
-        {rows.map(item => <ArtifactRow key={item.artifactId} item={item} />)}
+        {rows.map(item => <ArtifactRow key={item.artifactId} item={item} tid={tid} />)}
       </div>
     </section>)}
     <div role="status" className="text-center text-[13px] text-[var(--text-secondary)]">

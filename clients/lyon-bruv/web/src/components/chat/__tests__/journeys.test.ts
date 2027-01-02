@@ -16,6 +16,9 @@ import { NeedsYouModal } from '../../../views/NeedsYouModal';
 import { CreateAssistantModal } from '../../../views/CreateAssistantModal';
 import { FullscreenFileViewer } from '../../../views/FullscreenFileViewer';
 import { SettingsModal } from '../../../views/SettingsModal';
+import { PointSettings } from '../../../views/settings/PointSettings';
+import { desktop, isDesktop, pointFile } from '../../../bridge/desktop';
+import { Audio as WireAudio } from '../../../utils/__tests__/voiceWire';
 import { PermissionsSettings } from '../../../views/settings/PermissionsSettings';
 import { vaultItems } from '../../../views/settings/settingsHelpers';
 import { FloatingTaskBar } from '../FloatingTaskBar';
@@ -632,9 +635,9 @@ it('retries failed voice history without changing threads', async () => {
 
 it('restores the selected mention node and wire identity after interim dictation and Escape', async () => {
   const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ turn_id: 'id', thread_id: 'chat', status: 'QUEUED', cursor: 1 });
-  let mic: Recognition;
-  class Recognition { onresult = vi.fn(); start() { mic = this; } abort() {} }
-  vi.stubGlobal('SpeechRecognition', Recognition);
+  class Recognition { onresult = vi.fn(); start() {} abort() {} }
+  const mic = new Recognition();
+  vi.stubGlobal('SpeechRecognition', vi.fn(() => mic));
   useAppStore.setState({ voiceEngine: 'browser' });
   await render(composer());
   input(editor(), 'Hi @');
@@ -1023,7 +1026,7 @@ function display() {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
   vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 30, 800, 450));
   const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(cb => cb(new Blob(['png'])));
-  const upload = vi.spyOn(api, 'uploadFile').mockResolvedValueOnce('one').mockResolvedValue('two');
+  const upload = vi.spyOn(api, 'uploadArtifact').mockResolvedValueOnce('one').mockResolvedValue('two');
   return { track, stop, getDisplayMedia, play, drawImage, encode, upload };
 }
 async function selectScreen() {
@@ -1039,6 +1042,110 @@ async function crop(x: number, y: number) {
     await act(async () => { frame.dispatchEvent(new MouseEvent(type, { clientX, clientY, bubbles: true })); });
   }
 }
+function shell() {
+  const handlers = new Map<string, (e: { payload: unknown }) => void>();
+  const settings = { keyboard_shortcut_enabled: true, shortcut_keys: 'Alt+Space', show_on_desktop: true,
+    open_at_login: false, auto_voice_on_pac: false, widget_bound_bot_id: 'a' };
+  const invoke = vi.fn(async (name: string, args?: { request?: { requestId: string } }) => {
+    if (name === 'desktop_get_settings') return settings;
+    if (name === 'begin_point_pick') return args?.request;
+  });
+  vi.stubGlobal('__TAURI__', { core: { invoke }, event: { listen: async (name: string, callback: (e: { payload: unknown }) => void) => {
+    handlers.set(name, callback);
+    return () => handlers.delete(name);
+  } } });
+  return { invoke, emit: (name: string, payload: unknown) => act(async () => { handlers.get(name)!({ payload }); }) };
+}
+
+it('uses desktop IPC for all five General preferences and saves only the changed setting', async () => {
+  expect(isDesktop()).toBe(false);
+  const { invoke } = shell();
+  expect(isDesktop()).toBe(true);
+  await render(h(PointSettings, { zh: false }));
+  expect([...host.querySelectorAll('kbd')].map(el => el.textContent)).toEqual(['Alt', 'Space']);
+  const switches = host.querySelectorAll<HTMLButtonElement>('[role=switch]');
+  expect(switches).toHaveLength(4);
+  for (const el of switches) await act(async () => el.click());
+  await click('Change shortcut'); input(host.querySelector('input')!, 'Ctrl+Space'); await click('Save');
+  expect(invoke.mock.calls.filter(([name]) => name === 'desktop_update_settings').map(([, args]) => args)).toEqual([
+    { settings: { keyboard_shortcut_enabled: false } }, { settings: { show_on_desktop: false } },
+    { settings: { open_at_login: true } }, { settings: { auto_voice_on_pac: true } }, { settings: { shortcut_keys: 'Ctrl+Space' } },
+  ]);
+});
+
+it.each([['snap', 'snap'], ['rectangle', 'rectangle'], ['control', 'snap'], ['visual', 'snap'],
+  ['window', 'snap'], ['region', 'rectangle'], ['unknown', 'rectangle']])('normalizes native %s to %s', (mode, expected) => {
+  const payload = { requestId: 'request', imageBytes: [1], context: { selection_mode: mode } };
+  expect(pointFile(payload)).toMatchObject({ selectionId: 'request', context: { selection_mode: expected } });
+  expect(pointFile({ ...payload, selectionId: 'capture' }).selectionId).toBe('capture');
+});
+
+it('clears failed native picks, accepts nullable cancellation and permits unscoped cancel', async () => {
+  const { invoke, emit } = shell();
+  const error = vi.spyOn(toast, 'error');
+  await render(composer());
+  await selectScreen();
+  const requestId = invoke.mock.calls.at(-1)![1]!.request!.requestId;
+  await emit('point://failed', { requestId, entry: 'Composer' });
+  expect(error).toHaveBeenCalledWith('Could not capture the screen');
+  await selectScreen();
+  await emit('point://cancelled', { requestId: invoke.mock.calls.at(-1)![1]!.request!.requestId, entry: null });
+  await desktop.cancelPointPick();
+  expect(invoke).toHaveBeenLastCalledWith('cancel_point_pick', undefined);
+  expect(error).toHaveBeenCalledOnce();
+});
+
+it('stages two same-title native selections, sends without typing and stacks both previews', async () => {
+  const d = display();
+  const { invoke, emit } = shell();
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 'chat', turn_id: 'turn', status: 'QUEUED', cursor: 0 });
+  await render(composer());
+  for (const image of [{ pngBase64: 'AQID' }, { imageBytes: [1, 2, 3] }]) {
+    await selectScreen();
+    const request = invoke.mock.calls.at(-1)![1]!.request!;
+    expect(request).toEqual({ requestId: expect.any(String), botId: 'a', entry: 'composer', accentColor: expect.any(String) });
+    await emit('point://completed', { ...image, requestId: request.requestId, context: {
+      selection_mode: 'snap', app_name: ' Editor ', window_title: 'Untitled', pid: 12, accessible_text: 'password=hidden',
+    } });
+  }
+  expect(d.getDisplayMedia).not.toHaveBeenCalled();
+  expect(d.upload).toHaveBeenCalledWith(expect.objectContaining({ type: 'image/png', size: 3 }), 's',
+    { selection_mode: 'snap', app_name: 'Editor', window_title: 'Untitled' });
+  expect(host.textContent?.match(/Untitled/g)).toHaveLength(2);
+  expect(host.querySelector('[aria-keyshortcuts="Control+d"]')).toBeTruthy();
+  await click('Send');
+  expect(submit.mock.calls[0][1].attachmentArtifactIds).toEqual(['one', 'two']);
+  await render(h(MessageStream, { bot, thread: state().threads.chat, threadInboxItems: [],
+    onLoadOlder: vi.fn(), onStarterClick: vi.fn(), onLongPress: vi.fn(), onQuote: vi.fn() }));
+  expect(host.querySelectorAll('.message-bubble .-space-x-2 img')).toHaveLength(2);
+});
+
+it('syncs the bound bot and accepts a widget-owned selection without opening a second picker', async () => {
+  history.replaceState(null, '', '/assistant/a');
+  const { invoke, emit } = shell();
+  const upload = vi.spyOn(api, 'uploadArtifact').mockResolvedValue('native');
+  await mountVoiceWorkbench();
+  expect(invoke).toHaveBeenCalledWith('desktop_sync_bots', { bots: expect.arrayContaining([expect.objectContaining({ id: 'a', color: expect.any(String) })]) });
+  act(() => useAppStore.setState(({ threads }) => ({ threads: { ...threads, chat: { ...threads.chat, activeTurnStatus: 'RUNNING' } } })));
+  expect(invoke).toHaveBeenCalledWith('desktop_set_widget_expression', { expression: 'ThinkingDots' });
+  await emit('desktop-pac', { botId: 'a', autoVoiceOnPac: false });
+  await emit('point://completed', { botId: 'a', requestId: null, entry: 'Spotlight', pngBase64: 'AQID', context: { app_name: 'Editor', window_title: 'Draft' } });
+  expect(invoke.mock.calls.some(([name]) => name === 'begin_point_pick')).toBe(false);
+  expect(upload).toHaveBeenCalledOnce();
+  expect(host.querySelector('.grok-composer')?.textContent).toContain('Draft');
+});
+
+it('correlates native cancellation and ignores a completion from a different request', async () => {
+  const { invoke, emit } = shell();
+  await render(composer());
+  await selectScreen();
+  const requestId = invoke.mock.calls.at(-1)![1]!.request!.requestId;
+  await emit('point://completed', { requestId: 'other', pngBase64: 'AQID' });
+  await act(async () => key('Escape'));
+  expect(invoke).toHaveBeenCalledWith('cancel_point_pick', { requestId });
+  expect(state().threads.chat?.captures).toBeUndefined();
+});
+
 it('freezes once, scales drag coordinates, and sends two independent Point and Chat turns with preview badges', async () => {
   const d = display();
   state().setSession({ session_id: 's', user_id: 'u', status: 'ACTIVE', last_feed_seq: 0, created_at: '' });
@@ -1054,7 +1161,7 @@ it('freezes once, scales drag coordinates, and sends two independent Point and C
   expect(d.drawImage).toHaveBeenLastCalledWith(expect.any(HTMLCanvasElement), 200, 100, 400, 300, 0, 0, 400, 300);
   expect(document.querySelector('[data-freeze-frame]')).toBeNull();
   expect(document.activeElement).toBe(editor());
-  expect(d.upload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: expect.stringMatching(/^point-and-chat-\d+\.png$/), type: 'image/png' }), 's');
+  expect(d.upload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: expect.stringMatching(/^point-and-chat-\d+\.png$/), type: 'image/png' }), 's', { selection_mode: 'rectangle', app_name: 'Browser' });
   expect(host.querySelector('.grok-composer img[width="28"][height="28"]')).toBeTruthy();
   expect(host.querySelectorAll('button[title^="point-and-chat-"]')).toHaveLength(2);
   input(editor(), 'project A'); await click('Send');
@@ -1116,20 +1223,34 @@ it('opens Library images on left click with Download and Escape, and still previ
   expect(button(name).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))).toBe(false);
   expect(state().fullscreenFile).toBeNull();
   await click(name);
-  expect(host.querySelector('img')?.alt).toBe(name);
+  expect(button(name).querySelector('img')).toBeTruthy();
+  expect(host.querySelector('img[alt="point-and-chat-1.png"]')).toBeTruthy();
   expect(host.querySelector('a[download]')?.getAttribute('href')).toBe(api.artifactDownloadUrl('0'));
   act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
-  expect(host.querySelector('img')).toBeNull();
+  expect(host.querySelector('img[alt="point-and-chat-1.png"]')).toBeNull();
+  const submit = vi.spyOn(api, 'submitTurn').mockResolvedValue({ thread_id: 'chat', turn_id: 'turn', status: 'QUEUED', cursor: 0 });
+  await click(name);
+  const prompt = host.querySelector<HTMLInputElement>('form input')!;
+  expect(prompt.placeholder).toBe(`Message about "${name}"`);
+  input(prompt, 'Read this');
+  await act(async () => prompt.form!.requestSubmit());
+  expect(submit).toHaveBeenCalledWith('chat', expect.objectContaining({ text: 'Read this', attachmentArtifactIds: ['0'] }));
+  expect(state().fullscreenFile).toBeNull();
   await click('note.txt');
   expect(host.textContent).toContain('text preview');
 });
 
-async function startScreenCall() {
+async function startScreenCall(realSocket = false) {
+  vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementation(function (this: FileReader) {
+    Object.defineProperty(this, 'result', { value: 'data:image/png;base64,AQID' });
+    this.dispatchEvent(new ProgressEvent('load'));
+  });
   history.replaceState(null, '');
   const d = display();
   Object.assign(navigator.mediaDevices, { getUserMedia: async () => ({ getTracks: () => [] }) });
   vi.spyOn(realtime, 'realtimeRoute').mockResolvedValue({ provider_id: 'p', model: 'gpt-realtime' });
-  const native = vi.spyOn(realtime, 'realtimeVoice').mockImplementation(async (_route, _stream, signal, call) => {
+  const native = vi.spyOn(realtime, 'realtimeVoice');
+  if (!realSocket) native.mockImplementation(async (_route, _stream, signal, call) => {
     call.connected(vi.fn(), vi.fn());
     await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()));
   });
@@ -1141,18 +1262,52 @@ async function startScreenCall() {
   return { d, native, submit };
 }
 
-it('keeps the active call open on crop Escape and lets typed chat consume its visual attachment', async () => {
+it('releases the desktop picker immediately on Web hangup', async () => {
+  const { invoke } = shell();
+  await startScreenCall();
+  invoke.mockClear();
+  await click('Hang up');
+  expect(invoke).toHaveBeenCalledWith('desktop_set_widget_capture_mode', { mode: 'None' });
+});
+
+it('uploads and proactively answers each native Voice selection once and releases the picker on disconnect', async () => {
+  const { invoke, emit } = shell();
+  vi.spyOn(audio, 'audioContext').mockReturnValue(new WireAudio() as unknown as AudioContext);
+  const sent: string[] = [];
+  const socket = { readyState: 1, close() {}, onopen() {}, onmessage(_event: { data: string }) {},
+    onclose(_event: { code: number }) {}, send(data: string) { sent.push(JSON.parse(data).type); } };
+  vi.spyOn(api, 'realtimeSocket').mockReturnValue(socket as unknown as WebSocket);
+  const { d } = await startScreenCall(true);
+  const frame = (type: string) => socket.onmessage({ data: JSON.stringify({ type }) });
+  await act(async () => { socket.onopen(); frame('session.updated'); });
+  const payload = { botId: 'a', entry: 'Voice', requestId: null, selectionId: 'sel-1-1', pngBase64: 'AQID' };
+  await emit('point://completed', payload);
+  await act(async () => { frame('response.created'); frame('response.done'); store.updateCaptures('chat', () => []); });
+  await emit('point://completed', { ...payload });
+  expect(d.upload).toHaveBeenCalledOnce();
+  expect(sent.filter(type => type === 'response.create')).toHaveLength(1);
+  await emit('point://completed', { ...payload, selectionId: 'sel-1-2' });
+  expect(d.upload).toHaveBeenCalledTimes(2);
+  expect(sent.filter(type => type === 'response.create')).toHaveLength(2);
+  expect(state().threads.chat.captures?.[0].selectionId).toBe('sel-1-2');
+  invoke.mockClear();
+  await act(async () => socket.onclose({ code: 1006 }));
+  expect(invoke).toHaveBeenCalledWith('desktop_set_widget_capture_mode', { mode: 'None' });
+});
+
+it('keeps the active call open on crop Escape and isolates voice captures from typed chat', async () => {
   const { d, native, submit } = await startScreenCall();
   await selectScreen(); key('Escape');
   const [, , signal, call] = native.mock.calls[0];
   expect(signal.aborted).toBe(false);
   await selectScreen(); await crop(110, 80);
-  expect(d.upload).toHaveBeenCalledWith(expect.any(File), 's');
+  expect(d.upload).toHaveBeenCalledWith(expect.any(File), 's', { selection_mode: 'snap', app_name: 'Browser' });
+  expect(host.querySelector('.grok-composer img[width="28"]')).toBeNull();
   expect(call).toMatchObject({ callId: expect.any(String) });
   expect(state().threads.chat.captures?.[0]).toMatchObject({ pending: true, callId: 'callId' in call && call.callId });
   input(host.querySelector('.grok-composer textarea')!, 'describe this'); await click('Send');
-  expect(submit).toHaveBeenCalledWith('chat', expect.objectContaining({ text: 'describe this', attachmentArtifactIds: ['one'] }));
-  expect(state().threads.chat.captures?.[0].pending).toBe(false);
+  expect(submit).toHaveBeenCalledWith('chat', expect.objectContaining({ text: 'describe this', attachmentArtifactIds: [] }));
+  expect(state().threads.chat.captures?.[0].pending).toBe(true);
   expect(signal.aborted).toBe(false);
 });
 

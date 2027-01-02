@@ -8,14 +8,16 @@ import { DictationDraft, type Selection } from '../../utils/dictationDraft';
 import { toast } from 'sonner';
 import { uuidv7 } from '../../api/uuidv7';
 import { api } from '../../api/client';
-import type { Bot } from '../../api/types';
+import type { Bot, PointContext } from '../../api/types';
+import { isDesktop, pickPoint, pointFile, type PointSelection } from '../../bridge/desktop';
+import { botAppearance } from '../../utils/botAppearance';
 import { type ChatArtifactRef, reserveCaptures, updateCaptures, setReplyTarget, submitChatTurn, useAppStore } from '../../state/store';
 import { formatMsg, getMessages } from '../../i18n';
 import { botDisplayName } from '../common/Avatar';
 import { usePopover } from '../common/usePopover';
 import { captureVoice, SpeechRecovery, voiceError } from './VoiceSession';
 import { MentionPopover, type MentionOption } from './MentionPopover';
-import { CaptureBadge, CropOverlay, captureFile, freezeScreen } from './PointAndChat';
+import { CaptureBadge, CropOverlay, captureFile, freezeScreen, voicePreview } from './PointAndChat';
 
 interface UploadedAttachment extends ChatArtifactRef {
   file: File;
@@ -51,6 +53,7 @@ export function Composer({
   onOpenVoiceSession,
   voiceSessionOpen,
   voiceCallId,
+  desktopPick,
   onSent,
 }: {
   bot: Bot;
@@ -61,6 +64,7 @@ export function Composer({
   onOpenVoiceSession: () => void;
   voiceSessionOpen: boolean;
   voiceCallId?: string;
+  desktopPick?: { selection: PointSelection; consume: () => void };
   onSent?: () => void;
 }) {
   const [text, setText] = useState('');
@@ -69,7 +73,7 @@ export function Composer({
   const [transcribing, setTranscribing] = useState(false);
   const [uploads, setUploads] = useState<UploadedAttachment[]>([]);
   const captures = useAppStore(s => s.threads?.[threadId]?.captures);
-  const pending = captures?.filter(f => f.pending && (!f.callId || f.callId === voiceCallId)) ?? [];
+  const pending = captures?.filter(f => f.pending && !f.callId) ?? [];
   const attachments = [...uploads, ...pending];
   const [frame, setFrame] = useState<{ image: HTMLCanvasElement; callId?: string } | null>();
   const capture = useRef<AbortController | null>(null);
@@ -368,9 +372,19 @@ export function Composer({
     textareaRef.current?.focus();
   }
 
+  useEffect(() => {
+    if (!desktopPick || uploading || recording || transcribing) return;
+    desktopPick.consume();
+    try {
+      const { file, context, selectionId } = pointFile(desktopPick.selection);
+      void stageFiles(Promise.resolve(file), context, voiceCallId, selectionId);
+    } catch { toast.error(t.chat.uploadFailed); }
+  }, [desktopPick, uploading, recording, transcribing]);
+
   async function pointAndChat() {
     menu.setOpen(false);
-    if (!navigator.mediaDevices?.getDisplayMedia) {
+    if (capture.current || upload.current || dictation.current) return;
+    if (!isDesktop() && !navigator.mediaDevices?.getDisplayMedia) {
       toast.error(zh ? '屏幕捕获需要 HTTPS 和现代桌面浏览器。' : 'Screen capture requires HTTPS and a modern desktop browser.');
       textareaRef.current?.focus();
       return;
@@ -386,6 +400,17 @@ export function Composer({
       closeCapture();
     }, { capture: true, signal: run.signal });
     try {
+      if (isDesktop()) {
+        const { accentMode, threads } = useAppStore.getState();
+        const callId = threads[threadId]?.activeVoiceCallId ?? voiceCallId;
+        const result = await pickPoint({ requestId: uuidv7(), entry: callId ? 'voice' : 'composer',
+          botId: bot.bot_id,
+          accentColor: accentMode === 'bot_color' ? botAppearance(bot).accent : accentMode }, run.signal);
+        if (run.signal.aborted) return;
+        closeCapture();
+        await stageFiles(Promise.resolve(result.file), result.context, callId, result.selectionId);
+        return;
+      }
       const image = await freezeScreen(run.signal);
       if (!run.signal.aborted) setFrame({ image, callId: voiceCallId });
     } catch (error) {
@@ -397,7 +422,7 @@ export function Composer({
     }
   }
 
-  const stageFiles = async (files: File[] | Promise<File>, callId?: string) => {
+  const stageFiles = async (files: File[] | Promise<File>, context?: PointContext, callId?: string, selectionId?: string) => {
     if (dictation.current || upload.current || capture.current || (Array.isArray(files) && !files.length)) return;
     const id = Symbol();
     upload.current = id;
@@ -405,13 +430,21 @@ export function Composer({
     try {
       for (const file of Array.isArray(files) ? files : [await files]) {
         if (upload.current !== id || !textareaRef.current) break;
-        const artifactId = await api.uploadFile(file, session?.session_id);
+        const thread = useAppStore.getState().threads[threadId];
+        if (selectionId && thread?.captures?.some(f => f.selectionId === selectionId)) return;
+        const voice = context && (callId ?? thread?.activeVoiceCallId);
+        if (voice && voice !== thread?.activeVoiceCallId) return;
+        const [artifactId, voiceImage] = await Promise.all([
+          context ? api.uploadArtifact(file, session?.session_id || bot.session_id, context) : api.uploadFile(file, session?.session_id),
+          voice ? voicePreview(file).catch(() => undefined) : undefined,
+        ]);
         if (upload.current !== id) return;
         const ref = { artifactId, filename: file.name, mimeType: file.type, sizeBytes: file.size };
-        if (!Array.isArray(files)) {
-          if (callId && useAppStore.getState().threads[threadId]?.activeVoiceCallId !== callId) return;
+        if (context) {
+          if (voice && useAppStore.getState().threads[threadId]?.activeVoiceCallId !== voice) return;
           updateCaptures(threadId, prev => [...prev, { ...ref, source: 'point_and_chat', pending: true,
-            createdAt: new Date().toISOString(), callId }]);
+            selectionId, windowTitle: context.window_title, appName: context.app_name,
+            controlType: context.control_type, voiceImage, createdAt: new Date().toISOString(), callId: voice }]);
         } else setUploads(prev => [...prev, { ...ref, file }]);
       }
     } catch (err) {
@@ -617,7 +650,7 @@ export function Composer({
       {frame === null && <span hidden data-popover />}
       {frame && <CropOverlay frame={frame.image} zh={zh} cancel={closeCapture} confirm={region => {
         closeCapture();
-        void stageFiles(captureFile(frame.image, region), frame.callId);
+        void stageFiles(captureFile(frame.image, region), { app_name: 'Browser', selection_mode: region.snap ? 'snap' : 'rectangle' }, frame.callId, uuidv7());
       }} />}
       {diagnostic && <div className="mb-2 rounded-xl bg-[var(--bg-subtle)] p-3 text-sm" role="alert">
         <button className="float-right" title={t.common.close} onClick={() => setDiagnostic('')}><X size={15} /></button>
@@ -644,7 +677,7 @@ export function Composer({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
             >
               {'file' in att ? att.file.type.startsWith('image/') && <Thumbnail file={att.file} /> : <CaptureBadge file={att} />}
-              <span className="max-w-40 truncate">{att.filename}</span>
+              <span className="max-w-40 truncate">{att.windowTitle || att.filename}</span>
               <button
                 type="button"
                 title={t.chat.removeAttachment}
@@ -687,7 +720,7 @@ export function Composer({
               onClick={() => { menu.setOpen(false); fileInputRef.current?.click(); }}>
               <Paperclip size={15} />{zh ? '添加文件' : 'Attach files'}
             </button>
-            <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5" onClick={pointAndChat}>
+            <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5" onClick={() => void pointAndChat()}>
               <Crosshair size={15} />{zh ? '指向并对话' : 'Point and Chat'}
             </button>
             <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/5" onClick={() => {

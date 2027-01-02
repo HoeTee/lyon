@@ -248,6 +248,15 @@ export interface BotProgress {
   [key: string]: unknown;
 }
 
+export interface PointContext {
+  selection_mode: 'snap' | 'rectangle';
+  app_name: string;
+  window_title?: string;
+  control_type?: string;
+  control_name?: string;
+  accessible_text?: string;
+}
+
 export interface Bot {
   unresolved_count?: number;
   bot_id: string;
@@ -286,6 +295,7 @@ export interface UsageSnapshot {
 export type ArtifactKind = 'all' | 'media' | 'files';
 
 export interface ArtifactRecord {
+  point_context?: PointContext;
   source?: string;
   artifact_id: string;
   filename?: string;

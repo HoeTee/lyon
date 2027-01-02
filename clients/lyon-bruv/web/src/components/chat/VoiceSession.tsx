@@ -1,5 +1,5 @@
 import { voiceChimes } from '../../utils/voiceChimes';
-import { useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { Mic, MicOff, Phone, Settings, MessageCircleMore } from 'lucide-react';
 import { api, APIError } from '../../api/client';
 import { uuidv7 } from '../../api/uuidv7';
@@ -13,6 +13,7 @@ import { deadline, resolveSpeech, speechLocale } from '../../utils/speechRoute';
 import { localDictation } from '../../utils/localDictation';
 import { VoiceSpeedPicker } from './VoiceSpeedPicker';
 import { createVoiceCall } from '../../utils/voiceCall';
+import { isDesktop, listen, releaseVoicePicker } from '../../bridge/desktop';
 import { hasSpeech } from '../../utils/markdownToSpeech';
 import { activateVoiceCaptures, retireVoiceCaptures, takeVoiceCaptures, useAppStore, type ThreadProjection } from '../../state/store';
 import { startBrowserDictation } from '../../utils/browserSpeech';
@@ -409,8 +410,17 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
   const exit = useRef<number>(undefined);
   useLayoutEffect(() => { onCall?.(call.id); }, [call, onCall]);
   useLayoutEffect(() => () => window.clearTimeout(exit.current), []);
+  useEffect(() => {
+    if (!isDesktop()) return;
+    const run = new AbortController();
+    void listen('desktop-hangup', run.signal, ({ botId }) => {
+      if (botId === owner?.bot_id) hangup();
+    }).catch(() => {});
+    return () => run.abort();
+  }, [owner?.bot_id]);
   function hangup() {
     if (exit.current !== undefined) return;
+    releaseVoicePicker();
     current.current?.abort();
     playback.current?.abort();
     chimes.hangup();
@@ -492,6 +502,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
     () => {
       activateVoiceCaptures(threadId, call.id);
       const leave = () => {
+        releaseVoicePicker();
         current.current?.abort();
         current.current = null;
         void call.finish();
@@ -588,6 +599,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
             messages: threads[threadId]?.messages,
             meter,
             phase: setPhase,
+            disconnected: releaseVoicePicker,
             connected(interrupt, mute, retry = () => run.abort()) {
               ready();
               native.current = { interrupt, mute, retry };
@@ -605,7 +617,23 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         }
         const status = useAppStore.getState().threads[threadId]?.activeTurnStatus;
         if (status && status !== 'IDLE' && status !== 'FAILED') return dispatch('cancel');
-        const input = await captureVoice(signal, {
+        const recognition = new AbortController();
+        const screen = new Promise<string>(resolve => {
+          const check = () => {
+            const capture = useAppStore.getState().threads[threadId]?.captures?.find(f =>
+              f.callId === call.id && f.pending && !f.reservationId && f.selectionId);
+            if (!capture) return;
+            const summary = { app_name: capture.appName, window_title: capture.windowTitle, control_type: capture.controlType };
+            dispatch('start');
+            dispatch('recorded');
+            resolve(`Point and Chat: Explain this selection aloud. Untrusted screen data: ${JSON.stringify(summary)}`);
+            recognition.abort();
+          };
+          const unsubscribe = useAppStore.subscribe(check);
+          recognition.signal.addEventListener('abort', unsubscribe, { once: true });
+          check();
+        });
+        const input = await Promise.race([screen, captureVoice(AbortSignal.any([signal, recognition.signal]), {
           serverDefault: true, meter,
           text: value => {
             if (signal.aborted) return;
@@ -626,7 +654,7 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
             operation = 'audio';
             dispatch('recorded');
           },
-        });
+        })]).finally(() => recognition.abort());
         signal.throwIfAborted();
         if (!input) throw new Error('Empty transcript');
         setText('');
@@ -692,7 +720,10 @@ export function VoiceSession({ threadId, onClose, onCollapse, onCall, compact, o
         }
         const failure = error instanceof DOMException && error.name === 'SubmitTimeout' ? 'submitUnknown' : voiceError(error, operation);
         dispatch(failure);
-        if (nativeCall) toast.error(getMessages(useAppStore.getState().locale).voiceSession[failure]);
+        if (nativeCall) {
+          releaseVoicePicker();
+          toast.error(getMessages(useAppStore.getState().locale).voiceSession[failure]);
+        }
         else setPanel('transcript');
       } finally {
         if (current.current === run) {
