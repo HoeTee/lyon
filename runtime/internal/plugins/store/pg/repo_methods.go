@@ -785,10 +785,31 @@ func (s *Store) EnqueueControl(ctx context.Context, item seams.ControlInboxItem)
 	var res seams.ControlInboxItem
 	var inserted bool
 	err := s.withWorkerPGX(ctx, func(tx pgx.Tx) error {
-		if capture := item.VoiceCapture; capture != nil {
+		if item.PayloadSHA == "" {
+			item.PayloadSHA = sha256Hex(item.Payload)
+		}
+		if keys := item.CaptureKeys(); len(keys) > 0 {
 			if err := lockVoice(ctx, tx, item.UserID, item.ThreadID); err != nil {
 				return err
 			}
+			// The inbox row is the claim. Prefer request replay/conflict over attachment reuse.
+			err := tx.QueryRow(ctx, `SELECT id,user_id,thread_id,request_id,payload_sha,COALESCE(turn_id,''),kind,
+ sender_kind,COALESCE(sender_id,''),hop_count,payload,response_json,status,created_at FROM control_inbox
+ WHERE thread_id=$1 AND user_id=$2 AND (request_id=$3 OR (kind='SUBMIT' AND payload->'attachment_artifact_ids' ?| $4::text[]))
+ ORDER BY (request_id=$3) DESC,id LIMIT 1`, item.ThreadID, item.UserID, item.RequestID, keys).Scan(
+				&res.ID, &res.UserID, &res.ThreadID, &res.RequestID, &res.PayloadSHA, &res.TurnID,
+				&res.Kind, &res.SenderKind, &res.SenderID, &res.HopCount, &res.Payload, &res.ResponseJSON, &res.Status, &res.CreatedAt)
+			if err == nil {
+				if res.RequestID == item.RequestID && res.PayloadSHA != item.PayloadSHA {
+					return seams.ErrConflict
+				}
+				return nil
+			}
+			if err != pgx.ErrNoRows {
+				return mapPGErr(err)
+			}
+		}
+		if capture := item.VoiceCapture; capture != nil {
 			var target seams.VoiceTarget
 			if err := activeVoiceTarget(ctx, tx, item.UserID, capture.SessionID, &target); err != nil {
 				return err
@@ -796,17 +817,6 @@ func (s *Store) EnqueueControl(ctx context.Context, item seams.ControlInboxItem)
 			if target != capture.VoiceTarget || target.ThreadID != item.ThreadID {
 				return seams.ErrConflict
 			}
-			var submitted bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM control_inbox WHERE thread_id=$1 AND kind='SUBMIT'
- AND payload->'attachment_artifact_ids' ? $2)`, item.ThreadID, capture.ArtifactID).Scan(&submitted); err != nil {
-				return err
-			}
-			if submitted {
-				return seams.ErrConflict
-			}
-		}
-		if item.PayloadSHA == "" {
-			item.PayloadSHA = sha256Hex(item.Payload)
 		}
 		senderKind := item.SenderKind
 		if senderKind == "" {

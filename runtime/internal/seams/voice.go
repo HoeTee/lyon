@@ -28,6 +28,16 @@ type VoiceCapture struct {
 	SessionID, ArtifactID string
 }
 
+const VoiceCapturePrefix = "voice-point:"
+
+// Both bridge and watcher submissions claim point attachments in the inbox.
+func (item ControlInboxItem) CaptureKeys() []string {
+	if item.VoiceCapture != nil {
+		return []string{item.VoiceCapture.ArtifactID}
+	}
+	return item.PointArtifactIDs
+}
+
 type VoiceCall struct {
 	CallID          string               `json:"call_id"`
 	ThreadID        string               `json:"thread_id"`
@@ -40,6 +50,7 @@ type VoiceCall struct {
 	Title           string               `json:"title"`
 	Summary         string               `json:"summary"`
 	TurnIDs         []string             `json:"turn_ids"`
+	CaptureTurnIDs  []string             `json:"-"`
 	Feedback        string               `json:"feedback"`
 	Utterances      []VoiceCallUtterance `json:"utterances,omitempty"`
 	FeedbackComment string               `json:"feedback_comment,omitempty"`
@@ -107,7 +118,18 @@ func (a VoiceArchive) Replay(id, digest string) (*VoiceCall, error) {
 	return &r.Call, nil
 }
 
+// Client snapshots can predate a watcher submission, even at hangup.
+func (c *VoiceCall) PreserveCaptures(ids []string) {
+	c.CaptureTurnIDs = slices.Clone(ids)
+	for _, id := range ids {
+		if !slices.Contains(c.TurnIDs, id) {
+			c.TurnIDs = append(c.TurnIDs, id)
+		}
+	}
+}
+
 func (c VoiceCall) Clone() VoiceCall {
+	c.CaptureTurnIDs = slices.Clone(c.CaptureTurnIDs)
 	c.TurnIDs = slices.Clone(c.TurnIDs)
 	c.JobTurnIDs = slices.Clone(c.JobTurnIDs)
 	c.Utterances = slices.Clone(c.Utterances)

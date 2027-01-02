@@ -109,6 +109,7 @@ func (s *Store) SaveVoiceCall(ctx context.Context, u string, c seams.VoiceCall, 
 		if old.CallID == c.CallID {
 			idx = i
 			revision = old.Revision
+			c.PreserveCaptures(old.CaptureTurnIDs)
 			continue
 		}
 		for _, v := range slices.Concat(old.TurnIDs, old.JobTurnIDs) {

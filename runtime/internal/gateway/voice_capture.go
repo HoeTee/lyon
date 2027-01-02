@@ -52,18 +52,22 @@ func (s *PublicServer) watchVoiceCapture(ctx context.Context, art seams.Artifact
 				return
 			default:
 			}
-			payload, _ := json.Marshal(createTurnReq{Input: "Briefly describe what I just pointed at.", ExecutionHint: "AUTO", Options: map[string]any{"voice_mode": true}, AttachmentArtifactIDs: []string{art.ArtifactID}})
-			turnID := newID("tn")
-			_, inserted, err := s.repo.EnqueueControl(ctx, seams.ControlInboxItem{
-				VoiceCapture: &seams.VoiceCapture{VoiceTarget: target, SessionID: art.SessionID, ArtifactID: art.ArtifactID},
-				UserID:       art.UserID, ThreadID: target.ThreadID, TurnID: turnID,
-				RequestID: "voice-point:" + art.ArtifactID, Kind: "SUBMIT", SenderKind: "HUMAN", SenderID: art.UserID,
-				Payload: payload, Status: "PENDING", CreatedAt: time.Now().UTC(),
-			})
-			if err == nil && inserted {
-				s.wakeThread(ctx, art.UserID, art.SessionID, target.ThreadID, turnID, "WAKE_UP", 0, "")
-			}
+			s.submitVoiceCapture(ctx, art, target)
 			return
 		}
 	}()
+}
+
+func (s *PublicServer) submitVoiceCapture(ctx context.Context, art seams.Artifact, target seams.VoiceTarget) {
+	payload, _ := json.Marshal(createTurnReq{Input: "Briefly describe what I just pointed at.", ExecutionHint: "AUTO", Options: map[string]any{"voice_mode": true}, AttachmentArtifactIDs: []string{art.ArtifactID}})
+	turnID := newID("tn")
+	_, inserted, err := s.repo.EnqueueControl(ctx, seams.ControlInboxItem{
+		VoiceCapture: &seams.VoiceCapture{VoiceTarget: target, SessionID: art.SessionID, ArtifactID: art.ArtifactID},
+		UserID:       art.UserID, ThreadID: target.ThreadID, TurnID: turnID,
+		RequestID: seams.VoiceCapturePrefix + art.ArtifactID, Kind: "SUBMIT", SenderKind: "HUMAN", SenderID: art.UserID,
+		Payload: payload, Status: "PENDING", CreatedAt: time.Now().UTC(),
+	})
+	if err == nil && inserted {
+		s.wakeThread(ctx, art.UserID, art.SessionID, target.ThreadID, turnID, "WAKE_UP", 0, "")
+	}
 }

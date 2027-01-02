@@ -73,6 +73,48 @@ func TestPointUploadAndLibrary(t *testing.T) {
 	f.request("GET", "/v1/threads/t/history", "", 404)
 }
 
+func TestVoiceCaptureSubmissionOrder(t *testing.T) {
+	for _, order := range []string{"auto-first", "bridge-first"} {
+		t.Run(order, func(t *testing.T) {
+			f, _ := waveFixture(t)
+			defer f.server.BeginShutdown()
+			ctx := t.Context()
+			const calls = "/v1/threads/t/voice-calls"
+			save := func(fields string) voiceCall {
+				body := `{"request_id":"` + uuid.Must(uuid.NewV7()).String() + `","call_id":"call","started_at":"2026-01-01T00:00:00Z"` + fields + `}`
+				return waveDecode[voiceCall](t, f.request("POST", calls, body, 200))
+			}
+			save("")
+			target, err := f.server.repo.ActiveVoiceTarget(ctx, f.user, "s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			art := seams.Artifact{UserID: f.user, SessionID: "s", ArtifactID: "crop", Kind: "POINT_AND_CHAT"}
+			if err := f.server.repo.CreateArtifact(ctx, art); err != nil {
+				t.Fatal(err)
+			}
+			if order == "auto-first" {
+				f.server.submitVoiceCapture(ctx, art, target)
+			}
+			const body = `{"input":"inspect","request_id":"bridge","options":{"voice_mode":true},"attachment_artifact_ids":["crop"]}`
+			receipt := waveDecode[createTurnResp](t, f.request("POST", "/v1/threads/t/turns", body, 202))
+			if order == "bridge-first" {
+				f.server.submitVoiceCapture(ctx, art, target)
+			}
+			items, err := f.server.repo.ListPendingInbox(ctx, "t", 10)
+			if err != nil || len(items) != 1 || items[0].TurnID != receipt.TurnID || (items[0].RequestID == "bridge") != (order == "bridge-first") {
+				t.Fatal("expected one winning turn", items, receipt, err)
+			}
+			if order == "auto-first" {
+				ended := save(`,"ended_at":"2026-01-01T00:00:02Z","turn_ids":[]`)
+				if len(ended.TurnIDs) != 1 || ended.TurnIDs[0] != receipt.TurnID || ended.TitleStatus != "pending" {
+					t.Fatal("hangup lost capture", ended)
+				}
+			}
+		})
+	}
+}
+
 func TestPointActiveVoiceCapture(t *testing.T) {
 	for _, mode := range []string{"automatic", "without-context", "bridge", "hangup"} {
 		t.Run(mode, func(t *testing.T) {

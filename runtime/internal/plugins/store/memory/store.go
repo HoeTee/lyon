@@ -1221,22 +1221,6 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 	if !ok {
 		return nil, false, seams.ErrNotFound
 	}
-	if capture := item.VoiceCapture; capture != nil {
-		target, err := s.activeVoiceTargetLocked(item.UserID, capture.SessionID)
-		if err != nil || target != capture.VoiceTarget || target.ThreadID != item.ThreadID {
-			return nil, false, seams.ErrConflict
-		}
-		for _, prior := range s.inbox {
-			if prior.ThreadID == item.ThreadID && prior.Kind == "SUBMIT" {
-				var p struct {
-					IDs []string `json:"attachment_artifact_ids"`
-				}
-				if json.Unmarshal(prior.Payload, &p) == nil && slices.Contains(p.IDs, capture.ArtifactID) {
-					return nil, false, seams.ErrConflict
-				}
-			}
-		}
-	}
 	if item.PayloadSHA == "" {
 		item.PayloadSHA = sha256Hex(item.Payload)
 	}
@@ -1248,6 +1232,32 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 		}
 		cp := cloneInboxItem(*ex)
 		return &cp, false, nil
+	}
+
+	if keys := item.CaptureKeys(); len(keys) > 0 {
+		var winner *seams.ControlInboxItem
+		for _, prior := range s.inbox {
+			if prior.UserID != item.UserID || prior.ThreadID != item.ThreadID || prior.Kind != "SUBMIT" {
+				continue
+			}
+			var p struct {
+				IDs []string `json:"attachment_artifact_ids"`
+			}
+			if json.Unmarshal(prior.Payload, &p) == nil && slices.ContainsFunc(keys, func(id string) bool { return slices.Contains(p.IDs, id) }) && (winner == nil || prior.ID < winner.ID) {
+				winner = prior
+			}
+		}
+		if winner != nil {
+			cp := cloneInboxItem(*winner)
+			return &cp, false, nil
+		}
+		item.PointArtifactIDs = nil
+	}
+	if capture := item.VoiceCapture; capture != nil {
+		target, err := s.activeVoiceTargetLocked(item.UserID, capture.SessionID)
+		if err != nil || target != capture.VoiceTarget || target.ThreadID != item.ThreadID {
+			return nil, false, seams.ErrConflict
+		}
 	}
 
 	if item.Kind == "CANCEL" || item.Kind == "STEER" || item.Kind == "PAUSE" || item.Kind == "RESUME" {
@@ -1277,6 +1287,7 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 		for i := range calls {
 			if calls[i].CallID == capture.CallID {
 				calls[i].TurnIDs = append(calls[i].TurnIDs, item.TurnID)
+				calls[i].CaptureTurnIDs = append(calls[i].CaptureTurnIDs, item.TurnID)
 				calls[i].Revision++
 				break
 			}

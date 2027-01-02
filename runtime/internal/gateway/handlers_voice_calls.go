@@ -194,6 +194,7 @@ func (s *PublicServer) handleVoiceCalls(w http.ResponseWriter, r *http.Request) 
 			if call.TurnIDs == nil {
 				call.TurnIDs = old.TurnIDs
 			}
+			call.PreserveCaptures(old.CaptureTurnIDs)
 		}
 		if call.TurnIDs == nil {
 			call.TurnIDs = []string{}

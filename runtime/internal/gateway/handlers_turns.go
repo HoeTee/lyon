@@ -60,11 +60,15 @@ func (s *PublicServer) handleCreateTurn(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, 400, "INVALID", "too many attachments")
 		return
 	}
+	var pointIDs []string
 	for _, id := range req.AttachmentArtifactIDs {
 		a, err := s.repo.GetArtifact(r.Context(), p.UserID, id)
 		if err != nil || a == nil || a.ArtifactID != id || a.UserID != th.UserID || a.UserID != p.UserID || (a.SessionID != "" || a.IsPointCapture()) && a.SessionID != th.SessionID {
 			mapError(w, r, seams.ErrNotFound)
 			return
+		}
+		if a.IsPointCapture() {
+			pointIDs = append(pointIDs, id)
 		}
 	}
 	hint := strings.ToUpper(strings.TrimSpace(req.ExecutionHint))
@@ -123,25 +127,26 @@ func (s *PublicServer) handleCreateTurn(w http.ResponseWriter, r *http.Request) 
 
 	now := time.Now().UTC()
 	existing, inserted, err := s.repo.EnqueueControl(r.Context(), seams.ControlInboxItem{
-		UserID:       th.UserID,
-		ThreadID:     tid,
-		RequestID:    req.RequestID,
-		PayloadSHA:   payloadSHA,
-		TurnID:       candidateTurnID,
-		Kind:         "SUBMIT",
-		SenderKind:   senderKindFromPrincipal(p),
-		SenderID:     senderIDFromPrincipal(p),
-		Payload:      canonicalPayload,
-		ResponseJSON: receiptBytes,
-		Status:       "PENDING",
-		CreatedAt:    now,
+		PointArtifactIDs: pointIDs,
+		UserID:           th.UserID,
+		ThreadID:         tid,
+		RequestID:        req.RequestID,
+		PayloadSHA:       payloadSHA,
+		TurnID:           candidateTurnID,
+		Kind:             "SUBMIT",
+		SenderKind:       senderKindFromPrincipal(p),
+		SenderID:         senderIDFromPrincipal(p),
+		Payload:          canonicalPayload,
+		ResponseJSON:     receiptBytes,
+		Status:           "PENDING",
+		CreatedAt:        now,
 	})
 	if err != nil {
 		mapError(w, r, err)
 		return
 	}
 	if !inserted {
-		if existing != nil && len(existing.ResponseJSON) > 0 && json.Valid(existing.ResponseJSON) {
+		if existing != nil && existing.RequestID == req.RequestID && len(existing.ResponseJSON) > 0 && json.Valid(existing.ResponseJSON) {
 			writeRawJSON(w, http.StatusAccepted, existing.ResponseJSON)
 			return
 		}

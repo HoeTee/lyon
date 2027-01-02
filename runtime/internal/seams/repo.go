@@ -286,6 +286,7 @@ type PeerWrite struct {
 }
 
 type ControlInboxItem struct {
+	PointArtifactIDs []string        `json:"-" db:"-"`
 	VoiceCapture     *VoiceCapture   `json:"-" db:"-"`
 	ExpectedRevision *int64          `json:"-" db:"-"`
 	ID               int64           `json:"id"`

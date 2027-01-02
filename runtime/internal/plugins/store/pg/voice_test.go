@@ -173,23 +173,49 @@ func TestVoiceAndMemoryPostgres(t *testing.T) {
 		t.Fatal("active voice target", err)
 	}
 	item := seams.ControlInboxItem{
-		UserID: u, ThreadID: tid, RequestID: uuid.NewString(), TurnID: uuid.NewString(), Kind: "SUBMIT", SenderID: u,
+		UserID: u, ThreadID: tid, RequestID: seams.VoiceCapturePrefix + "crop", TurnID: uuid.NewString(), Kind: "SUBMIT", SenderID: u,
 		Payload:      []byte(`{"attachment_artifact_ids":["crop"],"options":{"voice_mode":true}}`),
 		VoiceCapture: &seams.VoiceCapture{VoiceTarget: target, SessionID: "s" + u, ArtifactID: "crop"},
 	}
 	if _, inserted, err := s.EnqueueControl(ctx, item); err != nil || !inserted {
 		t.Fatal("voice capture enqueue", err)
 	}
-	item.RequestID = uuid.NewString()
-	if _, _, err := s.EnqueueControl(ctx, item); err != seams.ErrConflict {
-		t.Fatal("duplicate capture", err)
+	bridge := item
+	bridge.RequestID, bridge.TurnID = uuid.NewString(), uuid.NewString()
+	bridge.VoiceCapture, bridge.PointArtifactIDs = nil, []string{"crop"}
+	if got, inserted, err := s.EnqueueControl(ctx, bridge); err != nil || inserted || got.TurnID != item.TurnID {
+		t.Fatal("late bridge did not reuse capture", got, err)
+	}
+	bridge.RequestID, bridge.TurnID = uuid.NewString(), uuid.NewString()
+	bridge.PointArtifactIDs = []string{"second"}
+	bridge.Payload = []byte(`{"attachment_artifact_ids":["second"]}`)
+	if _, inserted, err := s.EnqueueControl(ctx, bridge); err != nil || !inserted {
+		t.Fatal("bridge enqueue", err)
+	}
+	watcher := bridge
+	watcher.RequestID, watcher.TurnID = seams.VoiceCapturePrefix+"second", uuid.NewString()
+	watcher.PointArtifactIDs = nil
+	watcher.VoiceCapture = &seams.VoiceCapture{VoiceTarget: target, SessionID: "s" + u, ArtifactID: "second"}
+	if got, inserted, err := s.EnqueueControl(ctx, watcher); err != nil || inserted || got.TurnID != bridge.TurnID {
+		t.Fatal("late watcher did not reuse bridge", got, err)
+	}
+	c.Revision, c.TurnIDs = 3, []string{bridge.TurnID}
+	updated, err := s.SaveVoiceCall(ctx, u, c, 2, "subset", "digest")
+	if err != nil || len(updated.TurnIDs) != 2 || updated.TurnIDs[0] != bridge.TurnID || updated.TurnIDs[1] != item.TurnID {
+		t.Fatal("subset lost capture", updated, err)
+	}
+	end := time.Now().UTC()
+	c.EndedAt, c.Status, c.Revision, c.TurnIDs = &end, "completed", 4, []string{}
+	saved, err := s.SaveVoiceCall(ctx, u, c, 3, "hangup", "digest")
+	if err != nil || len(saved.TurnIDs) != 1 || saved.TurnIDs[0] != item.TurnID {
+		t.Fatal("hangup lost capture", saved, err)
 	}
 	calls, err := s.ListVoiceCalls(ctx, u, tid)
 	if err != nil || len(calls) != 2 {
 		t.Fatal(err, calls)
 	}
 	for _, call := range calls {
-		if call.CallID == c.CallID && (call.Revision != 2 || len(call.TurnIDs) != 1 || call.TurnIDs[0] != item.TurnID) {
+		if call.CallID == c.CallID && (call.Revision != 4 || len(call.TurnIDs) != 1 || call.TurnIDs[0] != item.TurnID) {
 			t.Fatal("capture membership not persisted")
 		}
 	}
