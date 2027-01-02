@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge_commands;
+mod capture;
 mod config;
 mod floating_avatar;
 mod tray_and_hotkey;
@@ -21,12 +22,15 @@ fn main() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, event| {
                     if event.state() == ShortcutState::Pressed {
-                        trigger(app, "desktop-pac");
+                        let _ = capture::overlay::launch(app, false);
                     }
                 })
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            begin_point_pick,
+            cancel_point_pick,
+            capture::overlay::point_input,
             desktop_get_info,
             desktop_get_settings,
             desktop_update_settings,
@@ -66,6 +70,7 @@ fn main() {
                 .inner_size(1280., 840.)
                 .min_inner_size(920., 620.)
                 .build()?;
+            capture::overlay::create(app.handle())?;
             floating_avatar::create(app.handle())?;
             tray_and_hotkey::install(app.handle())?;
             Ok(())
@@ -74,7 +79,11 @@ fn main() {
             if w.label() != "server" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let _ = w.hide();
+                    if w.label() == "spotlight" {
+                        capture::overlay::cancel(w.app_handle())
+                    } else {
+                        let _ = w.hide();
+                    }
                 }
             }
         })

@@ -179,19 +179,23 @@ fn workspace(app: &AppHandle, at: Option<Point>) -> Result<WorkArea, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn exclude_from_capture(w: &WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn exclude_from_capture(w: &WebviewWindow) -> tauri::Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };
     let hwnd = w.hwnd()?;
     // The window belongs to this process and is alive for the duration of the call.
-    if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
-        eprintln!("Display capture exclusion unavailable");
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }
+        .map_err(std::io::Error::other)?;
+    let mut affinity = 0;
+    unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.map_err(std::io::Error::other)?;
+    if affinity != WDA_EXCLUDEFROMCAPTURE.0 {
+        return Err(std::io::Error::other("Display capture exclusion unavailable").into());
     }
     Ok(())
 }
 #[cfg(not(target_os = "windows"))]
-fn exclude_from_capture(_: &WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn exclude_from_capture(_: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
@@ -212,7 +216,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                 .focusable(label != "widget")
                 .inner_size(width, height)
                 .build()?;
-        exclude_from_capture(&w)?;
+        let _ = exclude_from_capture(&w);
         if label == "widget-menu" {
             let menu = w.clone();
             w.on_window_event(move |event| {

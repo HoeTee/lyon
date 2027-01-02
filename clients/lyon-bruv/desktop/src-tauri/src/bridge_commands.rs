@@ -1,3 +1,4 @@
+use crate::capture::{overlay, BeginPointPick};
 use crate::{
     config::{self, Settings},
     floating_avatar::{self as avatar, Bot, CaptureMode, Expression, WidgetState},
@@ -21,7 +22,8 @@ fn authorized_origin(label: &str, url: &url::Url, configured_server_url: &str) -
         (url.scheme(), url.host_str()),
         ("tauri", Some("localhost")) | ("http", Some("tauri.localhost"))
     ) {
-        return url.port().is_none() && matches!(label, "widget" | "widget-menu" | "server");
+        return url.port().is_none()
+            && matches!(label, "widget" | "widget-menu" | "server" | "spotlight");
     }
     label == "main"
         && matches!(url.scheme(), "http" | "https")
@@ -172,9 +174,7 @@ pub fn desktop_set_widget_capture_mode(
     mode: CaptureMode,
 ) -> Result<(), String> {
     authorize(&window)?;
-    app.state::<Desktop>().widget.lock().unwrap().capture_mode = mode;
-    avatar::visibility(&app);
-    Ok(())
+    overlay::sync_mode(&app, mode)
 }
 
 #[tauri::command]
@@ -188,6 +188,9 @@ pub fn desktop_set_server_url(
     let state = app.state::<Desktop>();
     if window.label() != "server" && target.origin() != *state.origin.read().unwrap() {
         return Err("Switch origins from the desktop tray".into());
+    }
+    if overlay::active(&app) {
+        return Err("Dismiss Point and Chat before switching servers".into());
     }
     allow_server(&app, &target)?;
     change(&app, |s| s.server_url = target.to_string())?;
@@ -248,8 +251,8 @@ pub async fn widget_action(
         "cancel" => {
             avatar::drag(&app, false)?;
         }
-        "pac" => trigger(&app, "desktop-pac"),
-        "voice" => trigger(&app, "desktop-voice"),
+        "pac" => overlay::launch(&app, false)?,
+        "voice" => overlay::launch(&app, true)?,
         "bind" => change(&app, |s| s.widget_bound_bot_id = id)?,
         "hide" => change(&app, |s| s.show_on_desktop = false)?,
         "open" => tray::focus(&app),
@@ -261,6 +264,21 @@ pub async fn widget_action(
         _ => return Err("Unknown widget action".into()),
     }
     Ok(Value::Null)
+}
+#[tauri::command]
+pub async fn begin_point_pick(
+    window: WebviewWindow,
+    app: AppHandle,
+    request: BeginPointPick,
+) -> Result<(), String> {
+    authorize(&window)?;
+    overlay::begin(&app, request, false)
+}
+#[tauri::command]
+pub async fn cancel_point_pick(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    authorize(&window)?;
+    overlay::cancel(&app);
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -314,7 +332,7 @@ mod tests {
             "http://tauri.localhost/server.html",
         ] {
             let url = Url::parse(raw).unwrap();
-            for label in ["widget", "widget-menu", "server"] {
+            for label in ["widget", "widget-menu", "server", "spotlight"] {
                 assert!(authorized_origin(label, &url, config::DEFAULT_SERVER));
             }
             assert!(!authorized_origin("main", &url, config::DEFAULT_SERVER));
