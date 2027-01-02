@@ -229,3 +229,12 @@ Helm 的 `workspace.runtimeClassName` 经 `WORKSPACE_RUNTIME_CLASS` 写入新工
 ### 9.3 消息的原始请求标识
 
 `message_request_id` 表示服务端支持透传提交轮次时的 `request_id`。线程历史、快照 `messages` 和 Plane-2 SSE 的已提交 `user_message`、`assistant_message` 均可携带该字段。同一轮的两条消息可共享 `request_id`，但各有自己的 `message_id`（§8.2）。缺少原始值时禁用 `Copy request ID`，不得用消息序号代替。
+
+## 10. Wave 14：实时语音、账户偏好、视觉附件与 QA 隔离
+
+按 [ADR-0013](./adr/0013-wave14-voice-bridge-pg-preferences-vision-and-shipwright-qa.md) 约定：
+
+1. **Realtime Voice ↔ Brain**。语音端只通过 `run_bot_task`、`steer_bot_task`、`check_task_status`、`save_voice_rule` 委派任务、调整方向、查询状态和保存规则。采集端 AudioWorklet 每 2048 个采样点交付一批，WebSocket 按 60 ms 分帧。PCM 播放用抖动缓冲，起播预存 80 ms，欠载后补留 50 ms 余量。加载 `/voice-pcm.js?v=2` 绕过旧缓存，接收端仍兼容旧版 `Float32Array` 消息。
+2. **跨设备同步**。PostgreSQL 迁移 `0013_account_preferences.sql` 对账户偏好强制启用 `user_iso` 行级安全策略（RLS）。侧栏写入在同一事务内先查幂等回执，命中即重放，否则按 `expected_sidebar_revision` 比较并交换（CAS）。收到 `409 STALE_REVISION` 时，客户端拉取最新侧栏，合并本地改动后再提交。
+3. **Point 与 Chat 视觉附件**。仅回填同时属于当前用户和当前会话的图片。流式读取最多 `maxBytes + 1` 字节，超限即拒绝，按文件魔数核验 MIME。比图预算仅覆盖当前轮与上一轮。
+4. **Shipwright Factory QA**。端到端与形式化验证分别收纳在 `.shipwright/e2e/`、`.shipwright/formal/`。CI 与门禁按目录是否存在启用检查，迁移期兼容根目录旧路径。删除 `.shipwright/` 不影响 Lyon 构建、测试或 CI。
