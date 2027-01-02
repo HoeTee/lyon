@@ -20,9 +20,33 @@ struct Live {
     desktop: PhysicalRect,
     monitors: Vec<(PhysicalRect, f64)>,
     generation: u64,
+    capture_seq: u64,
     mini: bool,
 }
 impl Live {
+    fn cancel_generation(&self, request_id: Option<&str>) -> Option<u64> {
+        let active = self.request.as_ref()?.request_id.as_deref();
+        match (request_id, active) {
+            (Some(id), Some(active_id)) if id != active_id => None,
+            _ => Some(self.generation),
+        }
+    }
+    fn selection(
+        &mut self,
+        request: &BeginPointPick,
+        png_base64: String,
+        context: PointContext,
+    ) -> PointSelection {
+        self.capture_seq += 1;
+        PointSelection {
+            selection_id: format!("sel-{}-{}", self.generation, self.capture_seq),
+            entry: request.entry,
+            request_id: request.request_id.clone(),
+            bot_id: request.bot_id.clone(),
+            png_base64,
+            context,
+        }
+    }
     fn restart(&mut self) {
         self.session.restore();
         self.session.finish();
@@ -187,7 +211,7 @@ pub fn begin(app: &AppHandle, mut request: BeginPointPick, mini: bool) -> Result
     })();
     match result {
         Err(e) => {
-            finish(app, generation, None);
+            finish(app, generation, Outcome::Cancelled);
             return Err(e.to_string());
         }
         Ok(false) => return Ok(()),
@@ -224,50 +248,56 @@ pub fn sync_mode(app: &AppHandle, requested: CaptureMode) -> Result<(), String> 
             .emit_to("spotlight", "point://start", ())
             .map_err(err)?;
     } else if live.mini && requested == CaptureMode::None {
+        let generation = live.generation;
         drop(live);
-        cancel(app);
+        finish(app, generation, Outcome::Cancelled);
     }
     Ok(())
 }
-pub fn cancel(app: &AppHandle) {
-    let generation = app.state::<Picker>().0.lock().unwrap().generation;
-    finish(app, generation, None)
+pub fn cancel(app: &AppHandle, request_id: Option<&str>) {
+    let picker = app.state::<Picker>();
+    let generation = picker.0.lock().unwrap().cancel_generation(request_id);
+    if let Some(generation) = generation {
+        finish(app, generation, Outcome::Cancelled);
+    }
 }
-fn finish(app: &AppHandle, generation: u64, completed: Option<(String, PointContext)>) {
+enum Outcome {
+    Completed(String, PointContext),
+    Failed(String),
+    Cancelled,
+}
+fn finish(app: &AppHandle, generation: u64, outcome: Outcome) {
     let picker = app.state::<Picker>();
     let mut live = picker.0.lock().unwrap();
     if live.generation != generation {
         return;
     }
-    // A widget call outlives each visual turn. Keep the pill until hangup.
-    if live.mini
-        && live
-            .request
-            .as_ref()
-            .is_some_and(|r| r.entry == PointEntry::Voice)
-    {
-        if let Some((png_base64, context)) = completed {
-            let bot_id = live.request.as_ref().unwrap().bot_id.clone();
-            live.restart();
-            drop(live);
-            let _ = app.emit_to(
-                "main",
-                "point://completed",
-                PointSelection {
-                    entry: PointEntry::Voice,
-                    request_id: None,
-                    bot_id,
-                    png_base64,
-                    context,
-                },
-            );
-            return;
-        }
-    }
     let Some(request) = live.request.take() else {
         return;
     };
-    let mini = live.mini;
+    let widget_voice = live.mini && request.entry == PointEntry::Voice;
+    let result = match outcome {
+        Outcome::Completed(png, context) => {
+            let selection = live.selection(&request, png, context);
+            // A widget call outlives each visual turn. Keep the pill until hangup.
+            if widget_voice {
+                live.request = Some(request);
+                live.restart();
+                drop(live);
+                let _ = app.emit_to("main", "point://completed", selection);
+                return;
+            }
+            Ok(selection)
+        }
+        Outcome::Failed(error) => Err((
+            "point://failed",
+            json!({"requestId":request.request_id,"error":error}),
+        )),
+        Outcome::Cancelled => Err((
+            "point://cancelled",
+            json!({"requestId":request.request_id,"entry":request.entry}),
+        )),
+    };
     live.session.restore();
     drop(live);
     if let Ok(w) = surface(app) {
@@ -277,27 +307,16 @@ fn finish(app: &AppHandle, generation: u64, completed: Option<(String, PointCont
         tray_and_hotkey::focus(app)
     }
     mode(app, CaptureMode::None);
-    if let Some((png_base64, context)) = completed {
-        let _ = app.emit_to(
-            "main",
-            "point://completed",
-            PointSelection {
-                entry: request.entry,
-                request_id: request.request_id,
-                bot_id: request.bot_id,
-                png_base64,
-                context,
-            },
-        );
-    } else {
-        if mini && request.entry == PointEntry::Voice {
-            let _ = app.emit_to("main", "desktop-hangup", json!({"botId":request.bot_id}));
+    match result {
+        Ok(selection) => {
+            let _ = app.emit_to("main", "point://completed", selection);
         }
-        let _ = app.emit_to(
-            "main",
-            "point://cancelled",
-            json!({"requestId":request.request_id,"entry":request.entry}),
-        );
+        Err((event, payload)) => {
+            if widget_voice {
+                let _ = app.emit_to("main", "desktop-hangup", json!({"botId":request.bot_id}));
+            }
+            let _ = app.emit_to("main", event, payload);
+        }
     }
     picker.0.lock().unwrap().session.finish();
 }
@@ -353,7 +372,7 @@ fn input(
     }
     if action == "dismiss" || action == "settings" {
         drop(live);
-        finish(&app, gen, None);
+        finish(&app, gen, Outcome::Cancelled);
         if action == "settings" {
             tray_and_hotkey::focus(&app);
             bridge_commands::trigger(&app, "desktop-settings")
@@ -378,7 +397,7 @@ fn input(
                 json!({"botId":bot,"text":message}),
             )
             .map_err(err)?;
-            finish(&app, gen, None);
+            finish(&app, gen, Outcome::Cancelled);
             return Ok(Value::Null);
         }
         if action == "bot" {
@@ -475,10 +494,10 @@ fn input(
                 Ok(bytes) => finish(
                     &app,
                     gen,
-                    Some((bytes, c.into_context(win_probe::window_identity))),
+                    Outcome::Completed(bytes, c.into_context(win_probe::window_identity)),
                 ),
                 Err(e) => {
-                    finish(&app, gen, None);
+                    finish(&app, gen, Outcome::Failed(e.clone()));
                     return Err(e);
                 }
             }
@@ -496,6 +515,52 @@ fn input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_ids_survive_voice_restarts_and_new_picks() {
+        let mut live = Live {
+            generation: 7,
+            ..Default::default()
+        };
+        let mut request = BeginPointPick {
+            entry: PointEntry::Voice,
+            request_id: None,
+            bot_id: None,
+        };
+        for seq in 1..=12 {
+            let selection = live.selection(&request, String::new(), PointContext::default());
+            let wire = json!(selection);
+            assert_eq!(wire["selectionId"], format!("sel-7-{seq}"));
+            assert!(wire["requestId"].is_null());
+            live.restart();
+            assert_eq!(json!(selection)["selectionId"], wire["selectionId"]);
+        }
+        live.generation += 1;
+        request.entry = PointEntry::Composer;
+        request.request_id = Some("next".into());
+        let wire = json!(live.selection(&request, String::new(), PointContext::default()));
+        assert_eq!(wire["selectionId"], "sel-8-13");
+        assert_eq!(wire["requestId"], "next");
+    }
+    #[test]
+    fn cancel_point_pick_ignores_only_conflicting_request_ids() {
+        let mut live = Live {
+            generation: 3,
+            request: Some(BeginPointPick {
+                entry: PointEntry::Composer,
+                request_id: Some("active".into()),
+                bot_id: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(live.cancel_generation(Some("stale")), None);
+        assert_eq!(live.cancel_generation(Some("active")), Some(3));
+        assert_eq!(live.cancel_generation(None), Some(3));
+        live.request.as_mut().unwrap().request_id = None;
+        assert_eq!(live.cancel_generation(Some("any")), Some(3));
+        assert_eq!(live.cancel_generation(None), Some(3));
+        live.request = None;
+        assert_eq!(live.cancel_generation(None), None);
+    }
     #[test]
     fn hangup_invalidates_pending_capture_and_preserves_bot() {
         let mut live = Live {

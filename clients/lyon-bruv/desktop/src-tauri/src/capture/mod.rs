@@ -27,6 +27,8 @@ pub struct BeginPointPick {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PointSelection {
+    #[serde(rename = "selectionId")]
+    pub selection_id: String,
     entry: PointEntry,
     request_id: Option<String>,
     bot_id: Option<String>,

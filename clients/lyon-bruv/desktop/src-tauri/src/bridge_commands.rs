@@ -275,9 +275,13 @@ pub async fn begin_point_pick(
     overlay::begin(&app, request, false)
 }
 #[tauri::command]
-pub async fn cancel_point_pick(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+pub async fn cancel_point_pick(
+    window: WebviewWindow,
+    app: AppHandle,
+    request_id: Option<String>,
+) -> Result<(), String> {
     authorize(&window)?;
-    overlay::cancel(&app);
+    overlay::cancel(&app, request_id.as_deref());
     Ok(())
 }
 #[cfg(test)]

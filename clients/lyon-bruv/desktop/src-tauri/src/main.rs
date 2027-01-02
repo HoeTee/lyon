@@ -80,7 +80,7 @@ fn main() {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     if w.label() == "spotlight" {
-                        capture::overlay::cancel(w.app_handle())
+                        capture::overlay::cancel(w.app_handle(), None)
                     } else {
                         let _ = w.hide();
                     }
