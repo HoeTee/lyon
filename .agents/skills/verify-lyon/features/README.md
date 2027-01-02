@@ -1,5 +1,7 @@
 # Lyon feature map
 
+The QA suite is self-contained in `.shipwright/`; Lyon builds and runs without it. Run all Playwright commands below from `.shipwright/e2e/`. For the bounded voice model, run `node check_voice_brain.mjs` from `.shipwright/formal/`.
+
 ## Voice Realtime & Steering — entry smoke + bounded model; live audio manual
 
 ### Sub-features
