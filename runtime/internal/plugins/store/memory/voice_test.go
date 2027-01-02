@@ -9,6 +9,38 @@ import (
 	"github.com/king-ly01/lyon-core/internal/seams"
 )
 
+func TestHangupPreservesVoiceCapture(t *testing.T) {
+	s, ctx := memory.New(), t.Context()
+	if err := s.CreateSessionWithPrimaryBot(ctx, "u", seams.Session{SessionID: "s"}, seams.Bot{BotID: "b"}, seams.Thread{ThreadID: "t"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c := seams.VoiceCall{ThreadID: "t", BotID: "b", CallID: "c", Status: "active", Revision: 1, TurnIDs: []string{"client"}}
+	if _, err := s.SaveVoiceCall(ctx, "u", c, 0, "open", "digest"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.ActiveVoiceTarget(ctx, "u", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, inserted, err := s.EnqueueControl(ctx, seams.ControlInboxItem{
+		UserID: "u", ThreadID: "t", RequestID: seams.VoiceCapturePrefix + "crop", TurnID: "capture", Kind: "SUBMIT",
+		Payload:      []byte(`{"attachment_artifact_ids":["crop"]}`),
+		VoiceCapture: &seams.VoiceCapture{VoiceTarget: target, SessionID: "s", ArtifactID: "crop"},
+	}); err != nil || !inserted {
+		t.Fatal("enqueue", err)
+	}
+	end := time.Now()
+	c.EndedAt, c.Status, c.Revision, c.TurnIDs = &end, "completed", 3, []string{}
+	saved, err := s.SaveVoiceCall(ctx, "u", c, 2, "hangup", "digest")
+	if err != nil || len(saved.TurnIDs) != 1 || saved.TurnIDs[0] != "capture" {
+		t.Fatal("hangup lost capture", saved, err)
+	}
+	calls, err := s.ListVoiceCalls(ctx, "u", "t")
+	if err != nil || len(calls) != 1 || len(calls[0].TurnIDs) != 1 || calls[0].TurnIDs[0] != "capture" {
+		t.Fatal(calls, err)
+	}
+}
+
 func TestVoiceImportConflict(t *testing.T) {
 	s := memory.New()
 	c := seams.VoiceCall{ThreadID: "t", CallID: "stored", Revision: 2, JobTurnIDs: []string{"one"}, Utterances: []seams.VoiceCallUtterance{{Role: "user", Text: "original"}}}

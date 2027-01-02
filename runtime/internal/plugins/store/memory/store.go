@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1233,6 +1234,32 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 		return &cp, false, nil
 	}
 
+	if keys := item.CaptureKeys(); len(keys) > 0 {
+		var winner *seams.ControlInboxItem
+		for _, prior := range s.inbox {
+			if prior.UserID != item.UserID || prior.ThreadID != item.ThreadID || prior.Kind != "SUBMIT" {
+				continue
+			}
+			var p struct {
+				IDs []string `json:"attachment_artifact_ids"`
+			}
+			if json.Unmarshal(prior.Payload, &p) == nil && slices.ContainsFunc(keys, func(id string) bool { return slices.Contains(p.IDs, id) }) && (winner == nil || prior.ID < winner.ID) {
+				winner = prior
+			}
+		}
+		if winner != nil {
+			cp := cloneInboxItem(*winner)
+			return &cp, false, nil
+		}
+		item.PointArtifactIDs = nil
+	}
+	if capture := item.VoiceCapture; capture != nil {
+		target, err := s.activeVoiceTargetLocked(item.UserID, capture.SessionID)
+		if err != nil || target != capture.VoiceTarget || target.ThreadID != item.ThreadID {
+			return nil, false, seams.ErrConflict
+		}
+	}
+
 	if item.Kind == "CANCEL" || item.Kind == "STEER" || item.Kind == "PAUSE" || item.Kind == "RESUME" {
 		if item.TurnID == "" && item.Kind == "STEER" {
 			for _, active := range s.turns {
@@ -1255,6 +1282,18 @@ func (s *Store) enqueueControlLocked(item seams.ControlInboxItem, checkConflict 
 		}
 	}
 	s.nextInboxID++
+	if capture := item.VoiceCapture; capture != nil {
+		calls := s.voice[[2]string{item.UserID, item.ThreadID}].Calls
+		for i := range calls {
+			if calls[i].CallID == capture.CallID {
+				calls[i].TurnIDs = append(calls[i].TurnIDs, item.TurnID)
+				calls[i].CaptureTurnIDs = append(calls[i].CaptureTurnIDs, item.TurnID)
+				calls[i].Revision++
+				break
+			}
+		}
+		item.VoiceCapture = nil
+	}
 	cp := cloneInboxItem(item)
 	cp.ID = s.nextInboxID
 	if cp.Status == "" {
@@ -2657,6 +2696,10 @@ func (s *Store) CreateArtifact(ctx context.Context, art seams.Artifact) error {
 		return seams.ErrConflict
 	}
 	cp := art
+	if art.PointContext != nil {
+		pc := *art.PointContext
+		cp.PointContext = &pc
+	}
 	cp.ExpiresAt = cloneTimePtr(art.ExpiresAt)
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = s.currentTime()
@@ -2676,6 +2719,10 @@ func (s *Store) GetArtifact(ctx context.Context, userID, artifactID string) (*se
 		return nil, seams.ErrNotFound
 	}
 	cp := *a
+	if a.PointContext != nil {
+		pc := *a.PointContext
+		cp.PointContext = &pc
+	}
 	cp.ExpiresAt = cloneTimePtr(a.ExpiresAt)
 	return &cp, nil
 }

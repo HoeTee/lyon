@@ -116,16 +116,18 @@ type PublicServer struct {
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 
-	voiceTitles     sync.WaitGroup
-	voiceTitleMu    sync.Mutex
-	voiceTitleJobs  map[string]*voiceTitleJob
-	voiceTitleSlots chan struct{}
-	accountLocks    [64]sync.Mutex
-	mu              sync.RWMutex
-	connectedWS     map[string]tunnel.ConnectedWorkspace
-	mcpCatalogs     map[string]mcpCatalogState
-	oauthStates     map[string]oauthPendingState
-	authRate        map[string]authRateBucket
+	voiceTitles       sync.WaitGroup
+	voiceCaptures     sync.WaitGroup
+	voiceCaptureSlots chan struct{}
+	voiceTitleMu      sync.Mutex
+	voiceTitleJobs    map[string]*voiceTitleJob
+	voiceTitleSlots   chan struct{}
+	accountLocks      [64]sync.Mutex
+	mu                sync.RWMutex
+	connectedWS       map[string]tunnel.ConnectedWorkspace
+	mcpCatalogs       map[string]mcpCatalogState
+	oauthStates       map[string]oauthPendingState
+	authRate          map[string]authRateBucket
 }
 
 // NewPublicServer creates a configured PublicServer.
@@ -184,6 +186,7 @@ func NewPublicServer(cfg PublicConfig) *PublicServer {
 		artifacts:            cfg.Artifacts,
 		models:               cfg.Models,
 		voiceTitleSlots:      make(chan struct{}, 8),
+		voiceCaptureSlots:    make(chan struct{}, 16),
 		voiceTitleJobs:       make(map[string]*voiceTitleJob),
 		cloudProvisioner:     cfg.CloudProvisioner,
 		policy:               cfg.Policy,
@@ -230,6 +233,7 @@ func (s *PublicServer) BeginShutdown() {
 		}
 		s.voiceTitleMu.Unlock()
 		s.voiceTitles.Wait()
+		s.voiceCaptures.Wait()
 	})
 }
 

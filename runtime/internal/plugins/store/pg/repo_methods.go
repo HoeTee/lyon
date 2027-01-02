@@ -788,6 +788,36 @@ func (s *Store) EnqueueControl(ctx context.Context, item seams.ControlInboxItem)
 		if item.PayloadSHA == "" {
 			item.PayloadSHA = sha256Hex(item.Payload)
 		}
+		if keys := item.CaptureKeys(); len(keys) > 0 {
+			if err := lockVoice(ctx, tx, item.UserID, item.ThreadID); err != nil {
+				return err
+			}
+			// The inbox row is the claim. Prefer request replay/conflict over attachment reuse.
+			err := tx.QueryRow(ctx, `SELECT id,user_id,thread_id,request_id,payload_sha,COALESCE(turn_id,''),kind,
+ sender_kind,COALESCE(sender_id,''),hop_count,payload,response_json,status,created_at FROM control_inbox
+ WHERE thread_id=$1 AND user_id=$2 AND (request_id=$3 OR (kind='SUBMIT' AND payload->'attachment_artifact_ids' ?| $4::text[]))
+ ORDER BY (request_id=$3) DESC,id LIMIT 1`, item.ThreadID, item.UserID, item.RequestID, keys).Scan(
+				&res.ID, &res.UserID, &res.ThreadID, &res.RequestID, &res.PayloadSHA, &res.TurnID,
+				&res.Kind, &res.SenderKind, &res.SenderID, &res.HopCount, &res.Payload, &res.ResponseJSON, &res.Status, &res.CreatedAt)
+			if err == nil {
+				if res.RequestID == item.RequestID && res.PayloadSHA != item.PayloadSHA {
+					return seams.ErrConflict
+				}
+				return nil
+			}
+			if err != pgx.ErrNoRows {
+				return mapPGErr(err)
+			}
+		}
+		if capture := item.VoiceCapture; capture != nil {
+			var target seams.VoiceTarget
+			if err := activeVoiceTarget(ctx, tx, item.UserID, capture.SessionID, &target); err != nil {
+				return err
+			}
+			if target != capture.VoiceTarget || target.ThreadID != item.ThreadID {
+				return seams.ErrConflict
+			}
+		}
 		senderKind := item.SenderKind
 		if senderKind == "" {
 			senderKind = "HUMAN"
@@ -814,6 +844,16 @@ RETURNING id, user_id, thread_id, request_id, payload_sha, COALESCE(turn_id,''),
 		)
 		if err == nil {
 			inserted = true
+			if capture := item.VoiceCapture; capture != nil {
+				tag, err := tx.Exec(ctx, `UPDATE voice_calls SET member_turn_ids_json=COALESCE(NULLIF(member_turn_ids_json,'null'::jsonb),'[]'::jsonb) || jsonb_build_array($4::text), revision=revision+1, updated_at=now()
+ WHERE user_id=$1 AND thread_id=$2 AND call_id=$3 AND ended_at IS NULL AND status='active'`, item.UserID, item.ThreadID, capture.CallID, item.TurnID)
+				if err != nil {
+					return mapPGErr(err)
+				}
+				if tag.RowsAffected() != 1 {
+					return seams.ErrConflict
+				}
+			}
 			// Match the guarded claim's thread -> turn lock order. The unique turn ID
 			// arbitrates a concurrent first claim of a previously rowless SUBMIT.
 			if _, err := tx.Exec(ctx, sqlNotifySwarmDoneWake, item.ThreadID); err != nil {
@@ -2242,10 +2282,10 @@ UPDATE swarm_workers
 func (s *Store) CreateArtifact(ctx context.Context, art seams.Artifact) error {
 	return s.withUserPGX(ctx, art.UserID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
-INSERT INTO artifacts (artifact_id, user_id, workspace_id, session_id, kind, filename, mime_type, size_bytes, content_sha, oss_key, expires_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+INSERT INTO artifacts (artifact_id, user_id, workspace_id, session_id, kind, filename, mime_type, size_bytes, content_sha, oss_key, expires_at, point_context)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 			art.ArtifactID, art.UserID, nullStr(art.WorkspaceID), nullStr(art.SessionID),
-			art.Kind, art.Filename, nullStr(art.MimeType), art.SizeBytes, art.ContentSHA, art.OSSKey, art.ExpiresAt,
+			art.Kind, art.Filename, nullStr(art.MimeType), art.SizeBytes, art.ContentSHA, art.OSSKey, art.ExpiresAt, art.PointContext,
 		)
 		return mapPGErr(err)
 	})
@@ -2256,10 +2296,10 @@ func (s *Store) GetArtifact(ctx context.Context, userID, artifactID string) (*se
 	err := s.withUserPGX(ctx, userID, func(tx pgx.Tx) error {
 		return mapPGErr(tx.QueryRow(ctx, `
 SELECT artifact_id, user_id, COALESCE(workspace_id,''), COALESCE(session_id,''), kind, filename,
-       COALESCE(mime_type,''), size_bytes, content_sha, oss_key, expires_at, created_at
+       COALESCE(mime_type,''), size_bytes, content_sha, oss_key, expires_at, created_at, point_context
   FROM artifacts WHERE artifact_id = $1 AND user_id = $2`, artifactID, userID).Scan(
 			&a.ArtifactID, &a.UserID, &a.WorkspaceID, &a.SessionID, &a.Kind, &a.Filename,
-			&a.MimeType, &a.SizeBytes, &a.ContentSHA, &a.OSSKey, &a.ExpiresAt, &a.CreatedAt,
+			&a.MimeType, &a.SizeBytes, &a.ContentSHA, &a.OSSKey, &a.ExpiresAt, &a.CreatedAt, &a.PointContext,
 		))
 	})
 	if err != nil {

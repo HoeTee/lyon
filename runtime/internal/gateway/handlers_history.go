@@ -13,6 +13,7 @@ import (
 
 	"github.com/king-ly01/lyon-core/internal/seams"
 	"github.com/king-ly01/lyon-core/pkg/redact"
+	"github.com/king-ly01/lyon-sdk/pointcontext"
 )
 
 type historyMessage struct {
@@ -73,11 +74,12 @@ func publicRelay(e seams.ThreadEvent) (*historyMessage, bool) {
 }
 
 type artifactCard struct {
-	ID       string `json:"artifact_id"`
-	Filename string `json:"filename"`
-	MIME     string `json:"mime_type"`
-	Size     int64  `json:"size_bytes"`
-	Kind     string `json:"kind"`
+	PointContext *pointcontext.PointContext `json:"point_context,omitempty"`
+	ID           string                     `json:"artifact_id"`
+	Filename     string                     `json:"filename"`
+	MIME         string                     `json:"mime_type"`
+	Size         int64                      `json:"size_bytes"`
+	Kind         string                     `json:"kind"`
 }
 
 type threadArtifactItem struct {
@@ -106,7 +108,10 @@ type artifactPayload struct {
 	Attachments []string       `json:"attachment_artifact_ids"`
 }
 
-func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seams.ThreadEvent) (historyMessage, bool) {
+func (s *PublicServer) transcriptMessage(ctx context.Context, th *seams.Thread, e seams.ThreadEvent) (historyMessage, bool) {
+	if e.ThreadID != th.ThreadID || e.UserID != "" && e.UserID != th.UserID {
+		return historyMessage{}, false
+	}
 	if marker, relay := publicRelay(e); relay {
 		if marker == nil {
 			return historyMessage{}, false
@@ -150,12 +155,20 @@ func (s *PublicServer) transcriptMessage(ctx context.Context, uid string, e seam
 			return
 		}
 		seen[a.ID] = true
-		if a.Filename == "" || a.MIME == "" || a.Size == 0 {
-			if stored, err := s.repo.GetArtifact(ctx, uid, a.ID); err == nil && stored != nil {
-				a.Filename = cmp.Or(a.Filename, stored.Filename)
-				a.MIME = cmp.Or(a.MIME, stored.MimeType)
-				a.Size = cmp.Or(a.Size, stored.SizeBytes)
+		// Event payloads (including tool output) cannot supply observations.
+		a.PointContext = nil
+		if stored, err := s.repo.GetArtifact(ctx, th.UserID, a.ID); err == nil && stored != nil {
+			if stored.UserID != th.UserID || stored.ArtifactID != a.ID || stored.SessionID != "" && stored.SessionID != th.SessionID {
+				return
 			}
+			if stored.SessionID != "" {
+				a.PointContext = stored.PointContext
+			}
+			a.Filename = cmp.Or(a.Filename, stored.Filename)
+			a.MIME = cmp.Or(a.MIME, stored.MimeType)
+			a.Size = cmp.Or(a.Size, stored.SizeBytes)
+		} else if role == "user" {
+			return
 		}
 		a.Filename = redact.Text(a.Filename)
 		a.Kind = a.classify()
@@ -202,6 +215,10 @@ func (s *PublicServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 	th, err := s.getAuthorizedThread(ctx, p, tid)
 	if err != nil {
 		mapError(w, r, err)
+		return
+	}
+	if th.UserID != p.UserID {
+		mapError(w, r, seams.ErrNotFound)
 		return
 	}
 	s.historyPage(w, r, th, false)
@@ -254,7 +271,7 @@ func (s *PublicServer) historyPage(w http.ResponseWriter, r *http.Request, th *s
 	seen := map[string]bool{}
 	more := false
 	err = s.reverseEvents(r.Context(), th.ThreadID, end, func(e seams.ThreadEvent) bool {
-		m, ok := s.transcriptMessage(r.Context(), th.UserID, e)
+		m, ok := s.transcriptMessage(r.Context(), th, e)
 		if !ok {
 			return true
 		}
@@ -305,7 +322,7 @@ func (s *PublicServer) recentMessages(ctx context.Context, th *seams.Thread, bef
 		if before > 0 && e.Seq >= before {
 			return true
 		}
-		if m, ok := s.transcriptMessage(ctx, th.UserID, e); ok {
+		if m, ok := s.transcriptMessage(ctx, th, e); ok {
 			m.Reactions = active[m.MessageID]
 			items = append(items, m)
 		}

@@ -14,21 +14,63 @@ func lockVoice(ctx context.Context, tx pgx.Tx, u, t string) error {
 	return mapPGErr(err)
 }
 
+// Recover watcher-owned members from their durable inbox requests, in submission order.
+const captureMembers = `ARRAY(SELECT i.turn_id FROM control_inbox i
+ WHERE i.user_id=c.user_id AND i.thread_id=c.thread_id AND i.kind='SUBMIT'
+ AND i.request_id LIKE '` + seams.VoiceCapturePrefix + `%' AND c.member_turn_ids_json ? i.turn_id ORDER BY i.id)`
+
 func readCalls(ctx context.Context, tx pgx.Tx, u, t string) ([]seams.VoiceCall, error) {
 	rows, err := tx.Query(ctx, `SELECT c.call_id,c.thread_id,c.bot_id,c.started_at,c.ended_at,c.timezone,c.duration_sec,c.status,c.title,c.summary,
  c.member_turn_ids_json,c.job_turn_ids_json,c.feedback,c.feedback_comment,c.title_status,c.revision,
  (SELECT jsonb_agg(jsonb_build_object('id',v.utterance_id,'role',v.role,'text',v.text,'offset_ms',v.offset_ms,
  'played_ms',v.played_ms,'interrupted',v.interrupted) ORDER BY v.seq) FROM voice_call_utterances v
- WHERE (v.user_id,v.thread_id,v.call_id)=(c.user_id,c.thread_id,c.call_id))
+ WHERE (v.user_id,v.thread_id,v.call_id)=(c.user_id,c.thread_id,c.call_id)), `+captureMembers+`
  FROM voice_calls c WHERE c.user_id=$1 AND c.thread_id=$2 ORDER BY c.started_at,c.created_at,c.call_id`, u, t)
 	if err != nil {
 		return nil, mapPGErr(err)
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (seams.VoiceCall, error) {
 		var c seams.VoiceCall
-		err := row.Scan(&c.CallID, &c.ThreadID, &c.BotID, &c.StartedAt, &c.EndedAt, &c.Timezone, &c.Duration, &c.Status, &c.Title, &c.Summary, &c.TurnIDs, &c.JobTurnIDs, &c.Feedback, &c.FeedbackComment, &c.TitleStatus, &c.Revision, &c.Utterances)
+		err := row.Scan(&c.CallID, &c.ThreadID, &c.BotID, &c.StartedAt, &c.EndedAt, &c.Timezone, &c.Duration, &c.Status, &c.Title, &c.Summary, &c.TurnIDs, &c.JobTurnIDs, &c.Feedback, &c.FeedbackComment, &c.TitleStatus, &c.Revision, &c.Utterances, &c.CaptureTurnIDs)
 		return c, err
 	})
+}
+
+func (s *Store) ActiveVoiceTarget(ctx context.Context, u, sid string) (seams.VoiceTarget, error) {
+	var target seams.VoiceTarget
+	err := s.withUserPGX(ctx, u, func(tx pgx.Tx) error {
+		return activeVoiceTarget(ctx, tx, u, sid, &target)
+	})
+	return target, err
+}
+
+func activeVoiceTarget(ctx context.Context, tx pgx.Tx, u, sid string, target *seams.VoiceTarget) error {
+	rows, err := tx.Query(ctx, `SELECT c.thread_id,c.bot_id,c.call_id FROM voice_calls c
+ JOIN threads t ON t.thread_id=c.thread_id AND t.user_id=c.user_id
+ JOIN sessions s ON s.session_id=t.session_id AND s.user_id=t.user_id AND s.status='OPEN'
+ JOIN bots b ON b.bot_id=c.bot_id AND b.user_id=c.user_id AND b.lifecycle_status='ACTIVE'
+ AND (b.thread_id=t.thread_id OR b.main_thread_id=t.thread_id OR b.bot_id=t.owner_bot_id)
+ WHERE c.user_id=$1 AND t.session_id=$2 AND t.lifecycle_status='ACTIVE'
+ AND c.status='active' AND c.ended_at IS NULL LIMIT 2`, u, sid)
+	if err != nil {
+		return mapPGErr(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if target.CallID != "" {
+			return seams.ErrConflict
+		}
+		if err := rows.Scan(&target.ThreadID, &target.BotID, &target.CallID); err != nil {
+			return err
+		}
+	}
+	if rows.Err() != nil {
+		return rows.Err()
+	}
+	if target.CallID == "" {
+		return seams.ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) ListVoiceCalls(ctx context.Context, u, t string) ([]seams.VoiceCall, error) {
@@ -122,6 +164,17 @@ func (s *Store) SaveVoiceCall(ctx context.Context, u string, c seams.VoiceCall, 
 				result, err = a.Replay(id, digest)
 				return err
 			}
+		}
+		if expected > 0 {
+			var ids []string
+			err := tx.QueryRow(ctx, `SELECT `+captureMembers+` FROM voice_calls c WHERE user_id=$1 AND thread_id=$2 AND call_id=$3`, u, t, c.CallID).Scan(&ids)
+			if err == pgx.ErrNoRows {
+				return seams.ErrConflict
+			}
+			if err != nil {
+				return mapPGErr(err)
+			}
+			c.PreserveCaptures(ids)
 		}
 		turns := slices.Concat(c.TurnIDs, c.JobTurnIDs)
 		slices.Sort(turns)

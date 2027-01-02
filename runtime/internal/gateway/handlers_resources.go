@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,20 +10,23 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/king-ly01/lyon-core/api/proto/handsv1"
 	"github.com/king-ly01/lyon-core/internal/seams"
+	"github.com/king-ly01/lyon-sdk/pointcontext"
 )
 
 type presignUploadReq struct {
-	RequestID   string `json:"request_id,omitempty"`
-	Filename    string `json:"filename"`
-	MimeType    string `json:"mime_type,omitempty"`
-	SizeBytes   int64  `json:"size_bytes,omitempty"`
-	ContentSHA  string `json:"content_sha,omitempty"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
-	SessionID   string `json:"session_id,omitempty"`
-	Kind        string `json:"kind,omitempty"`
+	PointContext json.RawMessage `json:"point_context,omitempty"`
+	RequestID    string          `json:"request_id,omitempty"`
+	Filename     string          `json:"filename"`
+	MimeType     string          `json:"mime_type,omitempty"`
+	SizeBytes    int64           `json:"size_bytes,omitempty"`
+	ContentSHA   string          `json:"content_sha,omitempty"`
+	WorkspaceID  string          `json:"workspace_id,omitempty"`
+	SessionID    string          `json:"session_id,omitempty"`
+	Kind         string          `json:"kind,omitempty"`
 }
 
 func (s *PublicServer) handlePresignUpload(w http.ResponseWriter, r *http.Request) {
@@ -34,8 +38,30 @@ func (s *PublicServer) handlePresignUpload(w http.ResponseWriter, r *http.Reques
 
 	var req presignUploadReq
 	if err := decodeStrictJSON(r, &req, false); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID", err.Error())
+		writeError(w, r, http.StatusBadRequest, "INVALID", "invalid upload request")
 		return
+	}
+	var observation *pointcontext.PointContext
+	if req.PointContext != nil {
+		var pc pointcontext.PointContext
+		dec := json.NewDecoder(bytes.NewReader(req.PointContext))
+		dec.DisallowUnknownFields()
+		if req.SessionID == "" || !utf8.Valid(req.PointContext) || dec.Decode(&pc) != nil {
+			writeError(w, r, 400, "INVALID", "invalid point_context or missing session_id")
+			return
+		}
+		clean, err := pointcontext.SanitizePointContext(pc)
+		if err != nil {
+			writeError(w, r, 400, "INVALID", err.Error())
+			return
+		}
+		observation = &clean
+	}
+	if req.SessionID != "" {
+		if _, err := s.repo.GetSession(r.Context(), p.UserID, req.SessionID); err != nil {
+			mapError(w, r, err)
+			return
+		}
 	}
 	cleanName, err := sanitizeFilename(req.Filename)
 	if err != nil {
@@ -62,24 +88,28 @@ func (s *PublicServer) handlePresignUpload(w http.ResponseWriter, r *http.Reques
 	now := time.Now().UTC()
 	exp := now.Add(24 * time.Hour)
 	art := seams.Artifact{
-		ArtifactID:  artifactID,
-		UserID:      p.UserID,
-		WorkspaceID: req.WorkspaceID,
-		SessionID:   req.SessionID,
-		Kind:        kind,
-		Filename:    cleanName,
-		MimeType:    req.MimeType,
-		SizeBytes:   req.SizeBytes,
-		ContentSHA:  req.ContentSHA,
-		OSSKey:      ossKey,
-		ExpiresAt:   &exp,
-		CreatedAt:   now,
+		PointContext: observation,
+		ArtifactID:   artifactID,
+		UserID:       p.UserID,
+		WorkspaceID:  req.WorkspaceID,
+		SessionID:    req.SessionID,
+		Kind:         kind,
+		Filename:     cleanName,
+		MimeType:     req.MimeType,
+		SizeBytes:    req.SizeBytes,
+		ContentSHA:   req.ContentSHA,
+		OSSKey:       ossKey,
+		ExpiresAt:    &exp,
+		CreatedAt:    now,
 	}
 	if err := s.repo.CreateArtifact(r.Context(), art); err != nil {
 		mapError(w, r, err)
 		return
 	}
 
+	if p.Origin == seams.OriginHuman && art.SessionID != "" && art.IsPointCapture() {
+		s.watchVoiceCapture(r.Context(), art)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"artifact_id":        artifactID,
 		"oss_key":            ossKey,

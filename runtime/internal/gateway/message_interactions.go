@@ -39,7 +39,7 @@ func (s *PublicServer) publicMessage(ctx context.Context, th *seams.Thread, id s
 	if len(events) == 0 || events[0].Seq != seq {
 		return seams.ErrNotFound
 	}
-	m, ok := s.transcriptMessage(ctx, th.UserID, events[0])
+	m, ok := s.transcriptMessage(ctx, th, events[0])
 	if !ok || m.MessageID != id {
 		return seams.ErrNotFound
 	}
